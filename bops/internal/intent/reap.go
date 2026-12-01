@@ -48,7 +48,10 @@ type ReapKept struct {
 
 // ReapDone is a stale claim reap released, would release, or could not.
 type ReapDone struct {
-	ID      string `json:"id"`
+	ID string `json:"id"`
+	// Run is the claim's run as stale reports it (Same is judged by it): for
+	// a claim with no ref, its first run: label as bd lists it, which Only
+	// may not pin (see pinRun).
 	Run     string `json:"run"`
 	Actor   string `json:"actor"`
 	Age     int    `json:"age_minutes"`
@@ -57,7 +60,8 @@ type ReapDone struct {
 	Detail  string `json:"detail,omitempty"`
 	SavedTo string `json:"saved_to,omitempty"`
 	// Only is the --only entry that names this claim, on would_release:
-	// id@run when the run can be pinned (see validRun), else the bare id.
+	// id@run when a run of it can be pinned (see validRun and pinRun), else
+	// the bare id.
 	// reap never judges a claim whose id is not a valid bead id (see
 	// claimSnapshot), so it is empty only as OnlyEntry's fallback.
 	Only string `json:"only,omitempty"`
@@ -298,7 +302,7 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 			continue
 		}
 		if o.DryRun {
-			d.Only = OnlyEntry(d.ID, d.Run)
+			d.Only = OnlyEntry(d.ID, c.pinRun())
 			out.WouldRelease = append(out.WouldRelease, d)
 			continue
 		}
@@ -338,6 +342,30 @@ const reapNoTime = "not reached: too little of the command's time left; run reap
 // ref any of its run: labels (bd need not list them in the same order twice).
 func (c StaleClaim) heldBy(run string) bool {
 	return c.Run == run || c.Source == "ledger" && c.issue != nil && c.issue.HasLabel("run:"+run)
+}
+
+// pinRun is the run a preview pins c by. For a claim with a ref it is the
+// ref's run. A ledger-only claim may carry several run: labels, which bd
+// need not list in the same order twice, and Run is only the first listed;
+// so it is the lexically largest of them that can be pinned (see validRun),
+// the same on every preview and, among bops' uppercase ULID runs, the
+// newest; or Run when none can. heldBy, and the takeover's re-check of the
+// judged run, accept any of the claim's labels, so the pin still names the
+// claim the preview showed and refuses one taken since.
+func (c StaleClaim) pinRun() string {
+	if c.Source != "ledger" || c.issue == nil {
+		return c.Run
+	}
+	pin := ""
+	for _, r := range c.issue.LabelsWithPrefix("run:") {
+		if validRun(r) && r > pin {
+			pin = r
+		}
+	}
+	if pin == "" {
+		return c.Run
+	}
+	return pin
 }
 
 // parseOnly splits --only entries into bead ids, in order and once each, and
