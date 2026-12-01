@@ -23,7 +23,7 @@ func TestDoctorReportsARecordedLedgerConflict(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer s.Close()
-		if err := s.SetLedgerConflict(&runstate.LedgerConflict{At: time.Now(), Command: "land", Ref: "origin/main", Beads: []string{"x-1"}, BeadsRead: true, Detail: "merge conflicts in issues require operator resolution"}); err != nil {
+		if err := s.SetLedgerConflict(&runstate.LedgerConflict{At: time.Now(), Command: "land", Ref: "origin/main", Beads: []string{"x-1"}, Modified: []string{"x-2"}, BeadsRead: true, Detail: "merge conflicts in issues require operator resolution"}); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -35,7 +35,7 @@ func TestDoctorReportsARecordedLedgerConflict(t *testing.T) {
 	}
 	checks, _ := got["checks"].([]any)
 	last := checks[len(checks)-1].(map[string]any)
-	if last["id"] != intent.LedgerConflictCheckID || !strings.Contains(last["detail"].(string), "x-1") || !strings.Contains(last["next"].(string), "MULTI-DEV-PLAN.md §6") {
+	if last["id"] != intent.LedgerConflictCheckID || !strings.Contains(last["detail"].(string), "x-1") || !strings.Contains(last["detail"].(string), "rows differ (changed here and not yet pushed, changed there, or both; only a bead changed on both sides can conflict): x-2") || !strings.Contains(last["next"].(string), "MULTI-DEV-PLAN.md §6") {
 		t.Errorf("check = %v", last)
 	}
 	files, _ := filepath.Glob(filepath.Join(state, "bops", "*", "ledger-conflict.json"))

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -174,7 +175,7 @@ func TestALedgerConflictIsNotRetriedWithinTheCommand(t *testing.T) {
 	if rec == nil || rec.BeadsRead || len(rec.Beads) != 0 {
 		t.Fatalf("record = %+v", rec)
 	}
-	if !strings.Contains(err.Error(), "which beads conflict could not be read") {
+	if !strings.Contains(err.Error(), "which beads differ from origin/main could not be read") {
 		t.Errorf("err = %v", err)
 	}
 }
@@ -349,7 +350,7 @@ func TestAnOrdinaryPullFailureIsNotAConflict(t *testing.T) {
 }
 
 // A bead deleted here and changed there is named too: it is on the remote
-// and not here.
+// and not here. A modified bead beside it goes to Modified, not RemoteOnly.
 func TestALedgerConflictNamesBeadsOnlyTheRemoteHas(t *testing.T) {
 	remote, bd := bareRemote(t), newBD()
 	a := client(t, remote, "A", bd)
@@ -360,8 +361,131 @@ func TestALedgerConflictNamesBeadsOnlyTheRemoteHas(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	rec, _ := a.store.LedgerConflict()
-	if rec == nil || len(rec.Beads) != 0 || !slices.Equal(rec.RemoteOnly, []string{"x-7"}) {
+	if rec == nil || len(rec.Beads) != 0 || !slices.Equal(rec.RemoteOnly, []string{"x-7"}) || !slices.Equal(rec.Modified, []string{"x-8"}) {
 		t.Fatalf("record = %+v", rec)
+	}
+}
+
+// A bead changed on both sides stops the pull too (bd 1.3.4), and bd diff
+// lists it as modified, with no bead only one side has. The record keeps it
+// apart from the added and removed lists, and the error and status name it
+// as a bead that differs, not as the conflict.
+func TestALedgerConflictNamesBeadsBothSidesHaveThatDiffer(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	a := client(t, remote, "A", bd)
+	b, err := os.ReadFile(filepath.Join("testdata", "bd-1.3.4-diff-head-origin-modified.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bd.diff = b
+	stuckAfter(t, bd, 0)
+	_, err = intent.Sync(bg, a.env, false)
+	const want = "origin/main; beads both have whose rows differ (changed here and not yet pushed, changed there, or both; only a bead changed on both sides can conflict): ct-dz1"
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || !strings.Contains(err.Error(), want) {
+		t.Fatalf("err = %v", err)
+	}
+	if strings.Contains(err.Error(), "no bead") {
+		t.Errorf("a modified bead must not read as no bead: %v", err)
+	}
+	rec, _ := a.store.LedgerConflict()
+	if rec == nil || !rec.BeadsRead || len(rec.Beads) != 0 || len(rec.RemoteOnly) != 0 || !slices.Equal(rec.Modified, []string{"ct-dz1"}) {
+		t.Fatalf("record = %+v", rec)
+	}
+	st, err := intent.Status(bg, a.env, intent.StatusOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.LedgerConflict == nil || !slices.Equal(st.LedgerConflict.Modified, []string{"ct-dz1"}) {
+		t.Fatalf("status ledger_conflict = %+v", st.LedgerConflict)
+	}
+	if !slices.ContainsFunc(st.Warnings, func(w string) bool { return strings.HasPrefix(w, "ledger stuck: ") && strings.Contains(w, want) }) {
+		t.Errorf("warnings = %v", st.Warnings)
+	}
+}
+
+// A diff that lists nothing says so, and the lists are named apart.
+func TestDescribeLedgerConflictWithNoBeads(t *testing.T) {
+	c := &runstate.LedgerConflict{Ref: "origin/main", BeadsRead: true, Detail: "x", Modified: []string{}}
+	if got := intent.DescribeLedgerConflict(c); !strings.HasSuffix(got, "; bd lists no bead that differs between this clone and origin/main") {
+		t.Errorf("got %q", got)
+	}
+	c.Beads = []string{"x-1"}
+	c.Modified = []string{"x-2"}
+	got := intent.DescribeLedgerConflict(c)
+	for _, want := range []string{"bd does not name the conflicting bead", "deleted there, or created here and not yet pushed): x-1", "only a bead changed on both sides can conflict): x-2"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("lacks %q: %q", want, got)
+		}
+	}
+}
+
+// The ids are ledger text: one that is not a bead id is quoted, a kind of
+// row bd 1.3.4 does not have still counts as a bead that differs, a repeated
+// row is named once, and a long list is cut short in the text but kept whole
+// in the record.
+func TestALedgerConflictCleansAndCapsTheDiffBeads(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	a := client(t, remote, "A", bd)
+	rows := []string{`{"IssueID":"bad\u001b[31m","DiffType":"modified"}`, `{"IssueID":"x-9","DiffType":"renamed"}`, `{"IssueID":"x-9","DiffType":"modified"}`}
+	for i := 0; i < 25; i++ {
+		rows = append(rows, fmt.Sprintf(`{"IssueID":"m-%02d","DiffType":"modified"}`, i))
+	}
+	bd.diff = []byte("[" + strings.Join(rows, ",") + "]")
+	stuckAfter(t, bd, 0)
+	_, err := intent.Sync(bg, a.env, false)
+	if lock.CodeOf(err) != lock.CodeLedgerConflict {
+		t.Fatalf("err = %v", err)
+	}
+	if strings.ContainsRune(err.Error(), 0x1b) || !strings.Contains(err.Error(), `"bad\x1b[31m", m-00`) {
+		t.Errorf("an invalid id must reach the error quoted: %q", err)
+	}
+	if !strings.Contains(err.Error(), "m-18 and 7 more") || strings.Contains(err.Error(), "m-19") {
+		t.Errorf("list not cut at 20: %v", err)
+	}
+	rec, _ := a.store.LedgerConflict()
+	if rec == nil || len(rec.Modified) != 27 || rec.Modified[0] != "bad\x1b[31m" || rec.Modified[26] != "x-9" {
+		t.Fatalf("record = %+v", rec)
+	}
+}
+
+// A record an older bops wrote has no modified list: status reports [] and
+// not null, and the text does not claim no bead differs.
+func TestAnOlderLedgerConflictRecordReadsModifiedAsEmpty(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	a := client(t, remote, "A", bd)
+	stuckAfter(t, bd, 0)
+	bd.diff = []byte(`[{"IssueID":"x-1","DiffType":"removed"}]`)
+	if _, err := intent.Sync(bg, a.env, false); lock.CodeOf(err) != lock.CodeLedgerConflict {
+		t.Fatalf("err = %v", err)
+	}
+	files, _ := filepath.Glob(filepath.Join(os.Getenv("XDG_STATE_HOME"), "bops", "*", "ledger-conflict.json"))
+	if len(files) != 1 {
+		t.Fatalf("records = %v", files)
+	}
+	var m map[string]any
+	b, _ := os.ReadFile(files[0])
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	delete(m, "modified")
+	b, _ = json.Marshal(m)
+	if err := os.WriteFile(files[0], b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := intent.Status(bg, a.env, intent.StatusOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _ := json.Marshal(st.LedgerConflict)
+	if !strings.Contains(string(out), `"modified":[]`) || !strings.Contains(string(out), `"beads":["x-1"]`) {
+		t.Errorf("ledger_conflict = %s", out)
+	}
+	// An older record of a both-sides conflict lists nothing; the text must
+	// not say bd lists no bead that differs.
+	rec, _ := a.store.LedgerConflict()
+	rec.Beads = []string{}
+	if got := intent.DescribeLedgerConflict(rec); !strings.HasSuffix(got, "bd lists no bead that only one of this clone and origin/main has (beads both have that differ were not recorded)") {
+		t.Errorf("got %q", got)
 	}
 }
 
