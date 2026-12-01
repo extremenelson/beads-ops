@@ -3,11 +3,14 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"strings"
 	"testing"
 
+	bops "github.com/extremenelson/beads-ops/bops"
 	"github.com/extremenelson/beads-ops/bops/internal/lock"
+	"github.com/extremenelson/beads-ops/bops/internal/manifest"
 )
 
 // runningAs makes this binary report v for the rest of the test.
@@ -36,7 +39,7 @@ func runDoc(t *testing.T, args ...string) (int, map[string]any, string) {
 // A write by a bops older than min_bops is refused before it touches the
 // ledger or the lock, with a stable code and the upgrade command (bops-n4r).
 func TestMinBopsRefusesWrites(t *testing.T) {
-	for _, args := range [][]string{{"claim", "x-1"}, {"release", "x-1", "--reason", "done"}, {"land", "x-1", "--ref", "r", "--sha", "s"}, {"sync"}, {"sweep"}, {"session-start"}} {
+	for _, args := range [][]string{{"claim", "x-1"}, {"release", "x-1", "--reason", "done"}, {"land", "x-1", "--ref", "r", "--sha", "s"}, {"sync"}, {"sweep", "--dry-run=false"}, {"reap", "--dry-run=false"}, {"gc", "--dry-run=false"}, {"session-start"}} {
 		t.Run(args[0], func(t *testing.T) {
 			configDir(t, `{"min_bops":"0.6.0"}`)
 			runningAs(t, "v0.5.1")
@@ -73,6 +76,62 @@ func TestMinBopsWarnsOnReads(t *testing.T) {
 	}
 	if ws := fmt.Sprint(got["warnings"]); !strings.Contains(ws, "older than min_bops 0.6.0") {
 		t.Errorf("warnings = %s, want the min_bops warning", ws)
+	}
+}
+
+// A preview-only command's dry run (sweep, reap and gc, which serve-mcp
+// serves read-only) answers with the read warning, from the CLI and from the
+// argv the MCP tool builds; a real run, or any --dry-run that is not plainly
+// true, is still refused.
+func TestMinBopsGatesPreviewsAsReads(t *testing.T) {
+	m, err := manifest.Parse(bops.ManifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"sweep", "reap", "gc"} {
+		c, _ := m.Lookup(name)
+		viaMCP := map[string][]string{}
+		for label, args := range map[string]map[string]any{"mcp-default": nil, "mcp-true": {"dry-run": true}, "mcp-null": {"dry-run": nil}} {
+			argv, _, err := mcpArgv(c, args)
+			if err != nil {
+				t.Fatalf("%s %s: %v", name, label, err)
+			}
+			viaMCP[label] = argv[1 : len(argv)-1] // drop the name and the --json runDoc adds
+		}
+		previews := map[string][]string{"default": nil, "bare": {"--dry-run"}, "single-dash": {"-dry-run"}, "true": {"--dry-run=true"}, "one": {"-dry-run=1"}, "T": {"--dry-run=T"}}
+		maps.Copy(previews, viaMCP)
+		for label, args := range previews {
+			t.Run(name+"/"+label, func(t *testing.T) {
+				configDir(t, `{"min_bops":"0.6.0","lock":{"mode":"none"}}`)
+				runningAs(t, "v0.5.1")
+				_, got, _ := runDoc(t, append([]string{name}, args...)...)
+				if got["code"] == lock.CodeTooOld {
+					t.Fatalf("a dry run was refused: %v", got)
+				}
+				if ws := fmt.Sprint(got["warnings"]); !strings.Contains(ws, "older than min_bops 0.6.0") || !strings.Contains(ws, "every write is refused") {
+					t.Errorf("warnings = %s, want the read's min_bops warning", ws)
+				}
+			})
+		}
+		for label, args := range map[string][]string{
+			"false": {"--dry-run=false"}, "single-dash": {"-dry-run=false"}, "zero": {"--dry-run=0"}, "bad": {"--dry-run=maybe"}, "empty": {"--dry-run="},
+			"last-true": {"--dry-run=false", "--dry-run=true"}, "last-false": {"--dry-run", "--dry-run=false"}, "after-positional": {"x", "--dry-run=false"},
+		} {
+			t.Run(name+"/refused-"+label, func(t *testing.T) {
+				configDir(t, `{"min_bops":"0.6.0","lock":{"mode":"none"}}`)
+				runningAs(t, "v0.5.1")
+				code, got, _ := runDoc(t, append([]string{name}, args...)...)
+				if code != exitCantRun || got["code"] != lock.CodeTooOld {
+					t.Fatalf("exit %d, code %v; want exit 1 and %s", code, got["code"], lock.CodeTooOld)
+				}
+			})
+		}
+	}
+	// A write with no preview is not let through by a --dry-run it does not take.
+	configDir(t, `{"min_bops":"0.6.0"}`)
+	runningAs(t, "v0.5.1")
+	if _, got, _ := runDoc(t, "claim", "x-1", "--dry-run"); got["code"] != lock.CodeTooOld {
+		t.Errorf("claim --dry-run: code %v, want %s", got["code"], lock.CodeTooOld)
 	}
 }
 

@@ -74,8 +74,8 @@ A label no bead carries keeps nothing out and fails silently, as a typo such as 
 
 The oldest `bops` release this ledger accepts, such as `"0.6.0"` (a leading `v` is allowed). Every machine on a ledger must run a `bops` that handles the claim lock the way the ledger expects ([PROCESS §8](../PROCESS.md)). `min_bops` turns that from a habit into a check:
 
-- A write (`claim`, `note`, `release`, `land`, `sweep`, `sync`, `session-start`) by an older `bops` exits 1 before it touches the ledger or the lock, with `code: bops_too_old` and the upgrade command.
-- A read (`next`, `stale`, `lint`, `gates`, `deps`) still answers, with the same message in `warnings`, or on stderr when the output is not JSON.
+- A write (`claim`, `note`, `renew`, `release`, `land`, `sync`, `session-start`, and `sweep`, `reap` or `gc` with `--dry-run=false`, or with any `--dry-run` value other than true anywhere in its arguments, even as another flag's value) by an older `bops` exits 1 before it touches the ledger or the lock, with `code: bops_too_old` and the upgrade command.
+- A read (`next`, `stale`, `status`, `lint`, `gates`, `deps`, `version`, and the dry runs of `sweep`, `reap` and `gc`, which write neither the ledger nor a claim ref) still answers, with the same message in `warnings`, or on stderr when the output is not JSON.
 - `bops doctor` fails a `bops_version` check, which it adds only when `min_bops` is set.
 
 ```console
