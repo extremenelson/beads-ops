@@ -84,6 +84,15 @@ func TestDoctorUnreachableRemote(t *testing.T) {
 	}
 }
 
+func TestDoctorUnreachableRemoteWhosePathHas403(t *testing.T) {
+	s, _ := doctorSide(t)
+	sh(t, s.dir, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "r403", "missing.git"))
+	d := s.lock.Doctor(ctx)
+	if c := checkOf(t, d, "fetch"); c.Status != CheckFail || c.Code != CodeUnreachable {
+		t.Errorf("fetch = %+v", c)
+	}
+}
+
 func TestDoctorFetchAuthFailure(t *testing.T) {
 	s, _ := doctorSide(t)
 	s.git.before = func(c Cmd) (Output, error, bool) {

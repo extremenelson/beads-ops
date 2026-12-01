@@ -515,6 +515,9 @@ func parsePorcelain(stdout, ref string) pushStatus {
 	return noStatus
 }
 
+// authSigns are matched in lower-cased stderr, which also carries the remote's
+// URL or path, so each sign must be git's or a forge's wording, never a bare
+// fragment: a lone "403" matched any path or URL containing those digits.
 var authSigns = []string{
 	"authentication failed",
 	"could not read username",
@@ -522,7 +525,9 @@ var authSigns = []string{
 	"permission denied (publickey",
 	"terminal prompts disabled",
 	"invalid username or token",
-	"403",
+	"returned error: 403", // curl, through git: "The requested URL returned error: 403"
+	"http 403",            // git: "error: RPC failed; HTTP 403 curl 22 ..."
+	"http code = 403",     // git before 2.11: "error: RPC failed; result=22, HTTP code = 403"
 }
 
 // failure classifies a remote git call that did not reach a decision.
