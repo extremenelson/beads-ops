@@ -53,8 +53,8 @@ type GCRef struct {
 	SameMachine bool   `json:"same_machine"`
 	Detail      string `json:"detail,omitempty"`
 	// Only is the --only entry naming this ref, set on would_delete entries:
-	// the id, or nothing when the id, taken from a ref name anyone with push
-	// access to the lock remote can write, is not a valid bead id.
+	// the id. gc never judges a ref whose name is not a valid bead id (see
+	// validRefs), so it is empty only as OnlyEntry's fallback.
 	Only string `json:"only,omitempty"`
 }
 
@@ -114,6 +114,9 @@ func (w *gcWork) listing(ctx context.Context, e *Env) ([]workBranch, error) {
 // left alone, as is every ref whose bead is open or in progress with a
 // matching claim.
 //
+// A ref whose name is not a valid bead id is never judged: it is left alone,
+// with a warning, and its id is never passed to bd or the forge.
+//
 // A closed bead's ref is kept while it is younger than stale_minutes and was
 // written after the bead's last ledger change: that is a claim of a reopened
 // bead whose ledger write is still pending, and the ref is the claim.
@@ -172,6 +175,7 @@ func GC(ctx context.Context, env *Env, o GCOpts) (*GCOut, error) {
 	if err != nil {
 		return out, err
 	}
+	seen = validRefs(seen, &out.Warnings) // never judged: gcJudge and the forge would be handed its id
 	w := &gcWork{fs: forgeSearch{clock: o.ForgeClock}}
 	w.fs.s, _ = o.Forge.(forge.Searcher)
 	defer func() {

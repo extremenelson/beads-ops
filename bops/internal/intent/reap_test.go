@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -359,25 +360,125 @@ func TestReapReleasesALedgerClaimWithNoRef(t *testing.T) {
 	}
 }
 
-// A real run over a ledger claim whose id is not a bead id fails it, and the
-// error, which reaches the terminal, shows the id as lock.ShowID does: never
-// raw, nor Go-quoted (a double-quoted token a shell expands).
-func TestReapErrorShowsAnInvalidLedgerID(t *testing.T) {
-	_, b, bdB := reapWorld(t)
-	n := bdB.add(`x\;$(id)`)
-	n.Status, n.Assignee, n.Labels = "in_progress", "someone", []string{"run:RAW"}
-	out, err := intent.Reap(bg, b.env, intent.ReapOpts{})
-	if err == nil {
-		t.Fatalf("an invalid id was reaped: %+v", out)
+// badIDs are ids that fail lock.ValidateID: shell metacharacters, a
+// backslash, and a leading '-' that bd would read as a flag.
+var badIDs = []string{"x;$(id)", `a\b`, "-x-1"}
+
+// badIDBD makes bd fail, as bdx does with its argv in the error, every call
+// naming one of badIDs, and the forge fail every search.
+func badIDBD(bd *fakeBD) *searchForge {
+	prev := bd.fail
+	bd.fail = func(args []string) error {
+		for _, a := range args {
+			if slices.Contains(badIDs, a) {
+				return fmt.Errorf("bd %s: exit status 1: unknown flag", strings.Join(args, " "))
+			}
+		}
+		if prev != nil {
+			return prev(args)
+		}
+		return nil
 	}
-	if msg := err.Error(); strings.Contains(msg, "$(") || strings.Contains(msg, ";") || !strings.Contains(msg, `invalid-id:x\x5c\x3b\x24\x28id\x29`) {
-		t.Errorf("error = %q", msg)
-	}
-	for _, w := range out.Warnings {
-		if strings.Contains(w, "$(") {
-			t.Errorf("warning shows the raw id: %q", w)
+	return &searchForge{err: errors.New(`gh search prs "x-1": exit status 1`)}
+}
+
+// checkNoBadID fails when bd or the forge was handed one of badIDs, or when
+// any text out shows one raw; and requires a warning naming each of want as
+// lock.ShowID shows it.
+func checkNoBadID(t *testing.T, bd *fakeBD, f *searchForge, out any, warnings []string, want ...string) {
+	t.Helper()
+	for _, c := range bd.calls {
+		for _, a := range c {
+			if slices.Contains(badIDs, a) {
+				t.Errorf("bd was called with an invalid id: %q", c)
+			}
 		}
 	}
+	for _, q := range f.asked {
+		if slices.Contains(badIDs, q) {
+			t.Errorf("the forge was asked about an invalid id: %q", q)
+		}
+	}
+	b, _ := json.Marshal(out)
+	for _, raw := range []string{"$(", `a\\b`, `"-x-1"`, "-x-1 "} {
+		if strings.Contains(string(b), raw) {
+			t.Errorf("output shows %q raw: %s", raw, b)
+		}
+	}
+	for _, id := range want {
+		w := lock.ShowID(id) + ": " + intent.InvalidIDReason
+		if !slices.Contains(warnings, w) {
+			t.Errorf("no warning %q in %q", w, warnings)
+		}
+	}
+}
+
+// A ledger claim or claim ref whose id is not a bead id is never passed to bd
+// or the forge, so their errors cannot carry it and bd cannot read it as a
+// flag; reap leaves it alone and warns, naming it as lock.ShowID does.
+func TestReapNeverPassesAnInvalidIDToBDOrTheForge(t *testing.T) {
+	for _, dry := range []bool{true, false} {
+		a, b, bdB := reapWorld(t, "x-1")
+		for _, id := range badIDs {
+			n := bdB.add(id)
+			n.Status, n.Assignee, n.Labels = "in_progress", "someone", []string{"run:RAW"}
+		}
+		for _, name := range []string{"y;$(id)", "-y-1"} { // a ref name may not hold a backslash
+			git(t, a.dir, "push", "-q", "origin", liveSHA(t, a, "x-1")+":refs/bops/claims/"+name)
+		}
+		f := badIDBD(bdB)
+		out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: dry, Forge: f})
+		if err != nil {
+			t.Fatalf("dry=%v: %v", dry, err)
+		}
+		if ev := keptEvidence(out); len(out.Kept) != 1 || !strings.HasPrefix(ev["x-1"], "forge unanswered") {
+			t.Errorf("dry=%v: only x-1 should be kept, on the forge: %+v", dry, out)
+		}
+		if len(out.Released)+len(out.WouldRelease)+len(out.Failed)+len(out.Skipped) != 0 {
+			t.Errorf("dry=%v: %+v", dry, out)
+		}
+		checkNoBadID(t, bdB, f, out, out.Warnings, append([]string{"y;$(id)", "-y-1"}, badIDs...)...)
+		for _, id := range badIDs {
+			if n := bdB.beads[id]; n.Assignee != "someone" || n.Status != "in_progress" {
+				t.Errorf("dry=%v: reap released %q: %+v", dry, id, n)
+			}
+		}
+	}
+}
+
+// stale and status read the same snapshot: neither reads comments for an
+// invalid id, and both warn.
+func TestStaleAndStatusNeverPassAnInvalidIDToBD(t *testing.T) {
+	a, b, bdB := reapWorld(t, "x-1")
+	for _, id := range badIDs {
+		n := bdB.add(id)
+		n.Status, n.Assignee, n.Labels = "in_progress", "someone", []string{"run:RAW"}
+	}
+	for _, name := range []string{"-y-1", "-x-1"} { // -x-1 is a ledger claim too
+		git(t, a.dir, "push", "-q", "origin", liveSHA(t, a, "x-1")+":refs/bops/claims/"+name)
+	}
+	f := badIDBD(bdB)
+	st, err := intent.Stale(bg, b.env, intent.StaleOpts{AllMachines: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := slices.Index(st.Warnings, lock.ShowID("-x-1")+": "+intent.InvalidIDReason); n < 0 ||
+		slices.Contains(st.Warnings[n+1:], st.Warnings[n]) {
+		t.Errorf("want one warning for -x-1, as ref and ledger claim: %q", st.Warnings)
+	}
+	if len(st.Stale) != 1 || st.Stale[0].ID != "x-1" || len(st.Orphans) != 0 {
+		t.Errorf("stale: %+v", st)
+	}
+	checkNoBadID(t, bdB, f, st, st.Warnings, append([]string{"-y-1"}, badIDs...)...)
+	bdB.calls = nil
+	so, err := intent.Status(bg, b.env, intent.StatusOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(so.Claims) != 1 || so.Claims[0].ID != "x-1" {
+		t.Errorf("status: %+v", so.Claims)
+	}
+	checkNoBadID(t, bdB, f, so, so.Warnings, append([]string{"-y-1"}, badIDs...)...)
 }
 
 // A ledger claim (no ref) pins by its run label, and is matched by any of its
