@@ -3830,6 +3830,121 @@ func TestReleaseDonePendingWhoseBeadClosedIsNotALostClaim(t *testing.T) {
 	}
 }
 
+// A bead closed by hand while its done release still owed the display, its
+// landing ref still there, gets no display: bops:landing on a closed bead is
+// never taken off, as sweep reads in-progress beads only. sync drops the
+// hold without writing it and leaves the ref, which gc then deletes.
+func TestReleaseDonePendingWhoseBeadWasClosedByHandWritesNoDisplay(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "shipped")()
+	now := time.Now().UTC()
+	n := bd.beads["x-1"]
+	n.Status, n.Updated = "closed", now // what plain `bd close` leaves
+	before := len(bd.calls)
+	out, err := intent.Sync(bg, a.env, false)
+	if err != nil || len(out.LostClaims) != 0 || strings.Contains(strings.Join(out.Warnings, "\n"), "x-1") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	for _, c := range bd.calls[before:] {
+		if (c[0] == "update" || c[0] == "comments" || c[0] == "label") && slices.Contains(c, "x-1") {
+			t.Errorf("sync wrote the display of a closed bead: bd %v", c)
+		}
+	}
+	if slices.Contains(n.Labels, "bops:landing") || strings.Contains(strings.Join(n.Comments, "\n"), "bops:released") {
+		t.Errorf("ledger = %+v", n)
+	}
+	if ref, err := a.env.Lock.Read(bg, "x-1"); err != nil || ref == nil || ref.State != lock.StateLanding {
+		t.Fatalf("ref = %+v, %v; the landing ref stays for gc", ref, err)
+	}
+	a.env.Now = func() time.Time { return now.Add(3 * time.Hour) }
+	g, err := intent.GC(bg, a.env, intent.GCOpts{DryRun: true})
+	if err != nil || gcIDs(g.WouldDelete) != "x-1" || g.WouldDelete[0].Why != intent.GCClosed {
+		t.Errorf("gc = %+v, %v; want the closed bead's landing ref listed", g, err)
+	}
+}
+
+// The next command on the bead does the same: a repeat of the release writes
+// no display on the closed bead and answers refused, as the run holds it no
+// longer.
+func TestReleaseDoneRepeatOnABeadClosedByHandWritesNoDisplay(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "")()
+	bd.beads["x-1"].Status = "closed"
+	out, err := intent.Release(bg, a.env, "x-1", "done")
+	if err != nil || out.Outcome != intent.OutcomeRefused {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if n := bd.beads["x-1"]; slices.Contains(n.Labels, "bops:landing") || strings.Contains(strings.Join(n.Comments, "\n"), "bops:released") {
+		t.Errorf("ledger = %+v", n)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	if ref, err := a.env.Lock.Read(bg, "x-1"); err != nil || ref == nil || ref.State != lock.StateLanding {
+		t.Errorf("ref = %+v, %v", ref, err)
+	}
+}
+
+// A done release whose display was written before the bead was closed by
+// hand, and whose push alone is owed, is still pushed: only an owed display
+// is skipped on a closed bead. The next command on the bead pushes it.
+func TestReleaseDonePushPendingOnABeadClosedByHandIsPushed(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	markLanded(bd.beads["x-1"])
+	down := true
+	var refAtPush []string
+	pushFails(t, bd, a, "x-1", &down, &refAtPush)
+	if out, err := intent.Release(bg, a.env, "x-1", "done"); err != nil || !out.LedgerPending {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	bd.beads["x-1"].Status = "closed"
+	down = false
+	pushes := bd.count("dolt push")
+	_, _ = intent.Note(bg, a.env, "x-1", "late\n\nNEXT: none") // finishes the release first, whatever it answers
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	if bd.count("dolt push") == pushes {
+		t.Error("the written display was not pushed")
+	}
+}
+
+// A done release that stopped before marking its hold, on a bead then closed
+// by hand, gets no display either when sync finishes it.
+func TestSyncFinishesAnUnmarkedDoneReleaseOfAClosedBeadWithoutADisplay(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	markLanded(bd.beads["x-1"])
+	if res, err := a.env.Lock.Replace(bg, "x-1", liveSHA(t, a, "x-1"), lock.StateLanding); err != nil || res.Outcome == lock.Lost {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	bd.beads["x-1"].Status = "closed"
+	if out, err := intent.Sync(bg, a.env, false); err != nil || len(out.LostClaims) != 0 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if n := bd.beads["x-1"]; slices.Contains(n.Labels, "bops:landing") || strings.Contains(strings.Join(n.Comments, "\n"), "bops:released") {
+		t.Errorf("ledger = %+v", n)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	if ref, err := a.env.Lock.Read(bg, "x-1"); err != nil || ref == nil || ref.State != lock.StateLanding {
+		t.Errorf("ref = %+v, %v", ref, err)
+	}
+}
+
 // A done release that stopped after its ref went landing, before it marked
 // the hold, is finished by sync, not shown again as a claim.
 func TestSyncFinishesADoneReleaseThatStoppedBeforeMarkingItsHold(t *testing.T) {

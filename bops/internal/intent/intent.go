@@ -174,9 +174,10 @@ var errReleasePush = errors.New("ledger push failed")
 // release whose ledger push has not landed (reap's) is pushed first, and its
 // ref deleted only once the push has. A release --reason done that is still
 // pending (its ref is landing) has its display written if owed, then pushed,
-// and only its hold dropped: the landing ref stays for sweep. A pending hold
-// whose ref is gone and whose bead is closed is dropped. It reports whether
-// it removed the hold. The caller holds the bead's lock.
+// and only its hold dropped: the landing ref stays for sweep. A display still
+// owed on a closed bead is not written. A pending hold whose ref is gone and
+// whose bead is closed is dropped. It reports whether it removed the hold.
+// The caller holds the bead's lock.
 func (e *Env) finishRelease(ctx context.Context, id string) (bool, error) {
 	finished, _, err := e.settleRelease(ctx, id)
 	return finished, err
@@ -246,8 +247,20 @@ func (e *Env) settleReleaseAs(ctx context.Context, id, op, text string) (bool, *
 // own run's). A repeat by that run writes it with its own op and text;
 // anyone else writes it without text (the first run saved that to a file),
 // under the op the release recorded, or else the op id of a release without
-// text.
+// text. A display still owed on a bead this clone's ledger shows closed
+// meanwhile (bd close by hand, its landing ref still there) is not written:
+// it would add bops:landing to a closed bead, which sweep, reading
+// in-progress beads only, never takes off. Its hold is dropped with nothing
+// written or pushed, and gc deletes the ref, as it does any closed bead's. A
+// display already written is pushed as before.
 func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, op, text string) (bool, *Holder, error) {
+	if h.LedgerPending && e.closed(ctx, id) {
+		if err := e.Lock.Journal.Drop(id); err != nil {
+			return false, nil, err
+		}
+		e.event("release", id, "done", "closed", h.SHA, nil)
+		return true, nil, nil
+	}
 	if h.LedgerPending {
 		run, recorded := h.ReleaseRun, h.ReleaseOp
 		if !opIDPattern.MatchString(run) || !opIDPattern.MatchString(recorded) {
