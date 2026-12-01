@@ -601,6 +601,49 @@ func TestReapPreviewPinsOnlyShellSafeRuns(t *testing.T) {
 	}
 }
 
+// A ledger-only claim's Run is its first run: label, and bd need not list
+// labels in a stable order: the preview pins the lexically largest
+// shell-safe label (the newest bops run) in either order, a real run with that pin releases the claim, and the same
+// pin refuses the claim once another run has taken it.
+func TestReapPreviewPinsALedgerClaimByItsSafeRunInEitherOrder(t *testing.T) {
+	const unsafe, safe = "run:A;$(id)", "run:01M8G1K10KYXH1EB0J8MTVJ295"
+	for _, labels := range [][]string{{unsafe, safe}, {safe, unsafe}, {unsafe, "run:01M8A00000000000000000000Z", safe}, {safe, "run:01M8A00000000000000000000Z", unsafe}, {"run:01M8A00000000000000000000Z", safe}, {"run:01M8A00000000000000000000Z", unsafe, safe}} {
+		_, b, bdB := reapWorld(t)
+		n := bdB.add("x-raw")
+		n.Status, n.Assignee, n.Labels = "in_progress", "someone", slices.Clone(labels)
+		prev, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true})
+		if err != nil || len(prev.WouldRelease) != 1 {
+			t.Fatalf("%v: preview %v, %+v", labels, err, prev)
+		}
+		want := "x-raw@" + strings.TrimPrefix(safe, "run:")
+		if got := prev.WouldRelease[0].Only; got != want {
+			t.Fatalf("%v: only = %q, want %q", labels, got, want)
+		}
+		// bd lists the labels the other way round on the real run.
+		n.Labels = slices.Clone(labels)
+		slices.Reverse(n.Labels)
+		out, err := intent.Reap(bg, b.env, intent.ReapOpts{Only: []string{want}})
+		if err != nil || reapIDs(out.Released) != "x-raw" || n.Status != "open" || n.Assignee != "" {
+			t.Fatalf("%v: %v, %+v; ledger %+v", labels, err, out, n)
+		}
+	}
+	_, b, bdB := reapWorld(t)
+	n := bdB.add("x-raw")
+	n.Status, n.Assignee, n.Labels = "in_progress", "someone", []string{unsafe, safe}
+	prev, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true})
+	if err != nil || len(prev.WouldRelease) != 1 {
+		t.Fatalf("preview %v, %+v", err, prev)
+	}
+	n.Labels = []string{unsafe, "run:C"} // taken over since the preview
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{Only: []string{prev.WouldRelease[0].Only}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Released) != 0 || reapIDs(out.Skipped) != "x-raw" || !out.Negative() || bdB.wrote("x-raw") {
+		t.Fatalf("a changed claim was released: %+v", out)
+	}
+}
+
 func TestReapOnlyRejectsBadPins(t *testing.T) {
 	_, b, _ := reapWorld(t, "x-1")
 	for _, only := range [][]string{{"x-1@"}, {"x-1@A B"}, {"x-1@A@B"}, {"x-1@-"}, {"x-1@A\u200b"}, {"x-1@A;id"}, {"x-1@$(id)"}, {"x-1@A|B"}, {"x-1@`id`"}, {"x-1@${IFS}"}, {"x-1@A'B"}, {"@A"}, {"x-1@A", "x-1@B"}, {"x-1", "x-1@A"}, {"invalid-id:x\\x3bid"}, {"invalid-id:a", "x-1"}, {"invalid-id:xx3bid"}} {

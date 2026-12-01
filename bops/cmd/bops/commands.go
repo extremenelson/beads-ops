@@ -898,14 +898,23 @@ func reapDetails(w io.Writer, out *intent.ReapOut) {
 	}
 	for _, d := range out.WouldRelease {
 		// id@run, so --only can pin the holder shown here; the bare id, said
-		// so, when the run is not shell-safe to pin.
-		name, note := intent.OnlyEntry(d.ID, d.Run), ""
+		// so, when the run is not shell-safe to pin. A ledger-only claim's
+		// only may pin a safe label other than its run (see pinRun); it is
+		// checked again here, as any run is.
+		run := d.Run
+		if r, ok := strings.CutPrefix(d.Only, d.ID+"@"); ok {
+			run = r
+		}
+		name, note := intent.OnlyEntry(d.ID, run), ""
 		switch {
 		case name == "":
 			// in a form no shell or --only takes as an id
 			name, note = lock.ShowID(d.ID), "; not a valid bead id, so --only cannot name it"
 		case name == d.ID && d.Run != "" && d.Run != "-":
 			note = "; run not pinnable, check its holder first"
+		case run != d.Run && intent.OnlyEntry(d.ID, d.Run) == d.ID && d.Run != "" && d.Run != "-":
+			// pinned by another of its labels; this one was written outside bops
+			note = "; another run label not pinnable, check its holder first"
 		}
 		fmt.Fprintf(w, "would release %s (%s, %s, idle %dm%s)\n", name, where(d.Same), clean(d.Actor), d.Age, note)
 	}
