@@ -248,7 +248,7 @@ func GC(ctx context.Context, env *Env, o GCOpts) (*GCOut, error) {
 		switch {
 		case err != nil:
 			if lock.CodeOf(err) != lock.CodeContention { // a busy bead waits for the next gc
-				failures = append(failures, fmt.Errorf("%s: %w", c.ref.ID, err))
+				failures = append(failures, fmt.Errorf("%s: %w", lock.ShowID(c.ref.ID), err))
 			}
 			out.Failed = append(out.Failed, g)
 		case res == gcKept:

@@ -150,6 +150,29 @@ func TestGCDeletesRefsOfBeadsClosedWithPlainBdClose(t *testing.T) {
 	}
 }
 
+// A ref name may hold what a bead id may not. A real run fails such a ref,
+// and the error, which reaches the terminal, shows its id as lock.ShowID
+// does: never raw, nor Go-quoted.
+func TestGCErrorShowsAnInvalidRefID(t *testing.T) {
+	a, _, g, bd := gcWorld(t)
+	bad := "x;$(id)"
+	git(t, a.dir, "push", "-q", "origin", liveSHA(t, a, "x-closed")+":refs/bops/claims/"+bad)
+	n := bd.add(bad)
+	n.Status, n.Updated = "closed", time.Now().UTC()
+	out, err := intent.GC(bg, g.env, intent.GCOpts{})
+	if err == nil {
+		t.Fatalf("a ref with an invalid id was deleted: %+v", out)
+	}
+	if msg := err.Error(); strings.Contains(msg, "$(") || strings.Contains(msg, ";") || !strings.Contains(msg, `invalid-id:x\x3b\x24\x28id\x29`) {
+		t.Errorf("error = %q", msg)
+	}
+	for _, f := range out.Failed {
+		if strings.Contains(f.Detail, "$(") {
+			t.Errorf("failed detail shows the raw id: %q", f.Detail)
+		}
+	}
+}
+
 // A ref is re-judged under the bead's lock: an orphan claimed meanwhile stays.
 func TestGCKeepsARefWhoseBeadWasClaimedSinceItWasRead(t *testing.T) {
 	_, c, g, bd := gcWorld(t)

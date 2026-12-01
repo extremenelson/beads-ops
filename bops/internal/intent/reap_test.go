@@ -359,6 +359,27 @@ func TestReapReleasesALedgerClaimWithNoRef(t *testing.T) {
 	}
 }
 
+// A real run over a ledger claim whose id is not a bead id fails it, and the
+// error, which reaches the terminal, shows the id as lock.ShowID does: never
+// raw, nor Go-quoted (a double-quoted token a shell expands).
+func TestReapErrorShowsAnInvalidLedgerID(t *testing.T) {
+	_, b, bdB := reapWorld(t)
+	n := bdB.add(`x\;$(id)`)
+	n.Status, n.Assignee, n.Labels = "in_progress", "someone", []string{"run:RAW"}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{})
+	if err == nil {
+		t.Fatalf("an invalid id was reaped: %+v", out)
+	}
+	if msg := err.Error(); strings.Contains(msg, "$(") || strings.Contains(msg, ";") || !strings.Contains(msg, `invalid-id:x\x5c\x3b\x24\x28id\x29`) {
+		t.Errorf("error = %q", msg)
+	}
+	for _, w := range out.Warnings {
+		if strings.Contains(w, "$(") {
+			t.Errorf("warning shows the raw id: %q", w)
+		}
+	}
+}
+
 // A ledger claim (no ref) pins by its run label, and is matched by any of its
 // run labels, whatever order bd lists them in.
 func TestReapOnlyPinsALedgerClaim(t *testing.T) {
@@ -481,7 +502,7 @@ func TestReapPreviewPinsOnlyShellSafeRuns(t *testing.T) {
 
 func TestReapOnlyRejectsBadPins(t *testing.T) {
 	_, b, _ := reapWorld(t, "x-1")
-	for _, only := range [][]string{{"x-1@"}, {"x-1@A B"}, {"x-1@A@B"}, {"x-1@-"}, {"x-1@A\u200b"}, {"x-1@A;id"}, {"x-1@$(id)"}, {"x-1@A|B"}, {"x-1@`id`"}, {"x-1@${IFS}"}, {"x-1@A'B"}, {"@A"}, {"x-1@A", "x-1@B"}, {"x-1", "x-1@A"}} {
+	for _, only := range [][]string{{"x-1@"}, {"x-1@A B"}, {"x-1@A@B"}, {"x-1@-"}, {"x-1@A\u200b"}, {"x-1@A;id"}, {"x-1@$(id)"}, {"x-1@A|B"}, {"x-1@`id`"}, {"x-1@${IFS}"}, {"x-1@A'B"}, {"@A"}, {"x-1@A", "x-1@B"}, {"x-1", "x-1@A"}, {"invalid-id:x\\x3bid"}, {"invalid-id:a", "x-1"}, {"invalid-id:xx3bid"}} {
 		if _, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: only}); err == nil {
 			t.Errorf("--only %q was accepted", only)
 		}

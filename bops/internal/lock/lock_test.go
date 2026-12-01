@@ -564,6 +564,55 @@ func TestValidateID(t *testing.T) {
 	}
 }
 
+// ShowID passes a valid id through and turns any other into a form no shell
+// (POSIX or fish) expands and --only refuses: no byte outside a short safe
+// set survives, a backslash included.
+func TestShowID(t *testing.T) {
+	if got := ShowID("bops-ss6.20.1"); got != "bops-ss6.20.1" {
+		t.Errorf("valid id shown as %q", got)
+	}
+	cases := map[string]string{
+		"x;id":            `invalid-id:x\x3bid`,
+		`a\b`:             `invalid-id:a\x5cb`,
+		"it's":            `invalid-id:it\x27s`,
+		"$(id)`id`":       `invalid-id:\x24\x28id\x29\x60id\x60`,
+		"a,b|c&d e":       `invalid-id:a\x2cb\x7cc\x26d\x20e`,
+		"x\x1b[31m\u202e": `invalid-id:x\x1b\x5b31m\xe2\x80\xae`,
+		"":                `invalid-id:`,
+		"a.lock":          `invalid-id:a.lock`,
+	}
+	for id, want := range cases {
+		if got := ShowID(id); got != want {
+			t.Errorf("ShowID(%q) = %s, want %s", id, got, want)
+		}
+	}
+	long := ShowID(strings.Repeat(";", 200))
+	if !strings.HasSuffix(long, `\x3b...`) || strings.Count(long, `\x3b`) != showIDMax {
+		t.Errorf("long id shown as %s", long)
+	}
+	for id := range cases {
+		shown := ShowID(id)
+		if strings.ContainsFunc(shown, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-' || r == ':' || r == '\\')
+		}) {
+			t.Errorf("ShowID(%q) holds an unsafe byte: %s", id, shown)
+		}
+		// No id holds a colon, so however a shell decodes the \xNN escapes
+		// after it (bash drops the backslash, fish decodes the byte), the
+		// result is not an id.
+		if !strings.HasPrefix(shown, "invalid-id:") {
+			t.Errorf("ShowID(%q) = %s lacks the invalid-id: prefix", id, shown)
+		}
+	}
+	if err := BusyError("x;$(id)"); CodeOf(err) != CodeContention || strings.Contains(err.Error(), "$(") || !strings.Contains(err.Error(), `invalid-id:x\x3b\x24\x28id\x29`) {
+		t.Errorf("BusyError = %v", err)
+	}
+	// ValidateID's own error, which reaches a terminal, shows the id the same way.
+	if err := ValidateID("$(id)"); err == nil || !strings.HasSuffix(err.Error(), `invalid-id:\x24\x28id\x29 is not a valid bead id`) {
+		t.Errorf("ValidateID error = %v", err)
+	}
+}
+
 func TestEncodeRefusesLineBreaks(t *testing.T) {
 	if _, err := (Message{Actor: "a\nrun=forged"}).encode(); CodeOf(err) != CodeBadMessage {
 		t.Errorf("err = %v", err)

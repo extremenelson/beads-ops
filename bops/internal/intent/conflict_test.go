@@ -436,8 +436,8 @@ func TestALedgerConflictCleansAndCapsTheDiffBeads(t *testing.T) {
 	if lock.CodeOf(err) != lock.CodeLedgerConflict {
 		t.Fatalf("err = %v", err)
 	}
-	if strings.ContainsRune(err.Error(), 0x1b) || !strings.Contains(err.Error(), `"bad\x1b[31m", m-00`) {
-		t.Errorf("an invalid id must reach the error quoted: %q", err)
+	if strings.ContainsRune(err.Error(), 0x1b) || !strings.Contains(err.Error(), `invalid-id:bad\x1b\x5b31m, m-00`) {
+		t.Errorf("an invalid id must reach the error in a form nothing pastes as an id: %q", err)
 	}
 	if !strings.Contains(err.Error(), "m-18 and 7 more") || strings.Contains(err.Error(), "m-19") {
 		t.Errorf("list not cut at 20: %v", err)

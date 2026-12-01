@@ -306,7 +306,7 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 			break
 		}
 		if err := env.reapOne(ctx, c, &d, &out.Warnings, &fs); err != nil {
-			failures = append(failures, fmt.Errorf("%s: %w", c.ID, err))
+			failures = append(failures, fmt.Errorf("%s: %w", lock.ShowID(c.ID), err))
 		}
 		if d.moved {
 			// Another reaper, or the holder, got there first: listed, but
@@ -559,7 +559,7 @@ func (e *Env) reapOne(ctx context.Context, c StaleClaim, d *ReapDone, warnings *
 	defer cancel()
 	warn := func(ws []string) {
 		for _, w := range ws {
-			*warnings = append(*warnings, c.ID+": "+w)
+			*warnings = append(*warnings, lock.ShowID(c.ID)+": "+w)
 		}
 	}
 	// held is the instruction for a claim this run may now hold; it is given
