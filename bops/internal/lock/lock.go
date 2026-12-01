@@ -139,12 +139,47 @@ func (l *Lock) now() time.Time {
 var validID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 // ValidateID refuses anything that could not be one path segment of a refname.
+// Its error shows the id as ShowID does: the id is often ledger or ref text.
 func ValidateID(id string) error {
-	if !validID.MatchString(id) || strings.Contains(id, "..") || strings.HasSuffix(id, ".") || strings.HasSuffix(id, ".lock") {
-		return &Error{Code: CodeBadID, Err: fmt.Errorf("%q is not a valid bead id", id)}
+	if !isID(id) {
+		return &Error{Code: CodeBadID, Err: fmt.Errorf("%s is not a valid bead id", ShowID(id))}
 	}
 	return nil
 }
+
+func isID(id string) bool {
+	return validID.MatchString(id) && !strings.Contains(id, "..") && !strings.HasSuffix(id, ".") && !strings.HasSuffix(id, ".lock")
+}
+
+// ShowID is id as a terminal shows it: the id itself when it is a valid bead
+// id, else invalid-id: and the id with every byte outside A-Z a-z 0-9 . _ -
+// written as \xNN. That form holds no character a POSIX shell or fish
+// expands, splits, redirects or quotes on, no byte a terminal acts on, and no
+// comma, so it stays one item of a comma list; --only refuses it. Ids come
+// from ledger text and ref names anyone with write access can set. Past
+// showIDMax bytes it is cut, with ... after.
+func ShowID(id string) string {
+	if isID(id) {
+		return id
+	}
+	var b strings.Builder
+	b.WriteString("invalid-id:")
+	for i := 0; i < len(id) && i < showIDMax; i++ {
+		c := id[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-' {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, `\x%02x`, c)
+		}
+	}
+	if len(id) > showIDMax {
+		b.WriteString("...")
+	}
+	return b.String()
+}
+
+// showIDMax is how many bytes of an invalid id ShowID shows.
+const showIDMax = 128
 
 // Acquire creates the ref, succeeding only if it does not exist.
 func (l *Lock) Acquire(ctx context.Context, id string) (*Result, error) {
@@ -271,7 +306,7 @@ func (l *Lock) Delete(ctx context.Context, id, expected string) (*Result, error)
 // BusyError is what a command reports when another bops process on this
 // machine is working on the same bead: ref_contention, to retry when it ends.
 func BusyError(id string) error {
-	return &Error{Code: CodeContention, Err: fmt.Errorf("another bops process on this machine is working on %s; retry when it finishes", id)}
+	return &Error{Code: CodeContention, Err: fmt.Errorf("another bops process on this machine is working on %s; retry when it finishes", ShowID(id))}
 }
 
 // Reconcile settles a journal entry against the ref's current value, so a

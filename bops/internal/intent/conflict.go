@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -219,15 +218,12 @@ const describeIDs = 20
 
 // listIDs joins ids, naming at most describeIDs of them. The ids are ledger
 // text another clone wrote, and the description reaches a terminal: one that
-// is not a bead id is quoted, so a control character in it is escaped.
+// is not a bead id is shown by lock.ShowID, which nothing can paste as one.
 func listIDs(ids []string) string {
 	n := min(len(ids), describeIDs)
 	shown := make([]string, n)
 	for i, id := range ids[:n] {
-		shown[i] = id
-		if lock.ValidateID(id) != nil {
-			shown[i] = strconv.QuoteToASCII(id)
-		}
+		shown[i] = lock.ShowID(id)
 	}
 	s := strings.Join(shown, ", ")
 	if len(ids) > n {

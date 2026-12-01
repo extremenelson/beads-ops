@@ -121,7 +121,12 @@ func emitHook(m *manifest.Manifest, cmd, event string, result any, err error, st
 
 // printKV flattens a result one level: scalars as key=value, slices as
 // key=comma-list (ids when elements are objects with an id), objects skipped.
+// An id that is not a valid bead id prints as lock.ShowID shows it, so the
+// list, which has the --only shape, never offers it to paste. Reap's
+// would_release lists each entry's only, which pins the holder, and leaves
+// out an entry without one: reapDetails names it.
 func printKV(w *os.File, v any) {
+	_, reap := v.(*intent.ReapOut)
 	b, _ := json.Marshal(v)
 	var m map[string]any
 	_ = json.Unmarshal(b, &m)
@@ -138,7 +143,13 @@ func printKV(w *os.File, v any) {
 			for _, e := range x {
 				if o, ok := e.(map[string]any); ok {
 					if id, ok := o["id"].(string); ok {
-						parts = append(parts, cleanText(id))
+						if reap && k == "would_release" {
+							if only, _ := o["only"].(string); only != "" {
+								parts = append(parts, only)
+							}
+							continue
+						}
+						parts = append(parts, lock.ShowID(id))
 						continue
 					}
 				}
@@ -354,7 +365,7 @@ func cmdRenew(ctx context.Context, m *manifest.Manifest, args []string, asJSON b
 // renewDetails prints each bead's outcome, which printKV's id list leaves out.
 func renewDetails(w io.Writer, out *intent.RenewOut) {
 	for _, b := range out.Beads {
-		line := cleanText(b.ID) + " " + b.Outcome
+		line := lock.ShowID(b.ID) + " " + b.Outcome
 		if b.Reason != "" {
 			line += ": " + cleanText(b.Reason)
 		}
@@ -680,7 +691,7 @@ func statusTable(w io.Writer, out *intent.StatusOut) {
 			machine += "*"
 		}
 		machine = orDashText(machine)
-		cells := []string{c.ID, c.State, orDashText(c.Actor), machine, orDashText(c.Run),
+		cells := []string{lock.ShowID(c.ID), c.State, orDashText(c.Actor), machine, orDashText(c.Run),
 			minutesText(c.AgeMinutes), minutesText(c.IdleMinutes), minutesText(c.LastNoteMinutes), orDashText(c.Branch), orDashText(c.MR), orDashText(strings.Join(c.Touches, "; "))}
 		for k := range cells {
 			cells[k] = cleanText(cells[k]) // a tab, a control rune, becomes ? and cannot shift the columns
@@ -809,7 +820,7 @@ func gcDetails(w io.Writer, out *intent.GCOut) {
 			if g.Run != "" {
 				what += ", run " + g.Run + " by " + orDashText(g.Actor)
 			}
-			line := fmt.Sprintf("%s %s", list.name, cleanText(g.ID))
+			line := fmt.Sprintf("%s %s", list.name, lock.ShowID(g.ID))
 			if what != "" {
 				line += " (" + cleanText(what) + ")"
 			}
@@ -870,7 +881,7 @@ func reapDetails(w io.Writer, out *intent.ReapOut) {
 		return "another machine"
 	}
 	for _, k := range out.Kept {
-		fmt.Fprintf(w, "kept %s (%s, idle %dm): %s\n", clean(k.ID), where(k.Same), k.Age, clean(strings.Join(k.Evidence, "; ")))
+		fmt.Fprintf(w, "kept %s (%s, idle %dm): %s\n", lock.ShowID(k.ID), where(k.Same), k.Age, clean(strings.Join(k.Evidence, "; ")))
 	}
 	for _, d := range out.WouldRelease {
 		// id@run, so --only can pin the holder shown here; the bare id, said
@@ -878,17 +889,16 @@ func reapDetails(w io.Writer, out *intent.ReapOut) {
 		name, note := intent.OnlyEntry(d.ID, d.Run), ""
 		switch {
 		case name == "":
-			// single-quoted for a shell, so the copyable token is never the
-			// bare ledger text: a paste of it expands nothing
-			name, note = "'"+strings.ReplaceAll(d.ID, "'", `'\''`)+"'", "; not a valid bead id, so --only cannot name it"
+			// in a form no shell or --only takes as an id
+			name, note = lock.ShowID(d.ID), "; not a valid bead id, so --only cannot name it"
 		case name == d.ID && d.Run != "" && d.Run != "-":
 			note = "; run not pinnable, check its holder first"
 		}
-		fmt.Fprintf(w, "would release %s (%s, %s, idle %dm%s)\n", clean(name), where(d.Same), clean(d.Actor), d.Age, note)
+		fmt.Fprintf(w, "would release %s (%s, %s, idle %dm%s)\n", name, where(d.Same), clean(d.Actor), d.Age, note)
 	}
 	for _, d := range out.Released { // only what needs a follow-up: pending writes, saved text
 		if d.Detail != "" || d.SavedTo != "" {
-			fmt.Fprintf(w, "released %s: %s\n", clean(d.ID), clean(strings.TrimSpace(d.Detail+" "+savedTo(d.SavedTo))))
+			fmt.Fprintf(w, "released %s: %s\n", lock.ShowID(d.ID), clean(strings.TrimSpace(d.Detail+" "+savedTo(d.SavedTo))))
 		}
 	}
 	for _, list := range []struct {
@@ -896,7 +906,7 @@ func reapDetails(w io.Writer, out *intent.ReapOut) {
 		ds   []intent.ReapDone
 	}{{"failed", out.Failed}, {"skipped", out.Skipped}} {
 		for _, d := range list.ds {
-			fmt.Fprintf(w, "%s %s: %s\n", list.name, clean(d.ID), clean(strings.TrimSpace(d.Outcome+" "+d.Detail+" "+savedTo(d.SavedTo))))
+			fmt.Fprintf(w, "%s %s: %s\n", list.name, lock.ShowID(d.ID), clean(strings.TrimSpace(d.Outcome+" "+d.Detail+" "+savedTo(d.SavedTo))))
 		}
 	}
 }

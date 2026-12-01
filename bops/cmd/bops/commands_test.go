@@ -719,19 +719,20 @@ func TestReapDetailsPrintsFollowUpsWithoutControlBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	reapDetails(f, &intent.ReapOut{
-		Released:     []intent.ReapDone{{ID: "x-1", Detail: "(pending: run bops sync from this checkout)"}, {ID: "x-quiet"}},
-		Kept:         []intent.ReapKept{{ID: "x-2", Actor: "a", Evidence: []string{"mr https://h/p/-/merge_requests/1\x1b[31m"}}},
-		Failed:       []intent.ReapDone{{ID: "x-3", Outcome: "held", Detail: "this run now holds x-3", SavedTo: "/tmp/n.txt"}},
-		WouldRelease: []intent.ReapDone{{ID: "x-4", Run: "R4", Actor: "a"}, {ID: "x-5", Actor: "b"}, {ID: "x-6", Run: "R,x-9", Actor: "c"}, {ID: "x-7", Run: "R;rm -rf ~", Actor: "d"}, {ID: "x-8", Run: "$(id)", Actor: "e"}, {ID: "x-9", Run: "-", Actor: "f"}, {ID: "x;id", Run: "A", Actor: "g"}, {ID: "x'y", Actor: "h"}},
+		Released:     []intent.ReapDone{{ID: "x-1", Detail: "(pending: run bops sync from this checkout)"}, {ID: "x-quiet"}, {ID: "r;id", Detail: "pending"}},
+		Kept:         []intent.ReapKept{{ID: "x-2", Actor: "a", Evidence: []string{"mr https://h/p/-/merge_requests/1\x1b[31m"}}, {ID: "k;id"}},
+		Failed:       []intent.ReapDone{{ID: "x-3", Outcome: "held", Detail: "this run now holds x-3", SavedTo: "/tmp/n.txt"}, {ID: "f;id", Outcome: "error"}},
+		Skipped:      []intent.ReapDone{{ID: "s;id", Outcome: "moved"}},
+		WouldRelease: []intent.ReapDone{{ID: "x-4", Run: "R4", Actor: "a"}, {ID: "x-5", Actor: "b"}, {ID: "x-6", Run: "R,x-9", Actor: "c"}, {ID: "x-7", Run: "R;rm -rf ~", Actor: "d"}, {ID: "x-8", Run: "$(id)", Actor: "e"}, {ID: "x-9", Run: "-", Actor: "f"}, {ID: "x;id", Run: "A", Actor: "g"}, {ID: "x'y", Actor: "h"}, {ID: `x\'$(id)`, Actor: "i"}},
 	})
 	b, _ := os.ReadFile(f.Name())
 	got := string(b)
-	for _, want := range []string{"would release x-4@R4 (", "would release x-5 (", "would release x-6 (", "would release x-7 (another machine, d, idle 0m; run not pinnable, check its holder first)", "would release x-8 (another machine, e, idle 0m; run not pinnable", "would release x-9 (another machine, f, idle 0m)\n", "would release 'x'\\''y' (another machine, h", "would release 'x;id' (another machine, g, idle 0m; not a valid bead id, so --only cannot name it)", "released x-1: (pending: run bops sync", "kept x-2", "failed x-3: held this run now holds x-3 (note text saved to /tmp/n.txt)"} {
+	for _, want := range []string{"would release x-4@R4 (", "would release x-5 (", "would release x-6 (", "would release x-7 (another machine, d, idle 0m; run not pinnable, check its holder first)", "would release x-8 (another machine, e, idle 0m; run not pinnable", "would release x-9 (another machine, f, idle 0m)\n", `would release invalid-id:x\x27y (another machine, h`, `would release invalid-id:x\x3bid (another machine, g, idle 0m; not a valid bead id, so --only cannot name it)`, `would release invalid-id:x\x5c\x27\x24\x28id\x29 (another machine, i`, "released x-1: (pending: run bops sync", "kept x-2", "failed x-3: held this run now holds x-3 (note text saved to /tmp/n.txt)", `released invalid-id:r\x3bid: pending`, `kept invalid-id:k\x3bid (`, `failed invalid-id:f\x3bid: error`, `skipped invalid-id:s\x3bid: moved`} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}
 	}
-	if strings.Contains(got, "\x1b") || strings.Contains(got, "x-quiet") || strings.Contains(got, "@R,") || strings.Contains(got, "rm -rf") || strings.Contains(got, "$(id)") || strings.Contains(got, "x-9@") {
+	if strings.Contains(got, "\x1b") || strings.Contains(got, "x-quiet") || strings.Contains(got, "@R,") || strings.Contains(got, "rm -rf") || strings.Contains(got, "$(id)") || strings.Contains(got, "x-9@") || strings.Contains(got, "'") || strings.Contains(got, ";id") {
 		t.Errorf("control byte or a no-news release printed:\n%s", got)
 	}
 }
@@ -824,16 +825,17 @@ func TestRenewDetailsPrintsEachBeadWithoutControlBytes(t *testing.T) {
 	renewDetails(f, &intent.RenewOut{Beads: []intent.RenewBead{
 		{ID: "x-1", Outcome: intent.OutcomeRenewed},
 		{ID: "x-2", Outcome: intent.OutcomeRefused, Reason: "x-2 is not held by this run\x1b[31m"},
+		{ID: `x\;$(id)`, Outcome: intent.OutcomeRefused},
 	}})
 	b, _ := os.ReadFile(f.Name())
 	got := string(b)
-	for _, want := range []string{"x-1 renewed\n", "x-2 refused: x-2 is not held by this run"} {
+	for _, want := range []string{"x-1 renewed\n", "x-2 refused: x-2 is not held by this run", `invalid-id:x\x5c\x3b\x24\x28id\x29 refused`} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}
 	}
-	if strings.Contains(got, "\x1b") {
-		t.Errorf("control byte printed:\n%s", got)
+	if strings.Contains(got, "\x1b") || strings.Contains(got, "$(") {
+		t.Errorf("control byte or raw invalid id printed:\n%s", got)
 	}
 }
 
@@ -939,19 +941,20 @@ func TestStatusTablePrintsEveryClaimWithoutControlBytes(t *testing.T) {
 	statusTable(f, &intent.StatusOut{Claims: []intent.StatusClaim{
 		{ID: "x-1", State: intent.StatusStale, Actor: "alice", Machine: "box", Run: "R1", SameMachine: true, AgeMinutes: n(185), IdleMinutes: n(130), LastNoteMinutes: n(130), Branch: "work/x-1", Touches: []string{"bops/", "docs/x.md"}},
 		{ID: "x-2", State: intent.StatusLanding, Actor: "bob\x1b[31m\u202e\u200b", Machine: "far", Run: "R2", AgeMinutes: n(3 * 24 * 60), IdleMinutes: n(5), MR: "https://github.com/o/r/pull/9"},
+		{ID: `x;$(id)`, State: intent.StatusOrphan},
 	}})
 	b, _ := os.ReadFile(f.Name())
 	got := string(b)
-	for _, want := range []string{"ID", "STATE", "MACHINE", "x-1", "stale", "alice", "box*", "3h05m", "2h10m", "work/x-1", "x-2", "landing", "far ", "3d00h", "5m", "https://github.com/o/r/pull/9", "TOUCHES", "bops/; docs/x.md"} {
+	for _, want := range []string{"ID", "STATE", "MACHINE", "x-1", "stale", "alice", "box*", "3h05m", "2h10m", "work/x-1", "x-2", "landing", "far ", "3d00h", "5m", "https://github.com/o/r/pull/9", "TOUCHES", "bops/; docs/x.md", `invalid-id:x\x3b\x24\x28id\x29 `} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}
 	}
-	if strings.ContainsAny(got, "\x1b\u202e\u200b") {
+	if strings.ContainsAny(got, "\x1b\u202e\u200b") || strings.Contains(got, "$(") {
 		t.Errorf("control or format rune printed:\n%s", got)
 	}
-	if lines := strings.Split(strings.TrimSpace(got), "\n"); len(lines) != 4 {
-		t.Errorf("want a header, two rows and the legend:\n%s", got)
+	if lines := strings.Split(strings.TrimSpace(got), "\n"); len(lines) != 5 {
+		t.Errorf("want a header, three rows and the legend:\n%s", got)
 	}
 }
 
@@ -964,8 +967,73 @@ func TestPrintKVCleansListItems(t *testing.T) {
 	}
 	printKV(f, &intent.StatusOut{Claims: []intent.StatusClaim{{ID: "x-1‮"}}, Warnings: []string{"bad\nok=true"}})
 	b, _ := os.ReadFile(f.Name())
-	if got := string(b); strings.Contains(got, "‮") || strings.Contains(got, "\nok=true") || !strings.Contains(got, "claims=x-1?") {
+	if got := string(b); strings.Contains(got, "‮") || strings.Contains(got, "\nok=true") || !strings.Contains(got, `claims=invalid-id:x-1\xe2\x80\xae`) {
 		t.Errorf("printKV printed:\n%q", got)
+	}
+}
+
+// The id lists reap, gc and stale print have the --only shape: one that is
+// not a valid bead id never prints as a bare or shell-quoted token, and
+// reap's would_release carries the pins, leaving out an entry with none.
+func TestPrintKVListsNoInvalidIDToPaste(t *testing.T) {
+	bad := []string{"x;id", `a\b`, "$(id)", "it's", "a,b"}
+	shown := []string{`invalid-id:x\x3bid`, `invalid-id:a\x5cb`, `invalid-id:\x24\x28id\x29`, `invalid-id:it\x27s`, `invalid-id:a\x2cb`}
+	done := func(ids ...string) []intent.ReapDone {
+		var ds []intent.ReapDone
+		for _, id := range ids {
+			ds = append(ds, intent.ReapDone{ID: id, Run: "R1", Only: intent.OnlyEntry(id, "R1")})
+		}
+		return ds
+	}
+	var kept []intent.ReapKept
+	var refs []intent.GCRef
+	var stale []intent.StaleClaim
+	for _, id := range bad {
+		kept = append(kept, intent.ReapKept{ID: id})
+		refs = append(refs, intent.GCRef{ID: id})
+		stale = append(stale, intent.StaleClaim{ID: id})
+	}
+	for _, c := range []struct {
+		name string
+		out  any
+		want []string
+	}{
+		{"reap", &intent.ReapOut{WouldRelease: append(done("x-1"), append(done(bad...), intent.ReapDone{ID: "x-2", Run: "$(id)", Only: intent.OnlyEntry("x-2", "$(id)")})...), Kept: kept, Skipped: done(bad...), Failed: done(bad...)},
+			[]string{"would_release=x-1@R1,x-2\n", "kept=" + strings.Join(shown, ",") + "\n", "skipped=" + strings.Join(shown, ",") + "\n", "failed=" + strings.Join(shown, ",") + "\n"}},
+		{"gc", &intent.GCOut{WouldDelete: refs, Kept: refs, Skipped: refs, Failed: refs},
+			[]string{"would_delete=" + strings.Join(shown, ",") + "\n", "kept=" + strings.Join(shown, ",") + "\n"}},
+		{"stale", &intent.StaleOut{Stale: stale}, []string{"stale=" + strings.Join(shown, ",") + "\n"}},
+	} {
+		f, err := os.CreateTemp(t.TempDir(), "out")
+		if err != nil {
+			t.Fatal(err)
+		}
+		printKV(f, c.out)
+		b, _ := os.ReadFile(f.Name())
+		got := string(b)
+		for _, want := range c.want {
+			if !strings.Contains(got, want) {
+				t.Errorf("%s: missing %q in:\n%s", c.name, want, got)
+			}
+		}
+		for _, raw := range []string{";", "$(", "'", "a\\b", "a,b"} {
+			if strings.Contains(got, raw) {
+				t.Errorf("%s: %q printed raw in:\n%s", c.name, raw, got)
+			}
+		}
+	}
+}
+
+// gc's terminal lines show an invalid id as ShowID does, not bare.
+func TestGCDetailsShowsInvalidIDs(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcDetails(f, &intent.GCOut{WouldDelete: []intent.GCRef{{ID: `x\;$(id)`, Why: intent.GCClosed, State: "held"}}})
+	b, _ := os.ReadFile(f.Name())
+	if got := string(b); got != `would delete invalid-id:x\x5c\x3b\x24\x28id\x29 (closed held)`+"\n" {
+		t.Errorf("gcDetails printed %q", got)
 	}
 }
 
