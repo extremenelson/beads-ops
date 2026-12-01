@@ -3,6 +3,7 @@ package intent
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -63,6 +64,9 @@ type StaleOut struct {
 // heartbeat_at and its newest bops: comment. A landing ref is waiting on a
 // PR and is neither stale nor an orphan. A ref whose `at` is unreadable or in
 // the future is never stale, matching claim --force.
+//
+// A claim or ref whose id is not a valid bead id is left out, with a warning
+// (see claimSnapshot): no comments are read for it.
 func Stale(ctx context.Context, env *Env, o StaleOpts) (*StaleOut, error) {
 	if o.OlderThan == 0 {
 		o.OlderThan = env.staleAfter()
@@ -144,7 +148,9 @@ func Stale(ctx context.Context, env *Env, o StaleOpts) (*StaleOut, error) {
 
 // claimSnapshot fetches the claim refs (keeping the last sync's copy, with a
 // warning, when the fetch fails) and reads every in-progress bead. refs is
-// empty under lock.mode none, which adds its warning. fetched is false when
+// empty under lock.mode none, which adds its warning. A ref or bead whose id
+// is not a valid bead id is left out of both, with a warning, so nothing
+// built on the snapshot passes it to bd or the forge. fetched is false when
 // the fetch failed or was not tried.
 func (e *Env) claimSnapshot(ctx context.Context, warnings *[]string) (refs map[string]lock.Ref, issues []ledger.Issue, fetched bool, err error) {
 	refs = map[string]lock.Ref{}
@@ -160,7 +166,7 @@ func (e *Env) claimSnapshot(ctx context.Context, warnings *[]string) (refs map[s
 		if err != nil {
 			return nil, nil, false, err
 		}
-		for _, r := range seen {
+		for _, r := range validRefs(seen, warnings) {
 			refs[r.ID] = r
 		}
 	}
@@ -171,7 +177,44 @@ func (e *Env) claimSnapshot(ctx context.Context, warnings *[]string) (refs map[s
 	if issues, err = ledger.DecodeIssues(raw); err != nil {
 		return nil, nil, false, err
 	}
-	return refs, issues, fetched, nil
+	valid := issues[:0]
+	for _, i := range issues {
+		if lock.ValidateID(i.ID) != nil {
+			warnInvalidID(warnings, i.ID)
+			continue
+		}
+		valid = append(valid, i)
+	}
+	return refs, valid, fetched, nil
+}
+
+// InvalidIDReason is why a claim ref, or an in-progress bead, whose id is
+// not a valid bead id is left out of what stale, status, reap and gc judge.
+// Its id is ref-name or ledger text: passed to bd it may read as a flag, and
+// a failing bd or forge call copies it, raw, into its error.
+const InvalidIDReason = "not a valid bead id, so bops neither passes it to bd or the forge nor acts on it; a lead removes it by hand"
+
+// validRefs returns the refs in seen whose id is a valid bead id, and warns
+// once for each of the rest, shown as lock.ShowID shows it. Every Lock.Seen
+// consumer that passes a ref's id to bd or the forge reads the refs through
+// it.
+func validRefs(seen []lock.Ref, warnings *[]string) []lock.Ref {
+	valid := make([]lock.Ref, 0, len(seen))
+	for _, r := range seen {
+		if lock.ValidateID(r.ID) != nil {
+			warnInvalidID(warnings, r.ID)
+			continue
+		}
+		valid = append(valid, r)
+	}
+	return valid
+}
+
+// warnInvalidID warns, once, that id is not a valid bead id.
+func warnInvalidID(warnings *[]string, id string) {
+	if w := lock.ShowID(id) + ": " + InvalidIDReason; !slices.Contains(*warnings, w) {
+		*warnings = append(*warnings, w)
+	}
 }
 
 // ledgerActivity is the last sign of life of a claim with no ref: the latest
@@ -212,7 +255,11 @@ func (f *flexID) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// comments reads bead id's comments, refusing an invalid id as show does.
 func (e *Env) comments(ctx context.Context, id string) ([]bdComment, error) {
+	if err := lock.ValidateID(id); err != nil {
+		return nil, err
+	}
 	raw, err := e.BD.Run(ctx, "comments", id, "--json")
 	if err != nil {
 		return nil, err

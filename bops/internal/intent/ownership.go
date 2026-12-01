@@ -204,7 +204,13 @@ func DoltRemoteCheck(ctx context.Context, bd bdx.Runner, l *lock.Lock) lock.Chec
 	return lock.Check{ID: doltRemoteCheckID, Status: lock.CheckFail, Code: lock.CodeRemoteMismatch, Detail: lock.Scrub(b.cause), Next: b.fix}
 }
 
+// show reads bead id. An id that is not a valid bead id is refused before bd
+// is run: bd would read a leading '-' as a flag, and its error would carry
+// the id raw.
 func (e *Env) show(ctx context.Context, id string) (*ledger.Issue, error) {
+	if err := lock.ValidateID(id); err != nil {
+		return nil, err
+	}
 	raw, err := e.BD.Run(ctx, "show", id, "--json")
 	if err != nil {
 		return nil, err

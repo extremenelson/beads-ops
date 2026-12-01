@@ -57,8 +57,9 @@ type ReapDone struct {
 	Detail  string `json:"detail,omitempty"`
 	SavedTo string `json:"saved_to,omitempty"`
 	// Only is the --only entry that names this claim, on would_release:
-	// id@run when the run can be pinned (see validRun), else the bare id;
-	// empty when the id is not a valid bead id.
+	// id@run when the run can be pinned (see validRun), else the bare id.
+	// reap never judges a claim whose id is not a valid bead id (see
+	// claimSnapshot), so it is empty only as OnlyEntry's fallback.
 	Only string `json:"only,omitempty"`
 	// moved is a takeover refused or lost because the claim changed since
 	// it was judged.

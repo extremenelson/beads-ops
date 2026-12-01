@@ -10,6 +10,7 @@ import (
 
 	"github.com/extremenelson/beads-ops/bops/internal/bdx"
 	"github.com/extremenelson/beads-ops/bops/internal/intent"
+	"github.com/extremenelson/beads-ops/bops/internal/lock"
 )
 
 // gcWorld builds one ledger and remote, with claims made by A and C, and
@@ -150,25 +151,39 @@ func TestGCDeletesRefsOfBeadsClosedWithPlainBdClose(t *testing.T) {
 	}
 }
 
-// A ref name may hold what a bead id may not. A real run fails such a ref,
-// and the error, which reaches the terminal, shows its id as lock.ShowID
-// does: never raw, nor Go-quoted.
-func TestGCErrorShowsAnInvalidRefID(t *testing.T) {
-	a, _, g, bd := gcWorld(t)
-	bad := "x;$(id)"
-	git(t, a.dir, "push", "-q", "origin", liveSHA(t, a, "x-closed")+":refs/bops/claims/"+bad)
-	n := bd.add(bad)
-	n.Status, n.Updated = "closed", time.Now().UTC()
-	out, err := intent.GC(bg, g.env, intent.GCOpts{})
-	if err == nil {
-		t.Fatalf("a ref with an invalid id was deleted: %+v", out)
-	}
-	if msg := err.Error(); strings.Contains(msg, "$(") || strings.Contains(msg, ";") || !strings.Contains(msg, `invalid-id:x\x3b\x24\x28id\x29`) {
-		t.Errorf("error = %q", msg)
-	}
-	for _, f := range out.Failed {
-		if strings.Contains(f.Detail, "$(") {
-			t.Errorf("failed detail shows the raw id: %q", f.Detail)
+// A ref name may hold what a bead id may not. gc never hands such an id to
+// bd or the forge, whose failing calls would copy it raw into their errors,
+// and bd would read a leading '-' as a flag; it leaves the ref alone and warns,
+// naming it as lock.ShowID does.
+func TestGCNeverPassesAnInvalidRefIDToBDOrTheForge(t *testing.T) {
+	for _, dry := range []bool{true, false} {
+		a, _, g, bd := gcWorld(t)
+		refs := []string{"x;$(id)", "-x-1"} // a ref name may not hold a backslash
+		for _, name := range refs {
+			git(t, a.dir, "push", "-q", "origin", liveSHA(t, a, "x-closed")+":refs/bops/claims/"+name)
+			n := bd.add(name)
+			n.Status, n.Updated = "closed", time.Now().UTC()
+		}
+		n := bd.add(`a\b`)
+		n.Status, n.Assignee, n.Labels = "in_progress", "someone", []string{"run:RAW"}
+		f := badIDBD(bd)
+		out, err := intent.GC(bg, g.env, intent.GCOpts{DryRun: dry, Forge: f})
+		if err != nil {
+			t.Fatalf("dry=%v: %v", dry, err)
+		}
+		for _, list := range [][]intent.GCRef{out.Deleted, out.WouldDelete, out.Kept, out.Failed, out.Skipped} {
+			for _, r := range list {
+				if slices.Contains(badIDs, r.ID) || slices.Contains(refs, r.ID) {
+					t.Errorf("dry=%v: gc judged %q: %+v", dry, r.ID, r)
+				}
+			}
+		}
+		checkNoBadID(t, bd, f, out, out.Warnings, append([]string{`a\b`}, refs...)...)
+		got := git(t, a.dir, "ls-remote", "origin", "refs/bops/claims/*")
+		for _, name := range refs {
+			if !strings.Contains(got, "refs/bops/claims/"+name) {
+				t.Errorf("dry=%v: gc deleted the ref %q", dry, name)
+			}
 		}
 	}
 }
@@ -176,6 +191,7 @@ func TestGCErrorShowsAnInvalidRefID(t *testing.T) {
 // A preview offers each would_delete ref's id as its only entry, and nothing
 // for a ref whose name, which anyone with push access to the lock remote can
 // write, is not a valid bead id: a person pastes those entries into a shell.
+// Such a ref is not judged at all, only warned about.
 func TestGCPreviewOffersNoInvalidRefIDAsAnOnlyEntry(t *testing.T) {
 	a, _, g, bd := gcWorld(t)
 	bad := []string{"x;$(id)", "x|`id`", "x&(id)"}
@@ -193,8 +209,8 @@ func TestGCPreviewOffersNoInvalidRefIDAsAnOnlyEntry(t *testing.T) {
 		only[x.ID] = x.Only
 	}
 	for _, id := range bad {
-		if o, listed := only[id]; !listed || o != "" {
-			t.Errorf("%q: listed %v, only %q; want listed with no only: %+v", id, listed, o, out)
+		if _, listed := only[id]; listed || !slices.Contains(out.Warnings, lock.ShowID(id)+": "+intent.InvalidIDReason) {
+			t.Errorf("%q: listed %v; want only a warning: %+v", id, listed, out)
 		}
 	}
 	for _, id := range []string{"x-closed", "x-landed", "x-orphan", "x-gone"} {
