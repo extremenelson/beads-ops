@@ -67,7 +67,7 @@ type HoldStore interface {
 	Holds() []runstate.Hold
 	SetLedgerPending(id string, pending bool) error
 	SetReleasePending(id string, pending bool) error
-	SetReleaseOwed(id string) error
+	SetReleaseOwed(id, run, op string) error
 	Log(ev runstate.Event)
 	// LockBead, Refresh and Matches serialize work on one bead among the
 	// bops processes sharing this clone (bops-yph).
@@ -241,19 +241,26 @@ func (e *Env) settleReleaseAs(ctx context.Context, id, op, text string) (bool, *
 
 // finishDone finishes a release --reason done whose ledger writes did not all
 // land: it writes the release display if that is still owed, pushes, and
-// drops the hold. The landing ref stays for sweep. A display written here
-// carries op and text when a repeat of this run's release passed them;
-// otherwise no text (that was saved to a file) and the op id of a release
-// without one.
+// drops the hold. The landing ref stays for sweep. The display is the
+// release's that marked the hold (its run; a hold marked without one is its
+// own run's). A repeat by that run writes it with its own op and text;
+// anyone else writes it without text (the first run saved that to a file),
+// under the op the release recorded, or else the op id of a release without
+// text.
 func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, op, text string) (bool, *Holder, error) {
 	if h.LedgerPending {
-		run := e.holdRun(id)
+		run, recorded := h.ReleaseRun, h.ReleaseOp
+		if !opIDPattern.MatchString(run) || !opIDPattern.MatchString(recorded) {
+			run, recorded = e.holdRun(id), "" // none recorded, or not fit for an event line
+		}
 		if op == "" || run != e.Run.ID {
-			var err error
-			if op, err = opID("", "release", id, run, "done", ""); err != nil {
-				return false, nil, err
+			op, text = recorded, ""
+			if op == "" {
+				var err error
+				if op, err = opID("", "release", id, run, "done", ""); err != nil {
+					return false, nil, err
+				}
 			}
-			text = ""
 		}
 		if err := e.releaseDisplayAs(ctx, id, run, "done", text, op, false); err != nil {
 			return false, nil, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w", id, err)

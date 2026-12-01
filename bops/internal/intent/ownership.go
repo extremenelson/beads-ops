@@ -1227,6 +1227,9 @@ type ReleaseOut struct {
 	// committed is set once the release, its text included, is written to
 	// the local ledger, where the next push publishes it.
 	committed bool
+	// textMissing is set when a replay's record lacks the text this run
+	// passed, so keepText saves it.
+	textMissing bool
 }
 
 // Negative reports a run that worked and an answer of no.
@@ -1287,7 +1290,7 @@ func ReleaseOp(ctx context.Context, env *Env, id, reason, text, op string) (*Rel
 // run, or whose ledger write did not (sync settles the claim but never the
 // comment).
 func (o *ReleaseOut) keepText(text string) {
-	if o != nil && text != "" && !o.committed && (o.Outcome != OutcomeReleased || o.LedgerPending) {
+	if o != nil && text != "" && !o.committed && (o.Outcome != OutcomeReleased || o.LedgerPending || o.textMissing) {
 		o.SavedTo = saveText("release", text, &o.Warnings)
 	}
 }
@@ -1346,7 +1349,7 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 	}
 	entry, ok := env.holdFor(id)
 	if finished || !ok {
-		if env.replayRelease(ctx, id, op, out) {
+		if env.replayRelease(ctx, id, op, text, out) {
 			return out, nil
 		}
 		if env.replayFinishedDone(ctx, id, text, op, out) {
@@ -1475,7 +1478,7 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 // drops the hold.
 func (e *Env) releaseDone(ctx context.Context, out *ReleaseOut, sha, text string) *ReleaseOut {
 	id := out.ID
-	if err := e.Store.SetReleaseOwed(id); err != nil {
+	if err := e.Store.SetReleaseOwed(id, e.Run.ID, out.OpID); err != nil {
 		// Nothing would finish it: write it as before, and say so if it fails.
 		if err := e.releaseDisplay(ctx, id, out.Reason, text, out.OpID, true); err != nil {
 			out.LedgerPending = true
@@ -1511,8 +1514,10 @@ func (e *Env) releaseDone(ctx context.Context, out *ReleaseOut, sha, text string
 
 // replayRelease reports whether id carries the bops:released comment of op,
 // and if so fills out as that release's answer. A failed read is a warning;
-// the caller then answers as it would have without op ids.
-func (e *Env) replayRelease(ctx context.Context, id, op string, out *ReleaseOut) bool {
+// the caller then answers as it would have without op ids. A record without
+// the text this repeat passes (another command finished the release, or an
+// --op-id was reused) is a warning, and the text is saved to a file.
+func (e *Env) replayRelease(ctx context.Context, id, op, text string, out *ReleaseOut) bool {
 	rec, err := e.findOp(ctx, id, evReleased, op)
 	if err != nil {
 		out.Warnings = append(out.Warnings, "earlier releases not checked for op "+op+": "+lock.Scrub(err.Error()))
@@ -1527,6 +1532,10 @@ func (e *Env) replayRelease(ctx context.Context, id, op string, out *ReleaseOut)
 		return false
 	}
 	out.Outcome, out.Replayed, out.Detail = OutcomeReleased, true, replayNote(op)
+	if text != "" && !strings.Contains(strings.TrimSpace(rec.comment.Text), "\n") {
+		out.textMissing = true
+		out.Warnings = append(out.Warnings, "recorded earlier without this text, which is not on the ledger; it is saved to a file (saved_to)")
+	}
 	e.event("release", id, "op", "replayed", "", nil)
 	// The first run's ledger push may have failed: publish again.
 	e.republish(ctx, &out.Warnings)
@@ -1534,9 +1543,10 @@ func (e *Env) replayRelease(ctx context.Context, id, op string, out *ReleaseOut)
 }
 
 // replayFinishedDone is replayRelease for a done release with text or an op
-// id of its own that sync, sweep or another command finished: that wrote the
-// display under the op of this run's done release without text. Its text
-// went to saved_to when the first run stopped.
+// id of its own that sync, sweep or another command finished from a hold
+// marked without the release's op (by sync, or by a bops before it recorded
+// one): that wrote the display under the op of this run's done release
+// without text. Its text went to saved_to when the first run stopped.
 func (e *Env) replayFinishedDone(ctx context.Context, id, text, op string, out *ReleaseOut) bool {
 	if out.Reason != "done" {
 		return false
@@ -1546,12 +1556,9 @@ func (e *Env) replayFinishedDone(ctx context.Context, id, text, op string, out *
 		return false
 	}
 	saved := out.Warnings
-	if !e.replayRelease(ctx, id, plain, out) {
+	if !e.replayRelease(ctx, id, plain, text, out) {
 		out.Warnings = saved
 		return false
-	}
-	if text != "" {
-		out.Warnings = append(out.Warnings, "finished earlier without its text, which the first run saved to a file (saved_to)")
 	}
 	return true
 }
@@ -1983,7 +1990,7 @@ func (e *Env) syncHold(ctx context.Context, h cloneHold, refs map[string]lock.Re
 		// A release --reason done that stopped after its ref went landing and
 		// before it marked the hold: its display is owed, as for one that
 		// marked it. Re-displaying the claim would undo the landing.
-		if err := e.Store.SetReleaseOwed(h.id); err != nil {
+		if err := e.Store.SetReleaseOwed(h.id, "", ""); err != nil {
 			out.Warnings = append(out.Warnings, h.id+": "+err.Error())
 			return false
 		}

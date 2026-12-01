@@ -597,13 +597,21 @@ func TestSetReleaseOwedSetsBothFlagsAtOnce(t *testing.T) {
 	if err := s.Confirm("x-1", "aaa"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetReleaseOwed("x-1"); err != nil {
+	if err := s.SetReleaseOwed("x-1", "run-a", "op-a"); err != nil {
 		t.Fatal(err)
 	}
-	if e, _ := open(t, root, Read).Entry("x-1"); !e.ReleasePending || !e.LedgerPending || !e.Given() || e.SHA != "aaa" {
+	if e, _ := open(t, root, Read).Entry("x-1"); !e.ReleasePending || !e.LedgerPending || !e.Given() || e.SHA != "aaa" ||
+		e.ReleaseRun != "run-a" || e.ReleaseOp != "op-a" {
 		t.Fatalf("reopened entry = %+v", e)
 	}
-	if err := s.SetReleaseOwed("x-none"); err == nil {
+	// A claim confirmed again is no release: what it recorded goes.
+	if err := s.Confirm("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); e.Given() || e.ReleaseRun != "" || e.ReleaseOp != "" {
+		t.Fatalf("reconfirmed entry = %+v", e)
+	}
+	if err := s.SetReleaseOwed("x-none", "", ""); err == nil {
 		t.Error("marked a bead no run holds, which nothing would finish")
 	}
 	if _, ok := s.Entry("x-none"); ok {

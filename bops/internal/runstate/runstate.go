@@ -56,6 +56,14 @@ type Entry struct {
 	// landed, with ledger_pending set while its display is not written yet;
 	// that ref stays for sweep, and finishing it drops only the hold.
 	ReleasePending bool `json:"release_pending,omitempty"`
+	// ReleaseRun and ReleaseOp are the run and op id of a release --reason
+	// done marked owed (SetReleaseOwed), so whoever finishes its display
+	// writes it as that release: a run that released another run's stranded
+	// hold must find its own record when it repeats. They are additive: a
+	// bops without them ignores them and drops them on its next write, and a
+	// hold without them is finished as the hold's own run's release.
+	ReleaseRun string `json:"release_run,omitempty"`
+	ReleaseOp  string `json:"release_op,omitempty"`
 }
 
 // Given reports whether the hold was released and waits only on its ledger
@@ -528,6 +536,7 @@ func (s *Store) Confirm(id, sha string) error {
 		// A confirmed write supersedes a delete that never finished: the ref
 		// is this claim now, and sync must not go on to delete it.
 		e.SHA, e.Intended, e.Phase, e.DeletePending, e.ReleasePending = sha, "", PhaseHeld, false, false
+		e.ReleaseRun, e.ReleaseOp = "", ""
 		r.put(id, e)
 	})
 }
@@ -595,13 +604,17 @@ func (s *Store) SetReleasePending(id string, pending bool) error {
 // still to write, in one write: a release --reason done records this before
 // its ledger writes (and sync for one that stopped before it could), so a
 // process killed or a write that fails part way leaves a hold sync finishes.
-func (s *Store) SetReleaseOwed(id string) error {
+// run and op are the release's, which whoever finishes it writes; "" for a
+// release that stopped before it could record them (sync's), which is then
+// written as the hold's own run's.
+func (s *Store) SetReleaseOwed(id, run, op string) error {
 	found := false
 	err := s.update(func() {
 		r := s.holder(id)
 		if e, ok := r.Held[id]; ok {
 			found = true
 			e.ReleasePending, e.LedgerPending = true, true
+			e.ReleaseRun, e.ReleaseOp = run, op
 			r.Held[id] = e
 		}
 	})
