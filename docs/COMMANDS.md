@@ -448,7 +448,7 @@ Delete claim refs nothing needs
 |---|---|---|---|
 | `--dry-run` | bool | `true` |  |
 | `--forge` | enum: auto \| github \| gitlab \| none | `auto` | Forge searched, as reap searches it, for open or merged merge requests naming the bead of an orphan, or of a closed bead whose ref is newer than its last ledger change, that shows no other work; none searches nothing, with a warning. |
-| `--only` | string? |  | Comma-separated bead ids, normally the ones a preview listed under would_delete: act on these only. One whose ref is no longer one gc deletes is listed under skipped; one with no ref at all is a warning; an empty list is a usage error. |
+| `--only` | string? |  | Comma-separated bead ids, normally the ones a preview listed under would_delete: act on these only. Each would_delete entry's only is the entry to pass; none when the id, read from a ref name, is not a valid bead id. One whose ref is no longer one gc deletes is listed under skipped; one with no ref at all is a warning; an empty list is a usage error. |
 
 Agents: preview only. The MCP tool is served read-only, without `--enable-writes`, and refuses `dry-run: false`; the generated skills tell the agent to leave the real run to a person (instructions only: an agent with a shell can still type it). `--dry-run=false` runs at the CLI, decided by a person (or a job a person scheduled).
 
@@ -484,7 +484,8 @@ Output:
       "why": "closed|orphan?",
       "age_minutes": "int",
       "same_machine": "bool",
-      "detail": "string?"
+      "detail": "string?",
+      "only": "string?"
     }
   ],
   "kept": [

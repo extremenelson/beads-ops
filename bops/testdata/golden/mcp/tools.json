@@ -188,7 +188,7 @@
     {
       "name": "gc",
       "title": "bops gc",
-      "description": "Delete claim refs nothing needs. Runs `bops gc --json` and returns its JSON document; exit 3 (a negative verdict, ok:false) is a result, not an error. Preview only here: it changes neither the ledger nor the claim refs, and dry-run false is refused; hand a person the `bops gc --dry-run=false --only <id>,... (from the preview)` command to run.",
+      "description": "Delete claim refs nothing needs. Runs `bops gc --json` and returns its JSON document; exit 3 (a negative verdict, ok:false) is a result, not an error. Preview only here: it changes neither the ledger nor the claim refs, and dry-run false is refused; hand a person the `bops gc --dry-run=false --only <only>,... (each would_delete entry's only; skip an entry without one)` command to run.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -213,7 +213,7 @@
             "type": "string"
           },
           "only": {
-            "description": "Comma-separated bead ids, normally the ones a preview listed under would_delete: act on these only. One whose ref is no longer one gc deletes is listed under skipped; one with no ref at all is a warning; an empty list is a usage error.",
+            "description": "Comma-separated bead ids, normally the ones a preview listed under would_delete: act on these only. Each would_delete entry's only is the entry to pass; none when the id, read from a ref name, is not a valid bead id. One whose ref is no longer one gc deletes is listed under skipped; one with no ref at all is a warning; an empty list is a usage error.",
             "type": "string"
           }
         },

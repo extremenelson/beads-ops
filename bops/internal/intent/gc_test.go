@@ -173,6 +173,37 @@ func TestGCErrorShowsAnInvalidRefID(t *testing.T) {
 	}
 }
 
+// A preview offers each would_delete ref's id as its only entry, and nothing
+// for a ref whose name, which anyone with push access to the lock remote can
+// write, is not a valid bead id: a person pastes those entries into a shell.
+func TestGCPreviewOffersNoInvalidRefIDAsAnOnlyEntry(t *testing.T) {
+	a, _, g, bd := gcWorld(t)
+	bad := []string{"x;$(id)", "x|`id`", "x&(id)"}
+	for _, id := range bad {
+		git(t, a.dir, "push", "-q", "origin", liveSHA(t, a, "x-closed")+":refs/bops/claims/"+id)
+		n := bd.add(id)
+		n.Status, n.Updated = "closed", time.Now().UTC()
+	}
+	out, err := intent.GC(bg, g.env, intent.GCOpts{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	only := map[string]string{}
+	for _, x := range out.WouldDelete {
+		only[x.ID] = x.Only
+	}
+	for _, id := range bad {
+		if o, listed := only[id]; !listed || o != "" {
+			t.Errorf("%q: listed %v, only %q; want listed with no only: %+v", id, listed, o, out)
+		}
+	}
+	for _, id := range []string{"x-closed", "x-landed", "x-orphan", "x-gone"} {
+		if only[id] != id {
+			t.Errorf("%s: only %q", id, only[id])
+		}
+	}
+}
+
 // A ref is re-judged under the bead's lock: an orphan claimed meanwhile stays.
 func TestGCKeepsARefWhoseBeadWasClaimedSinceItWasRead(t *testing.T) {
 	_, c, g, bd := gcWorld(t)

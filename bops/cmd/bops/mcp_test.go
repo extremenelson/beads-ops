@@ -80,7 +80,7 @@ func TestMCPArgv(t *testing.T) {
 		{"reap", map[string]any{"dry-run": false, "only": "x-1@01ABC"}, "bops reap --dry-run=false --only <only>,... (each would_release entry's only: <id>@<run>, or the bare id when its run cannot be pinned; skip an entry without one)"},
 		{"reap", map[string]any{"dry-run": false}, "a real run is a person's decision"},
 		{"reap", map[string]any{"dry-run": "false"}, "dry-run must be true"},
-		{"gc", map[string]any{"dry-run": false, "only": "x-1"}, "bops gc --dry-run=false --only"},
+		{"gc", map[string]any{"dry-run": false, "only": "x-1"}, "bops gc --dry-run=false --only <only>,... (each would_delete entry's only; skip an entry without one)"},
 		// A real sweep closes beads: a person's or a scheduled job's, at the CLI.
 		{"sweep", map[string]any{"dry-run": false}, "Hand them the command: bops sweep --dry-run=false"},
 		// A takeover is a person's, at the CLI (PROCESS §12).

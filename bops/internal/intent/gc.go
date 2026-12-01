@@ -52,6 +52,10 @@ type GCRef struct {
 	AgeMinutes  int    `json:"age_minutes"`
 	SameMachine bool   `json:"same_machine"`
 	Detail      string `json:"detail,omitempty"`
+	// Only is the --only entry naming this ref, set on would_delete entries:
+	// the id, or nothing when the id, taken from a ref name anyone with push
+	// access to the lock remote can write, is not a valid bead id.
+	Only string `json:"only,omitempty"`
 }
 
 // GCOut is the `gc` output.
@@ -234,6 +238,7 @@ func GC(ctx context.Context, env *Env, o GCOpts) (*GCOut, error) {
 	for k, c := range cands {
 		g := env.gcRef(&c, c.ref, c.note)
 		if o.DryRun {
+			g.Only = OnlyEntry(g.ID, "")
 			out.WouldDelete = append(out.WouldDelete, g)
 			continue
 		}

@@ -85,7 +85,7 @@ func TestSkillListsReapGCAndSweepAsPreviewOnly(t *testing.T) {
 				"| `bops sweep [--forge]` | preview |",
 				"| `bops claim [<id>] [--next] [--resume]` | write |",
 				"Never `--force` a claim: a takeover",
-				"Only a person acts (`--dry-run=false --only`, reap each `only`, gc `<id>`)",
+				"Only a person acts (`--dry-run=false --only`, each entry's `only`)",
 			} {
 				if !strings.Contains(s, want) {
 					t.Errorf("%s: SKILL.md lacks %q", name, want)

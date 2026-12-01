@@ -123,10 +123,17 @@ func emitHook(m *manifest.Manifest, cmd, event string, result any, err error, st
 // key=comma-list (ids when elements are objects with an id), objects skipped.
 // An id that is not a valid bead id prints as lock.ShowID shows it, so the
 // list, which has the --only shape, never offers it to paste. Reap's
-// would_release lists each entry's only, which pins the holder, and leaves
-// out an entry without one: reapDetails names it.
+// would_release and gc's would_delete list each entry's only (reap's pins
+// the holder) and leave out an entry without one: reapDetails and gcDetails
+// name it.
 func printKV(w *os.File, v any) {
-	_, reap := v.(*intent.ReapOut)
+	onlyList := ""
+	switch v.(type) {
+	case *intent.ReapOut:
+		onlyList = "would_release"
+	case *intent.GCOut:
+		onlyList = "would_delete"
+	}
 	b, _ := json.Marshal(v)
 	var m map[string]any
 	_ = json.Unmarshal(b, &m)
@@ -143,7 +150,7 @@ func printKV(w *os.File, v any) {
 			for _, e := range x {
 				if o, ok := e.(map[string]any); ok {
 					if id, ok := o["id"].(string); ok {
-						if reap && k == "would_release" {
+						if k == onlyList {
 							if only, _ := o["only"].(string); only != "" {
 								parts = append(parts, only)
 							}
@@ -812,17 +819,23 @@ func onlyIDs(fs *flag.FlagSet, only string) ([]string, bool) {
 // not deleted.
 func gcDetails(w io.Writer, out *intent.GCOut) {
 	for _, list := range []struct {
-		name string
-		gs   []intent.GCRef
-	}{{"would delete", out.WouldDelete}, {"deleted", out.Deleted}, {"kept", out.Kept}, {"failed", out.Failed}, {"skipped", out.Skipped}} {
+		name  string
+		gs    []intent.GCRef
+		paste bool // its ids are offered for --only
+	}{{"would delete", out.WouldDelete, true}, {"deleted", out.Deleted, false}, {"kept", out.Kept, false}, {"failed", out.Failed, false}, {"skipped", out.Skipped, false}} {
 		for _, g := range list.gs {
 			what := strings.TrimSpace(g.Why + " " + g.State)
 			if g.Run != "" {
 				what += ", run " + g.Run + " by " + orDashText(g.Actor)
 			}
+			what = cleanText(what)
+			if list.paste && intent.OnlyEntry(g.ID, "") == "" {
+				// in a form no shell or --only takes as an id
+				what = strings.TrimPrefix(what+"; not a valid bead id, so --only cannot name it", "; ")
+			}
 			line := fmt.Sprintf("%s %s", list.name, lock.ShowID(g.ID))
 			if what != "" {
-				line += " (" + cleanText(what) + ")"
+				line += " (" + what + ")"
 			}
 			if g.Detail != "" {
 				line += ": " + cleanText(g.Detail)

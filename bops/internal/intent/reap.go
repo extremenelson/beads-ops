@@ -381,9 +381,10 @@ func validRun(s string) bool {
 }
 
 // OnlyEntry is the --only entry naming claim id held by run: id@run when run
-// can be pinned, else the bare id (which releases whoever holds it then).
-// The id is ledger text too, so one that is not a valid bead id, which
-// --only would refuse anyway, gives "": nothing to paste.
+// can be pinned, else the bare id. For reap a bare id releases whoever holds
+// the claim then; gc passes no run and deletes the ref. The id is ledger or
+// ref-name text, so one that is not a valid bead id, which --only would
+// refuse anyway, gives "": nothing to paste.
 func OnlyEntry(id, run string) string {
 	if lock.ValidateID(id) != nil {
 		return ""
