@@ -974,7 +974,8 @@ func TestPrintKVCleansListItems(t *testing.T) {
 
 // The id lists reap, gc and stale print have the --only shape: one that is
 // not a valid bead id never prints as a bare or shell-quoted token, and
-// reap's would_release carries the pins, leaving out an entry with none.
+// reap's would_release and gc's would_delete list each entry's only, leaving
+// out an entry with none.
 func TestPrintKVListsNoInvalidIDToPaste(t *testing.T) {
 	bad := []string{"x;id", `a\b`, "$(id)", "it's", "a,b"}
 	shown := []string{`invalid-id:x\x3bid`, `invalid-id:a\x5cb`, `invalid-id:\x24\x28id\x29`, `invalid-id:it\x27s`, `invalid-id:a\x2cb`}
@@ -986,8 +987,11 @@ func TestPrintKVListsNoInvalidIDToPaste(t *testing.T) {
 		return ds
 	}
 	var kept []intent.ReapKept
-	var refs []intent.GCRef
+	var refs, wouldDelete []intent.GCRef
 	var stale []intent.StaleClaim
+	for _, id := range append([]string{"x-1"}, bad...) {
+		wouldDelete = append(wouldDelete, intent.GCRef{ID: id, Only: intent.OnlyEntry(id, "")})
+	}
 	for _, id := range bad {
 		kept = append(kept, intent.ReapKept{ID: id})
 		refs = append(refs, intent.GCRef{ID: id})
@@ -1000,8 +1004,8 @@ func TestPrintKVListsNoInvalidIDToPaste(t *testing.T) {
 	}{
 		{"reap", &intent.ReapOut{WouldRelease: append(done("x-1"), append(done(bad...), intent.ReapDone{ID: "x-2", Run: "$(id)", Only: intent.OnlyEntry("x-2", "$(id)")})...), Kept: kept, Skipped: done(bad...), Failed: done(bad...)},
 			[]string{"would_release=x-1@R1,x-2\n", "kept=" + strings.Join(shown, ",") + "\n", "skipped=" + strings.Join(shown, ",") + "\n", "failed=" + strings.Join(shown, ",") + "\n"}},
-		{"gc", &intent.GCOut{WouldDelete: refs, Kept: refs, Skipped: refs, Failed: refs},
-			[]string{"would_delete=" + strings.Join(shown, ",") + "\n", "kept=" + strings.Join(shown, ",") + "\n"}},
+		{"gc", &intent.GCOut{WouldDelete: wouldDelete, Kept: refs, Skipped: refs, Failed: refs},
+			[]string{"would_delete=x-1\n", "kept=" + strings.Join(shown, ",") + "\n"}},
 		{"stale", &intent.StaleOut{Stale: stale}, []string{"stale=" + strings.Join(shown, ",") + "\n"}},
 	} {
 		f, err := os.CreateTemp(t.TempDir(), "out")
@@ -1024,16 +1028,23 @@ func TestPrintKVListsNoInvalidIDToPaste(t *testing.T) {
 	}
 }
 
-// gc's terminal lines show an invalid id as ShowID does, not bare.
+// gc's terminal lines show an invalid id as ShowID does, not bare, and say
+// a would delete entry with one cannot be named in --only.
 func TestGCDetailsShowsInvalidIDs(t *testing.T) {
 	f, err := os.CreateTemp(t.TempDir(), "out")
 	if err != nil {
 		t.Fatal(err)
 	}
-	gcDetails(f, &intent.GCOut{WouldDelete: []intent.GCRef{{ID: `x\;$(id)`, Why: intent.GCClosed, State: "held"}}})
+	gcDetails(f, &intent.GCOut{
+		WouldDelete: []intent.GCRef{{ID: `x\;$(id)`, Why: intent.GCClosed, State: "held"}, {ID: "a|`id`"}},
+		Kept:        []intent.GCRef{{ID: "x;id", State: "held"}},
+	})
 	b, _ := os.ReadFile(f.Name())
-	if got := string(b); got != `would delete invalid-id:x\x5c\x3b\x24\x28id\x29 (closed held)`+"\n" {
-		t.Errorf("gcDetails printed %q", got)
+	want := `would delete invalid-id:x\x5c\x3b\x24\x28id\x29 (closed held; not a valid bead id, so --only cannot name it)` + "\n" +
+		`would delete invalid-id:a\x7c\x60id\x60 (not a valid bead id, so --only cannot name it)` + "\n" +
+		`kept invalid-id:x\x3bid (held)` + "\n"
+	if got := string(b); got != want {
+		t.Errorf("gcDetails printed %q, want %q", got, want)
 	}
 }
 

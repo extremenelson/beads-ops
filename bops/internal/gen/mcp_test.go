@@ -83,6 +83,10 @@ func TestMCPPreviewsAreReadOnlyAndClaimTakesNoForce(t *testing.T) {
 			t.Errorf("writes=%v: claim tool served %v", writes, ok)
 		}
 	}
+	gc, _ := m.Lookup("gc")
+	if got := gen.RealRun(gc); !strings.Contains(got, "--only <only>,... (each would_delete entry's only; skip an entry without one)") {
+		t.Errorf("RealRun(gc) = %q", got)
+	}
 	sweep, _ := m.Lookup("sweep")
 	if got := gen.RealRun(sweep); got != "bops sweep --dry-run=false" {
 		t.Errorf("RealRun(sweep) = %q", got)
