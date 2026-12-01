@@ -25,11 +25,16 @@ type LedgerConflict struct {
 	Run     string    `json:"run,omitempty"`
 	// Ref is the remote branch the pull merged, as bd named it.
 	Ref string `json:"ref,omitempty"`
-	// Beads are the beads this clone has that Ref does not, and RemoteOnly
-	// the beads Ref has that this clone does not, when BeadsRead. The bead
-	// in conflict is in one of them.
+	// Beads are the beads this clone has that Ref does not, RemoteOnly the
+	// beads Ref has that this clone does not, and Modified the beads both
+	// have whose rows differ, when BeadsRead. bd names no bead in conflict,
+	// so these are the candidates: a delete/modify conflict is in Beads or
+	// RemoteOnly, and a bead changed on both sides is in Modified, beside
+	// beads changed on one side only. A record an older bops wrote has no
+	// Modified, which reads as nil; an older bops ignores it.
 	Beads      []string `json:"beads"`
 	RemoteOnly []string `json:"remote_only"`
+	Modified   []string `json:"modified"`
 	BeadsRead  bool     `json:"beads_read"`
 	Detail     string   `json:"detail"`
 }
@@ -126,6 +131,13 @@ func readConflict(dir string) (*LedgerConflict, error) {
 	c := &LedgerConflict{}
 	if ok, err := readRecord(dir, conflictFile, c); !ok || err != nil {
 		return nil, err
+	}
+	// A list the file lacks reads as empty, not null, except Modified: a
+	// record an older bops wrote has none, and nil says it was never read.
+	for _, l := range []*[]string{&c.Beads, &c.RemoteOnly} {
+		if *l == nil {
+			*l = []string{}
+		}
 	}
 	return c, nil
 }
