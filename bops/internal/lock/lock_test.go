@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -587,9 +588,14 @@ func TestShowID(t *testing.T) {
 		}
 	}
 	long := ShowID(strings.Repeat(";", 200))
-	if !strings.HasSuffix(long, `\x3b...`) || strings.Count(long, `\x3b`) != showIDMax {
+	if !regexp.MustCompile(`^invalid-id:(\\x3b){128}\.\.\.sha256-[0-9a-f]{32}$`).MatchString(long) || showIDMax != 128 {
 		t.Errorf("long id shown as %s", long)
 	}
+	// Two long ids that share the shown prefix still show as two ids.
+	if other := ShowID(strings.Repeat(";", 201)); other == long {
+		t.Errorf("ids sharing the first %d bytes both shown as %s", showIDMax, long)
+	}
+	cases[strings.Repeat(";", 200)] = long // checked for unsafe bytes below
 	for id := range cases {
 		shown := ShowID(id)
 		if strings.ContainsFunc(shown, func(r rune) bool {

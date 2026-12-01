@@ -13,6 +13,7 @@ package lock
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -157,7 +158,9 @@ func isID(id string) bool {
 // expands, splits, redirects or quotes on, no byte a terminal acts on, and no
 // comma, so it stays one item of a comma list; --only refuses it. Ids come
 // from ledger text and ref names anyone with write access can set. Past
-// showIDMax bytes it is cut, with ... after.
+// showIDMax bytes it is cut, with ... and the first 32 hex digits of the
+// whole id's SHA-256 after, so two long ids that share the first showIDMax
+// bytes still show as two ids.
 func ShowID(id string) string {
 	if isID(id) {
 		return id
@@ -173,7 +176,8 @@ func ShowID(id string) string {
 		}
 	}
 	if len(id) > showIDMax {
-		b.WriteString("...")
+		sum := sha256.Sum256([]byte(id))
+		b.WriteString("...sha256-" + hex.EncodeToString(sum[:16]))
 	}
 	return b.String()
 }

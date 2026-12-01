@@ -3,6 +3,7 @@ package intent_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -179,6 +180,11 @@ func TestGCNeverPassesAnInvalidRefIDToBDOrTheForge(t *testing.T) {
 			}
 		}
 		checkNoBadID(t, bd, f, out, out.Warnings, append([]string{`a\b`}, refs...)...)
+		checkInvalidIDs(t, fmt.Sprintf("dry=%v", dry), out.InvalidIDs, map[string][]string{
+			"x;$(id)": {intent.SeenRef}, "-x-1": {intent.SeenRef}, `a\b`: {intent.SeenLedger}})
+		if out.Negative() {
+			t.Errorf("dry=%v: invalid ids made gc negative: %+v", dry, out)
+		}
 		got := git(t, a.dir, "ls-remote", "origin", "refs/bops/claims/*")
 		for _, name := range refs {
 			if !strings.Contains(got, "refs/bops/claims/"+name) {

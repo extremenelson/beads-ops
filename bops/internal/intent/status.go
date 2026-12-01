@@ -101,7 +101,7 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 	out := &StatusOut{Claims: []StatusClaim{}, Warnings: []string{}}
 	out.LedgerConflict = env.ledgerConflictReport(&out.Warnings) // read from the record: status pulls nothing
 	out.LedgerPullFailed = env.pullFailureReport(&out.Warnings)
-	refs, issues, fetched, err := env.claimSnapshot(ctx, &out.Warnings)
+	refs, issues, fetched, err := env.claimSnapshot(ctx, &out.Warnings, newInvalidSet())
 	if err != nil {
 		return nil, err
 	}

@@ -413,6 +413,27 @@ func checkNoBadID(t *testing.T, bd *fakeBD, f *searchForge, out any, warnings []
 	}
 }
 
+// checkInvalidIDs requires invalid_ids to be exactly want: each raw id, shown
+// as lock.ShowID shows it, with where it was seen, once.
+func checkInvalidIDs(t *testing.T, label string, got []intent.InvalidID, want map[string][]string) {
+	t.Helper()
+	shown := map[string][]string{}
+	for raw, seen := range want {
+		shown[lock.ShowID(raw)] = seen
+	}
+	if len(got) != len(shown) {
+		t.Errorf("%s: invalid_ids %+v, want %v", label, got, shown)
+	}
+	for k, g := range got {
+		if seen, ok := shown[g.ID]; !ok || !slices.Equal(g.Seen, seen) {
+			t.Errorf("%s: invalid_ids[%d] = %+v, want seen %v of %v", label, k, g, seen, shown)
+		}
+		if k > 0 && got[k-1].ID >= g.ID {
+			t.Errorf("%s: invalid_ids not sorted and unique: %+v", label, got)
+		}
+	}
+}
+
 // A ledger claim or claim ref whose id is not a bead id is never passed to bd
 // or the forge, so their errors cannot carry it and bd cannot read it as a
 // flag; reap leaves it alone and warns, naming it as lock.ShowID does.
@@ -438,11 +459,49 @@ func TestReapNeverPassesAnInvalidIDToBDOrTheForge(t *testing.T) {
 			t.Errorf("dry=%v: %+v", dry, out)
 		}
 		checkNoBadID(t, bdB, f, out, out.Warnings, append([]string{"y;$(id)", "-y-1"}, badIDs...)...)
+		checkInvalidIDs(t, fmt.Sprintf("dry=%v", dry), out.InvalidIDs, map[string][]string{
+			"y;$(id)": {intent.SeenRef}, "-y-1": {intent.SeenRef},
+			"x;$(id)": {intent.SeenLedger}, `a\b`: {intent.SeenLedger}, "-x-1": {intent.SeenLedger}})
+		if out.Negative() {
+			t.Errorf("dry=%v: invalid ids made reap negative: %+v", dry, out)
+		}
 		for _, id := range badIDs {
 			if n := bdB.beads[id]; n.Assignee != "someone" || n.Status != "in_progress" {
 				t.Errorf("dry=%v: reap released %q: %+v", dry, id, n)
 			}
 		}
+	}
+}
+
+// Two invalid ids that share their first 128 bytes, which is all ShowID
+// shows of them, are still two warnings and two invalid_ids entries; and
+// every id is listed and warned about once however many there are.
+func TestStaleListsInvalidIDsSharingAShownPrefixApart(t *testing.T) {
+	_, b, bdB := reapWorld(t, "x-1")
+	long := strings.Repeat(";", 130)
+	raw := []string{long + "a", long + "b"}
+	for k := range 50 {
+		raw = append(raw, fmt.Sprintf("bad;%d", k))
+	}
+	want := map[string][]string{}
+	for _, id := range raw {
+		n := bdB.add(id)
+		n.Status, n.Assignee = "in_progress", "someone"
+		want[id] = []string{intent.SeenLedger}
+	}
+	st, err := intent.Stale(bg, b.env, intent.StaleOpts{AllMachines: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkInvalidIDs(t, "stale", st.InvalidIDs, want)
+	n := 0
+	for _, w := range st.Warnings {
+		if strings.HasSuffix(w, intent.InvalidIDReason) {
+			n++
+		}
+	}
+	if n != len(raw) {
+		t.Errorf("%d invalid-id warnings, want %d: %q", n, len(raw), st.Warnings)
 	}
 }
 
@@ -470,6 +529,9 @@ func TestStaleAndStatusNeverPassAnInvalidIDToBD(t *testing.T) {
 		t.Errorf("stale: %+v", st)
 	}
 	checkNoBadID(t, bdB, f, st, st.Warnings, append([]string{"-y-1"}, badIDs...)...)
+	checkInvalidIDs(t, "stale", st.InvalidIDs, map[string][]string{
+		"-y-1": {intent.SeenRef}, "-x-1": {intent.SeenRef, intent.SeenLedger},
+		"x;$(id)": {intent.SeenLedger}, `a\b`: {intent.SeenLedger}})
 	bdB.calls = nil
 	so, err := intent.Status(bg, b.env, intent.StatusOpts{})
 	if err != nil {

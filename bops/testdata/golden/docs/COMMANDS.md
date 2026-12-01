@@ -305,7 +305,13 @@ Output:
       "same_machine": "bool"
     }
   ],
-  "warnings": "string[]"
+  "warnings": "string[]",
+  "invalid_ids": [
+    {
+      "id": "string (invalid-id: and the id, unsafe bytes as \\xNN; past 128 bytes cut, then ...sha256- and 32 hex digits; never changes the exit status)",
+      "seen": "string[] (ref: a claim ref; ledger: an in-progress bead)"
+    }
+  ]
 }
 ```
 
@@ -436,7 +442,13 @@ Output:
       "evidence": "string[]"
     }
   ],
-  "warnings": "string[]"
+  "warnings": "string[]",
+  "invalid_ids": [
+    {
+      "id": "string (invalid-id: and the id, unsafe bytes as \\xNN; past 128 bytes cut, then ...sha256- and 32 hex digits; never changes the exit status)",
+      "seen": "string[] (ref: a claim ref; ledger: an in-progress bead)"
+    }
+  ]
 }
 ```
 
@@ -524,7 +536,13 @@ Output:
       "detail": "string?"
     }
   ],
-  "warnings": "string[]"
+  "warnings": "string[]",
+  "invalid_ids": [
+    {
+      "id": "string (invalid-id: and the id, unsafe bytes as \\xNN; past 128 bytes cut, then ...sha256- and 32 hex digits; never changes the exit status)",
+      "seen": "string[] (ref: a claim ref; ledger: an in-progress bead)"
+    }
+  ]
 }
 ```
 
