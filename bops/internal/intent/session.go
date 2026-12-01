@@ -69,6 +69,14 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 		if code := lock.CodeOf(err); code != "" { // e.g. remote_mismatch with no Dolt remote
 			syncErr = &lock.Error{Code: code, Err: syncErr}
 		}
+		if s != nil { // what it still settled, such as a pending ref delete on a stuck ledger
+			out.Deferred, out.StrandedHolds = s.Deferred, s.StrandedHolds
+			for _, w := range s.Warnings {
+				if w != lock.OffWarning {
+					out.Warnings = append(out.Warnings, w)
+				}
+			}
+		}
 	} else {
 		out.Synced = true
 		out.LostClaims, out.StrandedHolds, out.Deferred = s.LostClaims, s.StrandedHolds, s.Deferred
