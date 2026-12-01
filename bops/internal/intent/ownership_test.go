@@ -3638,6 +3638,158 @@ func TestReleaseDoneFinishedByAnotherRunNamesTheHolder(t *testing.T) {
 	}
 }
 
+// strandedDoneDisplayFails has a sibling worktree's run claim and land x-1,
+// removes that worktree, and has the main checkout's run A release the
+// stranded hold done with text while the release's ledger update fails. It
+// returns A's rig, the first release's answer, and a function that lets the
+// update through again.
+func strandedDoneDisplayFails(t *testing.T, bd *fakeBD, text string) (*rig, *intent.ReleaseOut, func()) {
+	t.Helper()
+	remote := bareRemote(t)
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	git(t, a.dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init")
+	wt := filepath.Join(t.TempDir(), "wt")
+	git(t, a.dir, "worktree", "add", "-q", wt, "-b", "wt")
+	mustClaim(t, rigAt(t, wt, "SIB", bd), "x-1")
+	git(t, a.dir, "worktree", "remove", "--force", wt)
+	markLanded(bd.beads["x-1"])
+	failing := true
+	bd.fail = func(args []string) error {
+		if failing && args[0] == "update" && slices.Contains(args, "bops:landing") {
+			return errors.New("signal: terminated")
+		}
+		return nil
+	}
+	main := rigAt(t, a.dir, "A", bd)
+	out, err := intent.ReleaseWithText(bg, main.env, "x-1", "done", text)
+	if err != nil || out.Outcome != intent.OutcomeReleased || !out.LedgerPending {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if e, ok := main.store.Entry("x-1"); !ok || !e.LedgerPending || e.ReleaseRun != "A" || e.ReleaseOp != out.OpID {
+		t.Fatalf("journal = %+v, %v; want the display owed as A's release", e, ok)
+	}
+	return main, out, func() { failing = false }
+}
+
+// A release of a stranded hold whose display sync finishes is written as the
+// releasing run's, with its op, so its repeat answers replayed, not refused.
+func TestStrandedDoneReleaseFinishedBySyncIsTheReleasingRuns(t *testing.T) {
+	bd := newBD()
+	a, first, finish := strandedDoneDisplayFails(t, bd, "shipped")
+	finish()
+	if out, err := intent.Sync(bg, a.env, false); err != nil || len(out.LostClaims) != 0 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	doneReleased(t, bd.beads["x-1"], "A")
+	if c := bd.beads["x-1"].Comments; !strings.HasSuffix(c[len(c)-1], "op="+first.OpID) {
+		t.Errorf("comment = %q; want the releasing run's op, without text", c[len(c)-1])
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept after sync finished the release")
+	}
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "done", "shipped")
+	if err != nil || out.Outcome != intent.OutcomeReleased || !out.Replayed ||
+		!strings.Contains(strings.Join(out.Warnings, "\n"), "recorded earlier without this text") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	doneReleased(t, bd.beads["x-1"], "A")
+}
+
+// Its repeat before sync finishes the display itself, with its op and text.
+func TestStrandedDoneReleaseRepeatWritesItsText(t *testing.T) {
+	bd := newBD()
+	a, first, finish := strandedDoneDisplayFails(t, bd, "shipped")
+	finish()
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "done", "shipped")
+	if err != nil || out.Outcome != intent.OutcomeReleased || !out.Replayed || out.OpID != first.OpID {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if w := strings.Join(out.Warnings, "\n"); strings.Contains(w, "without its text") {
+		t.Errorf("warnings = %q", w)
+	}
+	doneReleased(t, bd.beads["x-1"], "A")
+	if c := bd.beads["x-1"].Comments; !strings.HasSuffix(c[len(c)-1], "run=A reason=done op="+out.OpID+"\nshipped") {
+		t.Errorf("comment = %q", c[len(c)-1])
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept after the release finished")
+	}
+}
+
+// A repeat by the releasing run with other text finishes the display with
+// that text and its own op, as for a hold of its own, and replays.
+func TestStrandedDoneReleaseRepeatWithOtherTextWritesIt(t *testing.T) {
+	bd := newBD()
+	a, first, finish := strandedDoneDisplayFails(t, bd, "shipped")
+	finish()
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "done", "other")
+	if err != nil || out.Outcome != intent.OutcomeReleased || !out.Replayed || out.OpID == first.OpID || out.SavedTo != "" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	doneReleased(t, bd.beads["x-1"], "A")
+	if c := bd.beads["x-1"].Comments; !strings.HasSuffix(c[len(c)-1], "run=A reason=done op="+out.OpID+"\nother") {
+		t.Errorf("comment = %q", c[len(c)-1])
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept after the release finished")
+	}
+}
+
+// A textless done release whose display failed, repeated with text, writes
+// that text rather than replay the textless record.
+func TestDoneReleaseWithoutTextRepeatWithTextWritesIt(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "")()
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "done", "shipped")
+	if err != nil || out.Outcome != intent.OutcomeReleased || !out.Replayed || out.SavedTo != "" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if c := bd.beads["x-1"].Comments; !strings.HasSuffix(c[len(c)-1], "op="+out.OpID+"\nshipped") {
+		t.Errorf("comment = %q", c[len(c)-1])
+	}
+}
+
+// A replay whose record lacks the repeat's text (a reused --op-id) saves it.
+func TestReleaseReplayWithoutItsTextSavesIt(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	if out, err := intent.ReleaseOp(bg, a.env, "x-1", "scope", "", "op-1"); err != nil || out.Outcome != intent.OutcomeReleased {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	out, err := intent.ReleaseOp(bg, a.env, "x-1", "scope", "more", "op-1")
+	if err != nil || !out.Replayed || out.SavedTo == "" ||
+		!strings.Contains(strings.Join(out.Warnings, "\n"), "recorded earlier without this text") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+}
+
+// A hold sync marked owed without an op (the release stopped before marking
+// it) is finished under the plain op, and a repeat with text still replays.
+func TestDoneReleaseMarkedBySyncRepeatWithTextIsReplayed(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	markLanded(bd.beads["x-1"])
+	if res, err := a.env.Lock.Replace(bg, "x-1", liveSHA(t, a, "x-1"), lock.StateLanding); err != nil || res.Outcome == lock.Lost {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	if out, err := intent.Sync(bg, a.env, false); err != nil || len(out.LostClaims) != 0 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "done", "shipped")
+	if err != nil || out.Outcome != intent.OutcomeReleased || !out.Replayed ||
+		!strings.Contains(strings.Join(out.Warnings, "\n"), "recorded earlier without this text") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	doneReleased(t, bd.beads["x-1"], "A")
+}
+
 // sweep on the same clone finishes the owed display before it closes the bead.
 func TestSweepFinishesAPendingDoneReleaseFirst(t *testing.T) {
 	remote, bd := bareRemote(t), newBD()
