@@ -891,3 +891,21 @@ func TestGenerationOfAnUnreadablePredecessor(t *testing.T) {
 		})
 	}
 }
+
+// The remote's path or URL appears in git's stderr, so digits in it must not
+// read as an HTTP status. A t.TempDir path held "403" in about one run in 125.
+func TestFailureClassifiesOnlyGitsAuthWording(t *testing.T) {
+	l := &Lock{}
+	for _, tc := range []struct{ stderr, code string }{
+		{"fatal: '/tmp/TestX2514031890/003/missing.git' does not appear to be a git repository\nfatal: Could not read from remote repository.", CodeUnreachable},
+		{"fatal: unable to access 'https://h:4030/r403.git/': Could not resolve host: h", CodeUnreachable},
+		{"fatal: unable to access 'https://h/r.git/': The requested URL returned error: 403", CodeAuth},
+		{"error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403\nfatal: the remote end hung up unexpectedly", CodeAuth},
+		{"error: RPC failed; result=22, HTTP code = 403\nfatal: The remote end hung up unexpectedly", CodeAuth},
+		{"fatal: unable to access 'https://h/r.git/': Received HTTP code 403 from proxy after CONNECT", CodeUnreachable},
+	} {
+		if got := CodeOf(l.failure(Output{Stderr: tc.stderr}, errors.New("exit status 128"))); got != tc.code {
+			t.Errorf("%q: code %q, want %q", tc.stderr, got, tc.code)
+		}
+	}
+}
