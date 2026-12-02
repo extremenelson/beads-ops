@@ -1,7 +1,10 @@
 package runstate
 
 import (
+	"bufio"
+	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -460,40 +463,61 @@ func TestLockBeadIsExclusive(t *testing.T) {
 
 // The operating system releases a bead's lock when its holder dies, so a
 // crashed bops leaves nothing to clean up.
+//
+// The child says on stdout once it holds the lock, and the parent touches the
+// lock only after that. A parent that instead polled by taking and releasing
+// the lock could hold it at the moment the child made its one attempt; the
+// child then exited busy, and the parent waited out its deadline for a lock
+// nobody would take.
 func TestLockBeadIsReleasedWhenItsHolderDies(t *testing.T) {
-	if os.Getenv("BOPS_TEST_HOLD_BEAD") != "" {
-		s, err := Open(os.Getenv("BOPS_TEST_HOLD_BEAD"), Read)
+	if root := os.Getenv("BOPS_TEST_HOLD_BEAD"); root != "" {
+		s, err := Open(root, Read)
 		if err != nil {
+			fmt.Fprintln(os.Stderr, "open:", err)
 			os.Exit(2)
 		}
 		if _, err := s.LockBead("x-1"); err != nil {
+			fmt.Fprintln(os.Stderr, "lock:", err)
 			os.Exit(3)
 		}
+		fmt.Println(holdingBead)
 		time.Sleep(time.Minute)
 		os.Exit(0)
 	}
 	root, _ := repo(t)
 	child := exec.Command(os.Args[0], "-test.run=^TestLockBeadIsReleasedWhenItsHolderDies$")
 	child.Env = append(os.Environ(), "BOPS_TEST_HOLD_BEAD="+root)
+	var stderr bytes.Buffer
+	child.Stderr = &stderr
+	stdout, err := child.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = child.Process.Kill(); _ = child.Wait() })
+	// A child stuck before it says so is killed, which ends the read below,
+	// so the test fails here rather than at the package's timeout.
+	stuck := time.AfterFunc(time.Minute, func() { _ = child.Process.Kill() })
+	holding := false
+	lines := bufio.NewScanner(stdout)
+	for !holding && lines.Scan() {
+		holding = lines.Text() == holdingBead
+	}
+	if !stuck.Stop() {
+		holding = false // killed as stuck, even if its line came just before
+	}
+	if !holding { // the child has exited or was killed as stuck
+		_ = child.Process.Kill()
+		t.Fatalf("the child never took the lock: %v (read: %v)\n%s", child.Wait(), lines.Err(), stderr.Bytes())
+	}
 	s := open(t, root, Read)
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		unlock, err := s.LockBead("x-1")
-		if errors.Is(err, ErrBeadBusy) {
-			break // the child holds it
+	if unlock, err := s.LockBead("x-1"); !errors.Is(err, ErrBeadBusy) {
+		if err == nil {
+			unlock()
 		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		unlock()
-		if time.Now().After(deadline) {
-			t.Fatal("the child never took the lock")
-		}
-		time.Sleep(20 * time.Millisecond)
+		t.Fatalf("a live holder's lock is busy, got %v", err)
 	}
 	_ = child.Process.Kill()
 	_ = child.Wait()
@@ -503,6 +527,10 @@ func TestLockBeadIsReleasedWhenItsHolderDies(t *testing.T) {
 	}
 	unlock()
 }
+
+// holdingBead is the line TestLockBeadIsReleasedWhenItsHolderDies's child
+// prints once it holds the lock.
+const holdingBead = "bops-test: holding the bead lock"
 
 // Matches reads one run's entry as the file holds it now, and writes nothing.
 func TestMatchesReadsOneRunWithoutWriting(t *testing.T) {
