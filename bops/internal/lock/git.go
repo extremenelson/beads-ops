@@ -65,10 +65,12 @@ func (e Exec) Run(ctx context.Context, c Cmd) (Output, error) {
 }
 
 // env fixes the commit identity, so user.email is never published and a machine
-// with no git identity still works, and keeps git from prompting.
+// with no git identity still works, keeps git from prompting, and keeps git's
+// messages untranslated, since the lock matches their wording.
 func (e Exec) env(ctx context.Context, c Cmd) []string {
 	vars := []string{
 		"GIT_TERMINAL_PROMPT=0",
+		"LC_ALL=C", "LANGUAGE=C",
 		"GIT_AUTHOR_NAME=bops", "GIT_AUTHOR_EMAIL=bops@invalid",
 		"GIT_COMMITTER_NAME=bops", "GIT_COMMITTER_EMAIL=bops@invalid",
 	}

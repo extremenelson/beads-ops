@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -909,6 +911,22 @@ func TestFailureClassifiesOnlyGitsAuthWording(t *testing.T) {
 		{"error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403\nfatal: the remote end hung up unexpectedly", CodeAuth},
 		{"error: RPC failed; result=22, HTTP code = 403\nfatal: The remote end hung up unexpectedly", CodeAuth},
 		{"fatal: unable to access 'https://h/r.git/': Received HTTP code 403 from proxy after CONNECT", CodeUnreachable},
+		// Captured from git 2.56 and OpenSSH 10 against a scratch server and the forges.
+		{"error: RPC failed; HTTP 401 curl 22 The requested URL returned error: 401\nsend-pack: unexpected disconnect while reading sideband packet\nfatal: the remote end hung up unexpectedly", CodeAuth},
+		{"fatal: Authentication failed for 'http://127.0.0.1:18401/o/r.git/'", CodeAuth},
+		{"fatal: could not read Username for 'https://github.com': terminal prompts disabled", CodeAuth},
+		{"git@gitlab.com: Permission denied (publickey).\nfatal: Could not read from remote repository.", CodeAuth},
+		{"ERROR: Permission to git/git.git denied to someone.\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.", CodeAuth},
+		{"remote: \nremote: ========================================================================\nremote: \nremote: ERROR: You are not allowed to push code to this project.\n\nremote: \nfatal: Could not read from remote repository.", CodeAuth},
+		{"remote: Invalid username or token. Password authentication is not supported for Git operations.", CodeAuth},
+		// The server writes remote: lines, and a quoted URL or path may hold any text.
+		{"remote: authentication failed for the mirror, retrying\nfatal: the remote end hung up unexpectedly", CodeUnreachable},
+		{"remote: see https://h/docs (HTTP 403 means permission denied (publickey))\r\nfatal: the remote end hung up unexpectedly", CodeUnreachable},
+		{"fatal: '/tmp/authentication failed/permission denied (publickey/r.git' does not appear to be a git repository\nfatal: Could not read from remote repository.", CodeUnreachable},
+		{"fatal: unable to access 'https://h/returned error: 401/r.git/': Could not resolve host: h", CodeUnreachable},
+		{"fatal: '/srv/it's/http 403/r.git' does not appear to be a git repository", CodeUnreachable},
+		{"fatal: '/srv/a\npermission to o/r denied to u/http 403/r.git' does not appear to be a git repository", CodeUnreachable},
+		{"fatal: Authentication failed for 'https://h/o'neil/r.git/'", CodeAuth},
 	} {
 		if got := CodeOf(l.failure(Output{Stderr: tc.stderr}, errors.New("exit status 128"))); got != tc.code {
 			t.Errorf("%q: code %q, want %q", tc.stderr, got, tc.code)
@@ -944,5 +962,40 @@ func TestLocalStateReadsAClaimCommitHere(t *testing.T) {
 		if got := a.lock.LocalState(ctx, sha); got != want {
 			t.Errorf("LocalState(%q) = %q, want %q", sha, got, want)
 		}
+	}
+}
+
+// Real git against a server that refuses the credentials, under a translated
+// locale: Exec must keep git's wording English, or the signs would miss.
+func TestFailureClassifiesRealGitAuthRefusals(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("LC_ALL", "de_DE.UTF-8")
+	t.Setenv("LANGUAGE", "de")
+	if env := strings.Join(Exec{}.env(ctx, Cmd{Args: []string{"status"}}), " "); !strings.Contains(env, "LC_ALL=C") {
+		t.Fatalf("Exec sets no C locale: %s", env) // a machine with no translations would not show it below
+	}
+	for _, tc := range []struct {
+		name, user string
+		status     int
+	}{
+		{"401 with no credentials", "", http.StatusUnauthorized},
+		{"401 refusing credentials", "u:p@", http.StatusUnauthorized},
+		{"403", "u:p@", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("WWW-Authenticate", `Basic realm="x"`)
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
+			dir := t.TempDir()
+			sh(t, dir, "init", "-q")
+			sh(t, dir, "remote", "add", "origin", strings.Replace(srv.URL, "://", "://"+tc.user, 1)+"/o/r.git")
+			l := &Lock{Git: Exec{Dir: dir}}
+			if _, _, err := l.Live(ctx, "x-1"); CodeOf(err) != CodeAuth {
+				t.Fatalf("code %q, want %q: %v", CodeOf(err), CodeAuth, err)
+			}
+		})
 	}
 }
