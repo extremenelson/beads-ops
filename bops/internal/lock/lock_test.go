@@ -915,3 +915,34 @@ func TestFailureClassifiesOnlyGitsAuthWording(t *testing.T) {
 		}
 	}
 }
+
+// LocalState reads a claim commit's state here, and "" for anything else.
+func TestLocalStateReadsAClaimCommitHere(t *testing.T) {
+	a := client(t, bare(t), "A")
+	held := acquire(t, a, "x-1")
+	res, err := a.lock.Replace(ctx, "x-1", held, StateLanding)
+	if err != nil || res.Outcome != Owned {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	tree := sh(t, a.dir, "hash-object", "-w", "-t", "tree", "/dev/null")
+	cmd := exec.Command("git", "commit-tree", tree, "-m", "not a claim")
+	cmd.Dir = a.dir
+	cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=bops", "GIT_AUTHOR_EMAIL=bops@invalid", "GIT_COMMITTER_NAME=bops", "GIT_COMMITTER_EMAIL=bops@invalid")
+	raw, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := strings.TrimSpace(string(raw))
+	for sha, want := range map[string]string{
+		held:    StateHeld,
+		res.SHA: StateLanding,
+		other:   "",
+		"":      "",
+		"-p":    "",
+		"1111111111111111111111111111111111111111": "",
+	} {
+		if got := a.lock.LocalState(ctx, sha); got != want {
+			t.Errorf("LocalState(%q) = %q, want %q", sha, got, want)
+		}
+	}
+}

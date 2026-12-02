@@ -174,8 +174,9 @@ var errReleasePush = errors.New("ledger push failed")
 // release whose ledger push has not landed (reap's) is pushed first, and its
 // ref deleted only once the push has. A release --reason done that is still
 // pending (its ref is landing) has its display written if owed, then pushed,
-// and only its hold dropped: the landing ref stays for sweep. A display still
-// owed on a closed bead is not written. A pending hold whose ref is gone and
+// and only its hold dropped: the landing ref stays for sweep. So is one that
+// stopped before it marked the hold (markLandingHold). A display still owed
+// on a closed bead is not written. A pending hold whose ref is gone and
 // whose bead is closed is dropped. It reports whether it removed the hold.
 // The caller holds the bead's lock.
 func (e *Env) finishRelease(ctx context.Context, id string) (bool, error) {
@@ -198,13 +199,32 @@ func (e *Env) settleReleaseAs(ctx context.Context, id, op, text string) (bool, *
 		return false, nil, nil
 	}
 	h, ok := e.Lock.Journal.Entry(id)
-	if !ok || !h.Given() {
+	if !ok {
 		return false, nil, nil
 	}
+	var ref *lock.Ref // the live ref, once read
+	read := false
+	if !h.Given() {
+		var marked, dropped bool
+		var err error
+		ref, marked, dropped, err = e.markLandingHold(ctx, id, h)
+		if err != nil || dropped {
+			return dropped, nil, err
+		}
+		if !marked {
+			return false, nil, nil
+		}
+		read = true
+		if h, ok = e.Lock.Journal.Entry(id); !ok {
+			return true, nil, nil
+		}
+	}
 	if h.ReleasePending && !h.DeletePending {
-		ref, err := e.Lock.Read(ctx, id)
-		if err != nil {
-			return false, nil, err
+		if !read {
+			var err error
+			if ref, err = e.Lock.Read(ctx, id); err != nil {
+				return false, nil, err
+			}
 		}
 		if ref == nil && e.closed(ctx, id) {
 			// sweep closed it and deleted its landing ref: nothing is owed.
@@ -238,6 +258,97 @@ func (e *Env) settleReleaseAs(ctx context.Context, id, op, text string) (bool, *
 	}
 	e.event("release", id, "ref_delete", "finished", h.SHA, nil)
 	return true, nil, nil
+}
+
+// markLandingHold finds a release --reason done that stopped after its ref
+// went landing and before it marked the hold (SetReleaseOwed): a hold that is
+// not given away, whose live ref is landing at the hold's sha. Its display is
+// owed, as for one that marked it, so it marks the hold owed (as sync does)
+// and settleReleaseAs finishes it. Refreshing the ref instead (note, renew)
+// would turn the landing back into a held claim, and sweep would close the
+// bead with the claim still shown. A hold whose own commit, or the one it
+// was writing, is a held claim here is not read on the remote, so a plain
+// claim costs no network; one that is landing, or not readable here, is. A hold with another write in flight is left to
+// the caller to settle, unless that write is the landing itself (or one whose
+// commit is no longer here to tell): one whose push landed and whose reply
+// was lost is settled here, as sync settles it. Any other outcome of such a
+// write, a failed read included (a release offline leaves its landing write
+// in flight), is left to the caller, which settles and reports it as before.
+// With no store to mark it in, the hold is dropped and sweep closes the
+// landing. It returns the ref it read, and whether it marked or dropped the
+// hold. The caller holds the bead's lock.
+func (e *Env) markLandingHold(ctx context.Context, id string, h runstate.Entry) (ref *lock.Ref, marked, dropped bool, err error) {
+	if h.Legacy() {
+		return nil, false, false, nil
+	}
+	inFlight := h.Intended != "" || h.Phase == runstate.PhasePushing
+	if inFlight {
+		if h.Intended == "" || e.Lock.LocalState(ctx, h.Intended) == lock.StateHeld {
+			// A held write in flight over an unmarked landing (a refresh by a
+			// bops before this check, killed as it pushed) that never landed
+			// leaves the landing: settle it here, or the caller would.
+			if h.SHA == "" || e.Lock.LocalState(ctx, h.SHA) != lock.StateLanding {
+				return nil, false, false, nil
+			}
+			ref, err := e.Lock.Read(ctx, id)
+			if err != nil || ref == nil || ref.SHA != h.SHA {
+				return nil, false, false, nil // the caller settles it
+			}
+			if state, err := e.Lock.Settle(id, ref.SHA); err != nil || state != lock.Kept {
+				return nil, false, false, err
+			}
+			return e.markLanding(ctx, id, ref)
+		}
+		ref, err := e.Lock.Read(ctx, id)
+		if err != nil || ref == nil || ref.SHA != h.Intended {
+			return nil, false, false, nil // the caller settles it
+		}
+		if state, err := e.Lock.Settle(id, ref.SHA); err != nil || state != lock.Adopted {
+			return nil, false, false, err
+		}
+		return e.markLanding(ctx, id, ref)
+	}
+	if e.Lock.LocalState(ctx, h.SHA) == lock.StateHeld {
+		return nil, false, false, nil // the usual case: a plain claim, with no network
+	}
+	if ref, err = e.Lock.Read(ctx, id); err != nil {
+		return nil, false, false, err
+	}
+	return e.markLanding(ctx, id, ref)
+}
+
+// markLanding is markLandingHold once ref, the live ref, is read and any
+// write in flight settled.
+func (e *Env) markLanding(ctx context.Context, id string, ref *lock.Ref) (*lock.Ref, bool, bool, error) {
+	live := ""
+	if ref != nil {
+		live = ref.SHA
+	}
+	h, ok := e.Lock.Journal.Entry(id)
+	if !ok || h.Given() || ref == nil || ref.SHA != h.SHA || ref.State != lock.StateLanding {
+		return nil, false, false, nil
+	}
+	if e.Store == nil {
+		if err := e.Lock.Journal.Drop(id); err != nil {
+			return nil, false, false, err
+		}
+		e.event("release", id, "ref_check", "landing", live, nil)
+		return ref, false, true, nil
+	}
+	// The landing commit names the run whose release wrote it, which for a
+	// stranded hold is not the hold's own run: the display is written as
+	// that release's, under its plain op, so its repeat replays.
+	run, op := "", ""
+	if opIDPattern.MatchString(ref.Run) {
+		if plain, err := opID("", "release", id, ref.Run, "done", ""); err == nil {
+			run, op = ref.Run, plain
+		}
+	}
+	if err := e.Store.SetReleaseOwed(id, run, op); err != nil {
+		return nil, false, false, &lock.Error{Code: lock.CodeJournal, Err: err}
+	}
+	e.event("release", id, "ref_check", "landing", live, nil)
+	return ref, true, false, nil
 }
 
 // finishDone finishes a release --reason done whose ledger writes did not all
