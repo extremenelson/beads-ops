@@ -955,7 +955,11 @@ func reapDetails(w io.Writer, out *intent.ReapOut) {
 		ds   []intent.ReapDone
 	}{{"failed", out.Failed}, {"skipped", out.Skipped}} {
 		for _, d := range list.ds {
-			fmt.Fprintf(w, "%s %s: %s\n", list.name, lock.ShowID(d.ID), clean(strings.TrimSpace(d.Outcome+" "+d.Detail+" "+savedTo(d.SavedTo))))
+			reason := "" // skipped: whether to run reap again (not_reached) or not
+			if d.Reason != "" && list.name == "skipped" {
+				reason = " (" + d.Reason + ")"
+			}
+			fmt.Fprintf(w, "%s %s%s: %s\n", list.name, lock.ShowID(d.ID), reason, clean(strings.TrimSpace(d.Outcome+" "+d.Detail+" "+savedTo(d.SavedTo))))
 		}
 	}
 }
