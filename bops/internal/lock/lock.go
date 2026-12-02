@@ -535,28 +535,66 @@ func parsePorcelain(stdout, ref string) pushStatus {
 	return noStatus
 }
 
-// authSigns are matched in lower-cased stderr, which also carries the remote's
-// URL or path, so each sign must be git's or a forge's wording, never a bare
-// fragment: a lone "403" matched any path or URL containing those digits.
+// authSigns are git's, curl's and ssh's own wording, matched in a lower-cased
+// stderr line outside its quotes: git quotes the remote's URL or path, which
+// may hold any text, so a sign must be that wording, never a bare fragment (a
+// lone "403" matched any path containing those digits). Exec runs git with
+// LC_ALL=C, so the wording is not translated.
 var authSigns = []string{
 	"authentication failed",
 	"could not read username",
 	"could not read password",
 	"permission denied (publickey",
 	"terminal prompts disabled",
-	"invalid username or token",
-	"returned error: 403", // curl, through git: "The requested URL returned error: 403"
-	"http 403",            // git: "error: RPC failed; HTTP 403 curl 22 ..."
-	"http code = 403",     // git before 2.11: "error: RPC failed; result=22, HTTP code = 403"
+	"returned error: 401", // curl, through git: "The requested URL returned error: 401"
+	"returned error: 403",
+	"http 401", // git: "error: RPC failed; HTTP 401 curl 22 ..."
+	"http 403",
+	"http code = 401", // git before 2.11: "error: RPC failed; result=22, HTTP code = 401"
+	"http code = 403",
+}
+
+// forgeDenial is a forge refusing the user, at the start of a line: GitHub over
+// ssh writes "ERROR: Permission to o/r.git denied to u."; over https "remote:
+// Invalid username or token. ..."; GitLab "remote: ERROR: You are not allowed
+// to push code to this project." The server writes every remote: line, so only
+// these lines count there, never a sign somewhere inside one.
+var forgeDenial = regexp.MustCompile(`^(?:remote:\s*)?(?:error:\s*)?(?:permission to \S+ denied to |invalid username or token|you are not allowed to push code)`)
+
+// quoted spans a git message's single-quoted URL or path, from its first quote
+// to its last, since the path itself may hold a quote.
+var quoted = regexp.MustCompile(`'.*'`)
+
+// authFailed reports whether stderr says the remote refused the credentials.
+func authFailed(stderr string) bool {
+	for _, line := range strings.FieldsFunc(strings.ToLower(stderr), func(r rune) bool { return r == '\n' || r == '\r' }) {
+		line = strings.TrimSpace(line)
+		if strings.Count(line, "'")%2 == 1 {
+			// An unpaired quote: a URL or path holding a quote, or cut by a
+			// newline. Only git's own text before the first quote is read.
+			if !strings.HasPrefix(line, "fatal:") && !strings.HasPrefix(line, "error:") {
+				continue
+			}
+			line, _, _ = strings.Cut(line, "'")
+		} else if forgeDenial.MatchString(line) {
+			return true
+		} else if strings.HasPrefix(line, "remote:") {
+			continue
+		}
+		line = quoted.ReplaceAllString(line, "''")
+		for _, sign := range authSigns {
+			if strings.Contains(line, sign) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // failure classifies a remote git call that did not reach a decision.
 func (l *Lock) failure(out Output, err error) error {
-	stderr := strings.ToLower(out.Stderr)
-	for _, sign := range authSigns {
-		if strings.Contains(stderr, sign) {
-			return &Error{Code: CodeAuth, Err: fmt.Errorf("git could not authenticate to %s: %s; check credentials with `git ls-remote %s`", l.remote(), Scrub(out.Stderr), l.remote())}
-		}
+	if authFailed(out.Stderr) {
+		return &Error{Code: CodeAuth, Err: fmt.Errorf("git could not authenticate to %s, or it refused this machine access: %s; check credentials with `git ls-remote %s`", l.remote(), Scrub(out.Stderr), l.remote())}
 	}
 	if err == nil {
 		err = errors.New("no status from git")
