@@ -925,7 +925,14 @@ func TestLocalStateReadsAClaimCommitHere(t *testing.T) {
 		t.Fatalf("%+v, %v", res, err)
 	}
 	tree := sh(t, a.dir, "hash-object", "-w", "-t", "tree", "/dev/null")
-	other := sh(t, a.dir, "commit-tree", tree, "-m", "not a claim")
+	cmd := exec.Command("git", "commit-tree", tree, "-m", "not a claim")
+	cmd.Dir = a.dir
+	cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=bops", "GIT_AUTHOR_EMAIL=bops@invalid", "GIT_COMMITTER_NAME=bops", "GIT_COMMITTER_EMAIL=bops@invalid")
+	raw, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := strings.TrimSpace(string(raw))
 	for sha, want := range map[string]string{
 		held:    StateHeld,
 		res.SHA: StateLanding,
