@@ -1,6 +1,7 @@
 package intent_test
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -160,5 +161,69 @@ func TestNamedRunKeepsTheMainCheckoutsSessionsOff(t *testing.T) {
 	loop = rigAt(t, a.dir, "LOOP", bd)
 	if o, err := intent.Release(bg, loop.env, "x-1", "abandoned"); err != nil || o.Outcome != intent.OutcomeReleased {
 		t.Fatalf("the orchestrator's run must still release its bead: %+v, %v", o, err)
+	}
+}
+
+// A removed worktree's hold that was given back and waits only on its ledger
+// push or ref delete is a pending release, not a stranded hold: releasing it
+// again or claim --force is wrong for it, and only a full bops sync finishes
+// it. session-start lists it under pending_releases and leaves it for sync.
+func TestSessionStartListsAGivenStrandedHoldAsPendingRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		give func(s *rig) error
+	}{
+		{"release pending", func(s *rig) error { return s.store.SetReleasePending("x-1", true) }},
+		{"release owed", func(s *rig) error { return s.store.SetReleaseOwed("x-1", "", "") }},
+		{"delete pending", func(s *rig) error { return s.store.IntendDelete("x-1") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			s, wt := sibling(t, a, "x-1")
+			if err := tc.give(s); err != nil {
+				t.Fatal(err)
+			}
+			git(t, a.dir, "worktree", "remove", "--force", wt)
+
+			main := rigAt(t, a.dir, "A", bd)
+			bd.calls = nil
+			out, err := intent.SessionStart(bg, main.env)
+			if err != nil || len(out.StrandedHolds) != 0 || strings.Join(out.PendingReleases, ",") != "x-1" {
+				t.Fatalf("want x-1 under pending_releases only: %+v, %v", out, err)
+			}
+			if bd.wrote("x-1") || bd.count("heartbeat") != 0 {
+				t.Errorf("session-start wrote for another run's pending release: %v", bd.calls)
+			}
+			if h := main.store.Holds(); len(h) != 1 || h[0].ID != "x-1" {
+				t.Errorf("the pending release must stay for sync to finish: %+v", h)
+			}
+
+			// A sync that fails still lists it, from this machine's copy.
+			if err := os.Rename(remote, remote+".away"); err != nil {
+				t.Fatal(err)
+			}
+			main = rigAt(t, a.dir, "A", bd)
+			out, err = intent.SessionStart(bg, main.env)
+			if err == nil || out == nil || out.Synced || len(out.StrandedHolds) != 0 || strings.Join(out.PendingReleases, ",") != "x-1" {
+				t.Fatalf("failed sync: want x-1 under pending_releases only: %+v, %v", out, err)
+			}
+			if err := os.Rename(remote+".away", remote); err != nil {
+				t.Fatal(err)
+			}
+
+			main = rigAt(t, a.dir, "A", bd)
+			if out, err := intent.Sync(bg, main.env, false); err != nil || len(out.StrandedHolds) != 0 {
+				t.Fatalf("sync: %+v, %v", out, err)
+			}
+			if h := main.store.Holds(); len(h) != 0 {
+				t.Errorf("sync left the pending release: %+v", h)
+			}
+			main = rigAt(t, a.dir, "A", bd)
+			if out, err := intent.SessionStart(bg, main.env); err != nil || len(out.PendingReleases) != 0 || len(out.StrandedHolds) != 0 {
+				t.Errorf("after sync: %+v, %v", out, err)
+			}
+		})
 	}
 }

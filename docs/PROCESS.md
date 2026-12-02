@@ -46,7 +46,7 @@ bd list --status in_progress --json   # what was I (or another agent) in the mid
 bd ready --json                       # current ready front
 ```
 
-On a `bops` ledger, `bops session-start` does the pull and the reports in one call, and is what the Claude Code hook runs as `bops session-start --hook-json`, which wraps the document in the hook envelope Claude Code injects ([`hooks.json`](../bindings/claude-code/hooks.json)): `mine` (what this worktree holds), `lost_claims`, `stranded_holds`, the `stale` count, `ready_count` and bd's minimal prime. It does not run `bd gate check`. A failed sync still prints the document, with `ok:false`.
+On a `bops` ledger, `bops session-start` does the pull and the reports in one call, and is what the Claude Code hook runs as `bops session-start --hook-json`, which wraps the document in the hook envelope Claude Code injects ([`hooks.json`](../bindings/claude-code/hooks.json)): `mine` (what this worktree holds), `lost_claims`, `stranded_holds`, `pending_releases` (a removed worktree's release whose ledger push or ref delete is unfinished: run `bops sync`), the `stale` count, `ready_count` and bd's minimal prime. It does not run `bd gate check`. A failed sync still prints the document, with `ok:false`.
 
 Then **report before acting**: "N in progress (ids), M ready. Last note on `<id>`: NEXT = …. Continue with that?" In an unattended run, skip the question, pick the highest-priority `in_progress` item assigned to this actor, else the highest-priority `ready` item, and say which you chose in your first line of output.
 
@@ -517,6 +517,8 @@ bops sync                                   # publish it
 ```bash
 bops release <id> --reason scope
 ```
+
+**A pending release** (`pending_releases` from `session-start`). A worktree released a bead (a `reap`, or a `release` whose ledger push or claim-ref delete failed) and was removed before it finished. It is not a claim, so do not release it again or `claim --force` it: `session-start` changes nothing of another run's, and `bops sync` from any worktree of the clone pushes the release and deletes its ref.
 
 **An abandoned landing.** The bead was released `done`, its PR was closed unmerged, and its holder is not coming back. `claim --force` refuses a landing ref and `sweep` leaves it pending. A lead reads the actor from the ref (above), then acts as that actor, from any machine:
 

@@ -21,12 +21,15 @@ type SessionStartOut struct {
 	// LostClaims and StrandedHolds come from the sync (see SyncOut).
 	LostClaims    []string `json:"lost_claims"`
 	StrandedHolds []string `json:"stranded_holds"`
-	Deferred      []string `json:"deferred"`    // holds the sync left for the next one
-	Stale         int      `json:"stale"`       // idle claims and orphans, all machines
-	ReadyCount    int      `json:"ready_count"` // workable candidates for this run
-	Synced        bool     `json:"synced"`
-	Prime         string   `json:"prime"`
-	Warnings      []string `json:"warnings"`
+	// PendingReleases are removed worktrees' holds already given back, whose
+	// ledger push or ref delete is unfinished: run bops sync to finish them.
+	PendingReleases []string `json:"pending_releases"`
+	Deferred        []string `json:"deferred"`    // holds the sync left for the next one
+	Stale           int      `json:"stale"`       // idle claims and orphans, all machines
+	ReadyCount      int      `json:"ready_count"` // workable candidates for this run
+	Synced          bool     `json:"synced"`
+	Prime           string   `json:"prime"`
+	Warnings        []string `json:"warnings"`
 }
 
 // primeMax caps the prime text, which a PRIME.md override can make any size.
@@ -55,7 +58,7 @@ func (e *Env) pullReserve() time.Duration {
 // step is a warning and the rest still runs, so a hook always gets a
 // document; a failed sync makes the result ok:false.
 func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
-	out := &SessionStartOut{Mine: []string{}, LostClaims: []string{}, StrandedHolds: []string{}, Deferred: []string{}, Warnings: []string{}}
+	out := &SessionStartOut{Mine: []string{}, LostClaims: []string{}, StrandedHolds: []string{}, PendingReleases: []string{}, Deferred: []string{}, Warnings: []string{}}
 	warn := func(what string, err error) {
 		out.Warnings = append(out.Warnings, what+": "+firstLine(err.Error()))
 	}
@@ -71,6 +74,7 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 		}
 		if s != nil { // what it still settled, such as a pending ref delete on a stuck ledger
 			out.Deferred, out.StrandedHolds = s.Deferred, s.StrandedHolds
+			out.PendingReleases = append(out.PendingReleases, s.pendingReleases...)
 			for _, w := range s.Warnings {
 				if w != lock.OffWarning {
 					out.Warnings = append(out.Warnings, w)
@@ -80,6 +84,7 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 	} else {
 		out.Synced = true
 		out.LostClaims, out.StrandedHolds, out.Deferred = s.LostClaims, s.StrandedHolds, s.Deferred
+		out.PendingReleases = append(out.PendingReleases, s.pendingReleases...)
 		for _, w := range s.Warnings {
 			if w != lock.OffWarning {
 				out.Warnings = append(out.Warnings, w)
