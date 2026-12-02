@@ -661,16 +661,23 @@ func TestReplicaNoteKeepsTheClaimAliveAndWorksOffline(t *testing.T) {
 	}
 }
 
+// Under lock.mode ref a claim writes its display to the local ledger only; it
+// reaches the Dolt remote at the machine's next ledger push. So the failure is
+// injected at that push, a sync, and the next sync must repair it: rewrite the
+// display, which is lost locally meanwhile, and publish it.
 func TestReplicaLedgerFailureThenSyncRepairs(t *testing.T) {
 	a, b := replicas(t, "actor-a", "actor-b")
 	ids := beads(t, a, b, 1)
 	id := ids[0]
 	stubs, flag := t.TempDir(), filepath.Join(t.TempDir(), "fail")
+	pushes := filepath.Join(t.TempDir(), "pushes")
 	realBD, err := exec.LookPath("bd")
 	if err != nil {
 		t.Fatal(err)
 	}
-	script := fmt.Sprintf("#!/bin/sh\nif [ -e %q ] && [ \"$1 $2\" = \"dolt push\" ]; then echo injected >&2; exit 1; fi\nexec %q \"$@\"\n", flag, realBD)
+	// Any argument list naming dolt and then push counts, so a global flag
+	// placed first cannot slip a push past the stub.
+	script := fmt.Sprintf("#!/bin/sh\ncase \" $* \" in *\" dolt push \"*|*\" dolt \"*\" push \"*) echo push >> %q; if [ -e %q ]; then echo injected >&2; exit 1; fi;; esac\nexec %q \"$@\"\n", pushes, flag, realBD)
 	if err := os.WriteFile(filepath.Join(stubs, "bd"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -679,25 +686,67 @@ func TestReplicaLedgerFailureThenSyncRepairs(t *testing.T) {
 	}
 	a.path = stubs
 	x := a.bops("claim", id)
-	if x.outcome() != "claimed" || x.Out["ledger_pending"] != true || x.Exit != 0 {
+	if x.outcome() != "claimed" || x.Out["ledger_pending"] == true || x.Exit != 0 || x.str("run") == "" {
 		t.Fatalf("%d %s %s", x.Exit, x.Raw, x.Err)
 	}
+	if v := a.show(id); v.Assignee != "actor-a" || countPrefix(v.Labels, "run:") != 1 {
+		t.Fatalf("claim must write its display to the local ledger: %+v", v)
+	}
+	if _, err := os.Stat(pushes); !os.IsNotExist(err) {
+		t.Fatalf("claim must not push the ledger under lock.mode ref: %v", err)
+	}
 	if !a.refExists(id) {
-		t.Fatal("the ref must exist even though the ledger push failed")
+		t.Fatal("the claim ref must exist")
+	}
+
+	y := a.bops("sync")
+	if y.Exit == 0 || y.Out["pushed"] == true || !strings.Contains(y.Raw+y.Err, "injected") {
+		t.Fatalf("a sync whose ledger push fails must say so: %d %s %s", y.Exit, y.Raw, y.Err)
+	}
+	failed := pushCount(t, pushes)
+	if failed == 0 {
+		t.Fatal("the failure was not injected at the sync's push")
+	}
+	if !a.refExists(id) {
+		t.Fatal("the ref must survive the failed ledger push")
+	}
+	b.must("bd", "dolt", "pull")
+	if v := b.show(id); v.Assignee == "actor-a" || countPrefix(v.Labels, "run:") != 0 {
+		t.Fatalf("the display must not reach the remote while its push fails: %+v", v)
 	}
 	if y := b.bops("claim", id); y.outcome() != "lost" {
 		t.Errorf("the other replica must lose on the ref alone: %s", y.Raw)
 	}
+
+	// The display is lost locally too, so the next sync must rewrite it, not
+	// only push what the claim wrote.
+	a.must("bd", "update", id, "--assignee", "", "--remove-label", "run:"+x.str("run"))
+	if v := a.show(id); v.Assignee != "" || countPrefix(v.Labels, "run:") != 0 {
+		t.Fatalf("the local display was not removed: %+v", v)
+	}
 	if err := os.Remove(flag); err != nil {
 		t.Fatal(err)
 	}
-	if y := a.bops("sync"); y.Exit != 0 || !y.Out["pushed"].(bool) {
+	if y := a.bops("sync"); y.Exit != 0 || y.Out["pushed"] != true {
 		t.Fatalf("%s %s", y.Raw, y.Err)
 	}
+	if pushCount(t, pushes) <= failed {
+		t.Error("the repairing sync made no ledger push")
+	}
 	b.must("bd", "dolt", "pull")
-	if v := b.show(id); v.Assignee != "actor-a" || countPrefix(v.Labels, "run:") != 1 {
+	if v := b.show(id); v.Status != "in_progress" || v.Assignee != "actor-a" || countPrefix(v.Labels, "run:") != 1 {
 		t.Errorf("display after sync: %+v", v)
 	}
+}
+
+// pushCount counts the ledger pushes the bd stub logged.
+func pushCount(t *testing.T, path string) int {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Count(string(b), "push\n")
 }
 
 // ghStub answers every PR lookup as merged.
