@@ -647,6 +647,63 @@ func TestSetReleaseOwedSetsBothFlagsAtOnce(t *testing.T) {
 	}
 }
 
+// A resume kept after ledger_conflict records the replaced ref's run with its
+// display owed; writing the display clears it, a refresh does not.
+func TestSetResumeHeldIsClearedWithItsDisplay(t *testing.T) {
+	root, _ := repo(t)
+	s := open(t, root, Read)
+	if err := s.Confirm("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetResumeHeld("x-1", "run-a"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); !e.LedgerPending || e.Resumed != "run-a" || e.SHA != "aaa" {
+		t.Fatalf("reopened entry = %+v", e)
+	}
+	if err := s.SetLedgerPending("x-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-1"); e.Resumed != "run-a" {
+		t.Fatalf("a display still owed lost its resumed run: %+v", e)
+	}
+	if err := s.SetLedgerPending("x-1", false); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-1"); e.Resumed != "" {
+		t.Fatalf("a written display kept its resumed run: %+v", e)
+	}
+	// A refresh (renew, note) confirms a new sha but owes the display still.
+	if err := s.SetResumeHeld("x-1", "run-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Intend("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-1"); e.Resumed != "run-a" || !e.LedgerPending || e.SHA != "bbb" {
+		t.Fatalf("a refresh dropped the resumed run: %+v", e)
+	}
+	// Another run of the clone confirming a write over the hold took it over.
+	t.Setenv("BOPS_RUN", "other")
+	other := open(t, root, Read)
+	t.Setenv("BOPS_RUN", "")
+	if err := other.Confirm("x-1", "ccc"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); e.Resumed != "" || e.SHA != "ccc" {
+		t.Fatalf("a takeover kept the resumed run: %+v", e)
+	}
+	if err := s.SetResumeHeld("x-none", "run-a"); err == nil {
+		t.Error("marked a bead no run holds")
+	}
+	if _, ok := s.Entry("x-none"); ok {
+		t.Error("SetResumeHeld made an entry for a bead not held")
+	}
+}
+
 // Every id the claim contract accepts names a lock file, the longest too.
 func TestLockBeadTakesTheLongestValidID(t *testing.T) {
 	root, _ := repo(t)

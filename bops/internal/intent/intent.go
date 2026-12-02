@@ -68,6 +68,7 @@ type HoldStore interface {
 	SetLedgerPending(id string, pending bool) error
 	SetReleasePending(id string, pending bool) error
 	SetReleaseOwed(id, run, op string) error
+	SetResumeHeld(id, run string) error
 	Log(ev runstate.Event)
 	// LockBead, Refresh and Matches serialize work on one bead among the
 	// bops processes sharing this clone (bops-yph).

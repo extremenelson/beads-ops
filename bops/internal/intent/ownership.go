@@ -358,13 +358,14 @@ func (e *Env) unpublished(ctx context.Context) bool {
 // display makes the ledger show that actor's run holds the bead, writing only
 // what differs, so a retry adds no duplicate comment and repeats no claim.
 // With keepParked (sync's repair) a blocked or deferred status is left as
-// is; a claim always shows the bead in progress.
+// is; a claim always shows the bead in progress. extra is appended to the
+// bops:claimed comment (resumedExtra).
 //
 // The assignee, status and label changes are one `bd update`, so one wait
 // for the store and one Dolt commit. It returns the bead as that update
 // left it (cur when nothing differed, or nil when bd's output did not
 // decode), for the claim's readback.
-func (e *Env) display(ctx context.Context, cur *ledger.Issue, actor, run string, comment, keepParked bool) (*ledger.Issue, error) {
+func (e *Env) display(ctx context.Context, cur *ledger.Issue, actor, run string, comment, keepParked bool, extra string) (*ledger.Issue, error) {
 	id := cur.ID
 	if cur.Status == "closed" {
 		return cur, nil
@@ -392,7 +393,17 @@ func (e *Env) display(ctx context.Context, cur *ledger.Issue, actor, run string,
 	if !comment {
 		return after, nil
 	}
-	return after, e.addClaimComment(ctx, cur, actor, run, "")
+	return after, e.addClaimComment(ctx, cur, actor, run, extra)
+}
+
+// resumedExtra is the claim comment's resumed=<run> for a hold a claim
+// --resume kept after ledger_conflict (Entry.Resumed), as ClaimResume's own
+// display writes it; "" for any other hold.
+func resumedExtra(h runstate.Entry) string {
+	if h.Resumed == "" {
+		return ""
+	}
+	return " resumed=" + h.Resumed
 }
 
 // shellWords joins args for a command a person pastes. Labels come from the
@@ -570,7 +581,13 @@ type ClaimOut struct {
 	// Previous is, on a claim --force that took the bead, where the last
 	// attempt stopped: its holder, last note, branch and merge request.
 	Previous *Previous `json:"previous,omitempty"`
-	Warnings []string  `json:"warnings,omitempty"`
+	// Held is, on a claim --resume that failed with ledger_conflict (exit 1),
+	// that this run holds the bead all the same: the ref it replaced could
+	// not be put back. Next says what to do with the hold; status lists it
+	// under resume_holds until its display is written or it is released.
+	Held     bool     `json:"held,omitempty"`
+	Next     string   `json:"next,omitempty"`
+	Warnings []string `json:"warnings,omitempty"`
 	// handoff is what a takeover read of the bead, for Claim to fill
 	// Previous from once the bead lock is let go.
 	handoff *handoffSrc
@@ -813,7 +830,7 @@ func (e *Env) takeLedger(ctx context.Context, cur, after *ledger.Issue, labels l
 		// The deciding write should have left the whole display; repair
 		// what it did not.
 		var repaired *ledger.Issue
-		if repaired, err = e.display(ctx, got, e.Run.Actor, e.Run.ID, false, false); err == nil {
+		if repaired, err = e.display(ctx, got, e.Run.Actor, e.Run.ID, false, false, ""); err == nil {
 			got, err = e.readback(ctx, id, repaired)
 		}
 	}
@@ -934,7 +951,10 @@ func (e *Env) giveBackStuck(ctx context.Context, id, sha string, pullErr error, 
 // previous commit is pushed back as it was, leased on the one the resume
 // wrote, under the bead's lock and with its own clock. Nothing is written
 // to the ledger. If the push fails, this run keeps the resumed hold with its
-// display owed (ledger_pending, with the claim's generation and time): once
+// display owed (ledger_pending, with the claim's generation and time), and
+// says so beside the failure (held, next); the hold's journal entry keeps
+// the replaced ref's run, for the display's resumed= and status's
+// resume_holds: once
 // a person resolves the conflict, bops sync writes that display, and the run
 // carries on with the rework, or lands again, or releases. If the push's
 // outcome is unknown and it did land, that sync reports the hold lost.
@@ -955,7 +975,13 @@ func (e *Env) restoreStuck(ctx context.Context, id string, prevRef *lock.Ref, re
 	switch {
 	case err != nil:
 		out.LedgerPending, out.ClaimedAt, out.Generation = true, e.now(), resumed.Gen
-		e.setLedgerPending(id, true)
+		out.Held, out.Next = true, resumeHeldNext(id)
+		if e.Store != nil {
+			if err := e.Store.SetResumeHeld(id, prevRef.Run); err != nil {
+				e.setLedgerPending(id, true) // the display is owed still, only without resumed=
+				out.Warnings = append(out.Warnings, "hold not marked as a resume: bops status will not list it under resume_holds, and the display sync writes lacks resumed=: "+err.Error())
+			}
+		}
 		e.event("claim", id, "ref_restore", "pending", sha, err)
 		out.Warnings = append(out.Warnings, "claim ref not put back as it was: this run holds the bead, its ledger display not written; once the conflict is resolved, bops sync writes it (or, if the put-back did land after all, reports the hold lost), then carry on with the rework, or land or release the bead again: "+err.Error())
 	case res.Outcome == lock.Lost:
@@ -976,6 +1002,20 @@ func (e *Env) restoreStuck(ctx context.Context, id string, prevRef *lock.Ref, re
 	return out.fail(pullErr)
 }
 
+// resumeHeldNext is the next step of a claim --resume that failed on
+// ledger_conflict but holds the bead (ClaimOut.Held): the exit code says
+// failure, so a caller keying on it must not walk away from the hold.
+func resumeHeldNext(id string) string {
+	return "this run holds " + id + " though the claim failed: " + resumeHoldSteps(id)
+}
+
+// resumeHoldSteps are what to do with such a hold, for claim and status.
+// claim --resume answers held while the hold stands, and resumes afresh if
+// the put-back landed after all.
+func resumeHoldSteps(id string) string {
+	return "from the worktree that holds it, once the ledger conflict is resolved, run bops claim --resume " + id + " and bops sync to write its display and carry on, or bops release " + id + " --reason <reason> to give it back"
+}
+
 // heldPutBackWarning says a held ref put back may belong to no journal: the
 // machine that held it drops its hold if a command there checked it while
 // the resume's ref stood, and only a fresh resume from another machine takes
@@ -994,7 +1034,7 @@ func heldPutBackWarning(machine string) string {
 // other's pushes (docs/designs/ledger-push-contention.md). An error means the
 // local write did not complete.
 func (e *Env) publishClaim(ctx context.Context, cur *ledger.Issue, extra string, out *ClaimOut) error {
-	after, err := e.display(ctx, cur, e.Run.Actor, e.Run.ID, false, false)
+	after, err := e.display(ctx, cur, e.Run.Actor, e.Run.ID, false, false, "")
 	if err != nil {
 		return err
 	}
@@ -2211,7 +2251,7 @@ func (e *Env) syncHold(ctx context.Context, h cloneHold, refs map[string]lock.Re
 	}
 	cur, err := show(ctx, h.id)
 	if err == nil {
-		_, err = e.display(ctx, cur, ref.Actor, ref.Run, h.entry.LedgerPending, true)
+		_, err = e.display(ctx, cur, ref.Actor, ref.Run, h.entry.LedgerPending, true, resumedExtra(h.entry))
 	}
 	if err != nil {
 		out.Warnings = append(out.Warnings, h.id+": ledger display pending: "+err.Error())
