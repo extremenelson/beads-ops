@@ -3972,6 +3972,317 @@ func TestSyncFinishesADoneReleaseThatStoppedBeforeMarkingItsHold(t *testing.T) {
 	}
 }
 
+// stopBeforeMarking leaves what a release --reason done killed after its ref
+// went landing and before it marked the hold leaves: a hold not given away,
+// whose live ref is landing at the hold's sha.
+func stopBeforeMarking(t *testing.T, a *rig, bd *fakeBD, id string) {
+	t.Helper()
+	mustClaim(t, a, id)
+	markLanded(bd.beads[id])
+	if res, err := a.env.Lock.Replace(bg, id, liveSHA(t, a, id), lock.StateLanding); err != nil || res.Outcome == lock.Lost {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	if e, ok := a.store.Entry(id); !ok || e.Given() {
+		t.Fatalf("hold = %+v, %v; want one not marked", e, ok)
+	}
+}
+
+// landingStays checks the ref is still the landing the release wrote.
+func landingStays(t *testing.T, a *rig, id string) {
+	t.Helper()
+	if ref, err := a.env.Lock.Read(bg, id); err != nil || ref == nil || ref.State != lock.StateLanding {
+		t.Errorf("ref = %+v, %v; want it still landing", ref, err)
+	}
+}
+
+// note on such a hold finishes the done release rather than refresh the ref,
+// which would turn the landing back into a held claim.
+func TestNoteFinishesADoneReleaseThatStoppedBeforeMarkingItsHold(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	stopBeforeMarking(t, a, bd, "x-1")
+	out, err := intent.Note(bg, a.env, "x-1", "late\n\nNEXT: none")
+	if err != nil || out.Outcome != intent.OutcomeRefused {
+		t.Fatalf("%+v, %v; want refused, as the run holds it no longer", out, err)
+	}
+	landingStays(t, a, "x-1")
+	doneReleased(t, bd.beads["x-1"], "A")
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	if s, err := intent.Sync(bg, a.env, false); err != nil || len(s.LostClaims) != 0 {
+		t.Errorf("sync = %+v, %v", s, err)
+	}
+}
+
+// One killed after its landing push landed and before it recorded that (the
+// landing still in flight in the journal) is finished the same way.
+func TestNoteFinishesADoneReleaseWhoseLandingWriteWasNotConfirmed(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	markLanded(bd.beads["x-1"])
+	held := liveSHA(t, a, "x-1")
+	res, err := a.env.Lock.Replace(bg, "x-1", held, lock.StateLanding)
+	if err != nil || res.Outcome == lock.Lost {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	writeEntry(t, a.dir, "A", "x-1", runstate.Entry{Phase: runstate.PhaseHeld, SHA: held, Intended: res.SHA})
+	r := rigAt(t, a.dir, "A", bd)
+	out, err := intent.Note(bg, r.env, "x-1", "late\n\nNEXT: none")
+	if err != nil || out.Outcome != intent.OutcomeRefused {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	landingStays(t, r, "x-1")
+	doneReleased(t, bd.beads["x-1"], "A")
+	if _, ok := r.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
+
+// A done release cut off as it pushed its landing leaves that write in flight; a
+// note while still offline notes with a warning, as any offline note does,
+// rather than fail on the landing check.
+func TestNoteOfflineAfterAnOfflineDoneReleaseStillNotes(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	markLanded(bd.beads["x-1"])
+	a.git.beforePush = func() { a.git.offline = true } // the network goes as the landing is pushed
+	if _, err := intent.Release(bg, a.env, "x-1", "done"); lock.CodeOf(err) != lock.CodeUnreachable {
+		t.Fatalf("release: %v", err)
+	}
+	if e, _ := a.store.Entry("x-1"); e.Intended == "" {
+		t.Fatalf("hold = %+v; want the landing write in flight", e)
+	}
+	out, err := intent.Note(bg, a.env, "x-1", "offline\n\nNEXT: none")
+	if err != nil || out.Outcome != intent.OutcomeNoted || len(out.Warnings) == 0 {
+		t.Fatalf("%+v, %v; want noted with a warning", out, err)
+	}
+}
+
+// A landing write that never reached the remote (the ref is still the held
+// claim) is no landing: note settles it and refreshes the claim as before.
+func TestNoteRefreshesAClaimWhoseLandingWriteNeverLanded(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	held := liveSHA(t, a, "x-1")
+	res, err := a.env.Lock.Replace(bg, "x-1", held, lock.StateLanding)
+	if err != nil || res.Outcome == lock.Lost {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	git(t, a.dir, "push", "-q", "-f", "origin", held+":refs/bops/claims/x-1")
+	writeEntry(t, a.dir, "A", "x-1", runstate.Entry{Phase: runstate.PhaseHeld, SHA: held, Intended: res.SHA})
+	r := rigAt(t, a.dir, "A", bd)
+	out, err := intent.Note(bg, r.env, "x-1", "hi\n\nNEXT: none")
+	if err != nil || out.Outcome != intent.OutcomeNoted {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if ref, err := r.env.Lock.Read(bg, "x-1"); err != nil || ref == nil || ref.State != lock.StateHeld || ref.SHA == held {
+		t.Errorf("ref = %+v, %v; want a refreshed held claim", ref, err)
+	}
+	if strings.Contains(strings.Join(bd.beads["x-1"].Comments, "\n"), "bops:released") {
+		t.Error("a release was written for a landing that never happened")
+	}
+}
+
+// claim on such a hold finishes the release too, and does not take the
+// landing back.
+func TestClaimFinishesADoneReleaseThatStoppedBeforeMarkingItsHold(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	stopBeforeMarking(t, a, bd, "x-1")
+	if out, err := intent.Claim(bg, a.env, "x-1", false); err == nil && out.Outcome == intent.OutcomeClaimed {
+		t.Fatalf("%+v; want the landing bead not claimed", out)
+	}
+	landingStays(t, a, "x-1")
+	doneReleased(t, bd.beads["x-1"], "A")
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
+
+// A done release of a stranded hold that stopped before marking it is
+// finished as the releasing run's (the landing names it), not as the
+// stranded run's, so that run's repeat writes its text and replays.
+func TestStrandedDoneReleaseThatStoppedBeforeMarkingIsTheReleasingRuns(t *testing.T) {
+	bd := newBD()
+	remote := bareRemote(t)
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	git(t, a.dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init")
+	wt := filepath.Join(t.TempDir(), "wt")
+	git(t, a.dir, "worktree", "add", "-q", wt, "-b", "wt")
+	mustClaim(t, rigAt(t, wt, "SIB", bd), "x-1")
+	git(t, a.dir, "worktree", "remove", "--force", wt)
+	markLanded(bd.beads["x-1"])
+	main := rigAt(t, a.dir, "A", bd)
+	if res, err := main.env.Lock.Replace(bg, "x-1", liveSHA(t, main, "x-1"), lock.StateLanding); err != nil || res.Outcome == lock.Lost {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	// Another command on the bead gets there first.
+	if out, err := intent.Note(bg, main.env, "x-1", "late\n\nNEXT: none"); err != nil || out.Outcome == intent.OutcomeNoted {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	doneReleased(t, bd.beads["x-1"], "A")
+	if strings.Contains(strings.Join(bd.beads["x-1"].Comments, "\n"), "run=SIB reason=done") {
+		t.Error("the release was written as the stranded run's")
+	}
+	out, err := intent.ReleaseWithText(bg, main.env, "x-1", "done", "shipped")
+	if err != nil || out.Outcome != intent.OutcomeReleased || !out.Replayed {
+		t.Fatalf("%+v, %v; want the releasing run's repeat replayed", out, err)
+	}
+	landingStays(t, main, "x-1")
+}
+
+// A held refresh left in flight over such a hold (a note by a bops before
+// this check, killed as it pushed) does not hide the landing.
+func TestNoteFinishesAnUnmarkedLandingUnderAHeldWriteThatNeverLanded(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	stopBeforeMarking(t, a, bd, "x-1")
+	landing := liveSHA(t, a, "x-1")
+	res, err := a.env.Lock.Replace(bg, "x-1", landing, lock.StateHeld)
+	if err != nil || res.Outcome == lock.Lost {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	git(t, a.dir, "push", "-q", "-f", "origin", landing+":refs/bops/claims/x-1")
+	writeEntry(t, a.dir, "A", "x-1", runstate.Entry{Phase: runstate.PhaseHeld, SHA: landing, Intended: res.SHA})
+	r := rigAt(t, a.dir, "A", bd)
+	if out, err := intent.Note(bg, r.env, "x-1", "late\n\nNEXT: none"); err != nil || out.Outcome == intent.OutcomeNoted {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	landingStays(t, r, "x-1")
+	doneReleased(t, bd.beads["x-1"], "A")
+	if _, ok := r.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
+
+// renew does the same.
+func TestRenewFinishesADoneReleaseThatStoppedBeforeMarkingItsHold(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	stopBeforeMarking(t, a, bd, "x-1")
+	out, err := intent.Renew(bg, a.env, []string{"x-1"})
+	if err != nil || out.Beads[0].Outcome == intent.OutcomeRenewed {
+		t.Fatalf("%+v, %v; want not renewed", out, err)
+	}
+	landingStays(t, a, "x-1")
+	doneReleased(t, bd.beads["x-1"], "A")
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
+
+// sweep from the same clone writes the owed display before it closes the
+// bead, so it is not closed with the claim still shown and reported lost by
+// the next sync.
+func TestSweepFinishesADoneReleaseThatStoppedBeforeMarkingItsHold(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	stopBeforeMarking(t, a, bd, "x-1")
+	bd.beads["x-1"].Metadata = json.RawMessage(`{"bops":{"landed":[{"ref":"https://github.com/o/r/pull/1","sha":"abc1234","run":"A","at":"t"}]}}`)
+	out, err := intent.Sweep(bg, a.env, mergedForge{}, false)
+	if err != nil || strings.Join(out.Closed, ",") != "x-1" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	b := bd.beads["x-1"]
+	if b.Status != "closed" || b.Assignee != "" || slices.Contains(b.Labels, "run:A") ||
+		!strings.Contains(strings.Join(b.Comments, "\n"), "bops:released run=A reason=done") {
+		t.Errorf("ledger = %+v", b)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept after sweep")
+	}
+	if s, err := intent.Sync(bg, a.env, false); err != nil || len(s.LostClaims) != 0 {
+		t.Errorf("sync = %+v, %v", s, err)
+	}
+}
+
+// A repeat of the release by its run finishes it with its own text, and
+// replays.
+func TestReleaseDoneRepeatAfterStoppingBeforeMarkingItsHoldIsReplayed(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	stopBeforeMarking(t, a, bd, "x-1")
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "done", "shipped")
+	if err != nil || out.Outcome != intent.OutcomeReleased || !out.Replayed {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	doneReleased(t, bd.beads["x-1"], "A")
+	if !strings.Contains(strings.Join(bd.beads["x-1"].Comments, "\n"), "shipped") {
+		t.Errorf("comments = %q; want the release text", bd.beads["x-1"].Comments)
+	}
+	landingStays(t, a, "x-1")
+}
+
+// The repeat on a bead closed by hand meanwhile writes no display, as
+// finishDone skips an owed display on a closed bead.
+func TestReleaseDoneRepeatAfterStoppingBeforeMarkingOnAClosedBeadWritesNoDisplay(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	stopBeforeMarking(t, a, bd, "x-1")
+	bd.beads["x-1"].Status = "closed"
+	out, err := intent.Release(bg, a.env, "x-1", "done")
+	if err != nil || out.Outcome != intent.OutcomeRefused {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if n := bd.beads["x-1"]; slices.Contains(n.Labels, "bops:landing") || strings.Contains(strings.Join(n.Comments, "\n"), "bops:released") {
+		t.Errorf("ledger = %+v", n)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	landingStays(t, a, "x-1")
+}
+
+// countingGit counts git commands by name.
+type countingGit struct {
+	lock.Git
+	calls map[string]int
+}
+
+func (g *countingGit) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
+	g.calls[c.Args[0]]++
+	return g.Git.Run(ctx, c)
+}
+
+// A plain claim is not read on the remote to look for a landing: note
+// refreshes it as before, with one ls-remote for its own check.
+func TestNoteOnAPlainClaimReadsNoLandingState(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	before := liveSHA(t, a, "x-1")
+	counted := &countingGit{Git: a.env.Lock.Git, calls: map[string]int{}}
+	a.env.Lock.Git = counted
+	if out, err := intent.Note(bg, a.env, "x-1", "hi\n\nNEXT: none"); err != nil || out.Outcome != intent.OutcomeNoted {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if counted.calls["fetch"] != 0 || counted.calls["ls-remote"] != 1 {
+		t.Errorf("git calls = %v; want one ls-remote and no fetch", counted.calls)
+	}
+	if liveSHA(t, a, "x-1") == before {
+		t.Error("the ref was not refreshed")
+	}
+	if ref, err := a.env.Lock.Read(bg, "x-1"); err != nil || ref == nil || ref.State != lock.StateHeld {
+		t.Errorf("ref = %+v, %v", ref, err)
+	}
+}
+
 // A repeat after the push lands pushes, writes nothing again, and replays.
 func TestReleaseDonePushPendingRepeatIsReplayed(t *testing.T) {
 	remote, bd := bareRemote(t), newBD()

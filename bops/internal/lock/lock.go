@@ -377,6 +377,22 @@ func (l *Lock) Live(ctx context.Context, id string) (sha string, found bool, err
 	return "", false, nil
 }
 
+// LocalState is the state a claim commit this clone has records, read from
+// the local object store with no network; "" when sha is empty, not here, or
+// not a readable claim. It is a hint for which refs are worth reading, never
+// an ownership decision: the ref on the remote decides that.
+func (l *Lock) LocalState(ctx context.Context, sha string) string {
+	if sha == "" || strings.HasPrefix(sha, "-") {
+		return ""
+	}
+	out, err := l.Git.Run(ctx, Cmd{Args: []string{"cat-file", "commit", sha}})
+	if err != nil {
+		return ""
+	}
+	_, body, _ := strings.Cut(out.Stdout, "\n\n")
+	return ParseMessage(body).State
+}
+
 // Read fetches the ref from the remote and returns it, or nil if it is absent.
 func (l *Lock) Read(ctx context.Context, id string) (*Ref, error) {
 	if _, found, err := l.Live(ctx, id); err != nil {
