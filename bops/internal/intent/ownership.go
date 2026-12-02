@@ -938,11 +938,14 @@ func (e *Env) giveBackStuck(ctx context.Context, id, sha string, pullErr error, 
 // outcome is unknown and it did land, that sync reports the hold lost.
 //
 // A held ref put back names a run on another machine. If that machine
-// settled its hold while the resume's ref stood (a sync, note or release in
-// that one pull's window), it has dropped the hold, and the ref put back is
-// held by no journal until it goes stale and claim --force (or reap) takes
-// it, or its actor resumes it again.
-func (e *Env) restoreStuck(ctx context.Context, id, prev string, resumed *lock.Result, pullErr error, out *ClaimOut) (*ClaimOut, error) {
+// settled its hold while the resume's ref stood (a session-start, sync,
+// note, renew, land, release or claim of the bead), it has dropped the
+// hold, and the ref put back is held by no journal until it goes stale and
+// claim --force (or reap) takes it, or its actor resumes it again from
+// another machine. The resumer cannot see that journal, so it keeps the
+// put-back and says so in a warning (heldPutBackWarning).
+func (e *Env) restoreStuck(ctx context.Context, id string, prevRef *lock.Ref, resumed *lock.Result, pullErr error, out *ClaimOut) (*ClaimOut, error) {
+	prev := prevRef.SHA
 	sha := resumed.SHA
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), giveBackClock)
 	defer cancel()
@@ -963,9 +966,22 @@ func (e *Env) restoreStuck(ctx context.Context, id, prev string, resumed *lock.R
 	default:
 		e.event("claim", id, "ref_restore", "restored", prev, nil)
 		out.Warnings = append(out.Warnings, res.Warnings...)
+		if prevRef.State == lock.StateHeld {
+			out.Warnings = append(out.Warnings, heldPutBackWarning(prevRef.Machine))
+		}
 	}
 	e.event("claim", id, "pull_check", OutcomeError, sha, pullErr)
 	return out.fail(pullErr)
+}
+
+// heldPutBackWarning says a held ref put back may belong to no journal: the
+// machine that held it drops its hold if a command there checked it while
+// the resume's ref stood, and only a fresh resume from another machine takes
+// the bead back. resumeRefusal only lets a held ref with a machine name
+// through; the name is ref text anyone with push access can write, so it is
+// quoted.
+func heldPutBackWarning(machine string) string {
+	return fmt.Sprintf("claim ref put back to machine %q's hold: if a bops command there checked that hold while this resume's ref stood (session-start, sync, note, renew, land, release or a claim of the bead), its journal may have dropped it, leaving the bead held by no run; once the conflict is resolved, run bops claim --resume again from this machine to take it", machine)
 }
 
 // publishClaim writes the claim's display (one update, whose output is the
@@ -1223,7 +1239,7 @@ func ClaimResume(ctx context.Context, env *Env, id string) (*ClaimOut, error) {
 	}
 	env.event("claim", id, "ref_replace", OutcomeClaimed, res.SHA, nil)
 	if err := env.claimPull(ctx, "claim --resume", id, true); isLedgerConflict(err) {
-		return env.restoreStuck(ctx, id, ref.SHA, res, err, out)
+		return env.restoreStuck(ctx, id, ref, res, err, out)
 	} else if err != nil {
 		out.Warnings = append(out.Warnings, "ledger not pulled: "+err.Error())
 	}
