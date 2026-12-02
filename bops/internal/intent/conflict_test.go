@@ -939,3 +939,32 @@ func TestLockOffClaimOnAStuckLedgerFailsBeforeClaiming(t *testing.T) {
 		t.Error("the conflict was not recorded for status and doctor")
 	}
 }
+
+// Under lock.mode none claim --force on a stuck ledger fails with
+// ledger_conflict before its forced bd update, and pushes nothing, as the
+// plain lock-off claim and claim --force under lock.mode ref do.
+func TestLockOffForceOnAStuckLedgerFailsBeforeTakingOver(t *testing.T) {
+	bd := newBD()
+	n := bd.add("x-1")
+	n.Assignee, n.Status, n.Labels = "other", "in_progress", []string{"run:B"}
+	n.Updated = time.Now().Add(-3 * time.Hour)
+	bd.remotes = `[{"name":"origin","url":"git+file:///nowhere"}]`
+	r := lockOffRig(t, "A", bd)
+	stuckAfter(t, bd, 0)
+	out, err := intent.Claim(bg, r.env, "x-1", true)
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || out.Outcome != intent.OutcomeError {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	if bd.wrote("x-1") || bd.count("update x-1") != 0 || bd.count("dolt push") != 0 {
+		t.Errorf("calls = %v", bd.calls)
+	}
+	if b := bd.beads["x-1"]; b.Assignee != "other" || !slices.Contains(b.Labels, "run:B") {
+		t.Errorf("ledger = %+v", b)
+	}
+	if _, held := r.store.Entry("x-1"); held {
+		t.Error("the failed takeover is journalled")
+	}
+	if rec, _ := r.store.LedgerConflict(); rec == nil {
+		t.Error("the conflict was not recorded for status and doctor")
+	}
+}
