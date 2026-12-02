@@ -220,6 +220,112 @@ func TestClaimOnAStuckLedgerGivesTheRefBack(t *testing.T) {
 	mustClaim(t, client(t, remote, "B", bd), "x-1")
 }
 
+// noPush fails the test on any git push: a claim that must stop before
+// its ref push makes none.
+type noPush struct {
+	lock.Git
+	t *testing.T
+}
+
+func (n *noPush) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
+	if c.Args[0] == "push" {
+		n.t.Errorf("git %v ran", c.Args)
+	}
+	return n.Git.Run(ctx, c)
+}
+
+// recordStuck records a ledger conflict in r's clone, as an earlier command
+// that met one would have.
+func recordStuck(t *testing.T, r *rig) {
+	t.Helper()
+	rec := &runstate.LedgerConflict{At: time.Now().Add(-time.Hour), Command: "sync", Detail: "require operator resolution", Beads: []string{}, RemoteOnly: []string{}, Modified: []string{}}
+	if err := r.store.SetLedgerConflict(rec); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A plain claim on a clone whose conflict record is current pulls first and,
+// still stuck, fails with ledger_conflict before pushing any ref: no other
+// machine sees a ref it would have to give back.
+func TestClaimOnARecordedStuckLedgerPushesNoRef(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	recordStuck(t, a)
+	stuckAfter(t, bd, 0)
+	a.env.Lock.Git = &noPush{Git: a.git, t: t}
+	out, err := intent.Claim(bg, a.env, "x-1", false)
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || out.Outcome != intent.OutcomeError || out.RefPending {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	if liveSHA(t, a, "x-1") != "" || bd.wrote("x-1") || bd.count("dolt pull") != 1 {
+		t.Errorf("a ref, a ledger write or a second pull: %v", bd.calls)
+	}
+	if _, held := a.env.Lock.Journal.Entry("x-1"); held {
+		t.Error("the refused claim is journalled")
+	}
+	if rec, _ := a.store.LedgerConflict(); rec == nil {
+		t.Error("the record went though the ledger is still stuck")
+	}
+}
+
+// A record left after a person resolved the conflict with raw bd (not bops
+// sync) does not block the claim: the pre-check's pull succeeds, clears the
+// record and the claim goes on as usual.
+func TestClaimClearsAStaleConflictRecordAndClaims(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	recordStuck(t, a)
+	mustClaim(t, a, "x-1")
+	if rec, _ := a.store.LedgerConflict(); rec != nil {
+		t.Errorf("the stale record stayed: %+v", rec)
+	}
+	if n := bd.count("dolt pull"); n != 2 {
+		t.Errorf("pulls = %d, want the pre-check's and the one after the ref", n)
+	}
+	if !slices.ContainsFunc(conflictEvents(t), func(ev runstate.Event) bool { return ev.Outcome == "resolved" }) {
+		t.Error("no ledger_pull resolved event")
+	}
+}
+
+// With no record, a plain claim makes no extra pull: the pre-check costs
+// nothing on a clone that is not stuck.
+func TestClaimWithNoConflictRecordPullsOnce(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	if n := bd.count("dolt pull"); n != 1 {
+		t.Errorf("pulls = %d, want 1", n)
+	}
+}
+
+// A pre-check pull that fails for another reason does not refuse the
+// claim: the record may be stale, and the pull after the ref decides as it
+// would with no record.
+func TestClaimGoesOnWhenThePreCheckPullFailsOtherwise(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	recordStuck(t, a)
+	first := true
+	bd.fail = func(args []string) error {
+		if strings.Join(args, " ") == "dolt pull" && first {
+			first = false
+			return errors.New("bd dolt pull: exit status 1: Error: fetch: connection refused")
+		}
+		return nil
+	}
+	mustClaim(t, a, "x-1")
+	if rec, _ := a.store.LedgerConflict(); rec != nil {
+		t.Errorf("the record stayed after the second pull succeeded: %+v", rec)
+	}
+	if f, _ := a.store.LedgerPullFailure(); f != nil {
+		t.Errorf("the pre-check's failure was recorded: %+v", f)
+	}
+}
+
 // stuckClaimWhoseDeleteFails makes a plain claim on a stuck ledger whose
 // give-back delete fails, and checks it leaves the ref, says so, and writes
 // nothing to the ledger.
