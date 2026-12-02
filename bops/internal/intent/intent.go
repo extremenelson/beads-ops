@@ -168,6 +168,74 @@ func (e *Env) lockEvent(cmd, id, outcome string, waited, held *time.Duration) {
 // errReleasePush marks a pending release whose ledger push failed.
 var errReleasePush = errors.New("ledger push failed")
 
+// errRefUnread marks a pending release whose claim ref could not be read.
+var errRefUnread = errors.New("claim ref not read")
+
+// errDoneUnfinished marks a pending release --reason done that could not be
+// finished here: its display write or ledger push failed, or its ref could
+// not be read. The hold stays given away, with what it owes recorded, and
+// note, land and claim --resume go on without it (finishReleaseOrWarn).
+var errDoneUnfinished = errors.New("release --reason done not finished")
+
+// finishReleaseOrWarn is finishRelease for note, land and claim --resume. A
+// pending release --reason done that cannot be finished is a ledger_pending
+// warning, not a failure: the claim ref decides who holds the bead, and the
+// next sync finishes the release. Its hold stays given away (Given), so note
+// and land treat the bead as released by this run: note answers not held and
+// land replays an earlier landing or refuses. With resume, claim --resume
+// goes on to take the landing ref back only when the release's display is on
+// this machine's ledger already (its push is what is owed), and the caller
+// drops the hold (supersedeRelease) once it is about to replace the ref. A
+// release whose display is not written yet, whose ref could not be read, or
+// whose push met a stuck ledger (ledger_conflict) still fails a resume: the
+// resume would supersede that display, and writing it after the resume would
+// mark a reworked bead landing again; a resume needs the remote anyway; and
+// one on a stuck ledger puts the ref back and fails at its pull. Sync and release still fail on it, as does any
+// other failure here. It reports whether it warned.
+func (e *Env) finishReleaseOrWarn(ctx context.Context, cmd, id string, warnings *[]string, resume bool) (bool, error) {
+	_, err := e.finishRelease(ctx, id)
+	if err == nil || !errors.Is(err, errDoneUnfinished) {
+		return false, err
+	}
+	h, ok := e.Lock.Journal.Entry(id)
+	if !ok || !h.Given() || (resume && (h.LedgerPending || errors.Is(err, errRefUnread) || isLedgerConflict(err))) {
+		return false, err
+	}
+	next := "bops sync from this checkout finishes it"
+	if resume {
+		next = "the release is on this machine's ledger and goes out with its next push (bops sync)"
+	}
+	*warnings = append(*warnings, "ledger_pending: "+lock.Scrub(err.Error())+"; "+next)
+	e.event(cmd, id, "release", "ledger_pending", h.SHA, err)
+	return true, nil
+}
+
+// supersedeRelease drops a given hold of id that a claim --resume is about to
+// replace (finishReleaseOrWarn let it go on), whichever run of this clone
+// holds it, so the resume records its own claim under this run. The release's
+// display is on this machine's ledger and goes out with its next push, even
+// if the ref write then fails: nothing then records that push as owed, and
+// sync, which always pushes, sends it. The caller holds the bead's lock.
+func (e *Env) supersedeRelease(id string) error {
+	h, ok := e.Lock.Journal.Entry(id)
+	if !ok || !h.Given() {
+		return nil
+	}
+	if err := e.Lock.Journal.Drop(id); err != nil {
+		return err
+	}
+	e.event("claim", id, "release", "superseded", h.SHA, nil)
+	return nil
+}
+
+// holdsHere reports whether this run holds id: a hold in its journal that it
+// has not given away. A given hold is a release waiting on its ledger push
+// or ref delete, which finishReleaseOrWarn may leave behind.
+func (e *Env) holdsHere(id string) bool {
+	h, ok := e.Run.Held[id]
+	return ok && (e.LockOff || !h.Given()) // with no lock, nothing settles a given hold
+}
+
 // finishRelease finishes a release of id whose ref delete never completed,
 // as sync would, before a command acts on the bead: such a hold was given
 // away, and treating it as held would take the bead back (bops-yph). A
@@ -223,6 +291,11 @@ func (e *Env) settleReleaseAs(ctx context.Context, id, op, text string) (bool, *
 		if !read {
 			var err error
 			if ref, err = e.Lock.Read(ctx, id); err != nil {
+				// Only an unreachable remote: an auth or config error keeps
+				// its code and fails the command.
+				if lock.CodeOf(err) == lock.CodeUnreachable && e.Lock.LocalState(ctx, h.SHA) == lock.StateLanding {
+					err = fmt.Errorf("the release --reason done of %s is not finished: %w: %w: %w", id, errRefUnread, errDoneUnfinished, err)
+				}
 				return false, nil, err
 			}
 		}
@@ -387,7 +460,7 @@ func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, op, t
 			}
 		}
 		if err := e.releaseDisplayAs(ctx, id, run, "done", text, op, false); err != nil {
-			return false, nil, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w", id, err)
+			return false, nil, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", id, errDoneUnfinished, err)
 		}
 		if e.Store != nil {
 			if err := e.Store.SetLedgerPending(id, false); err != nil {
@@ -397,7 +470,7 @@ func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, op, t
 		e.event("release", id, "ledger", "written", h.SHA, nil)
 	}
 	if err := e.pushLedger(ctx); err != nil {
-		return false, nil, fmt.Errorf("the release --reason done of %s is on this machine's ledger but not on the remote yet: %w: %w", id, errReleasePush, err)
+		return false, nil, fmt.Errorf("the release --reason done of %s is on this machine's ledger but not on the remote yet: %w: %w: %w", id, errReleasePush, errDoneUnfinished, err)
 	}
 	if err := e.Lock.Journal.Drop(id); err != nil {
 		return false, nil, err
@@ -728,10 +801,10 @@ func NoteOp(ctx context.Context, env *Env, id, text, op string) (*NoteOut, error
 	if err != nil {
 		out.Warnings = append(out.Warnings, "earlier notes not checked for op "+op+": "+lock.Scrub(err.Error()))
 	}
-	if _, err := env.finishRelease(ctx, id); err != nil {
+	if _, err := env.finishReleaseOrWarn(ctx, "note", id, &out.Warnings, false); err != nil {
 		return out.refuse(OutcomeError, err.Error(), nil, text), err
 	}
-	_, held := env.Run.Held[id]
+	held := env.holdsHere(id)
 	if rec != nil {
 		out.Outcome, out.Replayed, out.CommentID = OutcomeNoted, true, string(rec.comment.ID)
 		out.Warnings = append(out.Warnings, replayNote(op))
@@ -973,10 +1046,10 @@ func Land(ctx context.Context, env *Env, id string, o LandOpts) (*LandOut, error
 		return &LandOut{ID: id, Outcome: OutcomeError, OpID: op}, err
 	}
 	defer unlock()
-	if _, err := env.finishRelease(ctx, id); err != nil {
+	if _, err := env.finishReleaseOrWarn(ctx, "land", id, &warnings, false); err != nil {
 		return &LandOut{ID: id, Outcome: OutcomeError, Warnings: warnings, OpID: op}, err
 	}
-	if _, held := env.Run.Held[id]; !held {
+	if !env.holdsHere(id) {
 		// A landing retried after the release that followed it.
 		if rec, err := env.findOp(ctx, id, evLanded, op); err != nil {
 			warnings = append(warnings, "earlier landings not checked for op "+op+": "+lock.Scrub(err.Error()))

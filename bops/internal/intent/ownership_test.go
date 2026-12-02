@@ -315,6 +315,7 @@ func openStore(t *testing.T, dir, run string) *runstate.Store {
 type flakyGit struct {
 	lock.Exec
 	offline    bool
+	authFail   bool // remote calls fail as a refused credential (git_auth)
 	beforePush func()
 	afterSeen  func() // runs once, after the first read of refs/bops/seen
 }
@@ -327,6 +328,9 @@ func (g *flakyGit) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
 	}
 	if g.offline && (c.Args[0] == "push" || c.Args[0] == "ls-remote" || c.Args[0] == "fetch") {
 		return lock.Output{Stderr: "fatal: unable to access remote"}, errors.New("exit status 128")
+	}
+	if g.authFail && (c.Args[0] == "push" || c.Args[0] == "ls-remote" || c.Args[0] == "fetch") {
+		return lock.Output{Stderr: "fatal: unable to access 'https://example.invalid/r.git/': The requested URL returned error: 403"}, errors.New("exit status 128")
 	}
 	out, err := g.Exec.Run(ctx, c)
 	if c.Args[0] == "for-each-ref" && g.afterSeen != nil && strings.Contains(strings.Join(c.Args, " "), "refs/bops/seen") {
