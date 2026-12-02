@@ -620,7 +620,7 @@ Orient a fresh agent session
 |---|---|---|---|
 | `--hook-json` | bool | `false` | Print the document as Claude Code SessionStart hook output ({hookSpecificOutput:{hookEventName,additionalContext}}) and always exit 0, so the harness injects it. |
 
-Wraps: `sync --no-push, for this run's holds only (another run's stranded hold is listed, nothing else of another run's is touched); its bd dolt pull ends 25 s before the 60 s budget, so the rest still reports`, `stale (stale_minutes; count, all machines)`, `next (count of workable)`, `bd prime --mcp --max-memory-chars 600 (capped at 3000 bytes)`.
+Wraps: `sync --no-push, for this run's holds only (another run's stranded hold is listed, under pending_releases when it was given back and waits on its push or ref delete; nothing else of another run's is touched); its bd dolt pull ends 25 s before the 60 s budget, so the rest still reports`, `stale (stale_minutes; count, all machines)`, `next (count of workable)`, `bd prime --mcp --max-memory-chars 600 (capped at 3000 bytes)`.
 
 Output:
 
@@ -629,6 +629,7 @@ Output:
   "mine": "string[]",
   "lost_claims": "string[]",
   "stranded_holds": "string[]",
+  "pending_releases": "string[]",
   "deferred": "string[]",
   "stale": "int",
   "ready_count": "int",

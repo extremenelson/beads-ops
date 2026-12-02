@@ -1791,7 +1791,11 @@ type SyncOut struct {
 	// pushFailed is set once a pending release's ledger push failed in this
 	// sync, so the rest are not retried against a remote that just refused.
 	pushFailed bool
-	Warnings   []string `json:"warnings,omitempty"`
+	// pendingReleases are another run's stranded holds that were given back
+	// and wait only on their ledger push or ref delete. Only an ownOnly sync
+	// leaves them, for session-start to list: a full sync finishes them.
+	pendingReleases []string
+	Warnings        []string `json:"warnings,omitempty"`
 }
 
 type cloneHold struct {
@@ -1876,6 +1880,8 @@ func syncAs(ctx context.Context, env *Env, o syncOpts) (*SyncOut, error) {
 			switch {
 			case h.run == env.Run.ID:
 				mine = append(mine, h)
+			case h.stranded && h.entry.Given(): // a release, not a claim: bops sync finishes it
+				out.pendingReleases = append(out.pendingReleases, h.id)
 			case h.stranded:
 				out.StrandedHolds = append(out.StrandedHolds, h.id)
 			}
