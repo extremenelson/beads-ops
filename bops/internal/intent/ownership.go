@@ -855,7 +855,7 @@ func (e *Env) refuseOrLose(ctx context.Context, id, why string, out *ClaimOut) *
 // got its reply.
 func (e *Env) alreadyHeld(ctx context.Context, id string, out *ClaimOut) (bool, error) {
 	entry, ok := e.Run.Held[id]
-	if !ok {
+	if !ok || (entry.Given() && !e.LockOff) { // a given hold is no claim (finishReleaseOrWarn)
 		return false, nil
 	}
 	if e.LockOff { // no ref to settle against: the journal is the answer
@@ -1168,7 +1168,8 @@ func ClaimResume(ctx context.Context, env *Env, id string) (*ClaimOut, error) {
 		return out.fail(err)
 	}
 	defer unlock()
-	if _, err := env.finishRelease(ctx, id); err != nil {
+	supersede, err := env.finishReleaseOrWarn(ctx, "claim", id, &out.Warnings, true)
+	if err != nil {
 		return out.fail(err)
 	}
 	if env.LockOff {
@@ -1200,6 +1201,11 @@ func ClaimResume(ctx context.Context, env *Env, id string) (*ClaimOut, error) {
 	if why := resumeRefusal(ref, env.Run.Actor, env.Run.Machine); why != "" {
 		out.Holder = env.holder(ref)
 		return refuse(why)
+	}
+	if supersede {
+		if err := env.supersedeRelease(id); err != nil {
+			return out.fail(err)
+		}
 	}
 	res, err := env.Lock.Replace(ctx, id, ref.SHA, lock.StateHeld)
 	if err != nil {
