@@ -21,6 +21,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/extremenelson/beads-ops/bops/internal/runstate"
@@ -601,8 +602,10 @@ var forbiddenSigns = []string{
 // disabled" must open the line; every other reason may appear anywhere in it.
 // Git prints a body as remote: lines over HTTP only, so this reads HTTPS
 // refusals, and on any transport the remote: lines of a push a server hook
-// rejected (hookRejected); ssh otherwise writes its own lines, which carry no
-// 403 sign to excuse:
+// rejected (hookRejected); over ssh a forge refuses before git starts, on a
+// line it writes itself with no 403 sign to excuse (sshRefusal), bare
+// (GitHub) or with a "remote: " prefix that is gitlab-shell's own text, not
+// git's sideband:
 //   - GitHub, as git shows it: "Access to this repository has been disabled
 //     by GitHub staff.", "Repository 'o/r' is disabled. Please ask the owner
 //     to check their account.", "This repository was archived so it is
@@ -619,7 +622,18 @@ var forbiddenSigns = []string{
 //
 // GitLab's rate limit is a 429 ("Retry later"), which never reads as an auth
 // failure; its IP restriction is a 404 whose body is a forgeDenial.
-var forgeRefusal = regexp.MustCompile(`^remote:\s*(?:error:\s*)?(?:repository \S+ is disabled\b|.*(?:access to this repository has been disabled|this repository was archived so it is read-only|has an ip allow list enabled|rate limit exceeded|exceeded a secondary rate limit|can't push code to an archived project|can't push code to a read-only gitlab instance|repository is temporarily read-only|currently in \(read-only\) maintenance mode))`)
+var forgeRefusal = regexp.MustCompile(`^remote:\s*` + forgeReasonText)
+
+// forgeReasonText is forgeRefusal's wording after the remote: prefix.
+const forgeReasonText = `(?:error:\s*)?(?:repository \S+ is disabled\b|.*(?:access to this repository has been disabled|this repository was archived so it is read-only|has an ip allow list enabled|rate limit exceeded|exceeded a secondary rate limit|can't push code to an archived project|can't push code to a read-only gitlab instance|repository is temporarily read-only|currently in \(read-only\) maintenance mode))`
+
+// sshRefusal is forgeRefusal's wording on a line a server wrote over ssh,
+// with or without the remote: prefix: GitHub writes its reason bare, "ERROR:
+// This repository was archived so it is read-only.", and gitlab-shell (since
+// 10.3) as "remote: You can't push code to an archived project." between
+// "remote:" lines and a "remote: ====" rule. Neither carries a 403 or a
+// [remote rejected], so it counts only where sshReasons finds it.
+var sshRefusal = regexp.MustCompile(`^(?:remote:\s*)?` + forgeReasonText)
 
 // forgePassing is the part of forgeRefusal that clears by itself, lower-cased:
 // a rate limit, a maintenance window, a temporarily read-only repository, or a
@@ -794,6 +808,54 @@ func forgeReasons(stderr string) (named, lasting bool) {
 	return named, lasting
 }
 
+// sshReasons reports whether stderr holds a forge's refusal written over ssh
+// (sshRefusal), and whether one of its reasons lasts (not forgePassing). A
+// line counts only when the next one past the server's blank or ruled lines
+// is git's "fatal: Could not read from remote repository." (sshHungUp), which
+// git writes when an ssh (or git://) server hung up before git started, never
+// over HTTP. An ssh banner may hold the same wording, but OpenSSH shows a
+// banner only at LogLevel INFO or more verbose and reports a connection it
+// lost at ERROR ("Connection closed by <host> port 22"), so after a banner
+// comes more banner, ssh's own line, or the server's real answer, never git's
+// line straight away. A server that says nothing after a banner (a forced
+// command that exits silently), an ssh client other than OpenSSH, or a
+// server that writes git's line itself is not told apart.
+func sshReasons(stderr string) (named, lasting bool) {
+	lines := messages(stderr)
+	for i, line := range lines {
+		if line.own || !sshRefusal.MatchString(line.text) {
+			continue
+		}
+		next := i + 1
+		for next < len(lines) && !lines[next].own && (ruled(lines[next].text) || sshVerbose.MatchString(lines[next].text)) {
+			next++
+		}
+		if next < len(lines) && lines[next].own && lines[next].text == sshHungUp {
+			named = true
+			lasting = lasting || !forgePassing.MatchString(line.text)
+		}
+	}
+	return named, lasting
+}
+
+// sshHungUp is git's line, lower-cased, for a server that hung up before git
+// started (connect.c).
+const sshHungUp = "fatal: could not read from remote repository."
+
+// sshVerbose is a line OpenSSH writes as it exits at LogLevel VERBOSE or
+// DEBUG ("Transferred: sent 2.1k, received 3.4k bytes", "Bytes per second:
+// ...", "debug1: Exit status 1"), lower-cased, which may come between the
+// server's last line and git's. Its "Connection closed by" is none of these.
+var sshVerbose = regexp.MustCompile(`^(?:debug\d: |transferred: sent |bytes per second: )`)
+
+// ruled reports whether a server's line holds no word, as gitlab-shell's
+// "remote:" and "remote: ====" lines around its message do.
+func ruled(text string) bool {
+	return strings.IndexFunc(strings.TrimPrefix(text, "remote:"), func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r)
+	}) < 0
+}
+
 // hookRejected reports whether a push's porcelain output has a ref the
 // server's hooks rejected ("!", "[remote rejected]"), so its remote: lines
 // are the server's reason for that push.
@@ -846,12 +908,20 @@ func (l *Lock) failure(out Output, err error) error {
 	if err == nil {
 		err = errors.New("no status from git")
 	}
-	// A hook's rejection names its reason in remote: lines too, with no 403.
+	// A hook's rejection names its reason in remote: lines too, with no 403,
+	// and over ssh a forge names it on the line before git's (sshReasons).
+	named, lasting := false, false
 	if excused || hookRejected(out.Stdout) && forgeRefused(out.Stderr) {
-		if _, lasting := forgeReasons(out.Stderr); lasting {
-			return &Error{Code: CodeForgeRefused, forgeReason: true, Err: fmt.Errorf("%s refused the request for a reason other than credentials, which its remote: lines name and which lasts until a person acts, so do not retry (%w): %s", l.remote(), err, Scrub(out.Stderr))}
+		named, lasting = forgeReasons(out.Stderr)
+	}
+	if sshNamed, sshLasting := sshReasons(out.Stderr); sshNamed {
+		named, lasting = true, lasting || sshLasting
+	}
+	if named {
+		if lasting {
+			return &Error{Code: CodeForgeRefused, forgeReason: true, Err: fmt.Errorf("%s refused the request for a reason other than credentials, which its lines name and which lasts until a person acts, so do not retry (%w): %s", l.remote(), err, Scrub(out.Stderr))}
 		}
-		return &Error{Code: CodeUnreachable, forgeReason: true, Err: fmt.Errorf("%s refused the request for a reason other than credentials, which its remote: lines name (%w): %s", l.remote(), err, Scrub(out.Stderr))}
+		return &Error{Code: CodeUnreachable, forgeReason: true, Err: fmt.Errorf("%s refused the request for a reason other than credentials, which its lines name (%w): %s", l.remote(), err, Scrub(out.Stderr))}
 	}
 	return &Error{Code: CodeUnreachable, Err: fmt.Errorf("%w: %s", err, Scrub(out.Stderr))}
 }

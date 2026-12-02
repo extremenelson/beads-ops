@@ -202,7 +202,7 @@ func TestDoctorPushForgeRefusal(t *testing.T) {
 	}
 	d := s.lock.Doctor(ctx)
 	wantStatuses(t, d, map[string]string{"origin": CheckOK, "fetch": CheckOK, "push": CheckFail, "lock": CheckSkip})
-	if c := checkOf(t, d, "push"); c.Code != CodeForgeRefused || !strings.Contains(c.Next, "remote: lines of detail") || !strings.Contains(c.Next, "archived") || !strings.Contains(c.Next, "do not retry") {
+	if c := checkOf(t, d, "push"); c.Code != CodeForgeRefused || !strings.Contains(c.Next, "forge's lines of detail") || !strings.Contains(c.Next, "archived") || !strings.Contains(c.Next, "do not retry") {
 		t.Errorf("push = %+v", c)
 	}
 }
@@ -211,8 +211,8 @@ func TestDoctorPushForgeRefusal(t *testing.T) {
 // the refusal too, a named forge reason apart from a plain 403.
 func TestDoctorLockProbeRefusal(t *testing.T) {
 	for _, tc := range []struct{ name, stderr, code, next string }{
-		{"lasting forge reason", "remote: This repository was archived so it is read-only.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeForgeRefused, "do not retry: a person must act on the reason origin gave in the remote: lines of detail"},
-		{"passing forge reason", "remote: Git push is not allowed because this GitLab instance is currently in (read-only) maintenance mode.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeUnreachable, "wait out the rate limit, maintenance or read-only spell origin named in the remote: lines of detail"},
+		{"lasting forge reason", "remote: This repository was archived so it is read-only.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeForgeRefused, "do not retry: a person must act on the reason origin gave in the forge's lines of detail"},
+		{"passing forge reason", "remote: Git push is not allowed because this GitLab instance is currently in (read-only) maintenance mode.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeUnreachable, "wait out the rate limit, maintenance or read-only spell origin named in the forge's lines of detail"},
 		{"plain 403", "fatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeAuth, "the credentials for origin stopped working during the probe"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

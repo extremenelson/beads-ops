@@ -68,13 +68,13 @@ func nextFor(err error, remote string, write bool, auth, other string) string {
 	var e *Error
 	switch {
 	case errors.As(err, &e) && e.forgeReason && e.Code == CodeForgeRefused && write:
-		return "do not retry: a person must act on the reason " + remote + " gave in the remote: lines of detail: connect from a network its IP allow list permits, or point " + remote + " at a repository that is not disabled or archived"
+		return "do not retry: a person must act on the reason " + remote + " gave in the forge's lines of detail: connect from a network its IP allow list permits, or point " + remote + " at a repository that is not disabled or archived"
 	case errors.As(err, &e) && e.forgeReason && e.Code == CodeForgeRefused:
-		return "do not retry: a person must act on the reason " + remote + " gave in the remote: lines of detail: connect from a network its IP allow list permits, or point " + remote + " at a repository that is not disabled"
+		return "do not retry: a person must act on the reason " + remote + " gave in the forge's lines of detail: connect from a network its IP allow list permits, or point " + remote + " at a repository that is not disabled"
 	case errors.As(err, &e) && e.forgeReason && write:
-		return "wait out the rate limit, maintenance or read-only spell " + remote + " named in the remote: lines of detail, then rerun bops doctor"
+		return "wait out the rate limit, maintenance or read-only spell " + remote + " named in the forge's lines of detail, then rerun bops doctor"
 	case errors.As(err, &e) && e.forgeReason:
-		return "wait out the rate limit " + remote + " named in the remote: lines of detail, then rerun bops doctor"
+		return "wait out the rate limit " + remote + " named in the forge's lines of detail, then rerun bops doctor"
 	case CodeOf(err) == CodeAuth:
 		return auth
 	}
