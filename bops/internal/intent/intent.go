@@ -341,10 +341,13 @@ func (e *Env) settleReleaseAs(ctx context.Context, id, op, text string) (bool, *
 // would turn the landing back into a held claim, and sweep would close the
 // bead with the claim still shown. A hold whose own commit, or the one it
 // was writing, is a held claim here is not read on the remote, so a plain
-// claim costs no network; one that is landing, or not readable here, is. A hold with another write in flight is left to
-// the caller to settle, unless that write is the landing itself (or one whose
-// commit is no longer here to tell): one whose push landed and whose reply
-// was lost is settled here, as sync settles it. Any other outcome of such a
+// claim costs no network; one that is landing, or not readable here, is. A
+// hold with another write in flight is left to the caller to settle, unless
+// that write is the landing itself (or one whose commit is no longer here to
+// tell): one whose push landed and whose reply was lost is settled here, as
+// sync settles it, and so is one that never landed over a ref still at the
+// hold's own sha, which may be the landing (settled whatever the ref's
+// state, as the caller would settle it). Any other outcome of such a
 // write, a failed read included (a release offline leaves its landing write
 // in flight), is left to the caller, which settles and reports it as before.
 // With no store to mark it in, the hold is dropped and sweep closes the
@@ -363,20 +366,23 @@ func (e *Env) markLandingHold(ctx context.Context, id string, h runstate.Entry) 
 			if h.SHA == "" || e.Lock.LocalState(ctx, h.SHA) != lock.StateLanding {
 				return nil, false, false, nil
 			}
-			ref, err := e.Lock.Read(ctx, id)
-			if err != nil || ref == nil || ref.SHA != h.SHA {
-				return nil, false, false, nil // the caller settles it
-			}
-			if state, err := e.Lock.Settle(id, ref.SHA); err != nil || state != lock.Kept {
-				return nil, false, false, err
-			}
-			return e.markLanding(ctx, id, ref)
 		}
 		ref, err := e.Lock.Read(ctx, id)
-		if err != nil || ref == nil || ref.SHA != h.Intended {
+		if err != nil || ref == nil {
 			return nil, false, false, nil // the caller settles it
 		}
-		if state, err := e.Lock.Settle(id, ref.SHA); err != nil || state != lock.Adopted {
+		// A write in flight that landed is adopted; one that never did (its
+		// commit perhaps no longer here to tell) is kept, and the ref is
+		// still the hold's own, which may be a landing.
+		want := lock.Kept
+		switch ref.SHA {
+		case h.SHA: // a pushing entry has no sha yet, so this one is held
+		case h.Intended:
+			want = lock.Adopted
+		default:
+			return nil, false, false, nil // the caller settles it
+		}
+		if state, err := e.Lock.Settle(id, ref.SHA); err != nil || state != want {
 			return nil, false, false, err
 		}
 		return e.markLanding(ctx, id, ref)
@@ -945,6 +951,13 @@ func (e *Env) refreshRef(ctx context.Context, cmd, id, done string, warnings *[]
 	}
 	if entry.Legacy() {
 		return refreshResult{outcome: refreshLegacy}
+	}
+	// A landing is never refreshed back into a held claim. markLandingHold
+	// finishes such a hold before this, unless it could not read the ref; the
+	// commit is checked here, with no network, for that case.
+	if e.Lock.LocalState(ctx, entry.SHA) == lock.StateLanding {
+		e.event(cmd, id, "ref_refresh", "landing", entry.SHA, nil)
+		return refreshResult{outcome: refreshFailed, err: fmt.Errorf("the claim ref of %s is landing, so it is not refreshed; bops sync finishes its release --reason done", id)}
 	}
 	res, err := e.Lock.Replace(ctx, id, entry.SHA, lock.StateHeld)
 	if err != nil {
