@@ -74,10 +74,30 @@ type ReapDone struct {
 	// "-" included, whatever order bd lists them in (see unpinnable). Only
 	// may still pin another of its labels.
 	UnpinnableRun bool `json:"unpinnable_run,omitempty"`
-	// moved is a takeover refused or lost because the claim changed since
-	// it was judged.
-	moved bool
+	// Reason, on skipped, says why reap left the claim: ReapNotReached
+	// (run reap again), ReapMoved or ReapNotStale (nothing left undone; a
+	// moved claim is for a fresh preview to judge).
+	Reason string `json:"reason,omitempty"`
 }
+
+// The reasons a skipped entry gives. A caller reruns reap for
+// ReapNotReached only; the others left nothing undone (--only named one
+// makes the run negative all the same, since the claim the preview showed
+// is gone). A moved claim may still be stale under its new holder, for a
+// fresh preview to judge.
+const (
+	// ReapNotReached is a claim reap did not get to: the command's time ran
+	// short, a branch listing after the first failed, or the deadline cut its
+	// evidence read or forge search short. Run reap again.
+	ReapNotReached = "not_reached"
+	// ReapMoved is a claim that changed since it was judged: its takeover
+	// was refused or lost because it was released, taken over or refreshed
+	// by someone else, or --only <id>@<run> named a run that no longer
+	// holds it.
+	ReapMoved = "moved"
+	// ReapNotStale is an id --only named that is not a stale claim now.
+	ReapNotStale = "not_stale"
+)
 
 // ReapOut is the `reap` output.
 type ReapOut struct {
@@ -185,6 +205,8 @@ var mrRef = regexp.MustCompile(`(` + mrURL.String() +
 // cut the read short: then it and the rest are skipped, to run again. A
 // takeover refused because the claim was released, taken over or refreshed
 // since it was judged is skipped, and is negative only when --only named it.
+// Each skipped entry's Reason says which: not reached, to run again, or
+// moved or not stale, with nothing left undone.
 // Orphan refs (a ref with no claim on the ledger) and
 // landing refs are not stale claims and are left alone.
 func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
@@ -221,11 +243,12 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 		var picked []StaleClaim
 		for _, id := range only {
 			if k := slices.IndexFunc(st.Stale, func(c StaleClaim) bool { return c.ID == id }); k < 0 {
-				out.Skipped = append(out.Skipped, ReapDone{ID: id, Detail: "not a stale claim now; run reap --dry-run again"})
+				out.Skipped = append(out.Skipped, ReapDone{ID: id, Detail: "not a stale claim now; run reap --dry-run again", Reason: ReapNotStale})
 			} else if pin, ok := pins[id]; ok && !st.Stale[k].heldBy(pin) {
 				// Taken over since the preview: not the holder the operator saw.
 				s := doneAs(st.Stale[k])
 				s.Detail = "held now by run " + orDash(ShowRun(s.Run)) + ", not run " + pin + " that --only named; run reap --dry-run again"
+				s.Reason = ReapMoved
 				out.Skipped = append(out.Skipped, s)
 			} else {
 				c := st.Stale[k]
@@ -255,11 +278,12 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 		return out, fmt.Errorf("reap: cannot list branches, so nothing was released: %w", err)
 	}
 	var failures []error
-	// skipRest lists the claims from k on under skipped, with why.
+	// skipRest lists the claims from k on under skipped, not reached, with
+	// why.
 	skipRest := func(k int, why string) {
 		for _, rest := range st.Stale[k:] {
 			s := doneAs(rest)
-			s.Detail = why
+			s.Detail, s.Reason = why, ReapNotReached
 			out.Skipped = append(out.Skipped, s)
 		}
 	}
@@ -342,7 +366,7 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 		if err := env.reapOne(ctx, c, &d, &out.Warnings, &fs); err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", lock.ShowID(c.ID), err))
 		}
-		if d.moved {
+		if d.Reason == ReapMoved {
 			// Another reaper, or the holder, got there first: listed, but
 			// not a failure unless --only named it.
 			out.Skipped = append(out.Skipped, d)
@@ -774,8 +798,9 @@ func (e *Env) reapOne(ctx context.Context, c StaleClaim, d *ReapDone, warnings *
 		if cl.Holder != nil {
 			why = strings.TrimSpace(why + " held by " + orDash(ShowActor(cl.Holder.Actor)) + " (run " + orDash(ShowRun(cl.Holder.Run)) + ")")
 		}
-		d.Outcome, d.Detail, d.moved = cl.Outcome, "takeover: "+why, cl.moved
+		d.Outcome, d.Detail = cl.Outcome, "takeover: "+why
 		if cl.moved {
+			d.Reason = ReapMoved
 			d.Detail += "; the claim changed since this run judged it stale (released, taken over or refreshed), so it was left alone; run reap --dry-run to judge it again"
 		}
 		return nil

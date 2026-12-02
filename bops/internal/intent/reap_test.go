@@ -50,6 +50,15 @@ func reapIDs(ds []intent.ReapDone) string {
 	return strings.Join(s, ",")
 }
 
+// reapReasons is the reasons of ds, comma-separated.
+func reapReasons(ds []intent.ReapDone) string {
+	var s []string
+	for _, d := range ds {
+		s = append(s, d.Reason)
+	}
+	return strings.Join(s, ",")
+}
+
 func TestReapDryRunListsOnlyClaimsWithNoWorkAndWritesNothing(t *testing.T) {
 	a, b, bdB := reapWorld(t, "x-idle", "x-branch", "x-mr", "x-land")
 	pushBranch(t, a, "fix/some-slug-branch")
@@ -136,7 +145,7 @@ func TestReapKeepsAClaimRefreshedSinceStaleReadIt(t *testing.T) {
 	}
 	// The holder came back: nothing failed, so the run is not negative.
 	if len(out.Released) != 0 || len(out.Failed) != 0 || len(out.Skipped) != 1 || out.Skipped[0].Outcome != intent.OutcomeRefused ||
-		!strings.Contains(out.Skipped[0].Detail, "changed since this run judged it stale") || out.Negative() {
+		!strings.Contains(out.Skipped[0].Detail, "changed since this run judged it stale") || out.Skipped[0].Reason != intent.ReapMoved || out.Negative() {
 		t.Fatalf("want the takeover refused and listed under skipped: %+v", out)
 	}
 	if bdB.beads["x-1"].Assignee != "tester" || bdB.beads["x-1"].Status != "in_progress" {
@@ -670,7 +679,7 @@ func TestReapStartsNoTakeoverWithoutTimeForTheRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(out.Skipped) != 2 || len(out.Released) != 0 || !out.Negative() || bdB.wrote("x-1") || bdB.wrote("x-2") {
+	if len(out.Skipped) != 2 || reapReasons(out.Skipped) != "not_reached,not_reached" || len(out.Released) != 0 || !out.Negative() || bdB.wrote("x-1") || bdB.wrote("x-2") {
 		t.Fatalf("%+v", out)
 	}
 }
@@ -681,8 +690,15 @@ func TestReapOnlyActsOnTheNamedClaims(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reapIDs(out.Released) != "x-a" || len(out.Skipped) != 1 || out.Skipped[0].ID != "x-gone" || bdB.wrote("x-b") {
+	if reapIDs(out.Released) != "x-a" || len(out.Skipped) != 1 || out.Skipped[0].ID != "x-gone" || out.Skipped[0].Reason != intent.ReapNotStale || bdB.wrote("x-b") {
 		t.Fatalf("%+v", out)
+	}
+	// reason is in the JSON of a skipped entry only.
+	if raw, _ := json.Marshal(out.Skipped[0]); !strings.Contains(string(raw), `"reason":"not_stale"`) {
+		t.Errorf("skipped JSON = %s", raw)
+	}
+	if raw, _ := json.Marshal(out.Released[0]); strings.Contains(string(raw), `"reason"`) {
+		t.Errorf("released JSON = %s", raw)
 	}
 	if _, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: []string{"bad id"}}); err == nil {
 		t.Error("a malformed id was accepted")
@@ -712,7 +728,7 @@ func TestReapOnlyPinsTheRunThePreviewShowed(t *testing.T) {
 	if reapIDs(out.Released) != "x-pinned,x-bare" || reapIDs(out.Skipped) != "x-moved" || !out.Negative() {
 		t.Fatalf("%+v", out)
 	}
-	if d := out.Skipped[0]; d.Run != "C;$(id)" || !strings.Contains(d.Detail, `held now by run invalid-run:C\x3b\x24\x28id\x29, not run A`) {
+	if d := out.Skipped[0]; d.Run != "C;$(id)" || d.Reason != intent.ReapMoved || !strings.Contains(d.Detail, `held now by run invalid-run:C\x3b\x24\x28id\x29, not run A`) {
 		t.Errorf("skipped = %+v", d)
 	}
 	if n := bdB.beads["x-moved"]; n.Assignee != "tester" || n.Status != "in_progress" || bdB.wrote("x-moved") {
@@ -883,7 +899,7 @@ func TestReapTakeoverRefusesAClaimAnotherRunTook(t *testing.T) {
 				t.Fatal(err)
 			}
 			if len(out.Released) != 0 || len(out.Failed) != 0 || len(out.Skipped) != 1 || out.Skipped[0].Outcome != intent.OutcomeRefused ||
-				!strings.Contains(out.Skipped[0].Detail, "held now by run C, not run A") || out.Negative() != (only != nil) {
+				!strings.Contains(out.Skipped[0].Detail, "held now by run C, not run A") || out.Skipped[0].Reason != intent.ReapMoved || out.Negative() != (only != nil) {
 				t.Fatalf("ref %v, --only %q: %+v", viaRef, only, out)
 			}
 			if n := bdB.beads["x-1"]; n.Assignee != "tester" || n.Status != "in_progress" || bdB.wrote("x-1") {
@@ -971,7 +987,7 @@ func TestReapSkipsWhatTheDeadlineCutShort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(out.Kept) != 0 || reapIDs(out.Skipped) != "x-1,x-2" || !out.Negative() ||
+	if len(out.Kept) != 0 || reapIDs(out.Skipped) != "x-1,x-2" || reapReasons(out.Skipped) != "not_reached,not_reached" || !out.Negative() ||
 		!strings.Contains(out.Skipped[0].Detail, "run reap again") || bdB.wrote("x-1") {
 		t.Fatalf("%+v", out)
 	}
@@ -989,7 +1005,7 @@ func TestReapPreviewSkipsASearchTheDeadlineCutShort(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(out.Kept) != 0 || reapIDs(out.Skipped) != "x-1,x-2" || slices.Contains(out.Warnings, intent.ReapForgeUnanswered) ||
-		out.Skipped[0].Detail != "not reached: too little of the command's time left; run reap again" || len(f.asked) != 1 {
+		out.Skipped[0].Detail != "not reached: too little of the command's time left; run reap again" || reapReasons(out.Skipped) != "not_reached,not_reached" || len(f.asked) != 1 {
 		t.Fatalf("%+v (asked %v)", out, f.asked)
 	}
 }
@@ -1013,7 +1029,7 @@ func TestReapLosingARaceToAnotherReaperIsNotAFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(out.Failed) != 0 || len(out.Released) != 0 || len(out.Skipped) != 1 ||
-			!strings.Contains(out.Skipped[0].Detail, "nothing to take over") || out.Negative() != (only != nil) {
+			!strings.Contains(out.Skipped[0].Detail, "nothing to take over") || out.Skipped[0].Reason != intent.ReapMoved || out.Negative() != (only != nil) {
 			t.Fatalf("--only %q: %+v", only, out)
 		}
 	}
@@ -1044,8 +1060,8 @@ func TestReapLedgerClaimRefreshedBeforeTheTakeover(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if tc.moved && (len(out.Skipped) != 1 || len(out.Failed) != 0 || out.Negative()) ||
-			!tc.moved && (len(out.Failed) != 1 || len(out.Skipped) != 0 || !out.Negative()) {
+		if tc.moved && (len(out.Skipped) != 1 || out.Skipped[0].Reason != intent.ReapMoved || len(out.Failed) != 0 || out.Negative()) ||
+			!tc.moved && (len(out.Failed) != 1 || out.Failed[0].Reason != "" || len(out.Skipped) != 0 || !out.Negative()) {
 			t.Fatalf("%s: %+v", tc.name, out)
 		}
 		if n.Status != "in_progress" || n.Assignee != "someone" {
@@ -1188,7 +1204,7 @@ func TestReapStopsWhenALaterBranchListingFails(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "nothing more was released") {
 		t.Fatalf("err = %v", err)
 	}
-	if reapIDs(out.Released) != "x-1" || reapIDs(out.Skipped) != "x-2,x-3" || bdB.wrote("x-2") || bdB.wrote("x-3") {
+	if reapIDs(out.Released) != "x-1" || reapIDs(out.Skipped) != "x-2,x-3" || reapReasons(out.Skipped) != "not_reached,not_reached" || bdB.wrote("x-2") || bdB.wrote("x-3") {
 		t.Fatalf("%+v", out)
 	}
 }
