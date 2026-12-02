@@ -1222,7 +1222,12 @@ type SweepOut struct {
 	// InvalidIDs lists the in-progress beads left out because their id is not
 	// a valid bead id. They never change the exit status.
 	InvalidIDs []InvalidID `json:"invalid_ids"`
+	// namedLeft counts ids --only named that a real run did not close.
+	namedLeft int
 }
+
+// Negative reports a real run that left a bead --only named unclosed.
+func (o *SweepOut) Negative() bool { return o != nil && o.namedLeft > 0 }
 
 type sweepCandidate struct {
 	issue *ledger.Issue
@@ -1243,7 +1248,32 @@ type sweepCandidate struct {
 // and listed under invalid_ids: its id is never passed to bd or the forge,
 // and it never fails the run.
 func Sweep(ctx context.Context, env *Env, f forge.Forge, dryRun bool) (*SweepOut, error) {
+	return SweepOnly(ctx, env, f, dryRun, nil)
+}
+
+// SweepOnly is Sweep limited to the bead ids in only, normally the ones a
+// preview listed under would_close, so a person's real run closes what they
+// approved and nothing it found since; nil means every landing. A named bead
+// gets every check an unnamed one does, again at real-run time (the pull, the
+// forge's merge state, the re-read under the bead lock). One that is not an
+// in-progress landing any more is listed under pending with a warning, unless
+// it is closed already (a warning only). A real run that leaves a named bead
+// under pending or unknown is negative.
+func SweepOnly(ctx context.Context, env *Env, f forge.Forge, dryRun bool, only []string) (*SweepOut, error) {
 	out := &SweepOut{DryRun: dryRun, Closed: []string{}, WouldClose: []string{}, Pending: []string{}, Unknown: []string{}, InvalidIDs: []InvalidID{}}
+	var named []string
+	for _, id := range only {
+		if err := lock.ValidateID(id); err != nil {
+			return out, err
+		}
+		if !slices.Contains(named, id) {
+			named = append(named, id)
+		}
+	}
+	if only != nil && len(named) == 0 {
+		// An empty list must not widen into every landing.
+		return out, fmt.Errorf("%w: --only names no bead ids", ErrPrecondition)
+	}
 	publish := !dryRun
 	if publish && env.unpublished(ctx) {
 		publish = false
@@ -1267,12 +1297,17 @@ func Sweep(ctx context.Context, env *Env, f forge.Forge, dryRun bool) (*SweepOut
 	}
 	merged := []sweepCandidate{}
 	invalid := newInvalidSet()
+	found := map[string]bool{} // named ids among the landings listed
 	for k := range issues {
 		i := &issues[k]
+		if named != nil && !slices.Contains(named, i.ID) {
+			continue // not named: an invalid id never is, as named ids are valid
+		}
 		landed, err := i.Landed()
 		if err == nil && len(landed) == 0 && !i.HasLabel("bops:landing") {
 			continue // not a landing
 		}
+		found[i.ID] = true
 		if lock.ValidateID(i.ID) != nil {
 			invalid.add(&out.Warnings, i.ID, SeenLedger)
 			continue
@@ -1301,6 +1336,20 @@ func Sweep(ctx context.Context, env *Env, f forge.Forge, dryRun bool) (*SweepOut
 	if env.LockOff {
 		out.Warnings = append(out.Warnings, lock.OffWarning)
 	}
+	for _, id := range named {
+		if !found[id] {
+			env.sweepGone(ctx, id, out)
+		}
+	}
+	if !dryRun {
+		defer func() { // after sweepOne has sorted every named bead
+			for _, id := range named {
+				if slices.Contains(out.Pending, id) || slices.Contains(out.Unknown, id) {
+					out.namedLeft++
+				}
+			}
+		}()
+	}
 	if len(merged) == 0 {
 		return out, nil
 	}
@@ -1314,6 +1363,9 @@ func Sweep(ctx context.Context, env *Env, f forge.Forge, dryRun bool) (*SweepOut
 		}
 		seen, err := env.Lock.Seen(ctx)
 		if err != nil {
+			for _, c := range merged {
+				out.Unknown = append(out.Unknown, c.issue.ID)
+			}
 			return out, err
 		}
 		for _, r := range seen {
@@ -1328,10 +1380,34 @@ func Sweep(ctx context.Context, env *Env, f forge.Forge, dryRun bool) (*SweepOut
 	}
 	if len(out.Closed) > 0 && publish {
 		if err := env.pushLedger(ctx); err != nil {
-			failures = append(failures, fmt.Errorf("closed locally; push failed: %w", err))
+			failures = append(failures, fmt.Errorf("closed locally; push failed (bops sync pushes it): %w", err))
 		}
 	}
 	return out, errors.Join(failures...)
+}
+
+// sweepGone sorts a bead --only named that is not an in-progress landing:
+// closed already (a rerun of a run cut short), what was asked for holds and it
+// is a warning only; unreadable, under unknown; otherwise under pending. Sweep pushes only
+// what it closed itself, so a close an earlier run could not push is left to
+// bops sync, which the warning names: pushing here would publish whatever else
+// the local ledger holds, from a run that closed nothing.
+func (e *Env) sweepGone(ctx context.Context, id string, out *SweepOut) {
+	cur, err := e.show(ctx, id)
+	if err == nil && cur.ID != id {
+		err = fmt.Errorf("bd show returned %s", lock.ShowID(cur.ID)) // not the bead named: never its verdict
+	}
+	if err == nil && cur.Status == "closed" {
+		out.Warnings = append(out.Warnings, id+": closed already, so nothing to close (if an earlier sweep's push failed, bops sync pushes it)")
+		return
+	}
+	if err != nil { // no verdict on it: unknown, as sweepOne lists a bead it cannot re-read
+		out.Unknown = append(out.Unknown, id)
+		out.Warnings = append(out.Warnings, id+": could not be read, so sweep does not close it: "+lock.Scrub(err.Error()))
+		return
+	}
+	out.Pending = append(out.Pending, id)
+	out.Warnings = append(out.Warnings, id+": not a landed bead in progress, so sweep does not close it; run sweep --dry-run again")
 }
 
 // stillLanding re-reads c's bead and reports whether it is still the landing

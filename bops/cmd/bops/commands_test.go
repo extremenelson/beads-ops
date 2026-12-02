@@ -778,6 +778,27 @@ func TestGCDefaultsToADryRun(t *testing.T) {
 	}
 }
 
+// An empty sweep --only (a preview that listed nothing, a failed expansion)
+// is a usage error, never a sweep of every merged landing.
+func TestSweepRefusesAnEmptyOnly(t *testing.T) {
+	m, err := manifest.Parse(bops.ManifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr, _ := os.CreateTemp(t.TempDir(), "err")
+	for _, only := range []string{"", ",", " , "} {
+		for _, dry := range []string{"--dry-run=false", "--dry-run=true"} {
+			if code := cmdSweep(context.Background(), m, []string{dry, "--only", only}, true, stderr, stderr); code != exitUsage {
+				t.Errorf("%s --only %q: exit %d, want %d", dry, only, code, exitUsage)
+			}
+		}
+	}
+	b, _ := os.ReadFile(stderr.Name())
+	if !strings.Contains(string(b), "bops sweep: --only names no bead ids") {
+		t.Errorf("stderr = %q", b)
+	}
+}
+
 func TestGCDetailsPrintsEachRefWithoutControlBytes(t *testing.T) {
 	f, err := os.CreateTemp(t.TempDir(), "out")
 	if err != nil {

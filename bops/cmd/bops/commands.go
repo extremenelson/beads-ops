@@ -430,10 +430,18 @@ func cmdLand(ctx context.Context, m *manifest.Manifest, args []string, asJSON bo
 func cmdSweep(ctx context.Context, m *manifest.Manifest, args []string, asJSON bool, stdout, stderr *os.File) int {
 	fs := newFlagSet("sweep", stderr)
 	dryRun := fs.Bool("dry-run", true, "report what would close without closing it")
+	only := fs.String("only", "", "comma-separated bead ids: act on these only")
 	fs.String("forge", "auto", "auto|github|gitlab|none")
 	fs.Bool("json", false, "")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: bops sweep [--dry-run=false] [--forge auto|github|gitlab|none]")
+		fmt.Fprintln(stderr, "usage: bops sweep [--dry-run=false] [--only <id>,<id>] [--forge auto|github|gitlab|none]")
+		return exitUsage
+	}
+	ids, ok := onlyIDs(fs, *only)
+	if !ok {
+		// An empty list (a preview that listed nothing, a failed expansion)
+		// must not widen into every merged landing.
+		fmt.Fprintln(stderr, "bops sweep: --only names no bead ids")
 		return exitUsage
 	}
 	cfg, err := loadConfig()
@@ -450,7 +458,7 @@ func cmdSweep(ctx context.Context, m *manifest.Manifest, args []string, asJSON b
 		return emit(m, "sweep", asJSON, nil, err, stdout, stderr)
 	}
 	defer store.Close()
-	out, err := intent.Sweep(ctx, env, f, *dryRun)
+	out, err := intent.SweepOnly(ctx, env, f, *dryRun, ids)
 	return emit(m, "sweep", asJSON, out, err, stdout, stderr)
 }
 

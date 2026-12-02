@@ -89,8 +89,9 @@ func MCPTools(m *manifest.Manifest, enableWrites bool) []MCPTool {
 // each carry its --only value as only, <id>@<run> to pin the holder the
 // entry showed (so a claim taken over since is skipped, not released), or
 // the bare id when no run of it can be pinned; gc's would_delete entries carry
-// the id as only. Neither offers an id that is not a valid bead id. sweep
-// takes no --only and closes everything it would.
+// the id as only. Neither offers an id that is not a valid bead id. sweep's
+// would_close entries are bead ids, each its own --only entry: sweep lists an
+// id that is not a valid bead id under invalid_ids, never there.
 func RealRun(c *manifest.Command) string {
 	run := "bops " + c.Name + " --dry-run=false"
 	switch {
@@ -98,6 +99,8 @@ func RealRun(c *manifest.Command) string {
 		return run + " --only <only>,... (each would_release entry's only: <id>@<run>, or the bare id when no run of it can be pinned; skip an entry without one)"
 	case c.Name == "gc":
 		return run + " --only <only>,... (each would_delete entry's only; skip an entry without one)"
+	case c.Name == "sweep":
+		return run + " --only <id>,... (the would_close ids)"
 	case c.Args["only"].Type != "":
 		return run + " --only <id>,... (from the preview)"
 	}

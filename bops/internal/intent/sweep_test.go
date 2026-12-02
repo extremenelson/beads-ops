@@ -339,3 +339,227 @@ func TestSweepSkipsALandingWithAnInvalidID(t *testing.T) {
 		}
 	}
 }
+
+// sweepOnlyFixture is sweepFixture with a second merged landing, x-merged2,
+// that a person's --only did not name.
+func sweepOnlyFixture() (*bdx.Fake, *fakeForge) {
+	b, f := sweepFixture()
+	list := strings.TrimSuffix(string(b.Responses["list --status in_progress --limit 0 --json"]), "]")
+	b.Responses["list --status in_progress --limit 0 --json"] = []byte(list + "," + landedBead("x-merged2", `["bops:landing"]`, refMerged) + "]")
+	b.Responses["label remove x-merged bops:landing"] = []byte(``)
+	b.Responses["show x-merged2 --json"] = []byte(landedBead("x-merged2", `["bops:landing"]`, refMerged))
+	b.Responses["close x-merged2 --reason merged via "+refMerged+" ("+sha+")"] = []byte(``)
+	b.Responses["label remove x-merged2 bops:landing"] = []byte(``)
+	return b, f
+}
+
+func closeCalls(b *bdx.Fake) []string {
+	var ids []string
+	for _, c := range b.Calls {
+		if c[0] == "close" {
+			ids = append(ids, c[1])
+		}
+	}
+	return ids
+}
+
+// --only limits a preview and a real run to the named beads: a merged
+// landing it does not name is neither listed nor closed, and the forge is
+// asked only about named beads.
+func TestSweepOnlyClosesTheNamedBeadsOnly(t *testing.T) {
+	for _, dry := range []bool{true, false} {
+		b, f := sweepOnlyFixture()
+		out, err := intent.SweepOnly(context.Background(), sweepEnv(t, b), f, dry, []string{"x-merged", "x-merged"})
+		if err != nil {
+			t.Fatalf("dry=%v: %v", dry, err)
+		}
+		done := out.Closed
+		if dry {
+			done = out.WouldClose
+		}
+		if !slices.Equal(done, []string{"x-merged"}) || len(out.Pending)+len(out.Unknown)+len(out.Warnings) != 0 || out.Negative() {
+			t.Errorf("dry=%v: %+v", dry, out)
+		}
+		if got := closeCalls(b); !dry && !slices.Equal(got, []string{"x-merged"}) {
+			t.Errorf("closed %v, want x-merged only", got)
+		}
+		if f.calls != 1 {
+			t.Errorf("dry=%v: forge asked %d times, want once (x-merged only)", dry, f.calls)
+		}
+	}
+}
+
+// The preview showed a bead as closable; by the real run its PR is no longer
+// merged (reverted, reopened), so the real run re-checks it, leaves it under
+// pending and is negative.
+func TestSweepOnlyRechecksMergeStateAtRealRunTime(t *testing.T) {
+	b, f := sweepOnlyFixture()
+	env := sweepEnv(t, b)
+	dry, err := intent.SweepOnly(context.Background(), env, f, true, []string{"x-merged"})
+	if err != nil || !slices.Equal(dry.WouldClose, []string{"x-merged"}) {
+		t.Fatalf("preview: %+v, %v", dry, err)
+	}
+	f.merged[refMerged] = forge.No
+	out, err := intent.SweepOnly(context.Background(), env, f, false, []string{"x-merged"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Closed) != 0 || !slices.Equal(out.Pending, []string{"x-merged"}) || !out.Negative() {
+		t.Errorf("%+v (negative %v)", out, out.Negative())
+	}
+	if got := closeCalls(b); len(got) != 0 {
+		t.Errorf("closed %v", got)
+	}
+}
+
+// A named bead that is no longer a closable landing is listed under pending
+// with a warning, and a real run is then negative; one closed already (a
+// rerun) is a warning only; the rest still closes.
+func TestSweepOnlyNamedBeadNoLongerClosable(t *testing.T) {
+	for _, dry := range []bool{true, false} {
+		b, f := sweepOnlyFixture()
+		b.Responses["show x-gone --json"] = []byte(`{"id":"x-gone","status":"in_progress","labels":["run:B"],"created_at":"2026-10-01T00:00:00Z","updated_at":"2026-10-01T00:00:00Z"}`)
+		b.Responses["show x-done --json"] = []byte(`{"id":"x-done","status":"closed","created_at":"2026-10-01T00:00:00Z","updated_at":"2026-10-01T00:00:00Z"}`)
+		// x-open's PR is not merged; x-missing cannot be read.
+		out, err := intent.SweepOnly(context.Background(), sweepEnv(t, b), f, dry, []string{"x-open", "x-gone", "x-done", "x-missing", "x-merged"})
+		if err != nil {
+			t.Fatalf("dry=%v: %v", dry, err)
+		}
+		done := out.Closed
+		if dry {
+			done = out.WouldClose
+		}
+		if !slices.Equal(done, []string{"x-merged"}) {
+			t.Errorf("dry=%v: closed %v", dry, done)
+		}
+		if !slices.Equal(out.Pending, []string{"x-open", "x-gone"}) || !slices.Equal(out.Unknown, []string{"x-missing"}) {
+			t.Errorf("dry=%v: pending %v, unknown %v", dry, out.Pending, out.Unknown)
+		}
+		if out.Negative() == dry {
+			t.Errorf("dry=%v: negative %v; want negative only for a real run", dry, out.Negative())
+		}
+		w := strings.Join(out.Warnings, "\n")
+		for _, want := range []string{"x-gone: not a landed bead in progress", "x-done: closed already", "x-missing: could not be read"} {
+			if !strings.Contains(w, want) {
+				t.Errorf("dry=%v: warnings lack %q: %q", dry, want, out.Warnings)
+			}
+		}
+		if strings.Contains(w, "x-open") {
+			t.Errorf("dry=%v: an unmerged named landing warned: %q", dry, out.Warnings)
+		}
+	}
+}
+
+// A real run whose named beads all closed is not negative even when other
+// landings are pending: they were not asked for.
+func TestSweepOnlyIgnoresUnnamedPendingForTheVerdict(t *testing.T) {
+	b, f := sweepOnlyFixture()
+	out, err := intent.SweepOnly(context.Background(), sweepEnv(t, b), f, false, []string{"x-merged2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(out.Closed, []string{"x-merged2"}) || len(out.Pending) != 0 || out.Negative() {
+		t.Errorf("%+v", out)
+	}
+}
+
+// An empty list never widens into every landing, and an id that is not a
+// valid bead id is refused before bd is asked anything.
+func TestSweepOnlyRefusesAnEmptyListAndAnInvalidID(t *testing.T) {
+	for _, only := range [][]string{{}, {"x;$(id)"}, {"x-merged", "-x"}} {
+		b, f := sweepOnlyFixture()
+		out, err := intent.SweepOnly(context.Background(), sweepEnv(t, b), f, false, only)
+		if err == nil {
+			t.Errorf("only %q: no error: %+v", only, out)
+		}
+		if len(b.Calls) != 0 || f.calls != 0 {
+			t.Errorf("only %q: bd calls %v, forge calls %d", only, b.Calls, f.calls)
+		}
+	}
+}
+
+// With the claim lock on, --only takes the named landing through the same
+// lease-guarded ref delete and close, leaving another merged landing's ref
+// and bead alone; rerun once it is closed, it is a warning, not negative.
+func TestSweepOnlyWithTheLock(t *testing.T) {
+	a, bd := landed(t)
+	bd.add("x-2")
+	mustClaim(t, a, "x-2")
+	landAndFinish(t, a, "x-2")
+	out, err := intent.SweepOnly(bg, a.env, mergedForge{}, false, []string{"x-2"})
+	if err != nil || !slices.Equal(out.Closed, []string{"x-2"}) || out.Negative() {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if liveSHA(t, a, "x-2") != "" || bd.beads["x-2"].Status != "closed" {
+		t.Errorf("x-2: ref=%q status=%s", liveSHA(t, a, "x-2"), bd.beads["x-2"].Status)
+	}
+	if liveSHA(t, a, "x-1") == "" || bd.beads["x-1"].Status == "closed" {
+		t.Errorf("x-1 was not named but changed: ref=%q status=%s", liveSHA(t, a, "x-1"), bd.beads["x-1"].Status)
+	}
+	again, err := intent.SweepOnly(bg, a.env, mergedForge{}, false, []string{"x-2"})
+	if err != nil || len(again.Closed)+len(again.Pending) != 0 || again.Negative() || !strings.Contains(strings.Join(again.Warnings, "\n"), "x-2: closed already") {
+		t.Errorf("rerun: %+v, %v", again, err)
+	}
+}
+
+// A named bead the forge cannot judge stays under unknown, and a real run
+// that leaves it there is negative.
+func TestSweepOnlyNamedUnknownIsNegative(t *testing.T) {
+	b, f := sweepOnlyFixture()
+	f.merged[refMerged] = forge.Unknown
+	out, err := intent.SweepOnly(context.Background(), sweepEnv(t, b), f, false, []string{"x-merged"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(out.Unknown, []string{"x-merged"}) || len(out.Closed) != 0 || !out.Negative() {
+		t.Errorf("%+v (negative %v)", out, out.Negative())
+	}
+}
+
+// bd show answering with another bead (a resolved prefix) is never that
+// bead's verdict: the named id is listed under unknown, not closed already.
+func TestSweepOnlyIgnoresAShowOfAnotherBead(t *testing.T) {
+	b, f := sweepOnlyFixture()
+	b.Responses["show x-6 --json"] = []byte(`{"id":"x-65","status":"closed","created_at":"2026-10-01T00:00:00Z","updated_at":"2026-10-01T00:00:00Z"}`)
+	out, err := intent.SweepOnly(context.Background(), sweepEnv(t, b), f, false, []string{"x-6"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(out.Unknown, []string{"x-6"}) || !out.Negative() || strings.Contains(strings.Join(out.Warnings, "\n"), "closed already") {
+		t.Errorf("%+v", out)
+	}
+}
+
+// A rerun that finds a named bead closed already closes nothing, so it pushes
+// nothing (that would publish the rest of the local ledger) and names bops
+// sync for a close an earlier run could not push.
+func TestSweepOnlyClosedAlreadyPushesNothing(t *testing.T) {
+	b, f := sweepOnlyFixture()
+	b.Responses["show x-done --json"] = []byte(`{"id":"x-done","status":"closed","created_at":"2026-10-01T00:00:00Z","updated_at":"2026-10-01T00:00:00Z"}`)
+	out, err := intent.SweepOnly(context.Background(), sweepEnv(t, b), f, false, []string{"x-done"})
+	if err != nil || out.Negative() || len(out.Pending)+len(out.Closed) != 0 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	for _, c := range b.Calls {
+		if c[0] == "dolt" && (c[1] == "commit" || c[1] == "push") {
+			t.Errorf("a run that closed nothing called %v", c)
+		}
+	}
+	if !strings.Contains(strings.Join(out.Warnings, "\n"), "x-done: closed already, so nothing to close (if an earlier sweep's push failed, bops sync pushes it)") {
+		t.Errorf("warnings = %q", out.Warnings)
+	}
+}
+
+// The claim refs fetched but could not be read: a merged named bead is not
+// closed and is listed under unknown, so the failed run still accounts for it.
+func TestSweepOnlySeenFailureLeavesNamedUnknown(t *testing.T) {
+	a, bd := landed(t)
+	a.git.seenFail = true
+	out, err := intent.SweepOnly(bg, a.env, mergedForge{}, false, []string{"x-1"})
+	if err == nil || !slices.Equal(out.Unknown, []string{"x-1"}) || len(out.Closed) != 0 {
+		t.Errorf("%+v, %v", out, err)
+	}
+	if bd.beads["x-1"].Status == "closed" {
+		t.Error("closed on a failed ref read")
+	}
+}
