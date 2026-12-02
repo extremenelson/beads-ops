@@ -619,13 +619,16 @@ func (o *ClaimOut) fail(err error) (*ClaimOut, error) {
 // Claim takes a bead for this run. Creating the ref decides who owns it, and
 // the ledger only catches up afterward:
 //
-//	bead lock --> already held? --> bd show --> create ref --> pull --> local ledger writes
-//	    |             |               |            |            |            |
-//	ref_contention   held         refused      lost, no     refused or   claimed,
-//	                                           ledger       ledger_      ledger_pending
-//	                                           write        conflict,
-//	                                                        ref deleted
+//	bead lock --> already held? --> stuck? pull --> bd show --> create ref --> pull --> local ledger writes
+//	    |             |                  |              |            |            |            |
+//	ref_contention   held          ledger_conflict   refused      lost, no     refused or   claimed,
+//	                               (no ref pushed)                ledger       ledger_      ledger_pending
+//	                                                              write        conflict,
+//	                                                                           ref deleted
 //
+// The first pull runs only when this clone has a ledger conflict recorded
+// (pullIfStuck): it stops the claim before its ref push while the ledger is
+// still stuck, and clears a record a person's raw-bd resolution left behind.
 // Under lock.mode ref nothing is pushed: the display rides on this
 // machine's next ledger push (publishClaim). A failed pull is a warning,
 // an event and a record status and doctor report (claimPull); a pull that
@@ -689,6 +692,9 @@ func claimLocked(ctx context.Context, env *Env, id string, force bool, from *str
 	}
 	if done, err := env.alreadyHeld(ctx, id, out); done || err != nil {
 		return out, err
+	}
+	if err := env.pullIfStuck(ctx, "claim", id); err != nil {
+		return out.fail(err)
 	}
 	cur, err := env.show(ctx, id)
 	if err != nil {
@@ -922,6 +928,32 @@ func (e *Env) giveBack(ctx context.Context, id, sha, why string, out *ClaimOut) 
 	}
 	e.event("claim", id, "pull_check", OutcomeRefused, sha, nil)
 	return out, nil
+}
+
+// pullIfStuck is a plain claim's pre-check of a stuck ledger, run before the
+// claim ref is pushed. With no conflict recorded for this clone it does
+// nothing. With one recorded it pulls first: a pull that stops on
+// ledger_conflict again is returned, so the claim fails with that code
+// before any ref exists for another machine to see; one that succeeds
+// clears the record (doltPull), so a record left after a person resolved
+// the conflict with raw bd costs one pull and never blocks a claim. Any
+// other failure, or a record that cannot be read, lets the claim go on as
+// it would without a record: its pull after the ref decides.
+func (e *Env) pullIfStuck(ctx context.Context, cmd, id string) error {
+	if e.Store == nil {
+		return nil
+	}
+	if c, err := e.Store.LedgerConflict(); err != nil || c == nil {
+		return nil
+	}
+	// record false: a failure here is only logged; the pull after the ref
+	// records one for status and doctor if it fails too.
+	err := e.claimPull(ctx, cmd, id, false)
+	if !isLedgerConflict(err) {
+		return nil
+	}
+	e.event(cmd, id, "pull_check", OutcomeError, "", err)
+	return err
 }
 
 // giveBackClock bounds giveBackStuck's ref delete, one git push.
