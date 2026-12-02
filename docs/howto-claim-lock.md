@@ -181,7 +181,7 @@ These are the failures `doctor` reports, with the `next` text it prints. Stuck c
 | Failing check, `code` | Cause | Fix |
 |---|---|---|
 | `origin`, `no_origin` | No git remote has the lock remote's name | `git remote add origin <url>`, or set `lock.remote` (or `BOPS_LOCK_REMOTE`) to the remote beside the Dolt ledger |
-| `fetch` or `push`, `git_auth` | The remote refused this machine's credentials | Fix SSH keys or the credential helper; `git ls-remote origin` should work without a prompt |
+| `fetch` or `push`, `git_auth` | The remote refused this machine's credentials, or refused this user access (a gitolite `DENIED`, a GitLab protected branch or a project GitLab says it cannot find) | Fix SSH keys or the credential helper, get this user write access to the repository, correct a misspelled repository path in the remote's URL, or, behind a GitLab IP restriction, connect from an allowed network; `git ls-remote origin` should work without a prompt |
 | `fetch` or `push`, `unreachable` | Network or host down, or the forge refused for a reason no credential fixes, named in the `remote:` lines in `detail`: a rate limit, an IP allow list, or a disabled, archived or read-only repository | Retry once you can reach the remote; for a named refusal, wait out the rate limit, connect from an allowed network, or point `origin` at a writable repository |
 | `lock`, `lock_unsupported` | The forge rejects pushes to `refs/bops/*` | Check branch/ref protection rules on the forge. There's no fallback in v0.1.0 |
 | `dolt_remote`, `remote_mismatch` | No Dolt remote, or it points at a different repository | `bd dolt remote add origin git+<the lock remote's URL>`, or set `lock.mode: none` in `.bops.json` for a one-machine repo |

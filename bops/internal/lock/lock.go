@@ -557,16 +557,15 @@ func parsePorcelain(stdout, ref string) pushStatus {
 	return noStatus
 }
 
-// authSigns are git's, curl's and ssh's own wording, matched in a lower-cased
-// stderr line outside its quotes: git quotes the remote's URL or path, which
-// may hold any text, so a sign must be that wording, never a bare fragment (a
-// lone "403" matched any path containing those digits). Exec runs git with
-// LC_ALL=C, so the wording is not translated.
+// authSigns are git's and curl's own wording, matched in a lower-cased stderr
+// line that git wrote (gitsOwn), outside its quotes: git quotes the remote's
+// URL or path, which may hold any text, so a sign must be that wording, never
+// a bare fragment (a lone "403" matched any path containing those digits).
+// Exec runs git with LC_ALL=C, so the wording is not translated.
 var authSigns = []string{
 	"authentication failed",
 	"could not read username",
 	"could not read password",
-	"permission denied (publickey",
 	"terminal prompts disabled",
 	"returned error: 401", // curl, through git: "The requested URL returned error: 401"
 	"http 401",            // git: "error: RPC failed; HTTP 401 curl 22 ..."
@@ -601,24 +600,51 @@ var forbiddenSigns = []string{
 //     again later.", "Git push is not allowed because this GitLab instance is
 //     currently in (read-only) maintenance mode."
 //
-// GitLab's rate limit is a 429 ("Retry later") and its IP restriction a 404,
-// which never read as auth failures.
+// GitLab's rate limit is a 429 ("Retry later"), which never reads as an auth
+// failure; its IP restriction is a 404 whose body is a forgeDenial.
 var forgeRefusal = regexp.MustCompile(`^remote:\s*(?:error:\s*)?(?:repository \S+ is disabled\b|.*(?:access to this repository has been disabled|this repository was archived so it is read-only|has an ip allow list enabled|rate limit exceeded|exceeded a secondary rate limit|can't push code to an archived project|can't push code to a read-only gitlab instance|repository is temporarily read-only|currently in \(read-only\) maintenance mode))`)
 
-// forgeDenial is a forge refusing the user, at the start of a line: GitHub over
-// ssh writes "ERROR: Permission to o/r.git denied to u."; over https "remote:
-// Invalid username or token. ..."; GitLab "remote: ERROR: You are not allowed
-// to push code to this project." The server writes every remote: line, so only
-// these lines count there, never a sign somewhere inside one.
-var forgeDenial = regexp.MustCompile(`^(?:remote:\s*)?(?:error:\s*)?(?:permission to \S+ denied to |invalid username or token|you are not allowed to push code)`)
+// forgeDenial is a forge refusing the user, at the start of a lower-cased line
+// that git did not write (gitsOwn). The server writes every remote: line, and
+// over ssh it writes lines with no prefix at all, so only these count there,
+// never a sign somewhere inside one; a line with an unpaired quote counts
+// only on a remote: line:
+//   - GitHub over ssh: "ERROR: Permission to o/r.git denied to u."; over https
+//     "remote: Invalid username or token. ..."
+//   - GitLab: "remote: ERROR: You are not allowed to push code to this
+//     project." (gitlab.com over ssh), and from its pre-receive hook, over
+//     ssh and https, "remote: GitLab: You are not allowed to push code to
+//     protected branches on this project." or "... to force push code to a
+//     protected branch ...". A project the user may not see is "The project
+//     you were looking for could not be found or you don't have permission
+//     to view it.", whatever the reason: no access, an IP restriction, or no
+//     such project (lib/gitlab/git_access.rb, checks/branch_check.rb).
+//   - gitolite: "FATAL: W any o/r u DENIED by fallthru" before git starts,
+//     and from its update hook "remote: FATAL: W refs/x o/r u DENIED by
+//     <rule>"; the access is R, W, +, C, D or M.
+var forgeDenial = regexp.MustCompile(`^(?:remote:\s*)?(?:(?:error|gitlab|fatal):\s*)?(?:permission to \S+ denied to |invalid username or token|you are not allowed to (?:force )?push code|the project you were looking for could not be found or you don't have permission|[rwcdm+]+ \S+ \S+ \S+ denied by )`)
+
+// sshDenial is ssh refusing the key, which it writes as its own line: "u@h:
+// Permission denied (publickey)." (older OpenSSH wrote no "u@h: "), listing
+// the server's methods in its order, so publickey need not come first.
+var sshDenial = regexp.MustCompile(`^(?:\S+@\S+: )?permission denied \([^)]*\bpublickey`)
+
+// gitsOwn reports whether a stderr line is git's own message, which opens with
+// a lower-case "fatal:" or "error:". A server writes its ssh banner, and any
+// line before git starts, with no remote: prefix, and gitolite's "FATAL:" and
+// GitHub's "ERROR:" are upper case; a banner that copies git's prefix as well
+// is not told apart.
+func gitsOwn(line string) bool {
+	return strings.HasPrefix(line, "fatal:") || strings.HasPrefix(line, "error:")
+}
 
 // quoted spans a git message's single-quoted URL or path, from its first quote
 // to its last, since the path itself may hold a quote.
 var quoted = regexp.MustCompile(`'.*'`)
 
-// stderrLines splits stderr into trimmed, lower-cased lines.
+// stderrLines splits stderr into trimmed lines.
 func stderrLines(stderr string) []string {
-	lines := strings.FieldsFunc(strings.ToLower(stderr), func(r rune) bool { return r == '\n' || r == '\r' })
+	lines := strings.FieldsFunc(stderr, func(r rune) bool { return r == '\n' || r == '\r' })
 	for i := range lines {
 		lines[i] = strings.TrimSpace(lines[i])
 	}
@@ -629,7 +655,7 @@ func stderrLines(stderr string) []string {
 // refusal that no credential fixes.
 func forgeRefused(stderr string) bool {
 	for _, line := range stderrLines(stderr) {
-		if forgeRefusal.MatchString(line) {
+		if forgeRefusal.MatchString(strings.ToLower(line)) {
 			return true
 		}
 	}
@@ -641,18 +667,20 @@ func forgeRefused(stderr string) bool {
 // excused reports.
 func authFailed(stderr string) (auth, excused bool) {
 	named := forgeRefused(stderr)
-	for _, line := range stderrLines(stderr) {
-		if strings.Count(line, "'")%2 == 1 {
+	for _, raw := range stderrLines(stderr) {
+		line := strings.ToLower(raw)
+		if strings.Count(line, "'")%2 == 1 && !strings.HasPrefix(line, "remote:") {
 			// An unpaired quote: a URL or path holding a quote, or cut by a
 			// newline. Only git's own text before the first quote is read.
-			if !strings.HasPrefix(line, "fatal:") && !strings.HasPrefix(line, "error:") {
+			if !gitsOwn(raw) {
 				continue
 			}
 			line, _, _ = strings.Cut(line, "'")
-		} else if forgeDenial.MatchString(line) {
+		} else if !gitsOwn(raw) && (forgeDenial.MatchString(line) || sshDenial.MatchString(line)) {
 			return true, false
-		} else if strings.HasPrefix(line, "remote:") {
-			continue
+		}
+		if !gitsOwn(raw) {
+			continue // a remote: line, or a line the server wrote over ssh
 		}
 		line = quoted.ReplaceAllString(line, "''")
 		for _, sign := range authSigns {

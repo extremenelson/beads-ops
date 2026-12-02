@@ -920,6 +920,39 @@ func TestFailureClassifiesOnlyGitsAuthWording(t *testing.T) {
 		{"ERROR: Permission to git/git.git denied to someone.\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.", CodeAuth},
 		{"remote: \nremote: ========================================================================\nremote: \nremote: ERROR: You are not allowed to push code to this project.\n\nremote: \nfatal: Could not read from remote repository.", CodeAuth},
 		{"remote: Invalid username or token. Password authentication is not supported for Git operations.", CodeAuth},
+		// Captured from git 2.56 and OpenSSH 10 against gitolite 3.6.12 (Debian's
+		// gitolite3): a read or write it refuses before git starts, and a ref its
+		// update hook refuses, by fallthrough or by a deny rule.
+		{"FATAL: R any o/secret bob DENIED by fallthru\n(or you mis-spelled the reponame)\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.", CodeAuth},
+		{"FATAL: W any o/r bob DENIED by fallthru\n(or you mis-spelled the reponame)\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.", CodeAuth},
+		{"remote: FATAL: W refs/bops/claims/x-1 o/branches bob DENIED by fallthru        \nremote: error: hook declined to update refs/bops/claims/x-1        \nerror: failed to push some refs to '127.0.0.1:o/branches'", CodeAuth},
+		{"remote: FATAL: W refs/bops/claims/x-1 o/branches bob DENIED by refs/bops/        \nremote: error: hook declined to update refs/bops/claims/x-1        \nerror: failed to push some refs to '127.0.0.1:o/branches'", CodeAuth},
+		// The same lines for a rewind or a delete its update hook refuses
+		// (gitolite's access letters + and D), and lines that only look like one:
+		{"remote: FATAL: + refs/bops/claims/x-1 o/branches bob DENIED by fallthru\nremote: error: hook declined to update refs/bops/claims/x-1\nerror: failed to push some refs to '127.0.0.1:o/branches'", CodeAuth},
+		{"remote: FATAL: D refs/bops/claims/x-1 o/branches bob DENIED by fallthru\nremote: error: hook declined to update refs/bops/claims/x-1\nerror: failed to push some refs to '127.0.0.1:o/branches'", CodeAuth},
+		{"Notice: logins from 203.0.113.7 were denied by policy\nfatal: the remote end hung up unexpectedly", CodeUnreachable},
+		{"fatal: w a b c denied by x\nfatal: the remote end hung up unexpectedly", CodeUnreachable},
+		// Captured from git 2.56 against GitLab CE 19.6 in a local container: a
+		// developer's push to a protected branch (https and ssh show the same
+		// lines), a force push to one, and a project the user may not see or
+		// that does not exist, over https and ssh.
+		{"remote: GitLab: You are not allowed to push code to protected branches on this project.\nerror: failed to push some refs to 'http://127.0.0.1:8929/root/r.git'", CodeAuth},
+		{"remote: GitLab: You are not allowed to force push code to a protected branch on this project.\nerror: failed to push some refs to 'ssh://127.0.0.1:2224/root/r.git'", CodeAuth},
+		{"remote: The project you were looking for could not be found or you don't have permission to view it.\nfatal: repository 'http://127.0.0.1:8929/root/r.git/' not found", CodeAuth},
+		{"remote: \nremote: ========================================================================\nremote: \nremote: The project you were looking for could not be found or you don't have permission to view it.\nremote: \nremote: ========================================================================\nremote: \nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.", CodeAuth},
+		{"remote: HTTP Basic: Access denied. If a password was provided for Git authentication, the password was incorrect or you're required to use a token instead of a password. If a token was provided, it was either incorrect, expired, or improperly scoped. See http://127.0.0.1:8929/help/topics/git/troubleshooting_git.md#error-on-git-fetch-http-basic-access-denied\nfatal: Authentication failed for 'http://127.0.0.1:8929/root/r.git/'", CodeAuth},
+		// gitlab.com's ssh opens its lines with "ERROR: ", as captured above:
+		{"remote: ERROR: The project you were looking for could not be found or you don't have permission to view it.\nfatal: Could not read from remote repository.", CodeAuth},
+		// Over ssh the server's banner reaches stderr with no remote: prefix; git's
+		// wording inside it is not git's. Captured from OpenSSH 10 against an sshd
+		// whose Banner holds that wording, before a forced command fails or ssh
+		// refuses the key:
+		{"Notice: after 3 authentication failed attempts your IP is blocked.\nIf you see Permission denied (publickey), add your key.\nmaintenance in progress\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.", CodeUnreachable},
+		{"Notice: after 3 authentication failed attempts your IP is blocked.\nIf you see Permission denied (publickey), add your key.\ndown@127.0.0.1: Permission denied (publickey,password).\nfatal: Could not read from remote repository.", CodeAuth},
+		{"ERROR: authentication failed too often; HTTP 401 means terminal prompts disabled\nfatal: the remote end hung up unexpectedly", CodeUnreachable},
+		{"Permission denied (publickey).\nfatal: Could not read from remote repository.", CodeAuth},
+		{"git@h: Permission denied (gssapi-keyex,gssapi-with-mic,publickey).\nfatal: Could not read from remote repository.", CodeAuth},
 		// The server writes remote: lines, and a quoted URL or path may hold any text.
 		{"remote: authentication failed for the mirror, retrying\nfatal: the remote end hung up unexpectedly", CodeUnreachable},
 		{"remote: see https://h/docs (HTTP 403 means permission denied (publickey))\r\nfatal: the remote end hung up unexpectedly", CodeUnreachable},
@@ -943,13 +976,12 @@ func TestFailureClassifiesOnlyGitsAuthWording(t *testing.T) {
 		{"remote: API rate limit exceeded for 203.0.113.7.\nerror: RPC failed; result=22, HTTP code = 403", CodeUnreachable},
 		{"fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 429", CodeUnreachable},
 		// GitLab's git access messages (its documented response bodies), and
-		// its rate limit (429, "Retry later") and IP restriction (a 404):
+		// its rate limit (429, "Retry later"):
 		{"remote: You can't push code to an archived project.\nfatal: unable to access 'https://gitlab.com/o/r.git/': The requested URL returned error: 403", CodeUnreachable},
 		{"remote: You can't push code to a read-only GitLab instance.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeUnreachable},
 		{"remote: The repository is temporarily read-only. Please try again later.\nerror: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403", CodeUnreachable},
 		{"remote: Git push is not allowed because this GitLab instance is currently in (read-only) maintenance mode.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeUnreachable},
 		{"remote: Retry later\nfatal: unable to access 'https://gitlab.com/o/r.git/': The requested URL returned error: 429", CodeUnreachable},
-		{"remote: The project you were looking for could not be found or you don't have permission to view it.\nfatal: repository 'https://gitlab.com/o/r.git/' not found", CodeUnreachable},
 		// A forge's reason only excuses the 403: a credential refusal beside it,
 		// or a reason that is not on a remote: line, still reads as git_auth.
 		{"remote: This repository was archived so it is read-only.\nfatal: Authentication failed for 'https://h/o/r.git/'", CodeAuth},
@@ -1088,6 +1120,40 @@ func TestFailureClassifiesRealGitForgeRefusals(t *testing.T) {
 			}
 			if d := l.Doctor(ctx); len(d.Checks) < 2 || d.Checks[1].ID != "fetch" || strings.Contains(d.Checks[1].Next, "remote: lines of detail") != named {
 				t.Errorf("doctor's fetch next does not follow the refusal (%v): %+v", named, d.Checks)
+			}
+		})
+	}
+}
+
+// Real git over an ssh command that writes what a server wrote before git
+// started (captured from gitolite and an sshd banner) and exits: the server's
+// lines reach stderr with no remote: prefix, beside git's own.
+func TestFailureClassifiesRealGitSSHServerLines(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	for _, tc := range []struct{ name, stderr, code string }{
+		{"gitolite read", "FATAL: R any o/r bob DENIED by fallthru\n(or you mis-spelled the reponame)\n", CodeAuth},
+		{"gitlab not found", "remote: \nremote: The project you were looking for could not be found or you don't have permission to view it.\nremote: \n", CodeAuth},
+		{"banner", "Notice: after 3 authentication failed attempts your IP is blocked.\nIf you see Permission denied (publickey), add your key.\nmaintenance in progress\n", CodeUnreachable},
+		{"banner and key refused", "Notice: after 3 authentication failed attempts your IP is blocked.\nbob@h: Permission denied (publickey).\n", CodeAuth},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			script := filepath.Join(dir, "fake-ssh")
+			if err := os.WriteFile(filepath.Join(dir, "stderr.txt"), []byte(tc.stderr), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(script, []byte("#!/bin/sh\ncat '"+filepath.Join(dir, "stderr.txt")+"' >&2\nexit 1\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GIT_SSH_COMMAND", script)
+			repo := filepath.Join(dir, "repo")
+			sh(t, dir, "init", "-q", repo)
+			sh(t, repo, "remote", "add", "origin", "git@h:o/r.git")
+			l := &Lock{Git: Exec{Dir: repo}}
+			_, _, err := l.Live(ctx, "x-1")
+			if CodeOf(err) != tc.code {
+				t.Fatalf("code %q, want %q: %v", CodeOf(err), tc.code, err)
 			}
 		})
 	}
