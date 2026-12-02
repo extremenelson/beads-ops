@@ -412,15 +412,15 @@ func (c StaleClaim) pinRun() string {
 	return c.Run
 }
 
-// outsideBops reports a claim bops did not make: one with a ref whose run is
-// empty, or a ledger-only one none of whose run: labels labelPin counts (bops
+// outsideBops reports a claim bops did not make: one with a ref that names no
+// run (empty, or "-", which bops never writes), or a ledger-only one none of whose run: labels labelPin counts (bops
 // writes a ULID run, which validRun always accepts). It reads every label, not
 // Run, so the outcome does not depend on the order bd lists them in, and it
 // counts the same labels the pin does: a claim reap would offer to release
 // unnamed always has a pin.
 func (c StaleClaim) outsideBops() bool {
 	if c.Source != "ledger" || c.issue == nil {
-		return c.Run == ""
+		return c.Run == "" || c.Run == "-"
 	}
 	return c.labelPin() == ""
 }
