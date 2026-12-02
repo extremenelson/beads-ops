@@ -60,13 +60,13 @@ Do not close beads yourself. `bops sweep` previews which landed beads have merge
 
 - **`refused`, `not held by this run`:** you are in the wrong directory, or another run owns the bead. Check `pwd` first.
 - **`release --reason done` is `refused` with `no land record`:** rerun `bops land`, then release again; you still hold the bead. With no PR to land, use `--reason scope`.
-- **`lost`:** another run holds the bead now; `holder` says who. Stop and tell the person. A refused note's text is at `saved_to`.
-- **`sync` lists `lost_claims`:** those beads were taken over. Stop work on them.
-- **`unreachable` or `git_auth`:** `bops` could not reach `origin`. Follow `retry`, or run the credential command in `error`.
-- **`could not save run state` or `state lock`:** another `bops` process is busy. Retry once, shortly.
+- **`lost`:** another run holds it now; `holder` says who. Stop and tell the person. A refused note's text is at `saved_to`.
+- **`sync` lists `lost_claims`:** taken over; stop work on them.
+- **`unreachable`, `git_auth`:** follow `retry`, or run the credential command in `error`. **`forge_refused`:** stop; report its `remote:` reason.
+- **`could not save run state`, `state lock`:** another `bops` process is busy. Retry once, shortly.
 - **`ref_contention`:** another `bops` process here has the bead briefly. Rerun after a few seconds, at most 3 times. A refused note's text is at `saved_to`.
 - **A write failed or lost its answer:** rerun it unchanged; if it landed, it answers `replayed: true`.
-- **`ledger_pending: true`:** you still own the bead. Run `bops sync`, and report it if that does not clear it.
+- **`ledger_pending: true`:** you still own the bead. Run `bops sync`; report it if that does not clear it.
 - **Moving machines:** after `bops note` and a branch push, the person runs `bops claim --resume <id>` from the new machine's worktree. Never in an autonomous loop.
 - **A reviewer asks for changes after `release --reason done`:** run `bops claim --resume <id>` from a worktree, then continue from step 4. Only the actor who landed it can.
 - **`stranded_holds`:** a removed worktree's hold; if abandoned, run `bops release <id> --reason abandoned` from any worktree of this clone. **`pending_releases`:** given back, not yet pushed or deleted; run `bops sync`.

@@ -1086,7 +1086,11 @@ func Land(ctx context.Context, env *Env, id string, o LandOpts) (*LandOut, error
 	} else {
 		_, owned, err := env.checkHold(ctx, id)
 		if err != nil {
-			return &LandOut{ID: id, Outcome: OutcomeUnreachable, OpID: op}, err
+			outcome := OutcomeUnreachable
+			if lock.CodeOf(err) == lock.CodeForgeRefused {
+				outcome = OutcomeError // lasts until a person acts: no retry
+			}
+			return &LandOut{ID: id, Outcome: outcome, OpID: op}, err
 		}
 		if !owned {
 			holder, err := env.dropLost(ctx, id)

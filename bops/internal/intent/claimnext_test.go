@@ -253,6 +253,23 @@ func TestClaimNextRefusesWhenEveryCandidateIsTaken(t *testing.T) {
 	}
 }
 
+// A lasting forge refusal stops the walk too, with no retry advice.
+func TestClaimNextStopsOnForgeRefusal(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	bd.add("x-2")
+	a := client(t, remote, "A", bd)
+	a.git.forge = "This repository was archived so it is read-only."
+
+	out, err := intent.ClaimNext(bg, a.env)
+	if lock.CodeOf(err) != lock.CodeForgeRefused || out == nil || out.Outcome != intent.OutcomeError || out.Retry != "" || out.ID != "x-1" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if len(out.Skipped) != 0 || bd.count("show x-2") != 0 {
+		t.Errorf("walk went on past a forge refusal: %+v, calls %v", out, bd.calls)
+	}
+}
+
 // An unreachable remote stops the walk: the next candidate would meet it too.
 func TestClaimNextStopsOnUnreachable(t *testing.T) {
 	remote, bd := bareRemote(t), newBD()

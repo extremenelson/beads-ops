@@ -160,8 +160,9 @@
    is :error. :reason on a refusal is release's `detail` (release's own
    `reason` is the release reason, kept as :release-reason) or claim's and
    land's `reason`. :error is a run that could not complete (exit 1, or 2 for
-   usage): `code` is the stable code (unreachable, git_auth, lock_unsupported,
-   no_origin, remote_mismatch, ...) and :bops-outcome is bops's own outcome
+   usage): `code` is the stable code (unreachable, git_auth, forge_refused,
+   lock_unsupported, no_origin, remote_mismatch, ...) and :bops-outcome is
+   bops's own outcome
    (unreachable carries :retry and :side-effects). Every map keeps the raw
    document as :doc."
   [command exit doc]

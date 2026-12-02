@@ -228,6 +228,37 @@ func TestRenewOfflineStopsAtTheFirstUnreachableBead(t *testing.T) {
 	}
 }
 
+// A forge refusing for a lasting reason is outcome error, code forge_refused,
+// which a supervisor stops on; the rest are not tried. A rate limit stays
+// unreachable, which is retried.
+func TestRenewForgeRefusalIsAnErrorToStopOn(t *testing.T) {
+	for _, tc := range []struct{ reason, code, outcome string }{
+		{"This repository was archived so it is read-only.", lock.CodeForgeRefused, intent.OutcomeError},
+		{"API rate limit exceeded for 203.0.113.7.", lock.CodeUnreachable, intent.OutcomeUnreachable},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			bd.add("x-2")
+			a := client(t, remote, "A", bd)
+			mustClaim(t, a, "x-1")
+			mustClaim(t, a, "x-2")
+			a.git.forge = tc.reason
+			out, err := intent.Renew(bg, a.env, []string{"x-1", "x-2"})
+			if lock.CodeOf(err) != tc.code {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			renewed(t, out, map[string]string{"x-1": tc.outcome, "x-2": tc.outcome})
+			if b := out.Beads[0]; b.Code != tc.code || !strings.Contains(b.Reason, tc.reason) {
+				t.Errorf("x-1 = %+v", b)
+			}
+			if b := out.Beads[1]; b.Code != tc.code || !strings.Contains(b.Reason, "not tried") {
+				t.Errorf("x-2 = %+v", b)
+			}
+		})
+	}
+}
+
 // A hold from before the claim lock is still held, but has no ref to renew.
 func TestRenewRefusesALegacyHoldAndKeepsIt(t *testing.T) {
 	remote, bd := bareRemote(t), newBD()

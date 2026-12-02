@@ -141,7 +141,7 @@ func TestDoctorPushForgeRefusal(t *testing.T) {
 	}
 	d := s.lock.Doctor(ctx)
 	wantStatuses(t, d, map[string]string{"origin": CheckOK, "fetch": CheckOK, "push": CheckFail, "lock": CheckSkip})
-	if c := checkOf(t, d, "push"); c.Code != CodeUnreachable || !strings.Contains(c.Next, "remote: lines of detail") {
+	if c := checkOf(t, d, "push"); c.Code != CodeForgeRefused || !strings.Contains(c.Next, "remote: lines of detail") || !strings.Contains(c.Next, "archived") || !strings.Contains(c.Next, "do not retry") {
 		t.Errorf("push = %+v", c)
 	}
 }
@@ -150,7 +150,8 @@ func TestDoctorPushForgeRefusal(t *testing.T) {
 // the refusal too, a named forge reason apart from a plain 403.
 func TestDoctorLockProbeRefusal(t *testing.T) {
 	for _, tc := range []struct{ name, stderr, code, next string }{
-		{"forge reason", "remote: This repository was archived so it is read-only.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeUnreachable, "remote: lines of detail"},
+		{"lasting forge reason", "remote: This repository was archived so it is read-only.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeForgeRefused, "do not retry: a person must act on the reason origin gave in the remote: lines of detail"},
+		{"passing forge reason", "remote: Git push is not allowed because this GitLab instance is currently in (read-only) maintenance mode.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeUnreachable, "wait out the rate limit, maintenance or read-only spell origin named in the remote: lines of detail"},
 		{"plain 403", "fatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeAuth, "fix the credentials"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -178,6 +179,46 @@ func TestDoctorForgeRefusingRefs(t *testing.T) {
 	d := s.lock.Doctor(ctx)
 	wantStatuses(t, d, map[string]string{"origin": CheckOK, "fetch": CheckOK, "push": CheckOK, "lock": CheckFail})
 	if c := checkOf(t, d, "lock"); c.Code != CodeLockUnsupported || c.Next == "" {
+		t.Errorf("lock = %+v", c)
+	}
+}
+
+// A hook that rejects the probe naming a forge's reason is that reason, not
+// ref rules: the check says so and not to retry.
+func TestDoctorHookNamingAForgeReason(t *testing.T) {
+	s, r := doctorSide(t)
+	hook := filepath.Join(r, "hooks", "pre-receive")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\necho \"GitLab: You can't push code to an archived project.\" >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	d := s.lock.Doctor(ctx)
+	wantStatuses(t, d, map[string]string{"origin": CheckOK, "fetch": CheckOK, "push": CheckOK, "lock": CheckFail})
+	if c := checkOf(t, d, "lock"); c.Code != CodeForgeRefused || !strings.Contains(c.Next, "do not retry") || strings.Contains(c.Next, "ref rules") {
+		t.Errorf("lock = %+v", c)
+	}
+}
+
+// A hook that refuses the second probe push naming a forge reason is that
+// reason, not the lease holding: the check fails rather than pass. (Git
+// checks the lease before it sends, so this is the forge's answer as a
+// proxy or server-side lease would give it.)
+func TestDoctorSecondProbeHookNamingAForgeReason(t *testing.T) {
+	s, _ := doctorSide(t)
+	creates := 0
+	s.git.before = func(c Cmd) (Output, error, bool) {
+		if !isPush(c) || c.Args[1] == "--dry-run" || strings.HasPrefix(c.Args[len(c.Args)-1], ":") {
+			return Output{}, nil, false
+		}
+		if creates++; creates < 2 {
+			return Output{}, nil, false
+		}
+		ref := strings.SplitN(c.Args[len(c.Args)-1], ":", 2)[1]
+		return Output{
+			Stdout: "To h:o/r.git\n!\t" + c.Args[len(c.Args)-1] + "\t[remote rejected] (pre-receive hook declined)\nDone\n",
+			Stderr: "remote: API rate limit exceeded for 203.0.113.7.\nerror: failed to push some refs to 'h:o/r.git'",
+		}, errors.New("exit status 1"), ref != ""
+	}
+	if c := checkOf(t, s.lock.Doctor(ctx), "lock"); c.Status != CheckFail || c.Code != CodeUnreachable || !strings.Contains(c.Next, "wait out") {
 		t.Errorf("lock = %+v", c)
 	}
 }

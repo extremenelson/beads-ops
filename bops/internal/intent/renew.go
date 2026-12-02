@@ -53,9 +53,12 @@ const CodeLegacyHold = "legacy_hold"
 // note. A bead whose ref could not be refreshed (offline, or another bops
 // process on this machine kept the bead busy) keeps its hold and makes the
 // run an error, so the caller retries; the other beads are still renewed,
-// except that once the remote is unreachable or refuses the credentials, the
-// beads after it are not tried. With lock.mode none there is no ref, a claim
-// ages from the ledger, and renew refuses to run.
+// except that once the remote is unreachable, refuses the credentials or
+// refuses for a lasting reason, the beads after it are not tried. A lasting
+// forge refusal (a disabled or archived repository, an IP allow list) is
+// outcome error, code forge_refused, which a caller stops on rather than
+// retries. With lock.mode none there is no ref, a claim ages from the
+// ledger, and renew refuses to run.
 func Renew(ctx context.Context, env *Env, ids []string) (*RenewOut, error) {
 	out := &RenewOut{Beads: []RenewBead{}, Warnings: []string{}}
 	if len(ids) == 0 {
@@ -86,7 +89,7 @@ func Renew(ctx context.Context, env *Env, ids []string) (*RenewOut, error) {
 				Reason: "not tried: the remote failed for " + down.ID}
 		default:
 			b = env.renewOne(ctx, id, &out.Warnings)
-			if b.Code == lock.CodeUnreachable || b.Code == lock.CodeAuth {
+			if lock.RemoteDown(b.Code) {
 				down = &b
 			}
 		}
@@ -106,11 +109,13 @@ func Renew(ctx context.Context, env *Env, ids []string) (*RenewOut, error) {
 	return out, nil
 }
 
-// worseCode picks the code a caller should act on first: credentials, then
-// the network, then whatever came first.
+// worseCode picks the code a caller should act on first: a forge refusal no
+// retry fixes, then credentials, then the network, then whatever came first.
 func worseCode(have, next string) string {
 	rank := func(c string) int {
 		switch c {
+		case lock.CodeForgeRefused:
+			return 4
 		case lock.CodeAuth:
 			return 3
 		case lock.CodeUnreachable:
