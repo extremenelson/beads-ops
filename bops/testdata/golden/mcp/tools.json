@@ -178,7 +178,7 @@
             "type": "string"
           },
           "only": {
-            "description": "Comma-separated bead ids, normally the ones a preview listed under would_release: act on these only. <id>@<run> also pins the holder the preview showed: a claim held now by another run is listed under skipped, not released. Each would_release entry's only is the entry to pass: <id>@<run>, or the bare id when no run of it can be pinned (empty, - or outside A-Z a-z 0-9 . _ : -); none when the id is not a valid bead id. One that is no longer a stale claim is listed under skipped; an empty list is a usage error. A claim made outside bops (no run label, no ref) is released only when named here.",
+            "description": "Comma-separated bead ids, normally the ones a preview listed under would_release: act on these only. <id>@<run> also pins the holder the preview showed: a claim held now by another run is listed under skipped, not released. Each would_release entry's only is the entry to pass: <id>@<run>, or the bare id when no run of it can be pinned (empty, - or outside A-Z a-z 0-9 . _ : -); none when the id is not a valid bead id. One that is no longer a stale claim is listed under skipped; an empty list is a usage error. A claim made outside bops (no ref, and no shell-safe run label) is released only when named here.",
             "type": "string"
           }
         },
