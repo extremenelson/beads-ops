@@ -758,3 +758,184 @@ func TestReleaseOnAStuckLedgerSaysAPersonMustResolveIt(t *testing.T) {
 		t.Errorf("warnings = %v", out.Warnings)
 	}
 }
+
+// resumeOnAStuckLedger lands x-1 as run A, then has B resume it with the
+// ledger stuck from B's pull on. It returns the landing ref's value.
+func resumeOnAStuckLedger(t *testing.T) (a, b *rig, bd *fakeBD, landing string) {
+	t.Helper()
+	remote := bareRemote(t)
+	bd = newBD()
+	bd.add("x-1")
+	a = client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	landAndFinish(t, a, "x-1")
+	landing = liveSHA(t, a, "x-1")
+	b = client(t, remote, "B", bd)
+	stuckAfter(t, bd, 0)
+	bd.calls = nil
+	return a, b, bd, landing
+}
+
+// claim --resume whose pull stops on ledger_conflict puts the landing ref
+// back as it was and fails with that code, writing nothing to the ledger.
+func TestClaimResumeOnAStuckLedgerPutsTheLandingRefBack(t *testing.T) {
+	_, b, bd, landing := resumeOnAStuckLedger(t)
+	out, err := intent.ClaimResume(bg, b.env, "x-1")
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || out.Outcome != intent.OutcomeError || out.LedgerPending || out.RefPending {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	if liveSHA(t, b, "x-1") != landing {
+		t.Fatal("the landing ref was not put back")
+	}
+	if ref, err := b.env.Lock.Read(bg, "x-1"); err != nil || ref.State != lock.StateLanding || ref.Run != "A" {
+		t.Errorf("ref = %+v, %v", ref, err)
+	}
+	if bd.wrote("x-1") {
+		t.Errorf("the ledger was written: %v", bd.calls)
+	}
+	if _, held := b.env.Lock.Journal.Entry("x-1"); held {
+		t.Error("the resume is still journalled")
+	}
+	bd.fail = nil // resolved: a later resume takes it
+	c := rigAt(t, b.dir, "B", bd)
+	if out, err := intent.ClaimResume(bg, c.env, "x-1"); err != nil || out.Outcome != intent.OutcomeClaimed {
+		t.Fatalf("resume once resolved: %+v, %v", out, err)
+	}
+}
+
+// A held bead resumed from another machine goes back to the run that held
+// it, whose journal still matches the ref.
+func TestClaimResumeOnAStuckLedgerPutsAHeldRefBack(t *testing.T) {
+	a, b, _ := reapWorld(t, "x-1")
+	b.env.Lock.Machine = "far"
+	mustForce(t, b, "x-1")
+	held := liveSHA(t, b, "x-1")
+	stuckAfter(t, a.bd, 0)
+	a.bd.calls = nil
+	out, err := intent.ClaimResume(bg, a.env, "x-1")
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || out.Outcome != intent.OutcomeError {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	if liveSHA(t, a, "x-1") != held || a.bd.wrote("x-1") {
+		t.Fatalf("the ref was not put back, or the ledger was written: %v", a.bd.calls)
+	}
+	if e, ok := b.env.Lock.Journal.Entry("x-1"); !ok || e.SHA != held {
+		t.Errorf("B's hold = %+v, %t", e, ok)
+	}
+	if _, ok := a.env.Lock.Journal.Entry("x-1"); ok {
+		t.Error("A still journals the resume")
+	}
+}
+
+// pushOf fails every push of one commit, as an unreachable remote would.
+type pushOf struct {
+	lock.Git
+	sha string
+}
+
+func (p *pushOf) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
+	if c.Args[0] == "push" && strings.HasPrefix(c.Args[len(c.Args)-1], p.sha+":") {
+		return lock.Output{Stderr: "fatal: unable to access remote"}, errors.New("exit status 128")
+	}
+	return p.Git.Run(ctx, c)
+}
+
+// A put-back that fails leaves this run holding the resumed bead with its
+// display owed, and says how to recover: once the conflict is resolved,
+// bops sync writes the display.
+func TestClaimResumeWhosePutBackFailsKeepsTheHoldPending(t *testing.T) {
+	_, b, bd, landing := resumeOnAStuckLedger(t)
+	b.env.Lock.Git = &pushOf{Git: b.git, sha: landing}
+	out, err := intent.ClaimResume(bg, b.env, "x-1")
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || !out.LedgerPending || out.Generation == 0 || out.ClaimedAt.IsZero() {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.Contains(w, "once the conflict is resolved, bops sync writes it") }) {
+		t.Errorf("warnings = %v", out.Warnings)
+	}
+	resumed := liveSHA(t, b, "x-1")
+	if resumed == landing || bd.wrote("x-1") {
+		t.Fatalf("the ref should stay resumed with no ledger write: %v", bd.calls)
+	}
+	if e, ok := b.env.Lock.Journal.Entry("x-1"); !ok || e.SHA != resumed || !e.LedgerPending {
+		t.Fatalf("hold = %+v, %t", e, ok)
+	}
+	bd.fail = nil
+	c := rigAt(t, b.dir, "B", bd)
+	if _, err := intent.Sync(bg, c.env, false); err != nil {
+		t.Fatal(err)
+	}
+	n := bd.beads["x-1"]
+	if n.Status != "in_progress" || !slices.Contains(n.Labels, "run:B") || slices.Contains(n.Labels, "bops:landing") {
+		t.Errorf("sync did not write the resumed display: %+v", n)
+	}
+}
+
+// A ref another run moved while the resume pulled is left to it: the
+// put-back's lease fails, the resume names the holder and drops its hold.
+func TestClaimResumeOnAStuckLedgerLeavesARefMovedMeanwhile(t *testing.T) {
+	a, b, bd, _ := resumeOnAStuckLedger(t)
+	stuck := bd.fail
+	bd.fail = func(args []string) error {
+		if strings.Join(args, " ") == "dolt pull" {
+			takeOver(t, a, "x-1") // A takes the ref back while B pulls
+		}
+		return stuck(args)
+	}
+	out, err := intent.ClaimResume(bg, b.env, "x-1")
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || out.Holder == nil || out.LedgerPending {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	if ref, err := a.env.Lock.Read(bg, "x-1"); err != nil || ref.Run != "A" || ref.State != lock.StateHeld {
+		t.Errorf("ref = %+v, %v; want A's takeover", ref, err)
+	}
+	if _, held := b.env.Lock.Journal.Entry("x-1"); held {
+		t.Error("B still journals the resume")
+	}
+	if bd.wrote("x-1") {
+		t.Errorf("the ledger was written: %v", bd.calls)
+	}
+}
+
+// The put-back has its own clock, as the plain claim's give-back does.
+func TestClaimResumePutsTheRefBackPastTheCommandClock(t *testing.T) {
+	_, b, bd, landing := resumeOnAStuckLedger(t)
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	stuck := bd.fail
+	bd.fail = func(args []string) error {
+		if strings.Join(args, " ") == "dolt pull" {
+			cancel()
+		}
+		return stuck(args)
+	}
+	if _, err := intent.ClaimResume(ctx, b.env, "x-1"); lock.CodeOf(err) != lock.CodeLedgerConflict {
+		t.Fatalf("err = %v", err)
+	}
+	if liveSHA(t, b, "x-1") != landing {
+		t.Error("the put-back did not outlive the command's clock")
+	}
+}
+
+// Under lock.mode none a plain claim on a stuck ledger fails with
+// ledger_conflict before bd update --claim, and pushes nothing.
+func TestLockOffClaimOnAStuckLedgerFailsBeforeClaiming(t *testing.T) {
+	bd := newBD()
+	bd.add("x-1")
+	bd.remotes = `[{"name":"origin","url":"git+file:///nowhere"}]`
+	r := lockOffRig(t, "A", bd)
+	stuckAfter(t, bd, 0)
+	out, err := intent.Claim(bg, r.env, "x-1", false)
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || out.Outcome != intent.OutcomeError {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	if bd.wrote("x-1") || bd.count("update x-1 --claim") != 0 || bd.count("dolt push") != 0 {
+		t.Errorf("calls = %v", bd.calls)
+	}
+	if _, held := r.store.Entry("x-1"); held {
+		t.Error("the failed claim is journalled")
+	}
+	if rec, _ := r.store.LedgerConflict(); rec == nil {
+		t.Error("the conflict was not recorded for status and doctor")
+	}
+}
