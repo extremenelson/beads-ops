@@ -252,7 +252,7 @@ Close landed beads whose refs are merged
 
 Agents: preview only. The MCP tool is served read-only, without `--enable-writes`, and refuses `dry-run: false`; the generated skills tell the agent to leave the real run to a person (instructions only: an agent with a shell can still type it). `--dry-run=false` runs at the CLI, decided by a person (or a job a person scheduled).
 
-Never: skip a bops:landing bead with no landed record (it is listed under unknown), wait for a bead another bops process on this machine is working on (it is listed under unknown), close a bead that changed since sweep read it: re-held, resumed or given back (it is listed under pending).
+Never: skip a bops:landing bead with no landed record (it is listed under unknown, or under invalid_ids when its id is not a valid bead id), wait for a bead another bops process on this machine is working on (it is listed under unknown), close a bead that changed since sweep read it: re-held, resumed or given back (it is listed under pending).
 
 Wraps: `bd dolt pull`, `bd list --status in_progress --limit 0 --json`, `forge.is_merged(ref)`, `git fetch --prune refs/bops/claims/*`, `bd show <id> --json (under the bead lock)`, `git push (lease): delete the ref`, `bd close <id> --reason 'merged via <ref> (<sha>)'`, `bd label remove <id> bops:landing (after the close; a failure is a warning)`, `bd dolt commit, then bd dolt push (up to 5 tries, each after the first preceded by bd dolt pull)`.
 
@@ -265,7 +265,13 @@ Output:
   "would_close": "string[]",
   "pending": "string[]",
   "unknown": "string[]",
-  "warnings": "string[]?"
+  "warnings": "string[]?",
+  "invalid_ids": [
+    {
+      "id": "string (invalid-id: and the id, unsafe bytes as \\xNN; past 128 bytes cut, then ...sha256- and 32 hex digits; never changes the exit status)",
+      "seen": "string[] (ledger: an in-progress bead)"
+    }
+  ]
 }
 ```
 

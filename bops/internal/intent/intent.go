@@ -1146,6 +1146,9 @@ type SweepOut struct {
 	Pending    []string `json:"pending"`
 	Unknown    []string `json:"unknown"`
 	Warnings   []string `json:"warnings,omitempty"`
+	// InvalidIDs lists the in-progress beads left out because their id is not
+	// a valid bead id. They never change the exit status.
+	InvalidIDs []InvalidID `json:"invalid_ids"`
 }
 
 type sweepCandidate struct {
@@ -1161,8 +1164,13 @@ type sweepCandidate struct {
 // The delete comes first on purpose. Its lease is the one point that decides
 // between a sweep and a resume. Once it wins no resume can succeed, and closing
 // first could leave a closed bead with a live holder.
+//
+// An in-progress bead sweep would judge (labelled bops:landing, or with a
+// landed record, parseable or not) whose id is not a valid bead id is left out, with a warning,
+// and listed under invalid_ids: its id is never passed to bd or the forge,
+// and it never fails the run.
 func Sweep(ctx context.Context, env *Env, f forge.Forge, dryRun bool) (*SweepOut, error) {
-	out := &SweepOut{DryRun: dryRun, Closed: []string{}, WouldClose: []string{}, Pending: []string{}, Unknown: []string{}}
+	out := &SweepOut{DryRun: dryRun, Closed: []string{}, WouldClose: []string{}, Pending: []string{}, Unknown: []string{}, InvalidIDs: []InvalidID{}}
 	publish := !dryRun
 	if publish && env.unpublished(ctx) {
 		publish = false
@@ -1185,9 +1193,17 @@ func Sweep(ctx context.Context, env *Env, f forge.Forge, dryRun bool) (*SweepOut
 		return nil, err
 	}
 	merged := []sweepCandidate{}
+	invalid := newInvalidSet()
 	for k := range issues {
 		i := &issues[k]
 		landed, err := i.Landed()
+		if err == nil && len(landed) == 0 && !i.HasLabel("bops:landing") {
+			continue // not a landing
+		}
+		if lock.ValidateID(i.ID) != nil {
+			invalid.add(&out.Warnings, i.ID, SeenLedger)
+			continue
+		}
 		if err != nil {
 			out.Unknown = append(out.Unknown, i.ID)
 			continue
@@ -1195,9 +1211,7 @@ func Sweep(ctx context.Context, env *Env, f forge.Forge, dryRun bool) (*SweepOut
 		if len(landed) == 0 {
 			// A landing with nothing landed has no PR to check; report it rather
 			// than skip it, or nothing would (stale and next leave landings out).
-			if i.HasLabel("bops:landing") {
-				out.Unknown = append(out.Unknown, i.ID)
-			}
+			out.Unknown = append(out.Unknown, i.ID)
 			continue
 		}
 		last := landed[len(landed)-1]
@@ -1210,6 +1224,7 @@ func Sweep(ctx context.Context, env *Env, f forge.Forge, dryRun bool) (*SweepOut
 			merged = append(merged, sweepCandidate{i, last})
 		}
 	}
+	out.InvalidIDs = invalid.list()
 	if env.LockOff {
 		out.Warnings = append(out.Warnings, lock.OffWarning)
 	}
@@ -1229,7 +1244,7 @@ func Sweep(ctx context.Context, env *Env, f forge.Forge, dryRun bool) (*SweepOut
 			return out, err
 		}
 		for _, r := range seen {
-			refs[r.ID] = r
+			refs[r.ID] = r // looked up only by a candidate's id, which is valid
 		}
 	}
 	var failures []error

@@ -988,7 +988,7 @@ func TestPrintKVCleansListItems(t *testing.T) {
 	}
 }
 
-// The id lists reap, gc and stale print have the --only shape: one that is
+// The id lists reap, gc, stale and sweep print have the --only shape: one that is
 // not a valid bead id never prints as a bare or shell-quoted token, and
 // reap's would_release and gc's would_delete list each entry's only, leaving
 // out an entry with none.
@@ -1005,6 +1005,12 @@ func TestPrintKVListsNoInvalidIDToPaste(t *testing.T) {
 	var kept []intent.ReapKept
 	var refs, wouldDelete []intent.GCRef
 	var stale []intent.StaleClaim
+	var invalid []intent.InvalidID
+	for _, id := range shown {
+		invalid = append(invalid, intent.InvalidID{ID: id, Seen: []string{intent.SeenLedger}})
+	}
+	// An entry not in ShowID's form, which no producer makes, is escaped.
+	invalid = append(invalid, intent.InvalidID{ID: "invalid-id:x;id"}, intent.InvalidID{ID: `invalid-id:ab\`})
 	for _, id := range append([]string{"x-1"}, bad...) {
 		wouldDelete = append(wouldDelete, intent.GCRef{ID: id, Only: intent.OnlyEntry(id, "")})
 	}
@@ -1023,6 +1029,8 @@ func TestPrintKVListsNoInvalidIDToPaste(t *testing.T) {
 		{"gc", &intent.GCOut{WouldDelete: wouldDelete, Kept: refs, Skipped: refs, Failed: refs},
 			[]string{"would_delete=x-1\n", "kept=" + strings.Join(shown, ",") + "\n"}},
 		{"stale", &intent.StaleOut{Stale: stale}, []string{"stale=" + strings.Join(shown, ",") + "\n"}},
+		// invalid_ids already holds the ShowID form: printed once, not escaped again.
+		{"sweep", &intent.SweepOut{InvalidIDs: invalid}, []string{"invalid_ids=" + strings.Join(shown, ",") + ",invalid-id:invalid-id\\x3ax\\x3bid,invalid-id:invalid-id\\x3aab\\x5c\n"}},
 	} {
 		f, err := os.CreateTemp(t.TempDir(), "out")
 		if err != nil {
@@ -1092,5 +1100,20 @@ func TestGCAndReapDetailsEscapeShellRunAndActor(t *testing.T) {
 		"would release x-5@R5 (another machine, Alex Nelson, idle 0m)\n"
 	if got := string(b); got != want {
 		t.Errorf("printed %q, want %q", got, want)
+	}
+}
+
+// Every invalid id lock.ShowID shows, empty and cut ones included, is in the
+// form printKV prints as is; raw text that only looks like it is not.
+func TestShownInvalidIDMatchesShowID(t *testing.T) {
+	for _, raw := range []string{"", "-x-1", "x;$(id)", `a\b`, "é\n", strings.Repeat("x;", 200)} {
+		if s := lock.ShowID(raw); !shownInvalidID(s) {
+			t.Errorf("ShowID(%q) = %q not recognised", raw, s)
+		}
+	}
+	for _, raw := range []string{"x-1", "invalid-id:ab\\", "invalid-id:a\\x3", "invalid-id:a b", "invalid-id:" + strings.Repeat("a", 129)} {
+		if shownInvalidID(raw) {
+			t.Errorf("%q taken as ShowID's form", raw)
+		}
 	}
 }
