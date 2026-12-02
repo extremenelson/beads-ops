@@ -723,9 +723,11 @@ func claimLocked(ctx context.Context, env *Env, id string, force bool, from *str
 // it separates the worktrees of one machine and nothing more:
 //
 //	already held? --> pull (best effort) --> bd show --> bd update --claim --> journal --> labels, comment, push
-//	    |                                       |               |
-//	    held                                 refused          lost (someone else's assignee)
+//	    |                   |                   |               |
+//	    held          ledger_conflict        refused          lost (someone else's assignee)
 //
+// A pull that stops on ledger_conflict fails the claim with that code before
+// anything is written; any other failed pull is a warning.
 // With no Dolt remote there is nothing to pull or push: both are skipped
 // with the warning every other command gives (SPEC §3.0).
 func claimLedger(ctx context.Context, env *Env, id string, out *ClaimOut) (*ClaimOut, error) {
@@ -733,7 +735,13 @@ func claimLedger(ctx context.Context, env *Env, id string, out *ClaimOut) (*Clai
 	if done, err := env.alreadyHeld(ctx, id, out); done || err != nil {
 		return out, err
 	}
-	publish := env.pullUnlessUnpublished(ctx, "claim", out)
+	publish, pullErr := env.pullUnlessUnpublished(ctx, "claim", out)
+	if pullErr != nil {
+		// A stuck ledger takes no claim: bd update --claim would write to a
+		// bead perhaps deleted elsewhere, and the push after it would fail.
+		env.event("claim", id, "pull_check", OutcomeError, "", pullErr)
+		return out.fail(pullErr)
+	}
 	cur, err := env.showWithComments(ctx, id)
 	if err != nil {
 		return nil, err
@@ -764,16 +772,21 @@ func claimLedger(ctx context.Context, env *Env, id string, out *ClaimOut) (*Clai
 
 // pullUnlessUnpublished is a lock-off claim's best-effort pull. It reports
 // whether the ledger has a Dolt remote to publish to; when it has none, the
-// pull is skipped and the claim says the ledger was not published.
-func (e *Env) pullUnlessUnpublished(ctx context.Context, cmd string, out *ClaimOut) bool {
+// pull is skipped and the claim says the ledger was not published. A pull
+// that stops on ledger_conflict is returned for the caller to decide; any
+// other failure is a warning.
+func (e *Env) pullUnlessUnpublished(ctx context.Context, cmd string, out *ClaimOut) (bool, error) {
 	if e.unpublished(ctx) {
 		out.Warnings = append(out.Warnings, noDoltRemoteWarning)
-		return false
+		return false, nil
 	}
-	if err := e.claimPull(ctx, cmd, out.ID, true); err != nil {
+	err := e.claimPull(ctx, cmd, out.ID, true)
+	if isLedgerConflict(err) {
+		return true, err
+	} else if err != nil {
 		out.Warnings = append(out.Warnings, "ledger not pulled: "+err.Error())
 	}
-	return true
+	return true, nil
 }
 
 // takeLedger journals a hold the ledger has just given this run, then writes
@@ -912,6 +925,49 @@ func (e *Env) giveBackStuck(ctx context.Context, id, sha string, pullErr error, 
 	return out.fail(pullErr)
 }
 
+// restoreStuck puts back the ref claim --resume replaced when the pull
+// after it stops on ledger_conflict, and fails with that code. The resume
+// cannot simply give its ref back as giveBackStuck does: that would delete
+// a landing ref sweep still needs, or another machine's hold. So the
+// previous commit is pushed back as it was, leased on the one the resume
+// wrote, under the bead's lock and with its own clock. Nothing is written
+// to the ledger. If the push fails, this run keeps the resumed hold with its
+// display owed (ledger_pending, with the claim's generation and time): once
+// a person resolves the conflict, bops sync writes that display, and the run
+// carries on with the rework, or lands again, or releases. If the push's
+// outcome is unknown and it did land, that sync reports the hold lost.
+//
+// A held ref put back names a run on another machine. If that machine
+// settled its hold while the resume's ref stood (a sync, note or release in
+// that one pull's window), it has dropped the hold, and the ref put back is
+// held by no journal until it goes stale and claim --force (or reap) takes
+// it, or its actor resumes it again.
+func (e *Env) restoreStuck(ctx context.Context, id, prev string, resumed *lock.Result, pullErr error, out *ClaimOut) (*ClaimOut, error) {
+	sha := resumed.SHA
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), giveBackClock)
+	defer cancel()
+	res, err := e.Lock.Restore(rctx, id, prev, sha)
+	switch {
+	case err != nil:
+		out.LedgerPending, out.ClaimedAt, out.Generation = true, e.now(), resumed.Gen
+		e.setLedgerPending(id, true)
+		e.event("claim", id, "ref_restore", "pending", sha, err)
+		out.Warnings = append(out.Warnings, "claim ref not put back as it was: this run holds the bead, its ledger display not written; once the conflict is resolved, bops sync writes it (or, if the put-back did land after all, reports the hold lost), then carry on with the rework, or land or release the bead again: "+err.Error())
+	case res.Outcome == lock.Lost:
+		out.Holder = e.holder(res.Holder)
+		e.event("claim", id, "ref_restore", OutcomeLost, sha, nil)
+		out.Warnings = append(out.Warnings, res.Warnings...)
+		if res.Holder == nil {
+			out.Warnings = append(out.Warnings, "claim ref deleted while this resume pulled, so the ref it replaced could not be put back; if it was a landing ref, see the recovery section of PROCESS")
+		}
+	default:
+		e.event("claim", id, "ref_restore", "restored", prev, nil)
+		out.Warnings = append(out.Warnings, res.Warnings...)
+	}
+	e.event("claim", id, "pull_check", OutcomeError, sha, pullErr)
+	return out.fail(pullErr)
+}
+
 // publishClaim writes the claim's display (one update, whose output is the
 // readback) and its comment to the local ledger. It does not push: under
 // lock.mode ref the claim ref decides, and the display rides on this
@@ -1001,7 +1057,10 @@ func claimForce(ctx context.Context, env *Env, id string, from *string) (*ClaimO
 	var ref *lock.Ref // with the lock off there is never a ref: the ledger branch below decides
 	publish := true
 	if env.LockOff {
-		publish = env.pullUnlessUnpublished(ctx, "claim --force", out)
+		var pullErr error
+		if publish, pullErr = env.pullUnlessUnpublished(ctx, "claim --force", out); pullErr != nil {
+			out.Warnings = append(out.Warnings, "ledger not pulled: "+pullErr.Error())
+		}
 	} else if err := env.claimPull(ctx, "claim --force", id, false); err != nil {
 		if isLedgerConflict(err) {
 			return out.fail(err) // its own code and runbook, not unreachable
@@ -1097,6 +1156,8 @@ func claimForce(ctx context.Context, env *Env, id string, from *string) (*ClaimO
 // own held bead from another machine (bops-xwr; resumeRefusal has the rule).
 // The ref's state, actor and machine decide, not the ledger's labels, and the
 // lease separates two machines sharing one actor name.
+// A pull after the ref write that stops on ledger_conflict puts the ref back
+// as it was and fails with that code, writing nothing (restoreStuck).
 func ClaimResume(ctx context.Context, env *Env, id string) (*ClaimOut, error) {
 	if err := lock.ValidateID(id); err != nil {
 		return nil, err
@@ -1152,10 +1213,12 @@ func ClaimResume(ctx context.Context, env *Env, id string) (*ClaimOut, error) {
 		return out, nil
 	}
 	env.event("claim", id, "ref_replace", OutcomeClaimed, res.SHA, nil)
-	out.Outcome, out.ClaimedAt, out.Generation = OutcomeClaimed, env.now(), res.Gen
-	if err := env.claimPull(ctx, "claim --resume", id, true); err != nil {
+	if err := env.claimPull(ctx, "claim --resume", id, true); isLedgerConflict(err) {
+		return env.restoreStuck(ctx, id, ref.SHA, res, err, out)
+	} else if err != nil {
 		out.Warnings = append(out.Warnings, "ledger not pulled: "+err.Error())
 	}
+	out.Outcome, out.ClaimedAt, out.Generation = OutcomeClaimed, env.now(), res.Gen
 	cur, err := env.show(ctx, id)
 	if err != nil {
 		out.LedgerPending = true
