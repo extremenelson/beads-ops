@@ -111,6 +111,67 @@ func TestDoctorFetchAuthFailure(t *testing.T) {
 	}
 }
 
+// A forge refusing this user access looks like bad credentials, so the
+// git_auth step names every fix the troubleshooting table lists for the
+// check: a fetch needs read access, a push write access and its push URL,
+// and both name the path and the network. lock runs only once the push dry
+// run passed, so on either probe push it names the credentials and a
+// server that checks write access only on a real push, not the path or
+// network, and not the dry run that already passed.
+func TestDoctorAuthNextNamesAccessPathAndNetwork(t *testing.T) {
+	const noPrompt = "must work with no prompt (GIT_TERMINAL_PROMPT=0, ssh BatchMode=yes)"
+	lockWant := []string{"credentials", "stopped working during the probe", "checks write access only on a real push", "get this user write access", "rerun bops doctor"}
+	lockNever := []string{"read access", "misspelled", "network", "must work"}
+	for _, tc := range []struct{ name, stderr string }{
+		{"gitlab not found", "remote: \nremote: The project you were looking for could not be found or you don't have permission to view it.\nremote: \nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists."},
+		{"gitolite denied", "FATAL: R any o/r bob DENIED by fallthru\n(or you mis-spelled the reponame)\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists."},
+	} {
+		for _, step := range []struct {
+			name, check string
+			fails       func(c Cmd, creates int) bool
+			want, never []string
+		}{
+			{"fetch", "fetch", func(c Cmd, _ int) bool { return c.Args[0] == "ls-remote" },
+				[]string{"credentials", "read access", "misspelled repository path in origin's URL", "allowed network", "`git ls-remote origin`", noPrompt},
+				[]string{"write access"}},
+			{"push", "push", func(c Cmd, _ int) bool { return isPush(c) },
+				[]string{"credentials", "write access", "misspelled repository path in origin's push URL if `git remote get-url --push origin` differs", "allowed network", "`git push --dry-run origin HEAD`", noPrompt},
+				[]string{"read access"}},
+			{"lock first push", "lock", func(_ Cmd, creates int) bool { return creates == 1 }, lockWant, lockNever},
+			{"lock second push", "lock", func(_ Cmd, creates int) bool { return creates == 2 }, lockWant, lockNever},
+		} {
+			t.Run(tc.name+"/"+step.name, func(t *testing.T) {
+				s, _ := doctorSide(t)
+				creates := 0
+				s.git.before = func(c Cmd) (Output, error, bool) {
+					// The probe's create pushes, not the dry run or the cleanup delete.
+					if isPush(c) && c.Args[1] != "--dry-run" && !strings.HasPrefix(c.Args[len(c.Args)-1], ":") {
+						creates++
+					}
+					if step.fails(c, creates) {
+						return Output{Stderr: tc.stderr}, errors.New("exit status 128"), true
+					}
+					return Output{}, nil, false
+				}
+				c := checkOf(t, s.lock.Doctor(ctx), step.check)
+				if c.Status != CheckFail || c.Code != CodeAuth {
+					t.Fatalf("%s = %+v", step.check, c)
+				}
+				for _, w := range step.want {
+					if !strings.Contains(c.Next, w) {
+						t.Errorf("%s next lacks %q: %s", step.check, w, c.Next)
+					}
+				}
+				for _, n := range step.never {
+					if strings.Contains(c.Next, n) {
+						t.Errorf("%s next names %q: %s", step.check, n, c.Next)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestDoctorPushAuthFailure(t *testing.T) {
 	s, r := doctorSide(t)
 	s.git.before = func(c Cmd) (Output, error, bool) {
@@ -152,7 +213,7 @@ func TestDoctorLockProbeRefusal(t *testing.T) {
 	for _, tc := range []struct{ name, stderr, code, next string }{
 		{"lasting forge reason", "remote: This repository was archived so it is read-only.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeForgeRefused, "do not retry: a person must act on the reason origin gave in the remote: lines of detail"},
 		{"passing forge reason", "remote: Git push is not allowed because this GitLab instance is currently in (read-only) maintenance mode.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeUnreachable, "wait out the rate limit, maintenance or read-only spell origin named in the remote: lines of detail"},
-		{"plain 403", "fatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeAuth, "fix the credentials"},
+		{"plain 403", "fatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeAuth, "the credentials for origin stopped working during the probe"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _ := doctorSide(t)
