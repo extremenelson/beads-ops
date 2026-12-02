@@ -897,16 +897,16 @@ const giveBackClock = 15 * time.Second
 // ledger cannot be re-read, and a display written now (perhaps to the very
 // bead deleted elsewhere) would add local changes for the person resolving
 // it to sort out, so nothing is written to the ledger. The delete gets its
-// own clock: recording the conflict can use up the command's, and bops
-// sync, which pulls first, cannot finish a delete left behind until the
-// conflict is resolved.
+// own clock: recording the conflict can use up the command's. A delete
+// left behind is finished by the next claim or release of the bead from
+// this checkout, or by bops sync, which settles it even on a stuck ledger.
 func (e *Env) giveBackStuck(ctx context.Context, id, sha string, pullErr error, out *ClaimOut) (*ClaimOut, error) {
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), giveBackClock)
 	defer cancel()
 	if _, err := e.Lock.Delete(dctx, id, sha); err != nil {
 		out.RefPending = true
 		e.event("claim", id, "ref_delete", "pending", sha, err)
-		out.Warnings = append(out.Warnings, "claim ref not removed: it holds the bead until the next claim or release of it from this checkout, or bops sync once a person resolves the ledger conflict, deletes it: "+err.Error())
+		out.Warnings = append(out.Warnings, "claim ref not removed: it holds the bead until the next claim or release of it from this checkout, or bops sync, deletes it (a ref delete needs no ledger pull): "+err.Error())
 	}
 	e.event("claim", id, "pull_check", OutcomeError, sha, pullErr)
 	return out.fail(pullErr)
@@ -1835,6 +1835,14 @@ func syncAs(ctx context.Context, env *Env, o syncOpts) (*SyncOut, error) {
 	if !publish {
 		out.Warnings = append(out.Warnings, noDoltRemoteWarning)
 	} else if _, err := pull(ctx, env, o.pullReserve); err != nil {
+		// A ref delete needs only git, so on a clone stuck on ledger_conflict
+		// a hold given back with its delete unfinished is settled anyway: its
+		// ref would otherwise hold the bead for every machine until a person
+		// resolves the conflict. Any other pull failure (a slow or
+		// unreachable remote) would most likely fail the delete too.
+		if isLedgerConflict(err) {
+			env.settleDeletes(ctx, name, holds, refs, o.pullReserve, out)
+		}
 		return out, err
 	} else {
 		out.Pulled = true
@@ -1861,6 +1869,36 @@ func syncAs(ctx context.Context, env *Env, o syncOpts) (*SyncOut, error) {
 		}
 	}
 	return out, nil
+}
+
+// settleDeletes finishes the ref delete of each hold given back with its
+// delete pending, and leaves every other hold alone: it is what sync can
+// still do when the ledger cannot be pulled. A hold with a write in flight
+// is left, as settling it could make it live again and owe a ledger display,
+// and so is one whose ledger display is still owed, which the delete would
+// drop with the hold. The deletes stop reserve before ctx's deadline, so
+// session-start keeps the time it reserved for the rest of its document.
+func (e *Env) settleDeletes(ctx context.Context, name string, holds []cloneHold, refs map[string]lock.Ref, reserve time.Duration, out *SyncOut) {
+	var due []cloneHold
+	for _, h := range holds {
+		if h.entry.DeletePending && !h.entry.LedgerPending && h.entry.Intended == "" && h.entry.Phase != runstate.PhasePushing {
+			due = append(due, h)
+		}
+	}
+	if dl, ok := ctx.Deadline(); ok && reserve > 0 {
+		if time.Until(dl) <= reserve {
+			for _, h := range due {
+				out.Deferred = append(out.Deferred, h.id) // its ref delete waits for the next sync
+			}
+			return
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, dl.Add(-reserve))
+		defer cancel()
+	}
+	for _, h := range due {
+		e.syncHeld(ctx, name, h, refs, false, out)
+	}
 }
 
 // pull runs bd dolt pull, ending it reserve before ctx's deadline when

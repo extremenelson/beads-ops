@@ -234,7 +234,7 @@ func stuckClaimWhoseDeleteFails(t *testing.T) (*fakeBD, *rig) {
 	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || !out.RefPending {
 		t.Fatalf("out %+v, err %v", out, err)
 	}
-	if !slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.Contains(w, "resolves the ledger conflict") }) {
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.Contains(w, "or bops sync, deletes it") }) {
 		t.Errorf("warnings = %v", out.Warnings)
 	}
 	if liveSHA(t, a, "x-1") == "" || bd.wrote("x-1") {
@@ -257,6 +257,190 @@ func TestAStuckClaimsLeftRefGoesAtSyncOnceResolved(t *testing.T) {
 	}
 	if _, held := b.env.Lock.Journal.Entry("x-1"); held {
 		t.Error("the hold is still journalled")
+	}
+}
+
+// bops sync deletes the left ref while the ledger is still stuck: a ref
+// delete needs only git. It still reports the conflict, and writes nothing
+// to the ledger.
+func TestAStuckClaimsLeftRefGoesAtSyncWhileStuck(t *testing.T) {
+	bd, a := stuckClaimWhoseDeleteFails(t)
+	b := rigAt(t, a.dir, "A", bd) // a later command in the same clone, still stuck
+	syncOut, err := intent.Sync(bg, b.env, false)
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || syncOut == nil || syncOut.Pulled || syncOut.Pushed {
+		t.Fatalf("%+v, %v", syncOut, err)
+	}
+	if liveSHA(t, b, "x-1") != "" {
+		t.Error("sync did not finish the delete")
+	}
+	if _, held := b.env.Lock.Journal.Entry("x-1"); held {
+		t.Error("the hold is still journalled")
+	}
+	if len(syncOut.LostClaims) != 0 || bd.wrote("x-1") {
+		t.Errorf("out %+v; ledger calls %v", syncOut, bd.calls)
+	}
+}
+
+// A delete that fails again on a stuck ledger keeps the hold for the next
+// sync and says so beside the conflict.
+func TestAStuckClaimsLeftRefStaysWhenSyncsDeleteFailsToo(t *testing.T) {
+	bd, a := stuckClaimWhoseDeleteFails(t)
+	b := rigAt(t, a.dir, "A", bd)
+	b.env.Lock.Git = &deleteFails{Git: b.git}
+	syncOut, err := intent.Sync(bg, b.env, false)
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || syncOut == nil {
+		t.Fatalf("%+v, %v", syncOut, err)
+	}
+	if !slices.ContainsFunc(syncOut.Warnings, func(w string) bool { return strings.Contains(w, "x-1: ref still not removed") }) {
+		t.Errorf("warnings = %v", syncOut.Warnings)
+	}
+	if liveSHA(t, b, "x-1") == "" {
+		t.Fatal("the ref went though its delete failed")
+	}
+	if e, held := b.env.Lock.Journal.Entry("x-1"); !held || !e.DeletePending {
+		t.Errorf("the hold should stay delete-pending: %+v, %t", e, held)
+	}
+	bd.fail = nil // resolved: the next sync finishes it
+	c := rigAt(t, a.dir, "A", bd)
+	if _, err := intent.Sync(bg, c.env, false); err != nil {
+		t.Fatal(err)
+	}
+	if liveSHA(t, c, "x-1") != "" {
+		t.Error("the next sync did not finish the delete")
+	}
+}
+
+// A pending delete whose hold has a write in flight, or still owes its
+// ledger display, is left on a stuck ledger: settling the first could make
+// the hold live again, and the delete would drop the second's display.
+func TestASyncOnAStuckLedgerLeavesADeleteItCannotSettleWithoutTheLedger(t *testing.T) {
+	for name, mark := range map[string]func(*runstate.Store) error{
+		"write in flight": func(s *runstate.Store) error { return s.Intend("x-1", "0000000000000000000000000000000000000001") },
+		"display owed":    func(s *runstate.Store) error { return s.SetLedgerPending("x-1", true) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bd, a := stuckClaimWhoseDeleteFails(t)
+			sha := liveSHA(t, a, "x-1")
+			if err := mark(a.store); err != nil {
+				t.Fatal(err)
+			}
+			before, _ := a.env.Lock.Journal.Entry("x-1")
+			b := rigAt(t, a.dir, "A", bd)
+			bd.calls = nil
+			if _, err := intent.Sync(bg, b.env, false); lock.CodeOf(err) != lock.CodeLedgerConflict {
+				t.Fatalf("err = %v", err)
+			}
+			if liveSHA(t, b, "x-1") != sha {
+				t.Error("the ref was settled without the ledger")
+			}
+			if e, held := b.env.Lock.Journal.Entry("x-1"); !held || e != before {
+				t.Errorf("the hold changed: %+v -> %+v, %t", before, e, held)
+			}
+			if bd.wrote("x-1") {
+				t.Errorf("ledger written: %v", bd.calls)
+			}
+		})
+	}
+}
+
+// A release waiting on its ledger push keeps its ref on a stuck ledger: the
+// ref goes only once the release is on the remote ledger.
+func TestASyncOnAStuckLedgerKeepsAPendingReleasesRef(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	sha := liveSHA(t, a, "x-1")
+	stuckAfter(t, bd, 0)
+	if err := a.store.SetReleaseOwed("x-1", "", ""); err != nil { // a done release whose ledger push failed
+		t.Fatal(err)
+	}
+	before, _ := a.env.Lock.Journal.Entry("x-1")
+	if !before.ReleasePending || before.DeletePending {
+		t.Fatalf("setup: %+v", before)
+	}
+	b := rigAt(t, a.dir, "A", bd)
+	if _, err := intent.Sync(bg, b.env, false); lock.CodeOf(err) != lock.CodeLedgerConflict {
+		t.Fatalf("err = %v", err)
+	}
+	if liveSHA(t, b, "x-1") != sha {
+		t.Error("the pending release's ref went before its ledger push")
+	}
+	if e, held := b.env.Lock.Journal.Entry("x-1"); !held || e != before {
+		t.Errorf("the hold changed: %+v -> %+v, %t", before, e, held)
+	}
+}
+
+// session-start settles its own run's pending delete on a stuck ledger and
+// shows a delete that fails again, beside the conflict.
+func TestSessionStartOnAStuckLedgerSettlesAPendingDelete(t *testing.T) {
+	bd, a := stuckClaimWhoseDeleteFails(t)
+	b := rigAt(t, a.dir, "A", bd)
+	b.env.Run = a.env.Run // the same run: session-start settles only its own holds
+	b.env.Lock.Git = &deleteFails{Git: b.git}
+	out, err := intent.SessionStart(bg, b.env)
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.Contains(w, "x-1: ref still not removed") }) {
+		t.Errorf("warnings = %v", out.Warnings)
+	}
+	b.env.Lock.Git = b.git
+	if _, err := intent.SessionStart(bg, b.env); lock.CodeOf(err) != lock.CodeLedgerConflict {
+		t.Fatalf("err = %v", err)
+	}
+	if liveSHA(t, b, "x-1") != "" {
+		t.Error("session-start did not finish the delete")
+	}
+}
+
+// A pull that stops on the conflict inside session-start's reserve leaves
+// the delete for later, keeping the reserve for the rest of the document.
+func TestSessionStartKeepsItsReserveOverAPendingDelete(t *testing.T) {
+	bd, a := stuckClaimWhoseDeleteFails(t)
+	b := rigAt(t, a.dir, "A", bd)
+	b.env.Run = a.env.Run
+	b.env.PullReserve = 2 * time.Second
+	stuck := bd.fail
+	bd.fail = func(args []string) error {
+		if strings.Join(args, " ") == "dolt pull" {
+			time.Sleep(1200 * time.Millisecond) // the conflict comes back with under the reserve left
+		}
+		return stuck(args)
+	}
+	ctx, cancel := context.WithTimeout(bg, 3*time.Second)
+	defer cancel()
+	out, err := intent.SessionStart(ctx, b.env)
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || !slices.Equal(out.Deferred, []string{"x-1"}) {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if liveSHA(t, b, "x-1") == "" {
+		t.Error("the delete ran inside the reserve")
+	}
+}
+
+// A live claim is not touched by a sync whose pull stops: only a delete
+// left pending is settled without the ledger.
+func TestASyncOnAStuckLedgerLeavesALiveClaim(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	sha := liveSHA(t, a, "x-1")
+	stuckAfter(t, bd, 0)
+	bd.calls = nil
+	syncOut, err := intent.Sync(bg, a.env, false)
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || len(syncOut.LostClaims) != 0 {
+		t.Fatalf("%+v, %v", syncOut, err)
+	}
+	if liveSHA(t, a, "x-1") != sha {
+		t.Error("the live claim's ref changed")
+	}
+	if e, held := a.env.Lock.Journal.Entry("x-1"); !held || e.Given() {
+		t.Errorf("the live hold changed: %+v, %t", e, held)
+	}
+	if bd.wrote("x-1") || bd.count("heartbeat") != 0 {
+		t.Errorf("a stuck sync wrote to the ledger: %v", bd.calls)
 	}
 }
 
