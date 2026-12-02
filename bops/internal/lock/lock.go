@@ -52,6 +52,7 @@ const (
 	CodeBadMessage      = "bad_message"
 	CodeUnreachable     = "unreachable"
 	CodeAuth            = "git_auth"
+	CodeForgeRefused    = "forge_refused" // the forge named a reason no retry or credential fixes: a disabled or archived repository, an IP allow list
 	CodeLockUnsupported = "lock_unsupported"
 	CodeContention      = "ref_contention"
 	CodeJournal         = "state_write_failed"
@@ -70,7 +71,7 @@ type Error struct {
 	Code string
 	SHA  string
 	Err  error
-	// forgeReason marks an unreachable error whose HTTP 403 the forge
+	// forgeReason marks an unreachable or forge_refused error the forge
 	// explained with a reason no credential fixes, so doctor can say what to do.
 	forgeReason bool
 }
@@ -120,6 +121,17 @@ func (l *Lock) remote() string {
 		return l.Remote
 	}
 	return DefaultRemote
+}
+
+// RemoteDown reports whether code is the remote failing every request
+// (unreachable, git_auth or forge_refused), so a caller tries no further bead
+// against it.
+func RemoteDown(code string) bool {
+	switch code {
+	case CodeUnreachable, CodeAuth, CodeForgeRefused:
+		return true
+	}
+	return false
 }
 
 // RemoteName is the git remote the lock uses, for messages.
@@ -252,6 +264,9 @@ func (l *Lock) Replace(ctx context.Context, id, expected, state string) (*Result
 		}
 		if err := l.Journal.Abandon(id); err != nil {
 			return nil, &Error{Code: CodeJournal, Err: err}
+		}
+		if hookRejected(out.Stdout) && forgeRefused(out.Stderr) {
+			return nil, l.failure(out, pushErr) // the forge's reason, not its ref rules
 		}
 		return nil, &Error{Code: CodeLockUnsupported, Err: fmt.Errorf("the remote refused %s: %s", ref, Scrub(out.Stdout))}
 	}
@@ -585,7 +600,9 @@ var forbiddenSigns = []string{
 // is not the credentials, lower-cased. GitHub's "Repository '<o/r>' is
 // disabled" must open the line; every other reason may appear anywhere in it.
 // Git prints a body as remote: lines over HTTP only, so this reads HTTPS
-// refusals; ssh writes its own lines, which carry no 403 sign to excuse:
+// refusals, and on any transport the remote: lines of a push a server hook
+// rejected (hookRejected); ssh otherwise writes its own lines, which carry no
+// 403 sign to excuse:
 //   - GitHub, as git shows it: "Access to this repository has been disabled
 //     by GitHub staff.", "Repository 'o/r' is disabled. Please ask the owner
 //     to check their account.", "This repository was archived so it is
@@ -603,6 +620,13 @@ var forbiddenSigns = []string{
 // GitLab's rate limit is a 429 ("Retry later"), which never reads as an auth
 // failure; its IP restriction is a 404 whose body is a forgeDenial.
 var forgeRefusal = regexp.MustCompile(`^remote:\s*(?:error:\s*)?(?:repository \S+ is disabled\b|.*(?:access to this repository has been disabled|this repository was archived so it is read-only|has an ip allow list enabled|rate limit exceeded|exceeded a secondary rate limit|can't push code to an archived project|can't push code to a read-only gitlab instance|repository is temporarily read-only|currently in \(read-only\) maintenance mode))`)
+
+// forgePassing is the part of forgeRefusal that clears by itself, lower-cased:
+// a rate limit, a maintenance window, a temporarily read-only repository, or a
+// read-only GitLab instance (a database failover or upgrade, or a Geo
+// secondary, says so too). Every other reason (disabled, archived, an IP allow
+// list) lasts until a person acts, so it is forge_refused, never retried.
+var forgePassing = regexp.MustCompile(`rate limit|temporarily read-only|maintenance mode|read-only gitlab instance`)
 
 // forgeDenial is a forge refusing the user, at the start of a lower-cased line
 // that git did not write (gitsOwn). The server writes every remote: line, and
@@ -654,8 +678,30 @@ func stderrLines(stderr string) []string {
 // forgeRefused reports whether a remote: line in stderr names a reason for a
 // refusal that no credential fixes.
 func forgeRefused(stderr string) bool {
+	named, _ := forgeReasons(stderr)
+	return named
+}
+
+// forgeReasons reports whether a remote: line in stderr names a reason for a
+// refusal that no credential fixes, and whether one of those reasons lasts
+// until a person acts (not forgePassing).
+func forgeReasons(stderr string) (named, lasting bool) {
 	for _, line := range stderrLines(stderr) {
-		if forgeRefusal.MatchString(strings.ToLower(line)) {
+		line = strings.ToLower(line)
+		if forgeRefusal.MatchString(line) {
+			named = true
+			lasting = lasting || !forgePassing.MatchString(line)
+		}
+	}
+	return named, lasting
+}
+
+// hookRejected reports whether a push's porcelain output has a ref the
+// server's hooks rejected ("!", "[remote rejected]"), so its remote: lines
+// are the server's reason for that push.
+func hookRejected(stdout string) bool {
+	for _, line := range strings.Split(stdout, "\n") {
+		if strings.HasPrefix(line, "!\t") && strings.Contains(line, "\t[remote rejected]") {
 			return true
 		}
 	}
@@ -700,7 +746,8 @@ func authFailed(stderr string) (auth, excused bool) {
 	return false, excused
 }
 
-// failure classifies a remote git call that did not reach a decision.
+// failure classifies a remote git call that did not reach a decision, or a
+// push a server hook rejected for a forge reason it names (hookRejected).
 func (l *Lock) failure(out Output, err error) error {
 	auth, excused := authFailed(out.Stderr)
 	if auth {
@@ -709,7 +756,11 @@ func (l *Lock) failure(out Output, err error) error {
 	if err == nil {
 		err = errors.New("no status from git")
 	}
-	if excused {
+	// A hook's rejection names its reason in remote: lines too, with no 403.
+	if excused || hookRejected(out.Stdout) && forgeRefused(out.Stderr) {
+		if _, lasting := forgeReasons(out.Stderr); lasting {
+			return &Error{Code: CodeForgeRefused, forgeReason: true, Err: fmt.Errorf("%s refused the request for a reason other than credentials, which its remote: lines name and which lasts until a person acts, so do not retry (%w): %s", l.remote(), err, Scrub(out.Stderr))}
+		}
 		return &Error{Code: CodeUnreachable, forgeReason: true, Err: fmt.Errorf("%s refused the request for a reason other than credentials, which its remote: lines name (%w): %s", l.remote(), err, Scrub(out.Stderr))}
 	}
 	return &Error{Code: CodeUnreachable, Err: fmt.Errorf("%w: %s", err, Scrub(out.Stderr))}

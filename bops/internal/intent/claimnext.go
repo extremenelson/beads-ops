@@ -117,7 +117,7 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 		out, err := claimOne(ctx, env, id, false)
 		code := lock.CodeOf(err)
 		switch {
-		case out == nil && code != lock.CodeUnreachable && code != lock.CodeAuth:
+		case out == nil && !lock.RemoteDown(code):
 			// The candidate itself failed (gone from the ledger, a bad id).
 			skipped = append(skipped, ClaimSkip{ID: id, Outcome: OutcomeError, Reason: err.Error(), Code: code})
 			lastErr = err

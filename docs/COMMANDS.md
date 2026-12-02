@@ -148,7 +148,7 @@ Preconditions: the claim lock is on (lock.mode is not none); this run holds the 
 
 Never: write the ledger (no comment, no bd heartbeat).
 
-Wraps: `git push refs/bops/claims/<id> (lease), per bead; after an unreachable or git_auth failure the rest are not tried`, `git push (lease): delete the ref of a release whose delete never finished, as note does`.
+Wraps: `git push refs/bops/claims/<id> (lease), per bead; after an unreachable, git_auth or forge_refused failure the rest are not tried`, `git push (lease): delete the ref of a release whose delete never finished, as note does`.
 
 Output:
 

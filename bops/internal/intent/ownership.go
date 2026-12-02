@@ -588,6 +588,8 @@ func (o *ClaimOut) fail(err error) (*ClaimOut, error) {
 	switch lock.CodeOf(err) {
 	case lock.CodeUnreachable, lock.CodeAuth:
 		o.Outcome, o.Retry, o.SideEffects = OutcomeUnreachable, retryAdvice, sideEffectsAdvice
+	case lock.CodeForgeRefused:
+		o.SideEffects = sideEffectsAdvice // no retry: it lasts until a person acts
 	case lock.CodeContention:
 		o.Retry = contentionAdvice
 	}

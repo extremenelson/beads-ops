@@ -315,7 +315,8 @@ func openStore(t *testing.T, dir, run string) *runstate.Store {
 type flakyGit struct {
 	lock.Exec
 	offline    bool
-	authFail   bool // remote calls fail as a refused credential (git_auth)
+	authFail   bool   // remote calls fail as a refused credential (git_auth)
+	forge      string // remote calls fail as an HTTP 403 whose remote: line names this reason
 	beforePush func()
 	afterSeen  func() // runs once, after the first read of refs/bops/seen
 	seenFail   bool   // every read of refs/bops/seen fails
@@ -332,6 +333,9 @@ func (g *flakyGit) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
 	}
 	if g.authFail && (c.Args[0] == "push" || c.Args[0] == "ls-remote" || c.Args[0] == "fetch") {
 		return lock.Output{Stderr: "fatal: unable to access 'https://example.invalid/r.git/': The requested URL returned error: 403"}, errors.New("exit status 128")
+	}
+	if g.forge != "" && (c.Args[0] == "push" || c.Args[0] == "ls-remote" || c.Args[0] == "fetch") {
+		return lock.Output{Stderr: "remote: " + g.forge + "\nfatal: unable to access 'https://example.invalid/r.git/': The requested URL returned error: 403"}, errors.New("exit status 128")
 	}
 	if g.seenFail && c.Args[0] == "for-each-ref" && strings.Contains(strings.Join(c.Args, " "), "refs/bops/seen") {
 		return lock.Output{Stderr: "fatal: bad object"}, errors.New("exit status 128")
@@ -1054,6 +1058,50 @@ func TestOfflineClaimIsUnreachableWithNoLedgerWrite(t *testing.T) {
 	}
 	if bd.wrote("x-1") {
 		t.Errorf("no ledger write expected: %v", bd.calls)
+	}
+}
+
+// A forge refusing for a reason that lasts until a person acts (an archived
+// or disabled repository, an IP allow list) gives no retry advice and a code
+// to stop on; a rate limit or maintenance window is still retried.
+func TestClaimForgeRefusalRetriesOnlyWhatPasses(t *testing.T) {
+	for _, tc := range []struct {
+		reason, code, outcome string
+		retry                 bool
+	}{
+		{"This repository was archived so it is read-only.", lock.CodeForgeRefused, intent.OutcomeError, false},
+		{"Repository 'o/r' is disabled. Please ask the owner to check their account.", lock.CodeForgeRefused, intent.OutcomeError, false},
+		{"The repository owner has an IP allow list enabled, and 203.0.113.7 is not permitted to access this repository.", lock.CodeForgeRefused, intent.OutcomeError, false},
+		{"You have exceeded a secondary rate limit. Please wait a few minutes before you try again.", lock.CodeUnreachable, intent.OutcomeUnreachable, true},
+		{"Git push is not allowed because this GitLab instance is currently in (read-only) maintenance mode.", lock.CodeUnreachable, intent.OutcomeUnreachable, true},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			a.git.forge = tc.reason
+			out, err := intent.Claim(bg, a.env, "x-1", false)
+			if lock.CodeOf(err) != tc.code || out.Outcome != tc.outcome || (out.Retry != "") != tc.retry || out.SideEffects == "" {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			if bd.wrote("x-1") {
+				t.Errorf("no ledger write expected: %v", bd.calls)
+			}
+		})
+	}
+}
+
+// A release that meets a lasting forge refusal answers error, not
+// unreachable, so nothing retries it.
+func TestReleaseForgeRefusalIsAnError(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	a.git.forge = "This repository was archived so it is read-only."
+	out, err := intent.Release(bg, a.env, "x-1", "scope")
+	if lock.CodeOf(err) != lock.CodeForgeRefused || out == nil || out.Outcome != intent.OutcomeError {
+		t.Fatalf("%+v, %v", out, err)
 	}
 }
 
@@ -2232,6 +2280,17 @@ func TestLandDecidesOnTheRef(t *testing.T) {
 		a.git.offline = true
 		out, err := intent.Land(bg, a.env, "x-1", intent.LandOpts{Ref: prRef, SHA: prSHA})
 		if lock.CodeOf(err) != lock.CodeUnreachable || out.Outcome != intent.OutcomeUnreachable || n.Metadata != nil {
+			t.Fatalf("%+v, %v", out, err)
+		}
+	})
+	t.Run("forge refused", func(t *testing.T) {
+		remote, bd := bareRemote(t), newBD()
+		n := bd.add("x-1")
+		a := client(t, remote, "A", bd)
+		mustClaim(t, a, "x-1")
+		a.git.forge = "Repository 'o/r' is disabled. Please ask the owner to check their account."
+		out, err := intent.Land(bg, a.env, "x-1", intent.LandOpts{Ref: prRef, SHA: prSHA})
+		if lock.CodeOf(err) != lock.CodeForgeRefused || out.Outcome != intent.OutcomeError || n.Metadata != nil {
 			t.Fatalf("%+v, %v", out, err)
 		}
 	})
