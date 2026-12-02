@@ -1511,7 +1511,9 @@ func (e *Env) sweepOne(ctx context.Context, c sweepCandidate, refs map[string]lo
 	}
 	// The refs were read before this lock was taken. A bead another session
 	// of this clone resumed or re-claimed since holds it at another ref: its
-	// hold stands, and sweep leaves it (bops-yph).
+	// hold stands, and sweep leaves it (bops-yph). So does a hold with a
+	// write in flight that finishRelease left unsettled (its read of the ref
+	// failed, say): the write may yet land over the landing ref.
 	want := ""
 	if found {
 		want = ref.SHA

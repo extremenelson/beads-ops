@@ -2871,6 +2871,43 @@ func TestSweepLeavesABeadWithAnIntentInFlight(t *testing.T) {
 	}
 }
 
+// A landing whose hold is at the landing's sha but has a write in flight (a
+// refresh killed as it pushed) is not swept while that write is unsettled:
+// here the read that would settle it fails, though the remote is back by the
+// time sweep would delete the ref, so only the hold's Intended stops it. The
+// refresh's commit is a held claim in this clone, or no longer here.
+func TestSweepLeavesALandingWhoseWriteInFlightCouldNotBeSettled(t *testing.T) {
+	for _, here := range []bool{true, false} {
+		t.Run(fmt.Sprintf("commit here %v", here), func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			mustClaim(t, a, "x-1")
+			intended := liveSHA(t, a, "x-1") // a held claim commit of this clone
+			if !here {
+				intended = "2222222222222222222222222222222222222222"
+			}
+			landAndFinish(t, a, "x-1")
+			sha := liveSHA(t, a, "x-1")
+			writeEntry(t, a.dir, "A", "x-1", runstate.Entry{Phase: runstate.PhaseHeld, SHA: sha, Intended: intended})
+			r := rigAt(t, a.dir, "A", bd)
+			r.git.afterSeen = func() { r.git.offline = true }   // the settling read fails
+			r.git.beforePush = func() { r.git.offline = false } // a ref delete would land
+			out, err := intent.Sweep(bg, r.env, mergedForge{}, false)
+			// No warning: the hold check deferred it, not a failed finishRelease.
+			if err != nil || strings.Join(out.Pending, ",") != "x-1" || len(out.Closed) != 0 || len(out.Warnings) != 0 || bd.beads["x-1"].Status == "closed" {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			if liveSHA(t, a, "x-1") != sha {
+				t.Error("the landing ref must stay")
+			}
+			if e, ok := openStore(t, a.dir, "A").Entry("x-1"); !ok || e.SHA != sha || e.Intended != intended {
+				t.Errorf("the hold must be kept as it was: %+v", e)
+			}
+		})
+	}
+}
+
 // A hold its holder released after sync read the holds is left alone.
 func TestSyncLeavesAHoldReleasedAfterItsSnapshot(t *testing.T) {
 	remote, bd := bareRemote(t), newBD()
