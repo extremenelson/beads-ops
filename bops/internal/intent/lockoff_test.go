@@ -641,3 +641,221 @@ func TestLockOffClaimRetriesARejectedPush(t *testing.T) {
 		t.Errorf("a push accepted on a retry must not warn: %v", out.Warnings)
 	}
 }
+
+// owedDoneOff is a hold released --reason done under lock.mode ref whose
+// display is still owed (ledger_pending) in a repository now on lock.mode
+// none, with the ledger still showing run A's claim.
+func owedDoneOff(t *testing.T) *offRig {
+	t.Helper()
+	bd := newBD()
+	n := bd.add("x-1")
+	n.Assignee, n.Status, n.Labels = "tester", "in_progress", []string{"run:A"}
+	r := lockOffRig(t, "A", bd)
+	if err := r.store.Confirm("x-1", "0123456789abcdef0123456789abcdef01234567"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store.SetReleaseOwed("x-1", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// The ledger is the only lock with the lock off: sync writes the owed
+// display before it drops the given hold, or the claim would stay shown.
+func TestLockOffSyncWritesAnOwedReleaseDisplay(t *testing.T) {
+	r := owedDoneOff(t)
+
+	out, err := intent.Sync(bg, r.env, false)
+	if err != nil || len(out.LostClaims) != 0 || len(out.StrandedHolds) != 0 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	b := r.bd.beads["x-1"]
+	if b.Assignee != "" || b.Status != "in_progress" || slices.Contains(b.Labels, "run:A") || !slices.Contains(b.Labels, "bops:landing") {
+		t.Errorf("ledger = %+v", b)
+	}
+	if !slices.ContainsFunc(b.Comments, func(c string) bool { return strings.HasPrefix(c, "bops:released run=A reason=done op=") }) {
+		t.Errorf("comments = %v", b.Comments)
+	}
+	if _, ok := r.store.Entry("x-1"); ok {
+		t.Error("hold not dropped")
+	}
+}
+
+// A display write that fails keeps the hold, so the next sync writes it.
+func TestLockOffSyncKeepsAnOwedReleaseWhoseDisplayFails(t *testing.T) {
+	r := owedDoneOff(t)
+	r.bd.fail = func(args []string) error {
+		if args[0] == "update" {
+			return errors.New("bd: database is locked")
+		}
+		return nil
+	}
+
+	out, err := intent.Sync(bg, r.env, false)
+	if err != nil {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool {
+		return strings.HasPrefix(w, "x-1: ") && strings.Contains(w, "not on the ledger yet")
+	}) {
+		t.Errorf("warnings = %v", out.Warnings)
+	}
+	if e, ok := r.store.Entry("x-1"); !ok || !e.LedgerPending || !e.ReleasePending {
+		t.Fatalf("hold = %+v, %v; want it kept, display owed", e, ok)
+	}
+
+	r.bd.fail = nil
+	if out, err := intent.Sync(bg, r.env, false); err != nil {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if b := r.bd.beads["x-1"]; slices.Contains(b.Labels, "run:A") || !slices.Contains(b.Labels, "bops:landing") {
+		t.Errorf("ledger = %+v", b)
+	}
+	if _, ok := r.store.Entry("x-1"); ok {
+		t.Error("hold not dropped")
+	}
+}
+
+// noBeadWarning fails the test if sync warned about x-1.
+func noBeadWarning(t *testing.T, warnings []string) {
+	t.Helper()
+	if slices.ContainsFunc(warnings, func(w string) bool { return strings.HasPrefix(w, "x-1: ") }) {
+		t.Errorf("warnings = %v", warnings)
+	}
+}
+
+// A ledger that does not show the hold's claim owes nothing: a closed bead,
+// a display already written, another run's claim taken with the lock off (or
+// beside this one), or a release that was not a done one and kept the
+// ledger_pending of its claim. Neither does a hold whose ref delete was
+// pending, nor a bead bd says does not exist. The hold is dropped with
+// nothing written.
+func TestLockOffSyncWritesNoDisplayTheLedgerNoLongerOwes(t *testing.T) {
+	for name, set := range map[string]func(r *offRig){
+		"closed": func(r *offRig) { r.bd.beads["x-1"].Status = "closed" },
+		"written": func(r *offRig) {
+			if err := r.store.SetReleaseOwed("x-1", "A", "op-1"); err != nil {
+				t.Fatal(err)
+			}
+			b := r.bd.beads["x-1"]
+			b.Assignee, b.Labels = "", []string{"bops:landing"}
+			b.Comments = []string{"bops:released run=A reason=done op=op-1"}
+		},
+		"reopened":           func(r *offRig) { r.bd.beads["x-1"].Status = "open" },
+		"another run":        func(r *offRig) { r.bd.beads["x-1"].Labels = []string{"run:B"} },
+		"another run beside": func(r *offRig) { r.bd.beads["x-1"].Labels = []string{"run:A", "run:B"} },
+		"not a done release": func(r *offRig) {
+			b := r.bd.beads["x-1"]
+			b.Assignee, b.Status, b.Labels = "", "blocked", nil
+		},
+		"delete pending": func(r *offRig) {
+			if err := r.store.IntendDelete("x-1"); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"no such bead": func(r *offRig) {
+			r.bd.fail = func(args []string) error {
+				if args[0] == "show" {
+					return errors.New("bd show x-1: no issues found matching the provided IDs")
+				}
+				return nil
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := owedDoneOff(t)
+			set(r)
+			out, err := intent.Sync(bg, r.env, false)
+			if err != nil {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			noBeadWarning(t, out.Warnings)
+			if r.bd.wrote("x-1") {
+				t.Errorf("wrote the ledger: %v", r.bd.calls)
+			}
+			if _, ok := r.store.Entry("x-1"); ok {
+				t.Error("hold not dropped")
+			}
+		})
+	}
+}
+
+// A given hold with no display owed (its release display is written, only
+// its push or ref delete was left) is dropped as before, with nothing written.
+func TestLockOffSyncDropsAGivenHoldThatOwesNoDisplay(t *testing.T) {
+	r := owedDoneOff(t)
+	if err := r.store.SetLedgerPending("x-1", false); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := intent.Sync(bg, r.env, false); err != nil {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if r.bd.wrote("x-1") {
+		t.Errorf("wrote the ledger: %v", r.bd.calls)
+	}
+	if _, ok := r.store.Entry("x-1"); ok {
+		t.Error("hold not dropped")
+	}
+}
+
+// A display only part written (its update landed, its comment did not) is
+// still owed: sync writes the comment, the record a repeat of the release
+// replays from.
+func TestLockOffSyncFinishesAPartWrittenReleaseDisplay(t *testing.T) {
+	r := owedDoneOff(t)
+	b := r.bd.beads["x-1"]
+	b.Assignee, b.Labels = "", []string{"bops:landing"}
+	out, err := intent.Sync(bg, r.env, false)
+	if err != nil {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	noBeadWarning(t, out.Warnings)
+	if !slices.ContainsFunc(b.Comments, func(c string) bool { return strings.HasPrefix(c, "bops:released run=A reason=done op=") }) {
+		t.Errorf("comments = %v", b.Comments)
+	}
+	if _, ok := r.store.Entry("x-1"); ok {
+		t.Error("hold not dropped")
+	}
+}
+
+// The display is written as the release that marked the hold: the run and
+// op it recorded, not the hold's own.
+func TestLockOffSyncWritesAnOwedReleaseDisplayAsItsRelease(t *testing.T) {
+	r := owedDoneOff(t)
+	if err := r.store.SetReleaseOwed("x-1", "R", "op-7"); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := intent.Sync(bg, r.env, false); err != nil {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	b := r.bd.beads["x-1"]
+	if !slices.Contains(b.Comments, "bops:released run=R reason=done op=op-7") || slices.Contains(b.Labels, "run:A") {
+		t.Errorf("ledger = %+v", b)
+	}
+}
+
+// A show that fails for any other reason keeps the hold, as a failed write does.
+func TestLockOffSyncKeepsAnOwedReleaseWhoseShowFails(t *testing.T) {
+	r := owedDoneOff(t)
+	r.bd.fail = func(args []string) error {
+		if args[0] == "show" {
+			return errors.New("bd: database is locked")
+		}
+		return nil
+	}
+	out, err := intent.Sync(bg, r.env, false)
+	if err != nil {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool {
+		return strings.HasPrefix(w, "x-1: ") && strings.Contains(w, "not on the ledger yet")
+	}) {
+		t.Errorf("warnings = %v", out.Warnings)
+	}
+	if e, ok := r.store.Entry("x-1"); !ok || !e.LedgerPending {
+		t.Fatalf("hold = %+v, %v; want it kept, display owed", e, ok)
+	}
+	if r.bd.wrote("x-1") {
+		t.Errorf("wrote the ledger: %v", r.bd.calls)
+	}
+}
