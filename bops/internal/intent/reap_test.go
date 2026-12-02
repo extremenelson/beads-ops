@@ -462,6 +462,9 @@ func TestReapNeverPassesAnInvalidIDToBDOrTheForge(t *testing.T) {
 		checkInvalidIDs(t, fmt.Sprintf("dry=%v", dry), out.InvalidIDs, map[string][]string{
 			"y;$(id)": {intent.SeenRef}, "-y-1": {intent.SeenRef},
 			"x;$(id)": {intent.SeenLedger}, `a\b`: {intent.SeenLedger}, "-x-1": {intent.SeenLedger}})
+		if out.InvalidIDsTotal != 5 {
+			t.Errorf("dry=%v: invalid_ids_total %d, want 5", dry, out.InvalidIDsTotal)
+		}
 		if out.Negative() {
 			t.Errorf("dry=%v: invalid ids made reap negative: %+v", dry, out)
 		}
@@ -475,12 +478,12 @@ func TestReapNeverPassesAnInvalidIDToBDOrTheForge(t *testing.T) {
 
 // Two invalid ids that share their first 128 bytes, which is all ShowID
 // shows of them, are still two warnings and two invalid_ids entries; and
-// every id is listed and warned about once however many there are.
+// every id is listed and warned about once up to InvalidIDsMax.
 func TestStaleListsInvalidIDsSharingAShownPrefixApart(t *testing.T) {
 	_, b, bdB := reapWorld(t, "x-1")
 	long := strings.Repeat(";", 130)
 	raw := []string{long + "a", long + "b"}
-	for k := range 50 {
+	for k := range intent.InvalidIDsMax - 2 {
 		raw = append(raw, fmt.Sprintf("bad;%d", k))
 	}
 	want := map[string][]string{}
@@ -502,6 +505,94 @@ func TestStaleListsInvalidIDsSharingAShownPrefixApart(t *testing.T) {
 	}
 	if n != len(raw) {
 		t.Errorf("%d invalid-id warnings, want %d: %q", n, len(raw), st.Warnings)
+	}
+	if st.InvalidIDsTotal != len(raw) || slices.Contains(st.Warnings, intent.InvalidIDsCapped) {
+		t.Errorf("at the cap: invalid_ids_total %d, want %d, and no cap warning: %q", st.InvalidIDsTotal, len(raw), st.Warnings)
+	}
+}
+
+// Past InvalidIDsMax invalid claim refs, stale, status, reap and gc each list
+// and warn about the first InvalidIDsMax refs (in name order) and still every
+// invalid bead, so junk refs cannot crowd the beads out; they warn once that
+// the list is cut, and count every id, each once, in invalid_ids_total; none
+// of it changes the exit status.
+func TestInvalidIDsAreCappedButCounted(t *testing.T) {
+	a, b, bdB := reapWorld(t, "x-1")
+	push := []string{"push", "-q", "origin"}
+	listed := map[string][]string{}
+	var refs []string
+	for k := range intent.InvalidIDsMax + 2 {
+		name := fmt.Sprintf("bad;%02d", k)
+		refs = append(refs, name)
+		push = append(push, liveSHA(t, a, "x-1")+":refs/bops/claims/"+name)
+		if k < intent.InvalidIDsMax {
+			listed[name] = []string{intent.SeenRef}
+		}
+	}
+	git(t, a.dir, push...)
+	for _, id := range badIDs { // seen after every ref, but under the beads' own cap
+		n := bdB.add(id)
+		n.Status, n.Assignee = "in_progress", "someone"
+		listed[id] = []string{intent.SeenLedger}
+	}
+	if strings.Count(intent.InvalidIDsCapped, fmt.Sprintf(" %d ", intent.InvalidIDsMax)) != 3 {
+		t.Errorf("InvalidIDsCapped %q does not name InvalidIDsMax %d", intent.InvalidIDsCapped, intent.InvalidIDsMax)
+	}
+	total := len(refs) + len(badIDs)
+	check := func(label string, ids []intent.InvalidID, n int, warnings []string) {
+		t.Helper()
+		checkInvalidIDs(t, label, ids, listed)
+		if n != total {
+			t.Errorf("%s: invalid_ids_total %d, want %d", label, n, total)
+		}
+		var warned []string
+		capped := 0
+		for _, w := range warnings {
+			if id, ok := strings.CutSuffix(w, ": "+intent.InvalidIDReason); ok {
+				warned = append(warned, id)
+			}
+			if w == intent.InvalidIDsCapped {
+				capped++
+			}
+		}
+		var want []string
+		for _, id := range ids {
+			want = append(want, id.ID)
+		}
+		slices.Sort(warned)
+		if !slices.Equal(warned, want) || capped != 1 {
+			t.Errorf("%s: want one warning per listed id and one cap warning; got %d cap warnings and %q", label, capped, warnings)
+		}
+	}
+	st, err := intent.Stale(bg, b.env, intent.StaleOpts{AllMachines: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("stale", st.InvalidIDs, st.InvalidIDsTotal, st.Warnings)
+	for _, o := range []intent.StatusOpts{{}, {Mine: true, Stale: true}} {
+		so, err := intent.Status(bg, b.env, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(fmt.Sprintf("status %+v", o), so.InvalidIDs, so.InvalidIDsTotal, so.Warnings)
+	}
+	ro, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: badIDBD(bdB)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("reap", ro.InvalidIDs, ro.InvalidIDsTotal, ro.Warnings)
+	if ro.Negative() {
+		t.Errorf("reap: invalid ids made the run negative: %+v", ro)
+	}
+	// gc reads the refs a second time into the same set: still one warning
+	// per id, one cap warning and each id counted once.
+	gco, err := intent.GC(bg, b.env, intent.GCOpts{DryRun: true, Forge: badIDBD(bdB)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("gc", gco.InvalidIDs, gco.InvalidIDsTotal, gco.Warnings)
+	if gco.Negative() {
+		t.Errorf("gc: invalid ids made the run negative: %+v", gco)
 	}
 }
 
@@ -541,6 +632,12 @@ func TestStaleAndStatusNeverPassAnInvalidIDToBD(t *testing.T) {
 		t.Errorf("status: %+v", so.Claims)
 	}
 	checkNoBadID(t, bdB, f, so, so.Warnings, append([]string{"-y-1"}, badIDs...)...)
+	checkInvalidIDs(t, "status", so.InvalidIDs, map[string][]string{
+		"-y-1": {intent.SeenRef}, "-x-1": {intent.SeenRef, intent.SeenLedger},
+		"x;$(id)": {intent.SeenLedger}, `a\b`: {intent.SeenLedger}})
+	if st.InvalidIDsTotal != 4 || so.InvalidIDsTotal != 4 {
+		t.Errorf("invalid_ids_total: stale %d, status %d, want 4", st.InvalidIDsTotal, so.InvalidIDsTotal)
+	}
 }
 
 // A ledger claim (no ref) pins by its run label, and is matched by any of its
