@@ -1099,10 +1099,20 @@ func TestFailureReadsSSHRefusals(t *testing.T) {
 		{"remote: \nremote: ====\nremote: \nremote: You can't push code to an archived project.\nremote: \nremote: ====\nremote: \n" + gitsLine, CodeForgeRefused, true},
 		{"remote: \nremote: The repository is temporarily read-only. Please try again later.\nremote: \n" + gitsLine, CodeUnreachable, true},
 		// At LogLevel VERBOSE ssh writes its own lines as it exits.
-		{"ERROR: This repository was archived so it is read-only.\nTransferred: sent 2164, received 2328 bytes, in 0.2 seconds\nBytes per second: sent 10391.6, received 11179.2\ndebug1: Exit status 1\n" + gitsLine, CodeForgeRefused, true},
+		{"ERROR: This repository was archived so it is read-only.\ndebug1: client_input_channel_req: channel 0 rtype exit-status reply 0\ndebug1: channel 0: free: client-session, nchannels 1\nTransferred: sent 2164, received 2328 bytes, in 0.2 seconds\nBytes per second: sent 10391.6, received 11179.2\ndebug1: fd 0 clearing O_NONBLOCK\ndebug1: Exit status 1\n" + gitsLine, CodeForgeRefused, true},
 		// A banner holding the wording: ssh's own line comes before git's.
 		{"ERROR: This repository was archived so it is read-only.\nConnection closed by 203.0.113.1 port 22\n" + gitsLine, CodeUnreachable, false},
 		{"ERROR: This repository was archived so it is read-only.\ndebug1: Exit status 255\nConnection closed by 203.0.113.1 port 22\n" + gitsLine, CodeUnreachable, false},
+		// A debug line from before the session (here after a banner) is not
+		// skipped.
+		{"ERROR: This repository was archived so it is read-only.\ndebug1: Authentications that can continue: publickey\n" + gitsLine, CodeUnreachable, false},
+		// A bare line that is not one of GitHub's lasting reasons from its
+		// start (a ProxyCommand's own notice, with ssh at LogLevel QUIET) is
+		// not the forge's; on a remote: line the wording counts anywhere.
+		{"bastion: the repository owner has an IP allow list enabled\n" + gitsLine, CodeUnreachable, false},
+		{"API rate limit exceeded for 203.0.113.7.\n" + gitsLine, CodeUnreachable, false},
+		{"ERROR: The repository owner has an IP allow list enabled, and 203.0.113.7 is not permitted to access this repository.\n" + gitsLine, CodeForgeRefused, true},
+		{"remote: GitLab: You can't push code to an archived project.\n" + gitsLine, CodeForgeRefused, true},
 		// No git line after it, or another of git's lines (not ssh's hang-up).
 		{"ERROR: This repository was archived so it is read-only.", CodeUnreachable, false},
 		{"remote: API rate limit exceeded for 203.0.113.7.\nfatal: the remote end hung up unexpectedly", CodeUnreachable, false},

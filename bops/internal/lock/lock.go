@@ -627,13 +627,16 @@ var forgeRefusal = regexp.MustCompile(`^remote:\s*` + forgeReasonText)
 // forgeReasonText is forgeRefusal's wording after the remote: prefix.
 const forgeReasonText = `(?:error:\s*)?(?:repository \S+ is disabled\b|.*(?:access to this repository has been disabled|this repository was archived so it is read-only|has an ip allow list enabled|rate limit exceeded|exceeded a secondary rate limit|can't push code to an archived project|can't push code to a read-only gitlab instance|repository is temporarily read-only|currently in \(read-only\) maintenance mode))`
 
-// sshRefusal is forgeRefusal's wording on a line a server wrote over ssh,
-// with or without the remote: prefix: GitHub writes its reason bare, "ERROR:
-// This repository was archived so it is read-only.", and gitlab-shell (since
-// 10.3) as "remote: You can't push code to an archived project." between
-// "remote:" lines and a "remote: ====" rule. Neither carries a 403 or a
-// [remote rejected], so it counts only where sshReasons finds it.
-var sshRefusal = regexp.MustCompile(`^(?:remote:\s*)?` + forgeReasonText)
+// sshRefusal is a forge's reason on a line a server wrote over ssh. GitHub
+// writes it bare, "ERROR: This repository was archived so it is read-only.",
+// and a bare line may also be a ProxyCommand's or tunnel's own (under ssh's
+// LogLevel QUIET nothing of ssh's comes between), so a bare line must open
+// with one of GitHub's lasting reasons. gitlab-shell (since 10.3) writes
+// "remote: You can't push code to an archived project." between "remote:"
+// lines and a "remote: ====" rule, so a remote: line takes forgeRefusal's
+// wording. Neither carries a 403 or a [remote rejected], so it counts only
+// where sshReasons finds it.
+var sshRefusal = regexp.MustCompile(`^(?:remote:\s*` + forgeReasonText + `|(?:error:\s*)?(?:repository \S+ is disabled\b|access to this repository has been disabled|this repository was archived so it is read-only|the repository owner has an ip allow list enabled))`)
 
 // forgePassing is the part of forgeRefusal that clears by itself, lower-cased:
 // a rate limit, a maintenance window, a temporarily read-only repository, or a
@@ -842,11 +845,15 @@ func sshReasons(stderr string) (named, lasting bool) {
 // started (connect.c).
 const sshHungUp = "fatal: could not read from remote repository."
 
-// sshVerbose is a line OpenSSH writes as it exits at LogLevel VERBOSE or
-// DEBUG ("Transferred: sent 2.1k, received 3.4k bytes", "Bytes per second:
-// ...", "debug1: Exit status 1"), lower-cased, which may come between the
-// server's last line and git's. Its "Connection closed by" is none of these.
-var sshVerbose = regexp.MustCompile(`^(?:debug\d: |transferred: sent |bytes per second: )`)
+// sshVerbose is a line OpenSSH writes as the session ends at LogLevel
+// VERBOSE or DEBUG, lower-cased, which may come between the server's last
+// line and git's: "Transferred: sent 2164, received 2328 bytes, in 0.2
+// seconds", "Bytes per second: ...", and the debug lines for the channel's
+// exit ("debug1: client_input_channel_req: channel 0 rtype exit-status reply
+// 0", "debug1: channel 0: free: client-session, nchannels 1", "debug1: fd 0
+// clearing O_NONBLOCK", "debug1: Exit status 1"). Its "Connection closed by"
+// is none of these, and nor is any debug line from before the session.
+var sshVerbose = regexp.MustCompile(`^(?:transferred: sent |bytes per second: |debug\d: (?:client_input_channel_req: |channel \d+: |fd \d+ clearing |exit status ))`)
 
 // ruled reports whether a server's line holds no word, as gitlab-shell's
 // "remote:" and "remote: ====" lines around its message do.
