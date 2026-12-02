@@ -39,7 +39,8 @@ type ReapOpts struct {
 
 // ReapKept is a stale claim reap left alone, with what it found.
 type ReapKept struct {
-	ID       string   `json:"id"`
+	ID string `json:"id"`
+	// Run is the claim's run as ReapDone's Run gives it.
 	Run      string   `json:"run"`
 	Actor    string   `json:"actor"`
 	Age      int      `json:"age_minutes"`
@@ -50,11 +51,11 @@ type ReapKept struct {
 // ReapDone is a stale claim reap released, would release, or could not.
 type ReapDone struct {
 	ID string `json:"id"`
-	// Run is the claim's run as stale reports it (Same is judged by it): for
-	// a claim with no ref, its first run: label as bd lists it, which Only
-	// may not pin (see pinRun). An entry a real run's takeover reached, when
-	// that label could not be pinned, gives the run taken over instead (see
-	// takeoverRun).
+	// Run is the run --only pinned, else the claim's run as a takeover
+	// would take it over (see takeoverRun): its ref's run, or for a claim
+	// with no ref the run: label Only pins (see pinRun), else the lexically
+	// largest of its labels, so it is the same whatever order bd lists them
+	// in. Same is still judged by the first label bd lists.
 	Run     string `json:"run"`
 	Actor   string `json:"actor"`
 	Age     int    `json:"age_minutes"`
@@ -246,7 +247,7 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 				out.Skipped = append(out.Skipped, ReapDone{ID: id, Detail: "not a stale claim now; run reap --dry-run again", Reason: ReapNotStale})
 			} else if pin, ok := pins[id]; ok && !st.Stale[k].heldBy(pin) {
 				// Taken over since the preview: not the holder the operator saw.
-				s := doneAs(st.Stale[k])
+				s := doneAs(st.Stale[k], nil)
 				s.Detail = "held now by run " + orDash(ShowRun(s.Run)) + ", not run " + pin + " that --only named; run reap --dry-run again"
 				s.Reason = ReapMoved
 				out.Skipped = append(out.Skipped, s)
@@ -282,13 +283,13 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 	// why.
 	skipRest := func(k int, why string) {
 		for _, rest := range st.Stale[k:] {
-			s := doneAs(rest)
+			s := doneAs(rest, pins)
 			s.Detail, s.Reason = why, ReapNotReached
 			out.Skipped = append(out.Skipped, s)
 		}
 	}
 	for k, c := range st.Stale {
-		d := doneAs(c)
+		d := doneAs(c, pins)
 		if !o.DryRun && !timeFor(ctx) {
 			skipRest(k, reapNoTime)
 			break
@@ -340,14 +341,14 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 			break
 		}
 		if len(ev) > 0 {
-			out.Kept = append(out.Kept, keptAs(c, ev))
+			out.Kept = append(out.Kept, keptAs(c, ev, pins))
 			if !o.DryRun && slices.Contains(only, c.ID) {
 				out.namedKept++
 			}
 			continue
 		}
 		if o.DryRun {
-			d.Only, d.UnpinnableRun = OnlyEntry(d.ID, c.pinRun()), c.unpinnable()
+			d.Only, d.UnpinnableRun = OnlyEntry(d.ID, d.Run), c.unpinnable() // d.Run is the pin, if any
 			out.WouldRelease = append(out.WouldRelease, d)
 			continue
 		}
@@ -355,14 +356,12 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 			skipRest(k, reapNoTime)
 			break
 		}
-		if !validRun(c.Run) {
-			// The takeover re-checks the run judged. A ledger-only claim's Run
-			// is the first label bd listed, maybe empty, which the re-check
-			// cannot match against a re-read listing its labels in another
-			// order; takeoverRun is one of its labels in any order.
-			c.Run = c.takeoverRun()
-			d.Run = c.Run
-		}
+		// The takeover re-checks, and its note names, the run judged: the
+		// one d reports (see reportRun), not a ledger-only claim's first
+		// label as bd listed it, maybe empty or another of its runs, so the
+		// entry, the re-check and the note agree in any label order. The
+		// re-check accepts any of the claim's labels.
+		c.Run = d.Run
 		if err := env.reapOne(ctx, c, &d, &out.Warnings, &fs); err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", lock.ShowID(c.ID), err))
 		}
@@ -594,12 +593,23 @@ func OnlyEntry(id, run string) string {
 	return id
 }
 
-func keptAs(c StaleClaim, ev []string) ReapKept {
-	return ReapKept{ID: c.ID, Run: c.Run, Actor: c.Actor, Age: c.AgeMinutes, Same: c.SameMachine, Evidence: ev}
+func keptAs(c StaleClaim, ev []string, pins map[string]string) ReapKept {
+	return ReapKept{ID: c.ID, Run: reportRun(c, pins), Actor: c.Actor, Age: c.AgeMinutes, Same: c.SameMachine, Evidence: ev}
 }
 
-func doneAs(c StaleClaim) ReapDone {
-	return ReapDone{ID: c.ID, Run: c.Run, Actor: c.Actor, Age: c.AgeMinutes, Same: c.SameMachine}
+func doneAs(c StaleClaim, pins map[string]string) ReapDone {
+	return ReapDone{ID: c.ID, Run: reportRun(c, pins), Actor: c.Actor, Age: c.AgeMinutes, Same: c.SameMachine}
+}
+
+// reportRun is the run an entry reports c by: the run --only pinned it by
+// (pins; Reap checked it still holds c), else takeoverRun, so a ledger-only
+// claim's run is the one Only pins and the takeover would take over, not
+// the first run: label bd happened to list.
+func reportRun(c StaleClaim, pins map[string]string) string {
+	if pin, ok := pins[c.ID]; ok {
+		return pin
+	}
+	return c.takeoverRun()
 }
 
 // timeFor reports whether ctx leaves room for one more takeover and release.

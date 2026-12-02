@@ -922,9 +922,9 @@ func reapDetails(w io.Writer, out *intent.ReapOut) {
 	}
 	for _, d := range out.WouldRelease {
 		// id@run, so --only can pin the holder shown here; the bare id, said
-		// so, when the run is not shell-safe to pin. A ledger-only claim's
-		// only may pin a safe label other than its run (see pinRun); it is
-		// checked again here, as any run is. Whether a run of the claim
+		// so, when the run is not shell-safe to pin. intent reports a
+		// claim's run as the one its only pins, so the two agree; the pin is
+		// checked again here all the same. Whether a run of the claim
 		// cannot be pinned is unpinnable_run, judged from every label in
 		// intent, so the note does not follow bd's label order.
 		run := d.Run
