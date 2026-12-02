@@ -3,6 +3,7 @@ package lock
 import (
 	"context"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -927,9 +928,51 @@ func TestFailureClassifiesOnlyGitsAuthWording(t *testing.T) {
 		{"fatal: '/srv/it's/http 403/r.git' does not appear to be a git repository", CodeUnreachable},
 		{"fatal: '/srv/a\npermission to o/r denied to u/http 403/r.git' does not appear to be a git repository", CodeUnreachable},
 		{"fatal: Authentication failed for 'https://h/o'neil/r.git/'", CodeAuth},
+		// A forge's 403 for a reason no credential fixes, named in its body,
+		// which git prints as remote: lines. A plain 403 (above) stays git_auth.
+		// Captured from git 2.56 against github.com:
+		{"remote: Access to this repository has been disabled by GitHub staff.\nremote: If you are the repository owner, you can contact support via https://support.github.com/contact for more information.\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403", CodeUnreachable},
+		// Reported from github.com in public issues:
+		{"remote: Repository 'o/r' is disabled. Please ask the owner to check their account.\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403", CodeUnreachable},
+		{"remote: This repository was archived so it is read-only.\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403", CodeUnreachable},
+		{"remote: The repository owner has an IP allow list enabled, and 203.0.113.7 is not permitted to access this repository.\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403", CodeUnreachable},
+		// GitHub's API wording for its IP allow list and rate limits, which it
+		// documents as a 403 or a 429:
+		{"remote: Although you appear to have the correct authorization credentials, the `o` organization has an IP allow list enabled, and 203.0.113.7 is not permitted to access this resource.\nerror: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403", CodeUnreachable},
+		{"remote: You have exceeded a secondary rate limit. Please wait a few minutes before you try again.\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403", CodeUnreachable},
+		{"remote: API rate limit exceeded for 203.0.113.7.\nerror: RPC failed; result=22, HTTP code = 403", CodeUnreachable},
+		{"fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 429", CodeUnreachable},
+		// GitLab's git access messages (its documented response bodies), and
+		// its rate limit (429, "Retry later") and IP restriction (a 404):
+		{"remote: You can't push code to an archived project.\nfatal: unable to access 'https://gitlab.com/o/r.git/': The requested URL returned error: 403", CodeUnreachable},
+		{"remote: You can't push code to a read-only GitLab instance.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeUnreachable},
+		{"remote: The repository is temporarily read-only. Please try again later.\nerror: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403", CodeUnreachable},
+		{"remote: Git push is not allowed because this GitLab instance is currently in (read-only) maintenance mode.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeUnreachable},
+		{"remote: Retry later\nfatal: unable to access 'https://gitlab.com/o/r.git/': The requested URL returned error: 429", CodeUnreachable},
+		{"remote: The project you were looking for could not be found or you don't have permission to view it.\nfatal: repository 'https://gitlab.com/o/r.git/' not found", CodeUnreachable},
+		// A forge's reason only excuses the 403: a credential refusal beside it,
+		// or a reason that is not on a remote: line, still reads as git_auth.
+		{"remote: This repository was archived so it is read-only.\nfatal: Authentication failed for 'https://h/o/r.git/'", CodeAuth},
+		{"remote: You can't push code to an archived project.\nremote: ERROR: You are not allowed to push code to this project.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeAuth},
+		{"fatal: unable to access 'https://h/this repository was archived so it is read-only/r.git/': The requested URL returned error: 403", CodeAuth},
+		{"remote: see https://h/docs on rate limits\nfatal: unable to access 'https://h/r.git/': The requested URL returned error: 403", CodeAuth},
+		// GitHub's disabled wording counts only where it opens the line.
+		{"remote: note: your repository o/r is disabled for wikis\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeAuth},
+		// A reason with no 403 to excuse is no forge refusal: a dropped connection
+		// keeps git's own error.
+		{"remote: API rate limit exceeded for 203.0.113.7.\nfatal: the remote end hung up unexpectedly", CodeUnreachable},
+		// A forge's reason never excuses a 401.
+		{"remote: API rate limit exceeded for 203.0.113.7.\nerror: RPC failed; HTTP 401 curl 22 The requested URL returned error: 401", CodeAuth},
+		{"remote: This repository was archived so it is read-only.\nerror: RPC failed; result=22, HTTP code = 401", CodeAuth},
 	} {
-		if got := CodeOf(l.failure(Output{Stderr: tc.stderr}, errors.New("exit status 128"))); got != tc.code {
+		err := l.failure(Output{Stderr: tc.stderr}, errors.New("exit status 128"))
+		if got := CodeOf(err); got != tc.code {
 			t.Errorf("%q: code %q, want %q", tc.stderr, got, tc.code)
+		}
+		var e *Error
+		named := errors.As(err, &e) && e.forgeReason
+		if says := strings.Contains(err.Error(), "for a reason other than credentials"); says != named || named != (tc.code == CodeUnreachable && forgeRefused(tc.stderr) && strings.Contains(strings.ToLower(tc.stderr), "403")) {
+			t.Errorf("%q: refused %v, error says so %v: %v", tc.stderr, named, says, err)
 		}
 	}
 }
@@ -995,6 +1038,56 @@ func TestFailureClassifiesRealGitAuthRefusals(t *testing.T) {
 			l := &Lock{Git: Exec{Dir: dir}}
 			if _, _, err := l.Live(ctx, "x-1"); CodeOf(err) != CodeAuth {
 				t.Fatalf("code %q, want %q: %v", CodeOf(err), CodeAuth, err)
+			}
+		})
+	}
+}
+
+// Real git against a server that answers as a forge does when it refuses for a
+// reason no credential fixes: the status and a text/plain body, which git
+// prints as remote: lines. The bodies are the forges' own wording (see
+// forgeRefusal); the same status with no such reason stays git_auth.
+func TestFailureClassifiesRealGitForgeRefusals(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		code       string
+	}{
+		{"github disabled", "Access to this repository has been disabled by GitHub staff.\nIf you are the repository owner, you can contact support via https://support.github.com/contact for more information.\n", http.StatusForbidden, CodeUnreachable},
+		{"github archived", "This repository was archived so it is read-only.\n", http.StatusForbidden, CodeUnreachable},
+		{"github ip allow list", "The repository owner has an IP allow list enabled, and 203.0.113.7 is not permitted to access this repository.\n", http.StatusForbidden, CodeUnreachable},
+		{"github rate limit", "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.\n", http.StatusForbidden, CodeUnreachable},
+		{"gitlab archived", "You can't push code to an archived project.", http.StatusForbidden, CodeUnreachable},
+		{"gitlab read-only", "The repository is temporarily read-only. Please try again later.", http.StatusForbidden, CodeUnreachable},
+		{"gitlab rate limit", "Retry later\n", http.StatusTooManyRequests, CodeUnreachable},
+		{"other 403 body", "Forbidden\n", http.StatusForbidden, CodeAuth},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			dir := t.TempDir()
+			sh(t, dir, "init", "-q")
+			sh(t, dir, "remote", "add", "origin", strings.Replace(srv.URL, "://", "://u:p@", 1)+"/o/r.git")
+			l := &Lock{Git: Exec{Dir: dir}}
+			_, _, err := l.Live(ctx, "x-1")
+			if CodeOf(err) != tc.code {
+				t.Fatalf("code %q, want %q: %v", CodeOf(err), tc.code, err)
+			}
+			if first, _, _ := strings.Cut(tc.body, "\n"); !strings.Contains(err.Error(), "remote: "+first) {
+				t.Errorf("the forge's reason is not in the error: %v", err)
+			}
+			named := tc.code == CodeUnreachable && tc.status == http.StatusForbidden
+			if says := strings.Contains(err.Error(), "for a reason other than credentials"); says != named {
+				t.Errorf("error names a refusal %v, want %v: %v", says, named, err)
+			}
+			if d := l.Doctor(ctx); len(d.Checks) < 2 || d.Checks[1].ID != "fetch" || strings.Contains(d.Checks[1].Next, "remote: lines of detail") != named {
+				t.Errorf("doctor's fetch next does not follow the refusal (%v): %+v", named, d.Checks)
 			}
 		})
 	}

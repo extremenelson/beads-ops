@@ -129,6 +129,45 @@ func TestDoctorPushAuthFailure(t *testing.T) {
 	}
 }
 
+// A forge refusing the push for a reason no credential fixes (an archived
+// repository can still be fetched) gets that reason as its next step.
+func TestDoctorPushForgeRefusal(t *testing.T) {
+	s, _ := doctorSide(t)
+	s.git.before = func(c Cmd) (Output, error, bool) {
+		if isPush(c) {
+			return Output{Stderr: "remote: This repository was archived so it is read-only.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403"}, errors.New("exit status 128"), true
+		}
+		return Output{}, nil, false
+	}
+	d := s.lock.Doctor(ctx)
+	wantStatuses(t, d, map[string]string{"origin": CheckOK, "fetch": CheckOK, "push": CheckFail, "lock": CheckSkip})
+	if c := checkOf(t, d, "push"); c.Code != CodeUnreachable || !strings.Contains(c.Next, "remote: lines of detail") {
+		t.Errorf("push = %+v", c)
+	}
+}
+
+// The probe write can fail where the dry run passed: its next step follows
+// the refusal too, a named forge reason apart from a plain 403.
+func TestDoctorLockProbeRefusal(t *testing.T) {
+	for _, tc := range []struct{ name, stderr, code, next string }{
+		{"forge reason", "remote: This repository was archived so it is read-only.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeUnreachable, "remote: lines of detail"},
+		{"plain 403", "fatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeAuth, "fix the credentials"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := doctorSide(t)
+			s.git.before = func(c Cmd) (Output, error, bool) {
+				if !isPush(c) || c.Args[1] == "--dry-run" || strings.HasPrefix(c.Args[len(c.Args)-1], ":") {
+					return Output{}, nil, false
+				}
+				return Output{Stderr: tc.stderr}, errors.New("exit status 128"), true
+			}
+			if c := checkOf(t, s.lock.Doctor(ctx), "lock"); c.Status != CheckFail || c.Code != tc.code || !strings.Contains(c.Next, tc.next) {
+				t.Errorf("lock = %+v", c)
+			}
+		})
+	}
+}
+
 // A dry run cannot see server-side ref rules; only the probe write finds them.
 func TestDoctorForgeRefusingRefs(t *testing.T) {
 	s, r := doctorSide(t)

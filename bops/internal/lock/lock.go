@@ -70,6 +70,9 @@ type Error struct {
 	Code string
 	SHA  string
 	Err  error
+	// forgeReason marks an unreachable error whose HTTP 403 the forge
+	// explained with a reason no credential fixes, so doctor can say what to do.
+	forgeReason bool
 }
 
 func (e *Error) Error() string {
@@ -566,12 +569,41 @@ var authSigns = []string{
 	"permission denied (publickey",
 	"terminal prompts disabled",
 	"returned error: 401", // curl, through git: "The requested URL returned error: 401"
+	"http 401",            // git: "error: RPC failed; HTTP 401 curl 22 ..."
+	"http code = 401",     // git before 2.11: "error: RPC failed; result=22, HTTP code = 401"
+}
+
+// forbiddenSigns are git's HTTP 403 wording. A forge also answers 403 for
+// reasons no credential fixes, which it names in the body git prints as
+// remote: lines (forgeRefusal); a 403 without one stays an auth failure.
+var forbiddenSigns = []string{
 	"returned error: 403",
-	"http 401", // git: "error: RPC failed; HTTP 401 curl 22 ..."
 	"http 403",
-	"http code = 401", // git before 2.11: "error: RPC failed; result=22, HTTP code = 401"
 	"http code = 403",
 }
+
+// forgeRefusal is a forge naming, in a remote: line, a reason for its 403 that
+// is not the credentials, lower-cased. GitHub's "Repository '<o/r>' is
+// disabled" must open the line; every other reason may appear anywhere in it.
+// Git prints a body as remote: lines over HTTP only, so this reads HTTPS
+// refusals; ssh writes its own lines, which carry no 403 sign to excuse:
+//   - GitHub, as git shows it: "Access to this repository has been disabled
+//     by GitHub staff.", "Repository 'o/r' is disabled. Please ask the owner
+//     to check their account.", "This repository was archived so it is
+//     read-only.", "The repository owner has an IP allow list enabled, and
+//     <ip> is not permitted to access this repository."
+//   - GitHub's API says "... organization has an IP allow list enabled ...",
+//     and documents that an exceeded primary or secondary rate limit may be a
+//     403 whose message says so.
+//   - GitLab's git access errors (lib/gitlab/git_access.rb, ee/): "You can't
+//     push code to an archived project.", "You can't push code to a read-only
+//     GitLab instance.", "The repository is temporarily read-only. Please try
+//     again later.", "Git push is not allowed because this GitLab instance is
+//     currently in (read-only) maintenance mode."
+//
+// GitLab's rate limit is a 429 ("Retry later") and its IP restriction a 404,
+// which never read as auth failures.
+var forgeRefusal = regexp.MustCompile(`^remote:\s*(?:error:\s*)?(?:repository \S+ is disabled\b|.*(?:access to this repository has been disabled|this repository was archived so it is read-only|has an ip allow list enabled|rate limit exceeded|exceeded a secondary rate limit|can't push code to an archived project|can't push code to a read-only gitlab instance|repository is temporarily read-only|currently in \(read-only\) maintenance mode))`)
 
 // forgeDenial is a forge refusing the user, at the start of a line: GitHub over
 // ssh writes "ERROR: Permission to o/r.git denied to u."; over https "remote:
@@ -584,10 +616,32 @@ var forgeDenial = regexp.MustCompile(`^(?:remote:\s*)?(?:error:\s*)?(?:permissio
 // to its last, since the path itself may hold a quote.
 var quoted = regexp.MustCompile(`'.*'`)
 
+// stderrLines splits stderr into trimmed, lower-cased lines.
+func stderrLines(stderr string) []string {
+	lines := strings.FieldsFunc(strings.ToLower(stderr), func(r rune) bool { return r == '\n' || r == '\r' })
+	for i := range lines {
+		lines[i] = strings.TrimSpace(lines[i])
+	}
+	return lines
+}
+
+// forgeRefused reports whether a remote: line in stderr names a reason for a
+// refusal that no credential fixes.
+func forgeRefused(stderr string) bool {
+	for _, line := range stderrLines(stderr) {
+		if forgeRefusal.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
+
 // authFailed reports whether stderr says the remote refused the credentials.
-func authFailed(stderr string) bool {
-	for _, line := range strings.FieldsFunc(strings.ToLower(stderr), func(r rune) bool { return r == '\n' || r == '\r' }) {
-		line = strings.TrimSpace(line)
+// Git's HTTP 403 counts unless the forge named another reason for it, which
+// excused reports.
+func authFailed(stderr string) (auth, excused bool) {
+	named := forgeRefused(stderr)
+	for _, line := range stderrLines(stderr) {
 		if strings.Count(line, "'")%2 == 1 {
 			// An unpaired quote: a URL or path holding a quote, or cut by a
 			// newline. Only git's own text before the first quote is read.
@@ -596,27 +650,39 @@ func authFailed(stderr string) bool {
 			}
 			line, _, _ = strings.Cut(line, "'")
 		} else if forgeDenial.MatchString(line) {
-			return true
+			return true, false
 		} else if strings.HasPrefix(line, "remote:") {
 			continue
 		}
 		line = quoted.ReplaceAllString(line, "''")
 		for _, sign := range authSigns {
 			if strings.Contains(line, sign) {
-				return true
+				return true, false
+			}
+		}
+		for _, sign := range forbiddenSigns {
+			if strings.Contains(line, sign) {
+				if !named {
+					return true, false
+				}
+				excused = true
 			}
 		}
 	}
-	return false
+	return false, excused
 }
 
 // failure classifies a remote git call that did not reach a decision.
 func (l *Lock) failure(out Output, err error) error {
-	if authFailed(out.Stderr) {
+	auth, excused := authFailed(out.Stderr)
+	if auth {
 		return &Error{Code: CodeAuth, Err: fmt.Errorf("git could not authenticate to %s, or it refused this machine access: %s; check credentials with `git ls-remote %s`", l.remote(), Scrub(out.Stderr), l.remote())}
 	}
 	if err == nil {
 		err = errors.New("no status from git")
+	}
+	if excused {
+		return &Error{Code: CodeUnreachable, forgeReason: true, Err: fmt.Errorf("%s refused the request for a reason other than credentials, which its remote: lines name (%w): %s", l.remote(), err, Scrub(out.Stderr))}
 	}
 	return &Error{Code: CodeUnreachable, Err: fmt.Errorf("%w: %s", err, Scrub(out.Stderr))}
 }
