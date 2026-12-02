@@ -1288,6 +1288,112 @@ func TestReapJudgesOutsideBopsFromAnyRunLabelInEitherOrder(t *testing.T) {
 	}
 }
 
+// A ledger-only claim's run, in would_release and in kept, is the run its
+// only pins (or, with none to pin, the largest of its labels), not the first
+// run: label bd lists: an empty or "-" label beside a bops run reports the
+// bops run in either order, with only pinning that same run.
+func TestReapReportsALedgerClaimsRunAsItsPinInEitherOrder(t *testing.T) {
+	const ulid = "01M8G1K10KYXH1EB0J8MTVJ295"
+	for _, tc := range []struct {
+		labels []string
+		only   []string
+		run    string
+	}{
+		{[]string{"run:", "run:" + ulid}, nil, ulid},
+		{[]string{"run:-", "run:" + ulid}, nil, ulid},
+		{[]string{"run:", "run:A;$(id)", "run:" + ulid}, nil, ulid},
+		{[]string{"run:", "run:-"}, []string{"x-raw"}, "-"},
+	} {
+		reversed := slices.Clone(tc.labels)
+		slices.Reverse(reversed)
+		for _, order := range [][]string{tc.labels, reversed} {
+			for _, kept := range []bool{false, true} {
+				_, b, bdB := reapWorld(t)
+				n := bdB.add("x-raw")
+				n.Status, n.Assignee, n.Labels = "in_progress", "someone", slices.Clone(order)
+				if kept {
+					n.Labels = append(n.Labels, "needs-land")
+				}
+				out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: tc.only})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var run string
+				switch {
+				case kept && len(out.Kept) == 1 && len(out.WouldRelease) == 0:
+					run = out.Kept[0].Run
+				case !kept && len(out.WouldRelease) == 1 && len(out.Kept) == 0:
+					run = out.WouldRelease[0].Run
+					if want := intent.OnlyEntry("x-raw", tc.run); out.WouldRelease[0].Only != want {
+						t.Errorf("%q: only = %q, want %q", order, out.WouldRelease[0].Only, want)
+					}
+				default:
+					t.Fatalf("%q, kept %v: %+v", order, kept, out)
+				}
+				if run != tc.run {
+					t.Errorf("%q, kept %v: run = %q, want %q", order, kept, run, tc.run)
+				}
+			}
+		}
+	}
+}
+
+// A preview --only pins by an older run of the claim reports that run, as
+// its run and its only, not the newest label.
+func TestReapReportsTheRunOnlyPinned(t *testing.T) {
+	const older, newer = "01M8A00000000000000000000Z", "01M8G1K10KYXH1EB0J8MTVJ295"
+	_, b, bdB := reapWorld(t)
+	n := bdB.add("x-raw")
+	n.Status, n.Assignee, n.Labels = "in_progress", "someone", []string{"run:" + newer, "run:" + older}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: []string{"x-raw@" + older}})
+	if err != nil || len(out.WouldRelease) != 1 {
+		t.Fatalf("%v, %+v", err, out)
+	}
+	if d := out.WouldRelease[0]; d.Run != older || d.Only != "x-raw@"+older {
+		t.Fatalf("run = %q, only = %q; want the pinned %s", d.Run, d.Only, older)
+	}
+	// The real run takes it over by that run too, and reports it.
+	out, err = intent.Reap(bg, b.env, intent.ReapOpts{Only: []string{"x-raw@" + older}})
+	if err != nil || reapIDs(out.Released) != "x-raw" || out.Released[0].Run != older || n.Status != "open" {
+		t.Fatalf("real run: %v, %+v; ledger %+v", err, out, n)
+	}
+}
+
+// A real run with no pin takes a ledger-only claim with two bops runs over
+// by the run its entry reports, the newest, and names that run in its note,
+// whichever bd lists first.
+func TestReapRealRunTakesOverByTheRunItReports(t *testing.T) {
+	const older, newer = "01M8A00000000000000000000Z", "01M8G1K10KYXH1EB0J8MTVJ295"
+	for _, labels := range [][]string{{"run:" + older, "run:" + newer}, {"run:" + newer, "run:" + older}} {
+		_, b, bdB := reapWorld(t)
+		n := bdB.add("x-raw")
+		n.Status, n.Assignee, n.Labels = "in_progress", "someone", slices.Clone(labels)
+		out, err := intent.Reap(bg, b.env, intent.ReapOpts{})
+		if err != nil || reapIDs(out.Released) != "x-raw" || out.Released[0].Run != newer || n.Status != "open" {
+			t.Fatalf("%q: %v, %+v; ledger %+v", labels, err, out, n)
+		}
+		if !slices.ContainsFunc(n.Comments, func(c string) bool { return strings.Contains(c, "(run "+newer+")") }) ||
+			slices.ContainsFunc(n.Comments, func(c string) bool { return strings.Contains(c, "(run "+older+")") }) {
+			t.Errorf("%q: the note does not name run %s: %q", labels, newer, n.Comments)
+		}
+	}
+}
+
+// A claim held now by another run than --only pinned is skipped as moved,
+// reporting its holder the same way in either label order.
+func TestReapMovedReportsTheHolderInEitherOrder(t *testing.T) {
+	for _, labels := range [][]string{{"run:", "run:-"}, {"run:-", "run:"}} {
+		_, b, bdB := reapWorld(t)
+		n := bdB.add("x-raw")
+		n.Status, n.Assignee, n.Labels = "in_progress", "someone", slices.Clone(labels)
+		out, err := intent.Reap(bg, b.env, intent.ReapOpts{Only: []string{"x-raw@A"}})
+		if err != nil || len(out.Skipped) != 1 || out.Skipped[0].Reason != intent.ReapMoved || out.Skipped[0].Run != "-" ||
+			!strings.Contains(out.Skipped[0].Detail, "held now by run -") {
+			t.Fatalf("%q: %v, %+v", labels, err, out)
+		}
+	}
+}
+
 // A real run takes over such a claim by a label bd lists in any order, not
 // the empty label it listed first when stale read it: the takeover's re-read
 // lists the labels the other way round, and the claim is still released,
