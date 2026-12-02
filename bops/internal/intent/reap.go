@@ -84,6 +84,9 @@ type ReapOut struct {
 	// judged because their id is not a valid bead id. They never make the
 	// run negative.
 	InvalidIDs []InvalidID `json:"invalid_ids"`
+	// InvalidIDsTotal counts them all; invalid_ids lists up to
+	// InvalidIDsMax of each kind.
+	InvalidIDsTotal int `json:"invalid_ids_total"`
 	// namedKept counts ids --only named that a real run kept on evidence.
 	namedKept int
 	// moved counts skipped claims --only did not name whose takeover found
@@ -205,7 +208,7 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 		return out, err
 	}
 	out.Warnings = append(out.Warnings, st.Warnings...)
-	out.InvalidIDs = st.InvalidIDs
+	out.InvalidIDs, out.InvalidIDsTotal = st.InvalidIDs, st.InvalidIDsTotal
 	if len(only) > 0 {
 		var picked []StaleClaim
 		for _, id := range only {

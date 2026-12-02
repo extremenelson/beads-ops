@@ -71,6 +71,13 @@ type StatusOut struct {
 	// machine's next push, so ahead counts claims other machines cannot see.
 	LedgerPublish *LedgerPublish `json:"ledger_publish,omitempty"`
 	Warnings      []string       `json:"warnings"`
+	// InvalidIDs lists the claim refs and in-progress beads left off the
+	// board because their id is not a valid bead id, as stale lists them, up
+	// to InvalidIDsMax of each kind; --mine and --stale do not filter it. They never
+	// change the exit status.
+	InvalidIDs []InvalidID `json:"invalid_ids"`
+	// InvalidIDsTotal counts them all, listed or not.
+	InvalidIDsTotal int `json:"invalid_ids_total"`
 }
 
 // Status lists every claim, from the claim refs and the ledger joined, with
@@ -94,17 +101,21 @@ type StatusOut struct {
 // ref fetch failed. A failed read beyond the refs and the bead list leaves
 // fields empty and adds a warning. A ledger pull this clone recorded as
 // stuck on a merge conflict is reported in ledger_conflict and a warning.
+// A ref or bead whose id is not a valid bead id is left off the board, with a
+// warning, and listed under invalid_ids as stale lists it.
 func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 	if o.OlderThan == 0 {
 		o.OlderThan = env.staleAfter()
 	}
-	out := &StatusOut{Claims: []StatusClaim{}, Warnings: []string{}}
+	out := &StatusOut{Claims: []StatusClaim{}, Warnings: []string{}, InvalidIDs: []InvalidID{}}
 	out.LedgerConflict = env.ledgerConflictReport(&out.Warnings) // read from the record: status pulls nothing
 	out.LedgerPullFailed = env.pullFailureReport(&out.Warnings)
-	refs, issues, fetched, err := env.claimSnapshot(ctx, &out.Warnings, newInvalidSet())
+	invalid := newCappedInvalidSet()
+	refs, issues, fetched, err := env.claimSnapshot(ctx, &out.Warnings, invalid)
 	if err != nil {
 		return nil, err
 	}
+	out.InvalidIDs, out.InvalidIDsTotal = invalid.list(), invalid.total()
 	out.LedgerPublish = env.ledgerPublish(ctx, fetched, &out.Warnings) // fetches the Dolt remote; merges nothing
 	now := env.now()
 	cutoff := now.Add(-o.OlderThan)

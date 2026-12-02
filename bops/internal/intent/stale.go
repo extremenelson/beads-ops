@@ -53,9 +53,12 @@ type StaleOut struct {
 	Orphans  []Orphan     `json:"orphans"`
 	Warnings []string     `json:"warnings"`
 	// InvalidIDs lists the claim refs and in-progress beads left out because
-	// their id is not a valid bead id. They never change the exit status.
+	// their id is not a valid bead id, up to InvalidIDsMax of each. They never
+	// change the exit status.
 	InvalidIDs []InvalidID `json:"invalid_ids"`
-	invalid    *invalidSet
+	// InvalidIDsTotal counts them all, listed or not.
+	InvalidIDsTotal int `json:"invalid_ids_total"`
+	invalid         *invalidSet
 }
 
 // Where an invalid id was seen.
@@ -71,17 +74,49 @@ type InvalidID struct {
 	Seen []string `json:"seen"` // SeenRef, SeenLedger or both
 }
 
+// InvalidIDsMax is how many invalid ids of each kind (claim refs, in-progress
+// beads) invalid_ids lists and warns about, one warning each. Anyone with
+// push access can create claim refs, so a junk ref per bead could otherwise
+// grow every stale, status, reap and gc output without bound; each kind has
+// its own cap so junk refs cannot crowd out the beads. invalid_ids_total
+// still counts them all, and one more warning (InvalidIDsCapped) says the
+// list is cut.
+const InvalidIDsMax = 20
+
+// InvalidIDsCapped is the warning added when more than InvalidIDsMax ids of
+// one kind are invalid. Its counts are InvalidIDsMax (a test holds them equal).
+const InvalidIDsCapped = "more than 20 claim refs, or more than 20 in-progress beads, have an invalid id: invalid_ids and these warnings name the first 20 of each kind, and invalid_ids_total counts them all; git ls-remote <lock remote> refs/bops/claims/* lists every claim ref"
+
 // invalidSet collects invalid ids once each, keyed by the raw id, and warns
-// once for each.
+// once for each, listing and warning about the first InvalidIDsMax first seen
+// as a ref and the first InvalidIDsMax first seen on the ledger.
 type invalidSet struct {
-	ids []InvalidID
-	at  map[string]int // raw id to its index in ids
+	ids    []InvalidID
+	at     map[string]int      // raw id to its index in ids
+	past   map[string][]string // raw id past the cap to where it was seen
+	listed map[string]int      // listed ids by the kind they were listed under
+	max    int                 // ids listed per kind; 0 lists every one
+	capped bool
 }
 
-func newInvalidSet() *invalidSet { return &invalidSet{ids: []InvalidID{}, at: map[string]int{}} }
+// newInvalidSet lists every invalid id it is given.
+func newInvalidSet() *invalidSet {
+	return &invalidSet{ids: []InvalidID{}, at: map[string]int{}, past: map[string][]string{}, listed: map[string]int{}}
+}
+
+// newCappedInvalidSet lists InvalidIDsMax ids of each kind, as stale, status,
+// reap and gc do.
+func newCappedInvalidSet() *invalidSet {
+	s := newInvalidSet()
+	s.max = InvalidIDsMax
+	return s
+}
 
 // add records that id, not a valid bead id, was seen where, and warns the
-// first time it sees id.
+// first time it lists id. An id is listed under the first kind it is seen as
+// that has room, so a bead whose id a junk ref past the refs' cap also names
+// is still listed with the beads. Past max ids of a kind it only counts a new
+// one, and warns InvalidIDsCapped once.
 func (s *invalidSet) add(warnings *[]string, id, where string) {
 	if k, ok := s.at[id]; ok {
 		if !slices.Contains(s.ids[k].Seen, where) {
@@ -89,8 +124,22 @@ func (s *invalidSet) add(warnings *[]string, id, where string) {
 		}
 		return
 	}
+	seen := s.past[id]
+	if !slices.Contains(seen, where) {
+		seen = append(seen, where)
+	}
+	if s.max > 0 && s.listed[where] >= s.max {
+		s.past[id] = seen
+		if !s.capped {
+			s.capped = true
+			*warnings = append(*warnings, InvalidIDsCapped)
+		}
+		return
+	}
+	delete(s.past, id)
+	s.listed[where]++
 	s.at[id] = len(s.ids)
-	s.ids = append(s.ids, InvalidID{ID: lock.ShowID(id), Seen: []string{where}})
+	s.ids = append(s.ids, InvalidID{ID: lock.ShowID(id), Seen: seen})
 	*warnings = append(*warnings, lock.ShowID(id)+": "+InvalidIDReason)
 }
 
@@ -100,6 +149,9 @@ func (s *invalidSet) list() []InvalidID {
 	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
 	return out
 }
+
+// total is how many distinct invalid ids were seen, listed or not.
+func (s *invalidSet) total() int { return len(s.at) + len(s.past) }
 
 // Stale lists claims idle for longer than o.OlderThan, and held refs whose
 // bead shows no claim on the ledger. It reads the live refs when it can and
@@ -113,18 +165,18 @@ func (s *invalidSet) list() []InvalidID {
 // the future is never stale, matching claim --force.
 //
 // A claim or ref whose id is not a valid bead id is left out, with a warning,
-// and listed under invalid_ids (see claimSnapshot): no comments are read for
-// it.
+// and listed under invalid_ids (see claimSnapshot and InvalidIDsMax): no
+// comments are read for it.
 func Stale(ctx context.Context, env *Env, o StaleOpts) (*StaleOut, error) {
 	if o.OlderThan == 0 {
 		o.OlderThan = env.staleAfter()
 	}
-	out := &StaleOut{Stale: []StaleClaim{}, Orphans: []Orphan{}, Warnings: []string{}, invalid: newInvalidSet()}
+	out := &StaleOut{Stale: []StaleClaim{}, Orphans: []Orphan{}, Warnings: []string{}, invalid: newCappedInvalidSet()}
 	refs, issues, _, err := env.claimSnapshot(ctx, &out.Warnings, out.invalid)
 	if err != nil {
 		return nil, err
 	}
-	out.InvalidIDs = out.invalid.list()
+	out.InvalidIDs, out.InvalidIDsTotal = out.invalid.list(), out.invalid.total()
 
 	now := env.now()
 	mine := env.clonesRuns()
@@ -199,8 +251,8 @@ func Stale(ctx context.Context, env *Env, o StaleOpts) (*StaleOut, error) {
 // warning, when the fetch fails) and reads every in-progress bead. refs is
 // empty under lock.mode none, which adds its warning. A ref or bead whose id
 // is not a valid bead id is left out of both, recorded in invalid (which
-// warns once per id), so nothing built on the snapshot passes it to bd or the
-// forge. fetched is false when the fetch failed or was not tried.
+// warns once per id, up to InvalidIDsMax of each kind), so nothing built on
+// the snapshot passes it to bd or the forge. fetched is false when the fetch failed or was not tried.
 func (e *Env) claimSnapshot(ctx context.Context, warnings *[]string, invalid *invalidSet) (refs map[string]lock.Ref, issues []ledger.Issue, fetched bool, err error) {
 	refs = map[string]lock.Ref{}
 	if e.LockOff {

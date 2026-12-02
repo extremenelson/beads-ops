@@ -1052,6 +1052,30 @@ func TestPrintKVListsNoInvalidIDToPaste(t *testing.T) {
 	}
 }
 
+// invalid_ids already holds each id in ShowID's form, so stale, status, reap
+// and gc print it as it is, not escaped a second time, with the total.
+func TestPrintKVShowsInvalidIDsOnce(t *testing.T) {
+	ids := []intent.InvalidID{{ID: lock.ShowID("x;id"), Seen: []string{intent.SeenRef}}}
+	for _, out := range []any{
+		&intent.StaleOut{InvalidIDs: ids, InvalidIDsTotal: 21},
+		&intent.StatusOut{InvalidIDs: ids, InvalidIDsTotal: 21},
+		&intent.ReapOut{InvalidIDs: ids, InvalidIDsTotal: 21},
+		&intent.GCOut{InvalidIDs: ids, InvalidIDsTotal: 21},
+	} {
+		f, err := os.CreateTemp(t.TempDir(), "out")
+		if err != nil {
+			t.Fatal(err)
+		}
+		printKV(f, out)
+		b, _ := os.ReadFile(f.Name())
+		for _, want := range []string{"invalid_ids=invalid-id:x\\x3bid\n", "invalid_ids_total=21\n"} {
+			if !strings.Contains(string(b), want) {
+				t.Errorf("%T: missing %q in:\n%s", out, want, b)
+			}
+		}
+	}
+}
+
 // gc's terminal lines show an invalid id as ShowID does, not bare, and say
 // a would delete entry with one cannot be named in --only.
 func TestGCDetailsShowsInvalidIDs(t *testing.T) {

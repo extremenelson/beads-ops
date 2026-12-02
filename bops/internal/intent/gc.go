@@ -71,6 +71,9 @@ type GCOut struct {
 	// because their id is not a valid bead id. They never make the run
 	// negative.
 	InvalidIDs []InvalidID `json:"invalid_ids"`
+	// InvalidIDsTotal counts them all; invalid_ids lists up to
+	// InvalidIDsMax of each kind.
+	InvalidIDsTotal int `json:"invalid_ids_total"`
 	// namedKept counts ids --only named that a real run kept on its re-check.
 	namedKept int
 }
@@ -181,7 +184,7 @@ func GC(ctx context.Context, env *Env, o GCOpts) (*GCOut, error) {
 		return out, err
 	}
 	seen = validRefs(seen, &out.Warnings, st.invalid) // never judged: gcJudge and the forge would be handed its id
-	out.InvalidIDs = st.invalid.list()
+	out.InvalidIDs, out.InvalidIDsTotal = st.invalid.list(), st.invalid.total()
 	w := &gcWork{fs: forgeSearch{clock: o.ForgeClock}}
 	w.fs.s, _ = o.Forge.(forge.Searcher)
 	defer func() {

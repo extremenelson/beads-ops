@@ -182,6 +182,9 @@ func TestGCNeverPassesAnInvalidRefIDToBDOrTheForge(t *testing.T) {
 		checkNoBadID(t, bd, f, out, out.Warnings, append([]string{`a\b`}, refs...)...)
 		checkInvalidIDs(t, fmt.Sprintf("dry=%v", dry), out.InvalidIDs, map[string][]string{
 			"x;$(id)": {intent.SeenRef}, "-x-1": {intent.SeenRef}, `a\b`: {intent.SeenLedger}})
+		if out.InvalidIDsTotal != 3 {
+			t.Errorf("dry=%v: invalid_ids_total %d, want 3", dry, out.InvalidIDsTotal)
+		}
 		if out.Negative() {
 			t.Errorf("dry=%v: invalid ids made gc negative: %+v", dry, out)
 		}

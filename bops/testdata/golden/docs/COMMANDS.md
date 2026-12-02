@@ -314,10 +314,11 @@ Output:
   "warnings": "string[]",
   "invalid_ids": [
     {
-      "id": "string (invalid-id: and the id, unsafe bytes as \\xNN; past 128 bytes cut, then ...sha256- and 32 hex digits; never changes the exit status)",
+      "id": "string (invalid-id: and the id, unsafe bytes as \\xNN; past 128 bytes cut, then ...sha256- and 32 hex digits; never changes the exit status; the first 20 claim refs and the first 20 beads seen, one warning each)",
       "seen": "string[] (ref: a claim ref; ledger: an in-progress bead)"
     }
-  ]
+  ],
+  "invalid_ids_total": "int (every invalid id, listed or not; past 20 of either kind, one more warning says the list is cut)"
 }
 ```
 
@@ -361,7 +362,14 @@ Output:
   "ledger_conflict": "object? (this clone's last ledger pull stopped on a merge conflict needing a person, and no pull has succeeded since: at, command, ref, beads (this clone has, the remote does not), remote_only (the remote has, this clone does not), modified (both have, rows differ: changed on either side or both), beads_read, detail, next)",
   "ledger_pull_failed": "object? (this clone's last claim-path ledger pull failed, and no pull has succeeded since: at, command, run, bead, detail, next)",
   "ledger_publish": "object? (lock.mode ref, after a claim-ref fetch that worked: uncommitted, remotes [{name, ahead, behind, fetched, fetch_error?}], only Dolt remotes on the lock remote's repository; ahead is local commits, such as claim displays, the remote lacks; -1 is unknown (no tracking branch); fetched false: counts as of the last pull or fetch)",
-  "warnings": "string[]"
+  "warnings": "string[]",
+  "invalid_ids": [
+    {
+      "id": "string (invalid-id: and the id, unsafe bytes as \\xNN; past 128 bytes cut, then ...sha256- and 32 hex digits; never changes the exit status; the first 20 claim refs and the first 20 beads seen, one warning each)",
+      "seen": "string[] (ref: a claim ref; ledger: an in-progress bead)"
+    }
+  ],
+  "invalid_ids_total": "int (every invalid id, listed or not; past 20 of either kind, one more warning says the list is cut)"
 }
 ```
 
@@ -451,10 +459,11 @@ Output:
   "warnings": "string[]",
   "invalid_ids": [
     {
-      "id": "string (invalid-id: and the id, unsafe bytes as \\xNN; past 128 bytes cut, then ...sha256- and 32 hex digits; never changes the exit status)",
+      "id": "string (invalid-id: and the id, unsafe bytes as \\xNN; past 128 bytes cut, then ...sha256- and 32 hex digits; never changes the exit status; the first 20 claim refs and the first 20 beads seen, one warning each)",
       "seen": "string[] (ref: a claim ref; ledger: an in-progress bead)"
     }
-  ]
+  ],
+  "invalid_ids_total": "int (every invalid id, listed or not; past 20 of either kind, one more warning says the list is cut)"
 }
 ```
 
@@ -545,10 +554,11 @@ Output:
   "warnings": "string[]",
   "invalid_ids": [
     {
-      "id": "string (invalid-id: and the id, unsafe bytes as \\xNN; past 128 bytes cut, then ...sha256- and 32 hex digits; never changes the exit status)",
+      "id": "string (invalid-id: and the id, unsafe bytes as \\xNN; past 128 bytes cut, then ...sha256- and 32 hex digits; never changes the exit status; the first 20 claim refs and the first 20 beads seen, one warning each)",
       "seen": "string[] (ref: a claim ref; ledger: an in-progress bead)"
     }
-  ]
+  ],
+  "invalid_ids_total": "int (every invalid id, listed or not; past 20 of either kind, one more warning says the list is cut)"
 }
 ```
 
