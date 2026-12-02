@@ -1346,24 +1346,39 @@ func TestReapRealRunKeepsAClaimWithNoBopsRunLabel(t *testing.T) {
 	}
 }
 
-// A claim whose ref names no run is outside bops too, and says so, not that
-// it has no ref.
+// A claim whose ref names no run (none, or "-", which bops never writes) is
+// outside bops too, and says so, not that it has no ref.
 func TestReapKeepsAClaimWhoseRefNamesNoRun(t *testing.T) {
+	for _, run := range []string{"", "run=-\n"} {
+		_, b, bdB := reapWorld(t)
+		n := bdB.add("x-ref")
+		n.Status, n.Assignee = "in_progress", "someone"
+		pushRefMessage(t, b, "x-ref", run+"actor=someone\nstate=held\nat=2020-01-01T00:00:00Z")
+		out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true})
+		if ev := keptEvidence(out)["x-ref"]; err != nil || len(out.WouldRelease) != 0 || !strings.Contains(ev, "claimed outside bops (its claim ref names no run)") {
+			t.Fatalf("%q: %v, %+v", run, err, out)
+		}
+		out, err = intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: []string{"x-ref"}})
+		if err != nil || reapIDs(out.WouldRelease) != "x-ref" || out.WouldRelease[0].Only != "x-ref" || out.WouldRelease[0].UnpinnableRun {
+			t.Fatalf("%q, named: %v, %+v", run, err, out)
+		}
+		// A real run without --only releases nothing.
+		out, err = intent.Reap(bg, b.env, intent.ReapOpts{})
+		if err != nil || bdB.wrote("x-ref") || len(out.Released) != 0 {
+			t.Fatalf("%q, real: %v, %+v", run, err, out)
+		}
+		// A real run that names it releases it.
+		out, err = intent.Reap(bg, b.env, intent.ReapOpts{Only: []string{"x-ref"}})
+		if err != nil || reapIDs(out.Released) != "x-ref" {
+			t.Fatalf("%q, real named: %v, %+v", run, err, out)
+		}
+	}
 	_, b, bdB := reapWorld(t)
 	n := bdB.add("x-ref")
 	n.Status, n.Assignee = "in_progress", "someone"
-	pushRefMessage(t, b, "x-ref", "actor=someone\nstate=held\nat=2020-01-01T00:00:00Z")
-	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true})
-	if ev := keptEvidence(out)["x-ref"]; err != nil || !strings.Contains(ev, "claimed outside bops (its claim ref names no run)") {
-		t.Fatalf("%v, %+v", err, out)
-	}
-	out, err = intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: []string{"x-ref"}})
-	if err != nil || reapIDs(out.WouldRelease) != "x-ref" || out.WouldRelease[0].UnpinnableRun {
-		t.Fatalf("named: %v, %+v", err, out)
-	}
 	// A ref whose run is there but not shell-safe is offered bare and flagged.
 	pushRefMessage(t, b, "x-ref", "run=A;$(id)\nactor=someone\nstate=held\nat=2020-01-01T00:00:00Z")
-	out, err = intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: []string{"x-ref"}})
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: []string{"x-ref"}})
 	if err != nil || reapIDs(out.WouldRelease) != "x-ref" || out.WouldRelease[0].Only != "x-ref" || !out.WouldRelease[0].UnpinnableRun {
 		t.Fatalf("unsafe ref run: %v, %+v", err, out)
 	}
