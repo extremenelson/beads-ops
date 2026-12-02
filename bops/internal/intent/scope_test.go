@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/extremenelson/beads-ops/bops/internal/intent"
+	"github.com/extremenelson/beads-ops/bops/internal/lock"
+	"github.com/extremenelson/beads-ops/bops/internal/runstate"
 )
 
 // sibling claims id from a second worktree of a's clone, as a /bead-loop
@@ -57,6 +59,19 @@ func TestSessionStartLeavesAnotherRunsHoldAlone(t *testing.T) {
 	}
 	if h := main.store.Holds(); len(h) != 1 || h[0].ID != "x-1" {
 		t.Errorf("the stranded hold must stay for sync or release to settle: %+v", h)
+	}
+
+	// With no refs to read, it is still listed as stranded.
+	if err := os.Rename(remote, remote+".away"); err != nil {
+		t.Fatal(err)
+	}
+	main = rigAt(t, a.dir, "A", bd)
+	out, err = intent.SessionStart(bg, main.env)
+	if err == nil || out == nil || strings.Join(out.StrandedHolds, ",") != "x-1" || len(out.PendingReleases) != 0 {
+		t.Fatalf("failed fetch: want x-1 under stranded_holds: %+v, %v", out, err)
+	}
+	if err := os.Rename(remote+".away", remote); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -220,6 +235,111 @@ func TestSessionStartListsAGivenStrandedHoldAsPendingRelease(t *testing.T) {
 			if h := main.store.Holds(); len(h) != 0 {
 				t.Errorf("sync left the pending release: %+v", h)
 			}
+			main = rigAt(t, a.dir, "A", bd)
+			if out, err := intent.SessionStart(bg, main.env); err != nil || len(out.PendingReleases) != 0 || len(out.StrandedHolds) != 0 {
+				t.Errorf("after sync: %+v, %v", out, err)
+			}
+		})
+	}
+}
+
+// A removed worktree's release --reason done that stopped after its ref went
+// landing and before it marked the hold is not given back in the journal, but
+// a full sync marks it owed and finishes it. Once the refs are read,
+// session-start lists it under pending_releases like any other pending
+// release, still writing nothing; a hold whose ref is landing at another sha,
+// or whose refs could not be read, stays stranded.
+func TestSessionStartListsAnUnmarkedStrandedDoneReleaseAsPendingRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		pending bool
+		// entry is the journal the release left, given the claim's sha and
+		// the landing's; nil leaves the one the landing write recorded.
+		entry func(held, landing string) *runstate.Entry
+	}{
+		{"landing at the hold's sha", true, func(string, string) *runstate.Entry { return nil }},
+		{"landing write in flight", true, func(held, landing string) *runstate.Entry {
+			return &runstate.Entry{Phase: runstate.PhaseHeld, SHA: held, Intended: landing}
+		}},
+		{"landing at another sha", false, func(string, string) *runstate.Entry {
+			return &runstate.Entry{Phase: runstate.PhaseHeld, SHA: strings.Repeat("0", 40)}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			s, wt := sibling(t, a, "x-1")
+			markLanded(bd.beads["x-1"])
+			before := liveSHA(t, s, "x-1")
+			res, err := s.env.Lock.Replace(bg, "x-1", before, lock.StateLanding)
+			if err != nil || res.Outcome == lock.Lost {
+				t.Fatalf("%+v, %v", res, err)
+			}
+			if e := tc.entry(before, res.SHA); e != nil {
+				writeEntry(t, wt, "SIB", "x-1", *e)
+			}
+			if e, ok := s.store.Entry("x-1"); !ok || e.Given() {
+				t.Fatalf("hold = %+v, %v; want one not marked", e, ok)
+			}
+			git(t, a.dir, "worktree", "remove", "--force", wt)
+
+			main := rigAt(t, a.dir, "A", bd)
+			bd.calls = nil
+			out, err := intent.SessionStart(bg, main.env)
+			want, other := out.PendingReleases, out.StrandedHolds
+			if !tc.pending {
+				want, other = out.StrandedHolds, out.PendingReleases
+			}
+			if err != nil || strings.Join(want, ",") != "x-1" || len(other) != 0 {
+				t.Fatalf("pending=%v: %+v, %v", tc.pending, out, err)
+			}
+			if bd.wrote("x-1") || bd.count("heartbeat") != 0 {
+				t.Errorf("session-start wrote for another run's hold: %v", bd.calls)
+			}
+			if h := main.store.Holds(); len(h) != 1 || h[0].ID != "x-1" || h[0].Entry.Given() {
+				t.Errorf("session-start must leave the hold unmarked for sync: %+v", h)
+			}
+
+			// With no refs to read, it is listed as stranded, as before.
+			if err := os.Rename(remote, remote+".away"); err != nil {
+				t.Fatal(err)
+			}
+			main = rigAt(t, a.dir, "A", bd)
+			out, err = intent.SessionStart(bg, main.env)
+			if err == nil || out == nil || strings.Join(out.StrandedHolds, ",") != "x-1" || len(out.PendingReleases) != 0 {
+				t.Fatalf("failed fetch: want x-1 under stranded_holds: %+v, %v", out, err)
+			}
+			if err := os.Rename(remote+".away", remote); err != nil {
+				t.Fatal(err)
+			}
+			// So it is with the lock off.
+			main = rigAt(t, a.dir, "A", bd)
+			main.env.LockOff = true
+			out, err = intent.SessionStart(bg, main.env)
+			if err != nil || strings.Join(out.StrandedHolds, ",") != "x-1" || len(out.PendingReleases) != 0 {
+				t.Fatalf("lock off: want x-1 under stranded_holds: %+v, %v", out, err)
+			}
+			if !tc.pending {
+				// A full sync agrees: the hold stays stranded.
+				main = rigAt(t, a.dir, "A", bd)
+				if out, err := intent.Sync(bg, main.env, false); err != nil || strings.Join(out.StrandedHolds, ",") != "x-1" || len(out.LostClaims) != 0 {
+					t.Fatalf("sync: %+v, %v", out, err)
+				}
+				if h := main.store.Holds(); len(h) != 1 || h[0].Entry.Given() {
+					t.Errorf("sync must keep the stranded hold: %+v", h)
+				}
+				return
+			}
+
+			main = rigAt(t, a.dir, "A", bd)
+			if out, err := intent.Sync(bg, main.env, false); err != nil || len(out.StrandedHolds) != 0 || len(out.LostClaims) != 0 {
+				t.Fatalf("sync: %+v, %v", out, err)
+			}
+			if h := main.store.Holds(); len(h) != 0 {
+				t.Errorf("sync left the done release: %+v", h)
+			}
+			doneReleased(t, bd.beads["x-1"], "SIB")
 			main = rigAt(t, a.dir, "A", bd)
 			if out, err := intent.SessionStart(bg, main.env); err != nil || len(out.PendingReleases) != 0 || len(out.StrandedHolds) != 0 {
 				t.Errorf("after sync: %+v, %v", out, err)

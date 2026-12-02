@@ -1792,8 +1792,9 @@ type SyncOut struct {
 	// sync, so the rest are not retried against a remote that just refused.
 	pushFailed bool
 	// pendingReleases are another run's stranded holds that were given back
-	// and wait only on their ledger push or ref delete. Only an ownOnly sync
-	// leaves them, for session-start to list: a full sync finishes them.
+	// and wait only on their ledger push or ref delete, or whose ref is
+	// landing at their sha (listStranded). Only an ownOnly sync leaves them,
+	// for session-start to list: a full sync finishes them.
 	pendingReleases []string
 	Warnings        []string `json:"warnings,omitempty"`
 }
@@ -1874,6 +1875,7 @@ func syncAs(ctx context.Context, env *Env, o syncOpts) (*SyncOut, error) {
 	// The holds are read before the refs, so each hold's entry is no newer
 	// than the ref it is checked against (bops-yph).
 	holds := env.allHolds()
+	var stranded []cloneHold // another run's, listed once the refs are read
 	if ownOnly {
 		mine := holds[:0:0]
 		for _, h := range holds {
@@ -1883,12 +1885,15 @@ func syncAs(ctx context.Context, env *Env, o syncOpts) (*SyncOut, error) {
 			case h.stranded && h.entry.Given(): // a release, not a claim: bops sync finishes it
 				out.pendingReleases = append(out.pendingReleases, h.id)
 			case h.stranded:
-				out.StrandedHolds = append(out.StrandedHolds, h.id)
+				stranded = append(stranded, h)
 			}
 		}
 		holds = mine
 	}
 	refs := map[string]lock.Ref{}
+	// On every return, against whatever refs were read by then: none when
+	// the lock is off or the fetch failed.
+	defer listStranded(stranded, refs, out)
 	if env.LockOff {
 		out.Warnings = append(out.Warnings, lock.OffWarning)
 	} else {
@@ -1944,6 +1949,23 @@ func syncAs(ctx context.Context, env *Env, o syncOpts) (*SyncOut, error) {
 		}
 	}
 	return out, nil
+}
+
+// listStranded lists another run's stranded holds for an ownOnly sync,
+// writing nothing. One whose ref is landing at the hold's sha, or at the
+// write it had in flight, is a release --reason done that stopped before it
+// marked the hold: a full sync marks it owed (SetReleaseOwed) and finishes
+// it, so it is a pending release, not a stranded claim. Without refs (the
+// lock is off, or the fetch failed) every one is listed as stranded.
+func listStranded(holds []cloneHold, refs map[string]lock.Ref, out *SyncOut) {
+	for _, h := range holds {
+		ref, ok := refs[h.id]
+		if ok && ref.State == lock.StateLanding && !h.entry.Legacy() && (ref.SHA == h.entry.SHA || ref.SHA == h.entry.Intended) {
+			out.pendingReleases = append(out.pendingReleases, h.id)
+		} else {
+			out.StrandedHolds = append(out.StrandedHolds, h.id)
+		}
+	}
 }
 
 // settleDeletes finishes the ref delete of each hold given back with its

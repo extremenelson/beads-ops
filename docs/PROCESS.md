@@ -518,7 +518,7 @@ bops sync                                   # publish it
 bops release <id> --reason scope
 ```
 
-**A pending release** (`pending_releases` from `session-start`). A worktree released a bead (a `reap`, or a `release` whose ledger push or claim-ref delete failed) and was removed before it finished. It is not a claim, so do not release it again or `claim --force` it: `session-start` changes nothing of another run's, and `bops sync` from any worktree of the clone pushes the release and deletes its ref.
+**A pending release** (`pending_releases` from `session-start`). A worktree released a bead (a `reap`, a `release` whose ledger push or claim-ref delete failed, or a `release --reason done` that stopped after its claim ref went landing) and was removed before it finished. It is not a claim, so do not release it again or `claim --force` it: `session-start` changes nothing of another run's, and `bops sync` from any worktree of the clone pushes the release and deletes its ref (a done release's landing ref stays for `sweep`).
 
 **An abandoned landing.** The bead was released `done`, its PR was closed unmerged, and its holder is not coming back. `claim --force` refuses a landing ref and `sweep` leaves it pending. A lead reads the actor from the ref (above), then acts as that actor, from any machine:
 
