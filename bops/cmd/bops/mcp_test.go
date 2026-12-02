@@ -41,6 +41,8 @@ func TestMCPArgv(t *testing.T) {
 		// An explicit null --only is an empty list (refused), never "no filter".
 		{"reap", map[string]any{"dry-run": true, "only": nil}, []string{"reap", "--dry-run=true", "--only=", "--json"}, ""},
 		{"gc", map[string]any{"only": nil}, []string{"gc", "--dry-run=true", "--only=", "--json"}, ""},
+		{"sweep", map[string]any{"only": nil}, []string{"sweep", "--dry-run=true", "--only=", "--json"}, ""},
+		{"sweep", map[string]any{"only": "x-1,x-2"}, []string{"sweep", "--dry-run=true", "--only=x-1,x-2", "--json"}, ""},
 		// reap and gc preview only over MCP: the dry run is always passed.
 		{"reap", map[string]any{"only": "x-1@01ABC"}, []string{"reap", "--dry-run=true", "--only=x-1@01ABC", "--json"}, ""},
 		{"reap", nil, []string{"reap", "--dry-run=true", "--json"}, ""},
@@ -91,9 +93,9 @@ func TestMCPArgv(t *testing.T) {
 			t.Errorf("%s %v: err %v, want %q", c.cmd, c.args, err, c.want)
 		}
 	}
-	// sweep takes no --only, so the command handed to a person has none.
-	if _, _, err := mcpArgv(cmd("sweep"), map[string]any{"dry-run": false}); err == nil || strings.Contains(err.Error(), "--only") {
-		t.Errorf("sweep dry-run false: err %v, want one naming no --only", err)
+	// The command handed to a person names what the preview would close.
+	if _, _, err := mcpArgv(cmd("sweep"), map[string]any{"dry-run": false}); err == nil || !strings.Contains(err.Error(), "bops sweep --dry-run=false --only <id>,... (the would_close ids)") {
+		t.Errorf("sweep dry-run false: err %v, want one naming --only and would_close", err)
 	}
 }
 
@@ -213,7 +215,7 @@ func TestServeMCP(t *testing.T) {
 	}
 	// The CLI still takes a real run: it gets past its flags to the repo
 	// check (exit 1 here, with no git repo), not a refusal or a usage error.
-	for _, c := range [][]string{{"reap", "--only", "x-1"}, {"gc", "--only", "x-1"}, {"sweep"}} {
+	for _, c := range [][]string{{"reap", "--only", "x-1"}, {"gc", "--only", "x-1"}, {"sweep"}, {"sweep", "--only", "x-1"}} {
 		cmd := exec.Command(bin, append(append([]string{c[0], "--dry-run=false"}, c[1:]...), "--json")...)
 		out, err := cmd.Output()
 		var ee *exec.ExitError

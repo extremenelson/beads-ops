@@ -82,7 +82,8 @@ func TestSkillListsReapGCAndSweepAsPreviewOnly(t *testing.T) {
 			for _, want := range []string{
 				"| `bops reap [--forge] [--older-than] [--only]` | preview |",
 				"| `bops gc [--forge] [--only]` | preview |",
-				"| `bops sweep [--forge]` | preview |",
+				"| `bops sweep [--forge] [--only]` | preview |",
+				"a person runs `bops sweep --dry-run=false --only <would_close>`.",
 				"| `bops claim [<id>] [--next] [--resume]` | write |",
 				"Never `--force` a claim: a takeover",
 				"Only a person acts (`--dry-run=false --only`, each entry's `only`)",

@@ -54,7 +54,7 @@ Use `bops release <id> --reason <reason>`, with your explanation in a `bops note
 
 ## Closing
 
-Do not close beads yourself. `bops sweep` previews which landed beads have merged PRs; `bops sweep --dry-run=false` closes them, run by a person or a scheduled job. In beads-ops itself, run `(cd bops && go install ./cmd/bops)` after a `bops/` change merges; `bops doctor` warns when it is older.
+Do not close beads yourself. `bops sweep` previews which landed beads have merged PRs; a person runs `bops sweep --dry-run=false --only <would_close>`. In beads-ops itself, run `(cd bops && go install ./cmd/bops)` after a `bops/` change merges; `bops doctor` warns when it is older.
 
 ## When something goes wrong
 

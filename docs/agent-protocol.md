@@ -31,7 +31,8 @@ skill (`.claude/skills/bops/SKILL.md`) and [PROCESS.md](PROCESS.md).
 - **GitLab issue sync:** not configured.
 - **Close contract:** do not close the bead at hand-off. `bops land --verify` records the
   pull request on the bead and `bops release --reason done` leaves it landing. After a human
-  merges, a post-merge session runs `bops sweep --dry-run=false`, which closes it once the
-  forge reports the pull request merged, and then commits the ledger export (PROCESS §8).
+  merges, a post-merge session previews `bops sweep` and runs
+  `bops sweep --dry-run=false --only <would_close ids>`, which closes it once the forge
+  reports the pull request merged, and then commits the ledger export (PROCESS §8).
   Epics and beads with no pull request are closed by a lead with
   `bd close <id> --reason "…"`.

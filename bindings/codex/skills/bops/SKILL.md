@@ -54,7 +54,7 @@ Use `bops release <id> --reason <reason>`, with your explanation in a `bops note
 
 ## Closing
 
-Do not close beads yourself. `bops sweep` previews which landed beads have merged PRs; `bops sweep --dry-run=false` closes them, run by a person or a scheduled job. In beads-ops itself, run `(cd bops && go install ./cmd/bops)` after a `bops/` change merges; `bops doctor` warns when it is older.
+Do not close beads yourself. `bops sweep` previews which landed beads have merged PRs; a person runs `bops sweep --dry-run=false --only <would_close>`. In beads-ops itself, run `(cd bops && go install ./cmd/bops)` after a `bops/` change merges; `bops doctor` warns when it is older.
 
 ## When something goes wrong
 
@@ -86,7 +86,7 @@ Exit codes: **0** done, or a read's verdict; **1** could not run: remote or ledg
 | `bops renew <id>` | write | Heartbeat my claims, no comment |
 | `bops release <id> [--op-id] --reason <reason> [--file <path>\|-]` | write | Give the claim back |
 | `bops land <id> [--forge] [--op-id] --ref <ref> --sha <sha> [--verify]` | write | Record that work reached its destination |
-| `bops sweep [--forge]` | preview | Close landed beads whose refs are merged |
+| `bops sweep [--forge] [--only]` | preview | Close landed beads whose refs are merged |
 | `bops stale [--all-machines] [--older-than]` | read | Claims nobody is working |
 | `bops status [--mine] [--older-than] [--stale]` | read | Every claim on every machine |
 | `bops reap [--forge] [--older-than] [--only]` | preview | Release stale claims that hold no work |

@@ -33,7 +33,7 @@
    "renew" {:id? true :text nil :opts {} :required #{}}
    "release" {:id? true :text :optional :opts {:op-id :value, :reason :value} :required #{:reason}}
    "land" {:id? true :text nil :opts {:forge :value, :op-id :value, :ref :value, :sha :value, :verify :bool} :required #{:ref :sha}}
-   "sweep" {:id? false :text nil :opts {:dry-run :bool, :forge :value} :required #{}}
+   "sweep" {:id? false :text nil :opts {:dry-run :bool, :forge :value, :only :value} :required #{}}
    "stale" {:id? false :text nil :opts {:all-machines :bool, :older-than :value} :required #{}}
    "status" {:id? false :text nil :opts {:mine :bool, :older-than :value, :stale :bool} :required #{}}
    "reap" {:id? false :text nil :opts {:dry-run :bool, :forge :value, :older-than :value, :only :value} :required #{}}
@@ -167,7 +167,7 @@
   ([cfg id opts] (call cfg "land" id opts)))
 
 (defn sweep
-  "Close landed beads whose refs are merged. Runs `bops sweep`; returns {:exit :doc :err}.\n   opts: :dry-run (bool); :forge (one of auto, github, gitlab, none)."
+  "Close landed beads whose refs are merged. Runs `bops sweep`; returns {:exit :doc :err}.\n   opts: :dry-run (bool); :forge (one of auto, github, gitlab, none); :only (string?)."
   ([cfg] (sweep cfg {}))
   ([cfg opts] (call cfg "sweep" nil opts)))
 
