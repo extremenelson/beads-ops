@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -156,6 +157,10 @@ func printKV(w *os.File, v any) {
 							}
 							continue
 						}
+						if k == "invalid_ids" && shownInvalidID(id) { // already lock.ShowID's form
+							parts = append(parts, id)
+							continue
+						}
 						parts = append(parts, lock.ShowID(id))
 						continue
 					}
@@ -170,6 +175,16 @@ func printKV(w *os.File, v any) {
 		}
 	}
 }
+
+// shownInvalidIDForm is the form lock.ShowID gives an invalid id: up to
+// 128 bytes, each a safe byte or \xNN, then, for a longer id, ...sha256- and
+// 32 hex digits.
+var shownInvalidIDForm = regexp.MustCompile(`^invalid-id:(?:[A-Za-z0-9._-]|\\x[0-9a-f]{2}){0,128}(?:\.\.\.sha256-[0-9a-f]{32})?$`)
+
+// shownInvalidID reports whether id is already in lock.ShowID's form for an
+// invalid id. printKV prints such an id as is rather than escaping it again,
+// and escapes anything else.
+func shownInvalidID(id string) bool { return shownInvalidIDForm.MatchString(id) }
 
 // flagSetMade sees each command's FlagSet as it is made. The flags are defined
 // before any parse, so a test that runs a command with -h can read every flag

@@ -2,6 +2,8 @@ package intent_test
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -247,5 +249,93 @@ func TestSweepReportsALandingWithNoLandRecord(t *testing.T) {
 	}
 	if strings.Join(out.Unknown, ",") != "x-orphan" || len(out.Pending) != 0 || len(out.WouldClose) != 0 {
 		t.Fatalf("%+v", out)
+	}
+}
+
+// refForge answers every ref merged and records the refs it was asked about.
+type refForge struct{ asked []string }
+
+func (f *refForge) Name() string { return "fake" }
+func (f *refForge) IsMerged(_ context.Context, ref string) forge.Merged {
+	f.asked = append(f.asked, ref)
+	return forge.Yes
+}
+func (f *refForge) RefSHA(context.Context, string) (string, error) { return prSHA, nil }
+
+// A landing bead whose id is not a valid bead id (made outside bops, by an
+// explicit --id or an import) is left out of sweep with a warning and listed
+// under invalid_ids, with the lock on and off, previewed or real: its id never
+// reaches bd or the forge, and it neither fails the run nor stops the valid
+// landing beside it from closing.
+func TestSweepSkipsALandingWithAnInvalidID(t *testing.T) {
+	const badRef = "https://github.com/o/r/pull/66"
+	for _, lockOff := range []bool{false, true} {
+		for _, dry := range []bool{true, false} {
+			label := fmt.Sprintf("lockOff=%v dry=%v", lockOff, dry)
+			var env *intent.Env
+			var bd *fakeBD
+			if lockOff {
+				bd = newBD()
+				bd.add("x-1")
+				r := lockOffRig(t, "A", bd)
+				if out, err := intent.Claim(bg, r.env, "x-1", false); err != nil || out.Outcome != intent.OutcomeClaimed {
+					t.Fatalf("%s: claim: %+v, %v", label, out, err)
+				}
+				if out, err := intent.Land(bg, r.env, "x-1", intent.LandOpts{Ref: prRef, SHA: prSHA}); err != nil || out.Outcome != intent.OutcomeLanded {
+					t.Fatalf("%s: land: %+v, %v", label, out, err)
+				}
+				if out, err := intent.Release(bg, r.env, "x-1", "done"); err != nil || out.Outcome != intent.OutcomeReleased {
+					t.Fatalf("%s: release: %+v, %v", label, out, err)
+				}
+				env = r.env
+			} else {
+				var a *rig
+				a, bd = landed(t)
+				env = a.env
+			}
+			// One merged landing, one whose landed record will not parse, one
+			// labelled bops:landing with no record, and one not a landing at all.
+			landedMeta := json.RawMessage(`{"bops":{"landed":[{"ref":"` + badRef + `","sha":"` + prSHA + `","run":"R","at":"t"}]}}`)
+			metas := []json.RawMessage{landedMeta, json.RawMessage(`{"bops":"nope"}`), nil}
+			for k, id := range badIDs {
+				n := bd.add(id)
+				n.Status, n.Labels, n.Metadata = "in_progress", []string{"bops:landing"}, metas[k]
+			}
+			plain := bd.add("q;plain")
+			plain.Status, plain.Labels = "in_progress", []string{"run:Q"}
+			sf := badIDBD(bd)
+			f := &refForge{}
+
+			out, err := intent.Sweep(bg, env, f, dry)
+			if err != nil {
+				t.Fatalf("%s: an invalid id failed the sweep: %v", label, err)
+			}
+			done := out.Closed
+			if dry {
+				done = out.WouldClose
+			}
+			if !slices.Equal(done, []string{"x-1"}) || len(out.Pending)+len(out.Unknown) != 0 {
+				t.Errorf("%s: %+v", label, out)
+			}
+			if slices.Contains(f.asked, badRef) {
+				t.Errorf("%s: the forge was asked about an invalid id's landing: %q", label, f.asked)
+			}
+			checkNoBadID(t, bd, sf, out, out.Warnings, badIDs...)
+			checkInvalidIDs(t, label, out.InvalidIDs, map[string][]string{
+				"x;$(id)": {intent.SeenLedger}, `a\b`: {intent.SeenLedger}, "-x-1": {intent.SeenLedger}})
+			for _, id := range badIDs {
+				if n := bd.beads[id]; n.Status != "in_progress" || !slices.Contains(n.Labels, "bops:landing") {
+					t.Errorf("%s: sweep changed %q: %+v", label, id, n)
+				}
+			}
+			for _, w := range out.Warnings {
+				if strings.Contains(w, `invalid-id:q`) {
+					t.Errorf("%s: warned about a bead that is not a landing: %q", label, w)
+				}
+			}
+			if lockOff {
+				saysLockOff(t, out.Warnings)
+			}
+		}
 	}
 }

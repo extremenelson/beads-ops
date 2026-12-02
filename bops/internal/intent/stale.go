@@ -65,7 +65,7 @@ const (
 )
 
 // InvalidID is a claim ref or in-progress bead whose id is not a valid bead
-// id, so stale, gc and reap left it out (see InvalidIDReason).
+// id, so stale, gc, reap and sweep left it out (see InvalidIDReason).
 type InvalidID struct {
 	ID   string   `json:"id"`   // as lock.ShowID shows it, never raw
 	Seen []string `json:"seen"` // SeenRef, SeenLedger or both
@@ -238,7 +238,8 @@ func (e *Env) claimSnapshot(ctx context.Context, warnings *[]string, invalid *in
 }
 
 // InvalidIDReason is why a claim ref, or an in-progress bead, whose id is
-// not a valid bead id is left out of what stale, status, reap and gc judge.
+// not a valid bead id is left out of what stale, status, reap, gc and sweep
+// judge.
 // Its id is ref-name or ledger text: passed to bd it may read as a flag, and
 // a failing bd or forge call copies it, raw, into its error.
 const InvalidIDReason = "not a valid bead id, so bops neither passes it to bd or the forge nor acts on it; a lead removes it by hand"
