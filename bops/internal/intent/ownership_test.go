@@ -2799,11 +2799,13 @@ func TestSessionStartReportsDeferredHolds(t *testing.T) {
 	}
 }
 
-// A landing whose hold has a write in flight is not swept.
+// A landing whose hold is not at the landing's sha (here a claim push in
+// flight, whose entry has no sha yet, which nothing settles before sweep) is
+// not swept.
 func TestSweepLeavesABeadWithAnIntentInFlight(t *testing.T) {
 	a, bd := landed(t)
 	sha := liveSHA(t, a, "x-1")
-	writeEntry(t, a.dir, "A", "x-1", runstate.Entry{Phase: runstate.PhaseHeld, SHA: sha, Intended: "2222222222222222222222222222222222222222"})
+	writeEntry(t, a.dir, "A", "x-1", runstate.Entry{Phase: runstate.PhasePushing, Intended: "2222222222222222222222222222222222222222"})
 	out, err := intent.Sweep(bg, rigAt(t, a.dir, "A", bd).env, mergedForge{}, false)
 	if err != nil || strings.Join(out.Pending, ",") != "x-1" || liveSHA(t, a, "x-1") != sha || bd.beads["x-1"].Status == "closed" {
 		t.Fatalf("%+v, %v", out, err)
