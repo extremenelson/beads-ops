@@ -55,7 +55,9 @@ type ReapDone struct {
 	// would take it over (see takeoverRun): its ref's run, or for a claim
 	// with no ref the run: label Only pins (see pinRun), else the lexically
 	// largest of its labels, so it is the same whatever order bd lists them
-	// in. Same is still judged by the first label bd lists.
+	// in: stale's Run, unless --only pinned another of its labels. Same is
+	// stale's SameMachine: for such a claim, whether any of its labels is a
+	// run of this clone or has a bops:claimed comment naming this machine.
 	Run     string `json:"run"`
 	Actor   string `json:"actor"`
 	Age     int    `json:"age_minutes"`
@@ -398,9 +400,9 @@ func (c StaleClaim) heldBy(run string) bool {
 
 // pinRun is the run a preview pins c by. For a claim with a ref it is the
 // ref's run. A ledger-only claim may carry several run: labels, which bd
-// need not list in the same order twice, and Run is only the first listed;
-// so it is labelPin, the same on every preview and, among bops' uppercase
-// ULID runs, the newest; or Run when none can be pinned. heldBy, and the
+// need not list in the same order twice; so it is labelPin, the same on
+// every preview and, among bops' uppercase ULID runs, the newest; or Run
+// (see ledgerRun) when none can be pinned. heldBy, and the
 // takeover's re-check of the judged run, accept any of the claim's labels,
 // so the pin still names the claim the preview showed and refuses one taken
 // since.
@@ -456,24 +458,14 @@ func (c StaleClaim) takeoverRun() string {
 	return largest
 }
 
-// runLabels is the one scan of a ledger-only claim's run: labels that
-// labelPin, takeoverRun and unpinnable read, so all three see the same labels
-// in any order: pin is the lexically largest that validRun accepts, largest
-// the lexically largest of all (empty only when every one is), and bad
-// whether any fails validRun. All are zero for a claim with a ref.
+// runLabels is ledgerRuns for a ledger-only claim, which labelPin,
+// takeoverRun and unpinnable read, so all three see the same labels in any
+// order. All are zero for a claim with a ref.
 func (c StaleClaim) runLabels() (pin, largest string, bad bool) {
 	if c.Source != "ledger" || c.issue == nil {
 		return "", "", false
 	}
-	for _, r := range c.issue.LabelsWithPrefix("run:") {
-		largest = max(largest, r)
-		if !validRun(r) {
-			bad = true
-		} else if r > pin {
-			pin = r
-		}
-	}
-	return pin, largest, bad
+	return ledgerRuns(c.issue)
 }
 
 // parseOnly splits --only entries into bead ids, in order and once each, and

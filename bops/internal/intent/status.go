@@ -212,9 +212,7 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 		c := StatusClaim{ID: id, Source: "ledger"}
 		if i != nil {
 			c.Title, c.Actor, c.Touches = i.Title, i.Assignee, touches(i)
-			if runs := i.LabelsWithPrefix("run:"); len(runs) > 0 {
-				c.Run = runs[0]
-			}
+			c.Run = ledgerRun(i) // as stale and reap report it, in any label order
 		}
 		if refPresent {
 			c.Source = "ref+ledger"
@@ -299,8 +297,13 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 			c.AgeMinutes = minutes(*i.StartedAt)
 		}
 		c.LastNoteMinutes = minutes(lastNoteAt(comments, c.Run))
-		c.SameMachine = mine[c.Run] || (machine != "" && c.Machine == machine) ||
-			(c.Run != "" && claimedHere(comments, c.Run, machine))
+		// With no ref, any of the claim's run: labels decides, as in stale.
+		judged := []string{c.Run}
+		if !hasRef && i != nil {
+			judged = i.LabelsWithPrefix("run:")
+		}
+		c.SameMachine = anyRunMine(judged, mine) || (machine != "" && c.Machine == machine) ||
+			anyClaimedHere(comments, judged, machine)
 
 		if o.Mine && !c.SameMachine {
 			continue

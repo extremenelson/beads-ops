@@ -197,3 +197,89 @@ func TestStaleOfflineUsesTheLastSyncAndSaysSo(t *testing.T) {
 		t.Errorf("stale = %v, want x-here from the local copy", ids)
 	}
 }
+
+// A claim with no ref but several run: labels is this machine's when any of
+// them is, by this clone's state or its bops:claimed comment, in either
+// order bd lists them; stale, status and reap report it by the same run, in
+// either order, and agree on same_machine.
+func TestStaleJudgesSameMachineFromAnyRunLabelInEitherOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		labels   []string
+		comments []string
+		same     bool
+		run      string // the run all three report
+	}{
+		{"this clone's run", []string{"run:A", "run:ZZZ"}, nil, true, "ZZZ"},
+		{"claimed on this machine", []string{"run:RAW", "run:ZZZ"}, []string{"bops:claimed run=RAW actor=bob machine=box"}, true, "ZZZ"},
+		{"claimed elsewhere", []string{"run:FAR", "run:ZZZ"}, []string{"bops:claimed run=FAR actor=bob machine=far"}, false, "ZZZ"},
+		{"empty label beside this clone's run", []string{"run:", "run:A"}, nil, true, "A"},
+		// The largest label is not shell-safe: the pin, not it, is the run.
+		{"unsafe largest label", []string{"run:A", "run:a;b"}, nil, true, "A"},
+		// A note by the run not reported: last_note_minutes must not follow
+		// the label bd lists first.
+		{"note by another label", []string{"run:FAR", "run:ZZZ"}, []string{"bops:claimed run=FAR actor=bob machine=box", "bops:note run=FAR\nNEXT: x"}, true, "ZZZ"},
+	} {
+		reversed := slices.Clone(tc.labels)
+		slices.Reverse(reversed)
+		var notes []*int // status's last_note_minutes, per order
+		for _, order := range [][]string{tc.labels, reversed} {
+			a, bd, now := staleWorld(t)
+			old := now.Add(-3 * time.Hour)
+			n := bd.add("x-multi")
+			n.Status, n.Assignee, n.Labels, n.Updated = "in_progress", "bob", slices.Clone(order), old
+			n.Comments = slices.Clone(tc.comments)
+			for range tc.comments {
+				n.CommentTimes = append(n.CommentTimes, old)
+			}
+			wantRun := tc.run
+
+			out, err := intent.Stale(bg, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := slices.Contains(staleIDs(out.Stale), "x-multi"); got != tc.same {
+				t.Errorf("%s %q: listed without --all-machines = %v, want %v", tc.name, order, got, tc.same)
+			}
+			all, err := intent.Stale(bg, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour, AllMachines: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range all.Stale {
+				if c.ID == "x-multi" && (c.SameMachine != tc.same || c.Run != wantRun) {
+					t.Errorf("%s %q: stale %+v, want same_machine=%v run=%s", tc.name, order, c, tc.same, wantRun)
+				}
+			}
+
+			st, err := intent.Status(bg, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := statusByID(st)["x-multi"]
+			if c.SameMachine != tc.same || c.Run != wantRun {
+				t.Errorf("%s %q: status %+v, want same_machine=%v run=%s", tc.name, order, c, tc.same, wantRun)
+			}
+			notes = append(notes, c.LastNoteMinutes)
+
+			rp, err := intent.Reap(bg, a.env, intent.ReapOpts{DryRun: true, OlderThan: 2 * time.Hour})
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, d := range rp.WouldRelease {
+				if d.ID == "x-multi" {
+					found = true
+					if d.Same != tc.same || d.Run != wantRun {
+						t.Errorf("%s %q: reap %+v, want same_machine=%v run=%s", tc.name, order, d, tc.same, wantRun)
+					}
+				}
+			}
+			if !found {
+				t.Errorf("%s %q: reap preview did not offer x-multi: %+v", tc.name, order, rp)
+			}
+		}
+		if (notes[0] == nil) != (notes[1] == nil) || notes[0] != nil && *notes[0] != *notes[1] {
+			t.Errorf("%s: status last_note_minutes differs between label orders: %v, %v", tc.name, notes[0], notes[1])
+		}
+	}
+}
