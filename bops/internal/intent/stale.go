@@ -78,14 +78,15 @@ type InvalidID struct {
 // beads) invalid_ids lists and warns about, one warning each. Anyone with
 // push access can create claim refs, so a junk ref per bead could otherwise
 // grow every stale, status, reap and gc output without bound; each kind has
-// its own cap so junk refs cannot crowd out the beads. invalid_ids_total
+// its own cap so junk refs cannot crowd out the beads. sweep, which reads
+// only beads, caps them too, so every invalid_ids reads alike. invalid_ids_total
 // still counts them all, and one more warning (InvalidIDsCapped) says the
 // list is cut.
 const InvalidIDsMax = 20
 
 // InvalidIDsCapped is the warning added when more than InvalidIDsMax ids of
 // one kind are invalid. Its counts are InvalidIDsMax (a test holds them equal).
-const InvalidIDsCapped = "more than 20 claim refs, or more than 20 in-progress beads, have an invalid id: invalid_ids and these warnings name the first 20 of each kind, and invalid_ids_total counts them all; git ls-remote <lock remote> refs/bops/claims/* lists every claim ref"
+const InvalidIDsCapped = "more than 20 claim refs, or more than 20 in-progress beads, have an invalid id: invalid_ids and these warnings name the first 20 of each kind, and invalid_ids_total counts them all; git ls-remote <lock remote> refs/bops/claims/* lists every claim ref and bd list --status in_progress --limit 0 every in-progress bead"
 
 // invalidSet collects invalid ids once each, keyed by the raw id, and warns
 // once for each, listing and warning about the first InvalidIDsMax first seen
@@ -95,27 +96,20 @@ type invalidSet struct {
 	at     map[string]int      // raw id to its index in ids
 	past   map[string][]string // raw id past the cap to where it was seen
 	listed map[string]int      // listed ids by the kind they were listed under
-	max    int                 // ids listed per kind; 0 lists every one
 	capped bool
 }
 
-// newInvalidSet lists every invalid id it is given.
-func newInvalidSet() *invalidSet {
-	return &invalidSet{ids: []InvalidID{}, at: map[string]int{}, past: map[string][]string{}, listed: map[string]int{}}
-}
-
 // newCappedInvalidSet lists InvalidIDsMax ids of each kind, as stale, status,
-// reap and gc do.
+// reap, gc and sweep do. There is no uncapped set: every output that lists
+// invalid ids reads data someone else can grow.
 func newCappedInvalidSet() *invalidSet {
-	s := newInvalidSet()
-	s.max = InvalidIDsMax
-	return s
+	return &invalidSet{ids: []InvalidID{}, at: map[string]int{}, past: map[string][]string{}, listed: map[string]int{}}
 }
 
 // add records that id, not a valid bead id, was seen where, and warns the
 // first time it lists id. An id is listed under the first kind it is seen as
 // that has room, so a bead whose id a junk ref past the refs' cap also names
-// is still listed with the beads. Past max ids of a kind it only counts a new
+// is still listed with the beads. Past InvalidIDsMax ids of a kind it only counts a new
 // one, and warns InvalidIDsCapped once.
 func (s *invalidSet) add(warnings *[]string, id, where string) {
 	if k, ok := s.at[id]; ok {
@@ -128,7 +122,7 @@ func (s *invalidSet) add(warnings *[]string, id, where string) {
 	if !slices.Contains(seen, where) {
 		seen = append(seen, where)
 	}
-	if s.max > 0 && s.listed[where] >= s.max {
+	if s.listed[where] >= InvalidIDsMax {
 		s.past[id] = seen
 		if !s.capped {
 			s.capped = true

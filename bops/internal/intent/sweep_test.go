@@ -323,6 +323,9 @@ func TestSweepSkipsALandingWithAnInvalidID(t *testing.T) {
 			checkNoBadID(t, bd, sf, out, out.Warnings, badIDs...)
 			checkInvalidIDs(t, label, out.InvalidIDs, map[string][]string{
 				"x;$(id)": {intent.SeenLedger}, `a\b`: {intent.SeenLedger}, "-x-1": {intent.SeenLedger}})
+			if out.InvalidIDsTotal != len(badIDs) || slices.Contains(out.Warnings, intent.InvalidIDsCapped) {
+				t.Errorf("%s: under the cap: invalid_ids_total %d, want %d, and no cap warning: %q", label, out.InvalidIDsTotal, len(badIDs), out.Warnings)
+			}
 			for _, id := range badIDs {
 				if n := bd.beads[id]; n.Status != "in_progress" || !slices.Contains(n.Labels, "bops:landing") {
 					t.Errorf("%s: sweep changed %q: %+v", label, id, n)
@@ -336,6 +339,56 @@ func TestSweepSkipsALandingWithAnInvalidID(t *testing.T) {
 			if lockOff {
 				saysLockOff(t, out.Warnings)
 			}
+		}
+	}
+}
+
+// Past InvalidIDsMax in-progress landings with an invalid id, sweep lists and
+// warns about InvalidIDsMax of them, as stale, status, reap and gc do, warns
+// once that the list is cut, and counts every one in invalid_ids_total; it
+// still closes the valid merged landing and none of it fails the run.
+func TestSweepCapsInvalidIDsButCountsThem(t *testing.T) {
+	for _, dry := range []bool{true, false} {
+		label := fmt.Sprintf("dry=%v", dry)
+		a, bd := landed(t)
+		const n = intent.InvalidIDsMax + 2
+		for k := range n {
+			b := bd.add(fmt.Sprintf("bad;%02d", k))
+			b.Status, b.Labels = "in_progress", []string{"bops:landing"}
+		}
+		out, err := intent.Sweep(bg, a.env, &refForge{}, dry)
+		if err != nil {
+			t.Fatalf("%s: invalid ids failed the sweep: %v", label, err)
+		}
+		done := out.Closed
+		if dry {
+			done = out.WouldClose
+		}
+		if !slices.Equal(done, []string{"x-1"}) || out.Negative() {
+			t.Errorf("%s: %+v", label, out)
+		}
+		if len(out.InvalidIDs) != intent.InvalidIDsMax || out.InvalidIDsTotal != n {
+			t.Errorf("%s: listed %d, total %d; want %d and %d", label, len(out.InvalidIDs), out.InvalidIDsTotal, intent.InvalidIDsMax, n)
+		}
+		var warned, want []string
+		capped := 0
+		for _, w := range out.Warnings {
+			if id, ok := strings.CutSuffix(w, ": "+intent.InvalidIDReason); ok {
+				warned = append(warned, id)
+			}
+			if w == intent.InvalidIDsCapped {
+				capped++
+			}
+		}
+		for _, id := range out.InvalidIDs {
+			if !slices.Equal(id.Seen, []string{intent.SeenLedger}) {
+				t.Errorf("%s: %+v not seen on the ledger only", label, id)
+			}
+			want = append(want, id.ID)
+		}
+		slices.Sort(warned)
+		if !slices.Equal(warned, want) || capped != 1 {
+			t.Errorf("%s: want one warning per listed id and one cap warning; got %d cap warnings and %q", label, capped, out.Warnings)
 		}
 	}
 }
