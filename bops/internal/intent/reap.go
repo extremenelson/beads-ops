@@ -52,7 +52,9 @@ type ReapDone struct {
 	ID string `json:"id"`
 	// Run is the claim's run as stale reports it (Same is judged by it): for
 	// a claim with no ref, its first run: label as bd lists it, which Only
-	// may not pin (see pinRun).
+	// may not pin (see pinRun). An entry a real run's takeover reached, when
+	// that label could not be pinned, gives the run taken over instead (see
+	// takeoverRun).
 	Run     string `json:"run"`
 	Actor   string `json:"actor"`
 	Age     int    `json:"age_minutes"`
@@ -286,8 +288,12 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 		// A read the command's deadline cut short is no evidence of work:
 		// the claim and the rest are listed under skipped, to run again.
 		ev, cut := env.evidenceOrUnread(ctx, c.ID, &known, branches, true)
-		if c.Run == "" && !slices.Contains(only, c.ID) {
-			ev = append(ev, "claimed outside bops (no run label or claim ref; its age is from the ledger only): name it with --only to release it")
+		if c.outsideBops() && !slices.Contains(only, c.ID) {
+			why := "no claim ref, and no run label bops could have written; its age is from the ledger only"
+			if c.Source != "ledger" {
+				why = "its claim ref names no run"
+			}
+			ev = append(ev, "claimed outside bops ("+why+"): name it with --only to release it")
 		}
 		if len(ev) == 0 && !o.DryRun {
 			ev, cut = env.evidenceOrUnread(ctx, c.ID, nil, branches, true)
@@ -318,6 +324,14 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 		if !timeFor(ctx) { // the evidence reads may have used the margin
 			skipRest(k, reapNoTime)
 			break
+		}
+		if !validRun(c.Run) {
+			// The takeover re-checks the run judged. A ledger-only claim's Run
+			// is the first label bd listed, maybe empty, which the re-check
+			// cannot match against a re-read listing its labels in another
+			// order; takeoverRun is one of its labels in any order.
+			c.Run = c.takeoverRun()
+			d.Run = c.Run
 		}
 		if err := env.reapOne(ctx, c, &d, &out.Warnings, &fs); err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", lock.ShowID(c.ID), err))
@@ -356,14 +370,36 @@ func (c StaleClaim) heldBy(run string) bool {
 // pinRun is the run a preview pins c by. For a claim with a ref it is the
 // ref's run. A ledger-only claim may carry several run: labels, which bd
 // need not list in the same order twice, and Run is only the first listed;
-// so it is the lexically largest of them that can be pinned (see validRun),
-// the same on every preview and, among bops' uppercase ULID runs, the
-// newest; or Run when none can. heldBy, and the takeover's re-check of the
-// judged run, accept any of the claim's labels, so the pin still names the
-// claim the preview showed and refuses one taken since.
+// so it is labelPin, the same on every preview and, among bops' uppercase
+// ULID runs, the newest; or Run when none can be pinned. heldBy, and the
+// takeover's re-check of the judged run, accept any of the claim's labels,
+// so the pin still names the claim the preview showed and refuses one taken
+// since.
 func (c StaleClaim) pinRun() string {
+	if pin := c.labelPin(); pin != "" {
+		return pin
+	}
+	return c.Run
+}
+
+// outsideBops reports a claim bops did not make: one with a ref whose run is
+// empty, or a ledger-only one none of whose run: labels labelPin counts (bops
+// writes a ULID run, which validRun always accepts). It reads every label, not
+// Run, so the outcome does not depend on the order bd lists them in, and it
+// counts the same labels the pin does: a claim reap would offer to release
+// unnamed always has a pin.
+func (c StaleClaim) outsideBops() bool {
 	if c.Source != "ledger" || c.issue == nil {
-		return c.Run
+		return c.Run == ""
+	}
+	return c.labelPin() == ""
+}
+
+// labelPin is the lexically largest of a ledger-only claim's run: labels that
+// can be pinned (see validRun), or "" when it has none, or has a ref.
+func (c StaleClaim) labelPin() string {
+	if c.Source != "ledger" || c.issue == nil {
+		return ""
 	}
 	pin := ""
 	for _, r := range c.issue.LabelsWithPrefix("run:") {
@@ -371,10 +407,24 @@ func (c StaleClaim) pinRun() string {
 			pin = r
 		}
 	}
-	if pin == "" {
-		return c.Run
-	}
 	return pin
+}
+
+// takeoverRun is the run a real run takes c over by: its pin, or for a
+// ledger-only claim with no label that can be pinned, the lexically largest
+// of its non-empty run: labels (claim --force accepts any of them, but not
+// an empty one, as the run judged), so it is the same in any label order.
+func (c StaleClaim) takeoverRun() string {
+	if pin := c.pinRun(); validRun(pin) || c.Source != "ledger" || c.issue == nil {
+		return pin
+	}
+	run := ""
+	for _, r := range c.issue.LabelsWithPrefix("run:") {
+		if r > run {
+			run = r
+		}
+	}
+	return run
 }
 
 // parseOnly splits --only entries into bead ids, in order and once each, and
@@ -730,7 +780,7 @@ func (e *Env) reapOne(ctx context.Context, c StaleClaim, d *ReapDone, warnings *
 	}
 	note := fmt.Sprintf("Reaped: the claim by %s (run %s) was idle %d minutes, and no needs-land label, merge request, branch or worktree of this clone carried its work%s.\n\n"+
 		"NEXT: pick it up again from the bead once its bops:hold cooling-off ends; anything left in a worktree on the holder's machine is not on the remote.",
-		orDash(c.Actor), orDash(c.Run), c.AgeMinutes, searched)
+		orDash(c.Actor), orDash(ShowRun(c.Run)), c.AgeMinutes, searched)
 	relctx, relcancel := context.WithTimeout(context.WithoutCancel(ctx), releaseClock)
 	defer relcancel()
 	rel, err := releaseKeepingRef(relctx, e, c.ID, "abandoned", note)

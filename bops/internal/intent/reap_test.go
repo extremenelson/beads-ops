@@ -1171,7 +1171,7 @@ func TestReapKeepsAClaimMadeOutsideBopsUnlessNamed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(keptEvidence(out)["x-plain"], "claimed outside bops") || len(out.WouldRelease) != 0 {
+	if !strings.Contains(keptEvidence(out)["x-plain"], "claimed outside bops (no claim ref") || len(out.WouldRelease) != 0 {
 		t.Fatalf("%+v", out)
 	}
 	out, err = intent.Reap(bg, b.env, intent.ReapOpts{}) // a real run, not named
@@ -1188,6 +1188,119 @@ func TestReapKeepsAClaimMadeOutsideBopsUnlessNamed(t *testing.T) {
 	}
 	if reapIDs(out.Released) != "x-plain" || len(out.Failed) != 0 || len(out.Skipped) != 0 {
 		t.Fatalf("named, and named twice: %+v", out)
+	}
+}
+
+// Whether a ledger-only claim was made outside bops is read from all of its
+// run: labels, not the first bd lists: a claim with an empty run: label
+// beside a bops run gets the same outcome in either order, and one with no
+// label bops could have written (empty, "-", or not shell-safe) is kept
+// unless named, in either order too.
+func TestReapJudgesOutsideBopsFromAnyRunLabelInEitherOrder(t *testing.T) {
+	const bopsRun = "run:01M8G1K10KYXH1EB0J8MTVJ295"
+	for _, labels := range [][]string{{"run:", bopsRun}, {"run:-", bopsRun}} {
+		for _, order := range [][]string{labels, {labels[1], labels[0]}} {
+			_, b, bdB := reapWorld(t)
+			n := bdB.add("x-raw")
+			n.Status, n.Assignee, n.Labels = "in_progress", "someone", slices.Clone(order)
+			for _, only := range [][]string{nil, {"x-raw"}} {
+				out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: only})
+				if err != nil || len(out.Kept) != 0 || len(out.WouldRelease) != 1 {
+					t.Fatalf("%q, --only %q: %v, %+v", order, only, err, out)
+				}
+				if got, want := out.WouldRelease[0].Only, "x-raw@"+strings.TrimPrefix(bopsRun, "run:"); got != want {
+					t.Errorf("%q, --only %q: only = %q, want %q", order, only, got, want)
+				}
+			}
+		}
+	}
+	for _, labels := range [][]string{{"run:"}, {"run:-"}, {"run:A;$(id)"}, {"run:", "run:-"}, {"run:-", "run:"}, {"run:", "run:A B"}, {"run:A B", "run:"}} {
+		_, b, bdB := reapWorld(t)
+		n := bdB.add("x-raw")
+		n.Status, n.Assignee, n.Labels = "in_progress", "someone", slices.Clone(labels)
+		out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true})
+		if err != nil || len(out.WouldRelease) != 0 || !strings.Contains(keptEvidence(out)["x-raw"], "claimed outside bops") {
+			t.Fatalf("%q: %v, %+v", labels, err, out)
+		}
+		out, err = intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: []string{"x-raw"}})
+		if err != nil || reapIDs(out.WouldRelease) != "x-raw" || out.WouldRelease[0].Only != "x-raw" {
+			t.Fatalf("%q, named: %v, %+v", labels, err, out)
+		}
+	}
+}
+
+// A real run takes over such a claim by a label bd lists in any order, not
+// the empty label it listed first when stale read it: the takeover's re-read
+// lists the labels the other way round, and the claim is still released,
+// named or not, and reported by the run taken over. One with no bops run is
+// released only when named, also in either order.
+func TestReapReleasesAClaimWithAnEmptyRunLabelListedFirst(t *testing.T) {
+	const ulid = "01M8G1K10KYXH1EB0J8MTVJ295"
+	for _, tc := range []struct {
+		labels []string
+		only   []string
+		run    string
+	}{
+		{[]string{"run:", "run:" + ulid}, nil, ulid},
+		{[]string{"run:" + ulid, "run:"}, nil, ulid},
+		{[]string{"run:", "run:" + ulid}, []string{"x-raw"}, ulid},
+		{[]string{"run:" + ulid, "run:"}, []string{"x-raw"}, ulid},
+		{[]string{"run:", "run:" + ulid}, []string{"x-raw@" + ulid}, ulid},
+		{[]string{"run:", "run:-"}, []string{"x-raw"}, "-"},
+		{[]string{"run:-", "run:"}, []string{"x-raw"}, "-"},
+	} {
+		_, b, bdB := reapWorld(t)
+		n := bdB.add("x-raw")
+		n.Status, n.Assignee, n.Labels = "in_progress", "someone", slices.Clone(tc.labels)
+		pulls := 0
+		bdB.onPull = func() { // the second pull is claim --force's
+			if pulls++; pulls == 2 {
+				slices.Reverse(n.Labels)
+			}
+		}
+		out, err := intent.Reap(bg, b.env, intent.ReapOpts{Only: tc.only})
+		if err != nil || reapIDs(out.Released) != "x-raw" || out.Released[0].Run != tc.run || n.Status != "open" || n.Assignee != "" {
+			t.Fatalf("%q, --only %q: %v, %+v; ledger %+v", tc.labels, tc.only, err, out, n)
+		}
+	}
+}
+
+// A real run keeps a claim with no run label bops could have written unless
+// it is named, and an --only pin it does not carry skips it.
+func TestReapRealRunKeepsAClaimWithNoBopsRunLabel(t *testing.T) {
+	for _, labels := range [][]string{nil, {"run:-"}, {"run:A;$(id)"}, {"run:", "run:-"}} {
+		for _, only := range [][]string{nil, {"x-raw@A"}} {
+			_, b, bdB := reapWorld(t)
+			n := bdB.add("x-raw")
+			n.Status, n.Assignee, n.Labels = "in_progress", "someone", slices.Clone(labels)
+			out, err := intent.Reap(bg, b.env, intent.ReapOpts{Only: only})
+			if err != nil || bdB.wrote("x-raw") || len(out.Released) != 0 {
+				t.Fatalf("%q, --only %q: %v, %+v", labels, only, err, out)
+			}
+			if only == nil && !strings.Contains(keptEvidence(out)["x-raw"], "claimed outside bops") {
+				t.Errorf("%q: not kept as outside bops: %+v", labels, out)
+			}
+			if only != nil && (reapIDs(out.Skipped) != "x-raw" || !out.Negative()) {
+				t.Errorf("%q, --only %q: not skipped: %+v", labels, only, out)
+			}
+		}
+	}
+}
+
+// A claim whose ref names no run is outside bops too, and says so, not that
+// it has no ref.
+func TestReapKeepsAClaimWhoseRefNamesNoRun(t *testing.T) {
+	_, b, bdB := reapWorld(t)
+	n := bdB.add("x-ref")
+	n.Status, n.Assignee = "in_progress", "someone"
+	pushRefMessage(t, b, "x-ref", "actor=someone\nstate=held\nat=2020-01-01T00:00:00Z")
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true})
+	if ev := keptEvidence(out)["x-ref"]; err != nil || !strings.Contains(ev, "claimed outside bops (its claim ref names no run)") {
+		t.Fatalf("%v, %+v", err, out)
+	}
+	out, err = intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: []string{"x-ref"}})
+	if err != nil || reapIDs(out.WouldRelease) != "x-ref" {
+		t.Fatalf("named: %v, %+v", err, out)
 	}
 }
 
