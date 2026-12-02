@@ -606,6 +606,8 @@ func TestReapOnlyPinsTheRunThePreviewShowed(t *testing.T) {
 		git(t, b.dir, "push", "-q", "origin", ":refs/bops/claims/"+id)
 		bdB.beads[id].Labels = []string{"run:C"}
 	}
+	// The new holder's run is ledger text: shown escaped when a shell would act on it.
+	bdB.beads["x-moved"].Labels = []string{"run:C;$(id)"}
 	out, err := intent.Reap(bg, b.env, intent.ReapOpts{Only: []string{"x-pinned@A", "x-moved@A", "x-bare"}})
 	if err != nil {
 		t.Fatal(err)
@@ -613,7 +615,7 @@ func TestReapOnlyPinsTheRunThePreviewShowed(t *testing.T) {
 	if reapIDs(out.Released) != "x-pinned,x-bare" || reapIDs(out.Skipped) != "x-moved" || !out.Negative() {
 		t.Fatalf("%+v", out)
 	}
-	if d := out.Skipped[0]; d.Run != "C" || !strings.Contains(d.Detail, "held now by run C, not run A") {
+	if d := out.Skipped[0]; d.Run != "C;$(id)" || !strings.Contains(d.Detail, `held now by run invalid-run:C\x3b\x24\x28id\x29, not run A`) {
 		t.Errorf("skipped = %+v", d)
 	}
 	if n := bdB.beads["x-moved"]; n.Assignee != "tester" || n.Status != "in_progress" || bdB.wrote("x-moved") {
