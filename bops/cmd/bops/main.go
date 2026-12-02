@@ -58,7 +58,7 @@ func run(args []string, stdout, stderr *os.File) int {
 		return cmdGuard(m, rest, wantJSON, os.Stdin, isTerminal(os.Stdin), stdout, stderr)
 	}
 	if c, ok := m.Lookup(name); ok && name != "doctor" {
-		if warn, err := minBopsGate(c.Kind); err != nil {
+		if warn, err := minBopsGate(gateKind(c, rest)); err != nil {
 			if name == "session-start" && slices.Contains(rest, "--hook-json") {
 				return emitHook(m, name, "SessionStart", nil, err, stdout, stderr)
 			}

@@ -505,6 +505,22 @@ func TestManifestArgsMatchFlags(t *testing.T) {
 			}
 		}
 		got := map[string]bool{} // version makes no FlagSet: it takes only --json
+		if c.PreviewOnly() {
+			// The min_bops gate takes a preview-only command run with no
+			// --dry-run for its dry run (gateKind): the flag must say so.
+			var f *flag.Flag
+			if made != nil {
+				f = made.Lookup("dry-run")
+			}
+			isBool := false
+			if f != nil {
+				bf, ok := f.Value.(interface{ IsBoolFlag() bool })
+				isBool = ok && bf.IsBoolFlag()
+			}
+			if !isBool || f.DefValue != "true" {
+				t.Errorf("%s: agents preview needs a bool --dry-run flag defaulting to true", c.Name)
+			}
+		}
 		if made != nil {
 			made.VisitAll(func(f *flag.Flag) {
 				if f.Name != "json" {
