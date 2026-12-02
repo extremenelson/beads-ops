@@ -781,7 +781,7 @@ func resumeOnAStuckLedger(t *testing.T) (a, b *rig, bd *fakeBD, landing string) 
 func TestClaimResumeOnAStuckLedgerPutsTheLandingRefBack(t *testing.T) {
 	_, b, bd, landing := resumeOnAStuckLedger(t)
 	out, err := intent.ClaimResume(bg, b.env, "x-1")
-	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || out.Outcome != intent.OutcomeError || out.LedgerPending || out.RefPending {
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || out.Outcome != intent.OutcomeError || out.LedgerPending || out.RefPending || out.Held || out.Next != "" {
 		t.Fatalf("out %+v, err %v", out, err)
 	}
 	if liveSHA(t, b, "x-1") != landing {
@@ -915,14 +915,30 @@ func (p *pushOf) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
 }
 
 // A put-back that fails leaves this run holding the resumed bead with its
-// display owed, and says how to recover: once the conflict is resolved,
-// bops sync writes the display.
+// display owed, and says so: the failure (exit 1, ledger_conflict) carries
+// held and a next naming release and claim --resume, status lists the hold,
+// and once the conflict is resolved bops sync writes the display with the
+// resume's resumed=<run> comment.
 func TestClaimResumeWhosePutBackFailsKeepsTheHoldPending(t *testing.T) {
 	_, b, bd, landing := resumeOnAStuckLedger(t)
 	b.env.Lock.Git = &pushOf{Git: b.git, sha: landing}
 	out, err := intent.ClaimResume(bg, b.env, "x-1")
-	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || !out.LedgerPending || out.Generation == 0 || out.ClaimedAt.IsZero() {
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || out.Outcome != intent.OutcomeError || !out.LedgerPending || out.Generation == 0 || out.ClaimedAt.IsZero() {
 		t.Fatalf("out %+v, err %v", out, err)
+	}
+	if !out.Held || !strings.Contains(out.Next, "bops release x-1 --reason") || !strings.Contains(out.Next, "bops claim --resume x-1") {
+		t.Errorf("held %t, next %q", out.Held, out.Next)
+	}
+	st, err := intent.Status(bg, b.env, intent.StatusOpts{Stale: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.ResumeHolds) != 1 || st.ResumeHolds[0].ID != "x-1" || st.ResumeHolds[0].Run != "B" || st.ResumeHolds[0].Resumed != "A" ||
+		!strings.HasSuffix(out.Next, st.ResumeHolds[0].Next) || !strings.Contains(st.ResumeHolds[0].Next, "bops release x-1 --reason") {
+		t.Errorf("resume_holds = %+v", st.ResumeHolds)
+	}
+	if !slices.ContainsFunc(st.Warnings, func(w string) bool { return strings.HasPrefix(w, "x-1: held by run B after a claim --resume") }) {
+		t.Errorf("status warnings = %v", st.Warnings)
 	}
 	if !slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.Contains(w, "once the conflict is resolved, bops sync writes it") }) {
 		t.Errorf("warnings = %v", out.Warnings)
@@ -942,6 +958,123 @@ func TestClaimResumeWhosePutBackFailsKeepsTheHoldPending(t *testing.T) {
 	n := bd.beads["x-1"]
 	if n.Status != "in_progress" || !slices.Contains(n.Labels, "run:B") || slices.Contains(n.Labels, "bops:landing") {
 		t.Errorf("sync did not write the resumed display: %+v", n)
+	}
+	if !slices.ContainsFunc(n.Comments, func(c string) bool {
+		return strings.HasPrefix(c, "bops:claimed run=B ") && strings.HasSuffix(c, " resumed=A")
+	}) {
+		t.Errorf("the display sync wrote lacks resumed=A: %q", n.Comments)
+	}
+	if e, ok := c.env.Lock.Journal.Entry("x-1"); !ok || e.LedgerPending || e.Resumed != "" {
+		t.Errorf("hold after sync = %+v, %t", e, ok)
+	}
+	if st, err := intent.Status(bg, c.env, intent.StatusOpts{}); err != nil || len(st.ResumeHolds) != 0 {
+		t.Errorf("resume_holds after sync = %+v, %v", st, err)
+	}
+}
+
+// The steps next names work: a renew while the conflict stands keeps the
+// hold listed, and once it is resolved claim --resume answers held and sync
+// writes the display with resumed=A.
+func TestClaimResumeWhosePutBackFailsIsFinishedAsNextSays(t *testing.T) {
+	_, b, bd, landing := resumeOnAStuckLedger(t)
+	b.env.Lock.Git = &pushOf{Git: b.git, sha: landing}
+	if out, err := intent.ClaimResume(bg, b.env, "x-1"); lock.CodeOf(err) != lock.CodeLedgerConflict || !out.Held {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	b.env.Lock.Git = b.git
+	if out, err := intent.Renew(bg, b.env, []string{"x-1"}); err != nil || len(out.Beads) != 1 || out.Beads[0].Outcome != "renewed" {
+		t.Fatalf("renew: %+v, %v", out, err)
+	}
+	if e, ok := b.env.Lock.Journal.Entry("x-1"); !ok || e.Resumed != "A" || !e.LedgerPending {
+		t.Fatalf("hold after renew = %+v, %t", e, ok)
+	}
+	if st, err := intent.Status(bg, b.env, intent.StatusOpts{}); err != nil || len(st.ResumeHolds) != 1 {
+		t.Fatalf("resume_holds after renew = %+v, %v", st, err)
+	}
+	bd.fail = nil
+	c := rigAt(t, b.dir, "B", bd)
+	if out, err := intent.ClaimResume(bg, c.env, "x-1"); err != nil || out.Outcome != intent.OutcomeHeld || !out.LedgerPending {
+		t.Fatalf("claim --resume once resolved: %+v, %v", out, err)
+	}
+	if _, err := intent.Sync(bg, c.env, false); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(bd.beads["x-1"].Comments, func(s string) bool {
+		return strings.HasPrefix(s, "bops:claimed run=B ") && strings.HasSuffix(s, " resumed=A")
+	}) {
+		t.Errorf("comments = %q", bd.beads["x-1"].Comments)
+	}
+	if st, err := intent.Status(bg, c.env, intent.StatusOpts{}); err != nil || len(st.ResumeHolds) != 0 {
+		t.Errorf("resume_holds after sync = %+v, %v", st, err)
+	}
+}
+
+// A resume hold whose ref another run took since is lost, not listed.
+func TestStatusLeavesOutAResumeHoldWhoseRefMoved(t *testing.T) {
+	a, b, _, landing := resumeOnAStuckLedger(t)
+	b.env.Lock.Git = &pushOf{Git: b.git, sha: landing}
+	if out, err := intent.ClaimResume(bg, b.env, "x-1"); lock.CodeOf(err) != lock.CodeLedgerConflict || !out.Held {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	b.env.Lock.Git = b.git
+	takeOver(t, a, "x-1")
+	if st, err := intent.Status(bg, b.env, intent.StatusOpts{}); err != nil || len(st.ResumeHolds) != 0 {
+		t.Errorf("resume_holds = %+v, %v", st, err)
+	}
+}
+
+// failResume is a store that cannot mark a hold as a resume.
+type failResume struct{ intent.HoldStore }
+
+func (failResume) SetResumeHeld(string, string) error { return errors.New("disk full") }
+
+// A hold that cannot be marked as a resume still owes its display: the
+// claim says held and warns, and sync writes the display without resumed=.
+func TestClaimResumeWhoseResumeMarkFailsStillOwesTheDisplay(t *testing.T) {
+	_, b, bd, landing := resumeOnAStuckLedger(t)
+	b.env.Lock.Git = &pushOf{Git: b.git, sha: landing}
+	b.env.Store = failResume{b.env.Store}
+	out, err := intent.ClaimResume(bg, b.env, "x-1")
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || !out.Held || out.Next == "" {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.HasPrefix(w, "hold not marked as a resume") }) {
+		t.Errorf("warnings = %v", out.Warnings)
+	}
+	if e, ok := b.env.Lock.Journal.Entry("x-1"); !ok || !e.LedgerPending || e.Resumed != "" {
+		t.Fatalf("hold = %+v, %t", e, ok)
+	}
+	bd.fail = nil
+	c := rigAt(t, b.dir, "B", bd)
+	if _, err := intent.Sync(bg, c.env, false); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(bd.beads["x-1"].Comments, "bops:claimed run=B actor=tester machine="+c.env.Run.Machine) {
+		t.Errorf("comments = %q", bd.beads["x-1"].Comments)
+	}
+}
+
+// A held ref's put-back that fails is marked held too, and a release gives
+// the hold back once the conflict is resolved.
+func TestClaimResumeWhoseHeldPutBackFailsIsHeldUntilReleased(t *testing.T) {
+	a, b, _ := reapWorld(t, "x-1")
+	b.env.Lock.Machine = "far"
+	mustForce(t, b, "x-1")
+	stuckAfter(t, a.bd, 0)
+	a.env.Lock.Git = &pushOf{Git: a.git, sha: liveSHA(t, b, "x-1")}
+	out, err := intent.ClaimResume(bg, a.env, "x-1")
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || !out.Held || out.Next == "" {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	if e, ok := a.env.Lock.Journal.Entry("x-1"); !ok || e.Resumed != "B" || !e.LedgerPending {
+		t.Fatalf("hold = %+v, %t", e, ok)
+	}
+	a.bd.fail = nil
+	if rel, err := intent.Release(bg, a.env, "x-1", "scope"); err != nil || rel.Outcome != intent.OutcomeReleased {
+		t.Fatalf("release: %+v, %v", rel, err)
+	}
+	if st, err := intent.Status(bg, a.env, intent.StatusOpts{}); err != nil || len(st.ResumeHolds) != 0 {
+		t.Errorf("resume_holds after release = %+v, %v", st, err)
 	}
 }
 

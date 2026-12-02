@@ -64,6 +64,16 @@ type Entry struct {
 	// hold without them is finished as the hold's own run's release.
 	ReleaseRun string `json:"release_run,omitempty"`
 	ReleaseOp  string `json:"release_op,omitempty"`
+	// Resumed is, on a claim --resume hold whose pull stopped on
+	// ledger_conflict and whose put-back of the replaced ref failed, that
+	// ref's run: the display owed carries resumed=<run>, as the resume's own
+	// would have, and status lists the hold. It is cleared with
+	// ledger_pending, and survives a confirmed refresh of the hold (renew,
+	// note), which leaves the display owed, but not a write by another run of
+	// the clone (a takeover). Additive, as
+	// release_run is: a bops without it drops it, and the display it then
+	// writes only lacks the annotation.
+	Resumed string `json:"resumed,omitempty"`
 }
 
 // Given reports whether the hold was released and waits only on its ledger
@@ -537,6 +547,11 @@ func (s *Store) Confirm(id, sha string) error {
 		// is this claim now, and sync must not go on to delete it.
 		e.SHA, e.Intended, e.Phase, e.DeletePending, e.ReleasePending = sha, "", PhaseHeld, false, false
 		e.ReleaseRun, e.ReleaseOp = "", ""
+		if r != s.run {
+			// Another run of this clone took the bead over (claim --force,
+			// reap): the hold's resume is not this claim's.
+			e.Resumed = ""
+		}
 		r.put(id, e)
 	})
 }
@@ -572,14 +587,36 @@ func (s *Store) IntendDelete(id string) error {
 }
 
 // SetLedgerPending records whether the ledger display still needs writing.
+// A display no longer owed owes no resumed= annotation either.
 func (s *Store) SetLedgerPending(id string, pending bool) error {
 	return s.update(func() {
 		r := s.holder(id)
 		if e, ok := r.Held[id]; ok {
 			e.LedgerPending = pending
+			if !pending {
+				e.Resumed = ""
+			}
 			r.Held[id] = e
 		}
 	})
+}
+
+// SetResumeHeld marks id's hold as a claim --resume that holds the bead
+// after ledger_conflict, its display owed with resumed=<run> (Entry.Resumed).
+func (s *Store) SetResumeHeld(id, run string) error {
+	found := false
+	err := s.update(func() {
+		r := s.holder(id)
+		if e, ok := r.Held[id]; ok {
+			found = true
+			e.LedgerPending, e.Resumed = true, run
+			r.Held[id] = e
+		}
+	})
+	if err == nil && !found {
+		err = fmt.Errorf("no hold of %s to mark resumed", id)
+	}
+	return err
 }
 
 // SetReleasePending records whether a release of id waits on its ledger push.

@@ -70,7 +70,11 @@ type StatusOut struct {
 	// from its Dolt remotes: a claim's display is published by the
 	// machine's next push, so ahead counts claims other machines cannot see.
 	LedgerPublish *LedgerPublish `json:"ledger_publish,omitempty"`
-	Warnings      []string       `json:"warnings"`
+	// ResumeHolds lists this clone's claim --resume holds that failed on
+	// ledger_conflict but kept the bead (the claim's held: true), while their
+	// display is owed; --mine and --stale do not filter it.
+	ResumeHolds []ResumeHold `json:"resume_holds,omitempty"`
+	Warnings    []string     `json:"warnings"`
 	// InvalidIDs lists the claim refs and in-progress beads left off the
 	// board because their id is not a valid bead id, as stale lists them, up
 	// to InvalidIDsMax of each kind; --mine and --stale do not filter it. They never
@@ -78,6 +82,38 @@ type StatusOut struct {
 	InvalidIDs []InvalidID `json:"invalid_ids"`
 	// InvalidIDsTotal counts them all, listed or not.
 	InvalidIDsTotal int `json:"invalid_ids_total"`
+}
+
+// ResumeHold is one of status's resume_holds.
+type ResumeHold struct {
+	ID string `json:"id"`
+	// Run is the run of this clone that holds the bead; Resumed is the run
+	// whose ref the resume replaced.
+	Run     string `json:"run"`
+	Resumed string `json:"resumed"`
+	Next    string `json:"next"`
+}
+
+// resumeHolds are this clone's holds a claim --resume kept after
+// ledger_conflict (runstate.Entry.Resumed), one warning each. A hold whose
+// worktree is gone is left to stranded_holds (session-start, sync), and one
+// whose ref refs shows landing now, or at another commit than the hold's
+// (the put-back landed after all, or the bead was taken), is no claim to
+// resume.
+func (e *Env) resumeHolds(refs map[string]lock.Ref, warnings *[]string) []ResumeHold {
+	var out []ResumeHold
+	for _, h := range e.holds() {
+		if h.Entry.Resumed == "" || !h.Entry.LedgerPending || h.Entry.Given() || h.Stranded {
+			continue
+		}
+		if r, ok := refs[h.ID]; ok && (r.State == lock.StateLanding || r.SHA != "" && r.SHA != h.Entry.SHA) {
+			continue // landed since, or no longer this hold's ref: sync reports it lost
+		}
+		steps := resumeHoldSteps(h.ID)
+		out = append(out, ResumeHold{ID: h.ID, Run: h.Run, Resumed: h.Entry.Resumed, Next: steps})
+		*warnings = append(*warnings, lock.ShowID(h.ID)+": held by run "+h.Run+" after a claim --resume that failed on ledger_conflict; "+steps)
+	}
+	return out
 }
 
 // Status lists every claim, from the claim refs and the ledger joined, with
@@ -102,7 +138,8 @@ type StatusOut struct {
 // fields empty and adds a warning. A ledger pull this clone recorded as
 // stuck on a merge conflict is reported in ledger_conflict and a warning.
 // A ref or bead whose id is not a valid bead id is left off the board, with a
-// warning, and listed under invalid_ids as stale lists it.
+// warning, and listed under invalid_ids as stale lists it. A claim --resume
+// that failed on ledger_conflict but kept the bead is listed in resume_holds.
 func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 	if o.OlderThan == 0 {
 		o.OlderThan = env.staleAfter()
@@ -115,6 +152,7 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 	if err != nil {
 		return nil, err
 	}
+	out.ResumeHolds = env.resumeHolds(refs, &out.Warnings)
 	out.InvalidIDs, out.InvalidIDsTotal = invalid.list(), invalid.total()
 	out.LedgerPublish = env.ledgerPublish(ctx, fetched, &out.Warnings) // fetches the Dolt remote; merges nothing
 	now := env.now()
