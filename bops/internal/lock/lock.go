@@ -629,10 +629,10 @@ var forgeRefusal = regexp.MustCompile(`^remote:\s*(?:error:\s*)?(?:repository \S
 var forgePassing = regexp.MustCompile(`rate limit|temporarily read-only|maintenance mode|read-only gitlab instance`)
 
 // forgeDenial is a forge refusing the user, at the start of a lower-cased line
-// that git did not write (gitsOwn). The server writes every remote: line, and
+// that git did not write (gitsOwn), or of an ERR packet's text. The server writes every remote: line, and
 // over ssh it writes lines with no prefix at all, so only these count there,
-// never a sign somewhere inside one; a line with an unpaired quote counts
-// only on a remote: line:
+// never a sign somewhere inside one, and never a fragment of a path git
+// quoted that a newline split (messages):
 //   - GitHub over ssh: "ERROR: Permission to o/r.git denied to u."; over https
 //     "remote: Invalid username or token. ..."
 //   - GitLab: "remote: ERROR: You are not allowed to push code to this
@@ -662,17 +662,116 @@ func gitsOwn(line string) bool {
 	return strings.HasPrefix(line, "fatal:") || strings.HasPrefix(line, "error:")
 }
 
-// quoted spans a git message's single-quoted URL or path, from its first quote
-// to its last, since the path itself may hold a quote.
-var quoted = regexp.MustCompile(`'.*'`)
+// csi is an ANSI control sequence, such as a colour. Git colours a remote:
+// line's opening "error" with one when color.remote (or color.ui) is always,
+// which Exec turns off, and passes a colour a server sent through the sideband
+// unmasked (sideband.allowControlCharacters), so
+// "remote: \x1b[1;31mERROR\x1b[m: ...".
+var csi = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
 
-// stderrLines splits stderr into trimmed lines.
+// remoteError opens git's line for an ERR packet, "fatal: remote error: <text>",
+// whose text the server wrote.
+const remoteError = "fatal: remote error:"
+
+// bareURL opens a line on which git writes the remote's URL unquoted, a URL
+// holding a newline (which git then refuses) among them.
+var bareURL = []string{
+	"warning: url contains a newline in its path component:",
+	"fatal: credential url cannot be parsed:",
+}
+
+// stderrLines splits stderr into trimmed lines, without control sequences.
 func stderrLines(stderr string) []string {
-	lines := strings.FieldsFunc(stderr, func(r rune) bool { return r == '\n' || r == '\r' })
+	lines := strings.FieldsFunc(csi.ReplaceAllString(stderr, ""), func(r rune) bool { return r == '\n' || r == '\r' })
 	for i := range lines {
 		lines[i] = strings.TrimSpace(lines[i])
 	}
 	return lines
+}
+
+// stderrLine is one line of stderr, lower-cased, and whether it is git's own
+// text (gitsOwn), which has its quoted URL or path emptied. The text of an ERR
+// packet, after git's "fatal: remote error:", is the server's, so not own.
+type stderrLine struct {
+	text string
+	own  bool
+}
+
+// messages reads stderr as git's lines and the server's, dropping the text of
+// a URL or path git wrote, which may hold any text, a newline among it. Git
+// quotes it from an opening quote (openingQuote) to a closing one
+// (closingQuote), or else its line's last quote; when its line has no other
+// quote, a newline split the path,
+// and every later line up to the closing quote is the path, whatever it opens
+// with ("remote: "). After a line naming the URL unquoted (bareURL), every line
+// up to git's next is the URL. A server's line is read whatever its quotes.
+func messages(stderr string) []stderrLine {
+	var out []stderrLine
+	inPath, inURL := false, false // inside a quoted path, or an unquoted URL, a newline split
+	for _, raw := range stderrLines(stderr) {
+		line := strings.ToLower(raw)
+		if inPath {
+			last := closingQuote(line, 0)
+			if inPath = last < 0; !inPath {
+				out = append(out, stderrLine{text: line[last+1:], own: true}) // git's text after the path
+			}
+			continue
+		}
+		own := gitsOwn(raw)
+		if inURL && !own && !strings.HasPrefix(line, "warning:") {
+			continue
+		}
+		inURL = false
+		for _, prefix := range bareURL {
+			if strings.HasPrefix(line, prefix) {
+				line, inURL = prefix, true // git's text before the URL
+			}
+		}
+		if own && strings.HasPrefix(line, remoteError) {
+			// An ERR packet: git's prefix, then the server's text.
+			line, own = strings.TrimSpace(line[len(remoteError):]), false
+		}
+		if first := openingQuote(line); own && first >= 0 {
+			last := closingQuote(line, first+1)
+			if last < 0 && strings.LastIndexByte(line, '\'') > first {
+				last = strings.LastIndexByte(line, '\'') // closed before other text ("(got 'u@h.(none)')")
+			}
+			if last >= 0 {
+				line = line[:first] + "''" + line[last+1:]
+			} else {
+				line, inPath = line[:first], true // git's text before the path
+			}
+		}
+		if own || !inURL {
+			out = append(out, stderrLine{text: line, own: own})
+		}
+	}
+	return out
+}
+
+// openingQuote returns the index of line's first quote that can open git's
+// quote, which a space or the line's start precedes ("for '<url>'", "fatal:
+// '<path>'"); -1 if none. A quote inside a word ("couldn't") cannot.
+func openingQuote(line string) int {
+	for i := 0; i < len(line); i++ {
+		if line[i] == '\'' && (i == 0 || line[i-1] == ' ') {
+			return i
+		}
+	}
+	return -1
+}
+
+// closingQuote returns the index of line's last quote, at or after from, that
+// can close git's quote, which a space, a colon or the line's end follows
+// ("'<path>' does not appear", "'<url>': ..."); -1 if none. A quote inside a
+// word ("o'neil", "it's") cannot.
+func closingQuote(line string, from int) int {
+	for i := len(line) - 1; i >= from; i-- {
+		if line[i] == '\'' && (i == len(line)-1 || line[i+1] == ' ' || line[i+1] == ':') {
+			return i
+		}
+	}
+	return -1
 }
 
 // forgeRefused reports whether a remote: line in stderr names a reason for a
@@ -686,11 +785,10 @@ func forgeRefused(stderr string) bool {
 // refusal that no credential fixes, and whether one of those reasons lasts
 // until a person acts (not forgePassing).
 func forgeReasons(stderr string) (named, lasting bool) {
-	for _, line := range stderrLines(stderr) {
-		line = strings.ToLower(line)
-		if forgeRefusal.MatchString(line) {
+	for _, line := range messages(stderr) {
+		if !line.own && forgeRefusal.MatchString(line.text) {
 			named = true
-			lasting = lasting || !forgePassing.MatchString(line)
+			lasting = lasting || !forgePassing.MatchString(line.text)
 		}
 	}
 	return named, lasting
@@ -713,29 +811,21 @@ func hookRejected(stdout string) bool {
 // excused reports.
 func authFailed(stderr string) (auth, excused bool) {
 	named := forgeRefused(stderr)
-	for _, raw := range stderrLines(stderr) {
-		line := strings.ToLower(raw)
-		if strings.Count(line, "'")%2 == 1 && !strings.HasPrefix(line, "remote:") {
-			// An unpaired quote: a URL or path holding a quote, or cut by a
-			// newline. Only git's own text before the first quote is read.
-			if !gitsOwn(raw) {
-				continue
+	for _, line := range messages(stderr) {
+		if !line.own {
+			// A remote: line, a line the server wrote over ssh, or an ERR packet.
+			if forgeDenial.MatchString(line.text) || sshDenial.MatchString(line.text) {
+				return true, false
 			}
-			line, _, _ = strings.Cut(line, "'")
-		} else if !gitsOwn(raw) && (forgeDenial.MatchString(line) || sshDenial.MatchString(line)) {
-			return true, false
+			continue
 		}
-		if !gitsOwn(raw) {
-			continue // a remote: line, or a line the server wrote over ssh
-		}
-		line = quoted.ReplaceAllString(line, "''")
 		for _, sign := range authSigns {
-			if strings.Contains(line, sign) {
+			if strings.Contains(line.text, sign) {
 				return true, false
 			}
 		}
 		for _, sign := range forbiddenSigns {
-			if strings.Contains(line, sign) {
+			if strings.Contains(line.text, sign) {
 				if !named {
 					return true, false
 				}

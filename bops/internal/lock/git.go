@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 )
@@ -39,6 +40,11 @@ type Git interface {
 	Run(ctx context.Context, c Cmd) (Output, error)
 }
 
+// noColor keeps git from colouring a remote: line's keyword when color.remote
+// or color.ui is always, which would wrap the "ERROR" a forge's denial opens
+// with in escapes. A server's own colour is stripped where stderr is read.
+var noColor = []string{"-c", "color.remote=false"}
+
 // Exec runs the real git in Dir.
 type Exec struct {
 	Dir     string
@@ -53,7 +59,7 @@ func (e Exec) Run(ctx context.Context, c Cmd) (Output, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", c.Args...)
+	cmd := exec.CommandContext(ctx, "git", slices.Concat(noColor, c.Args)...)
 	cmd.Dir = e.Dir
 	cmd.Env = append(os.Environ(), e.env(ctx, c)...)
 	cmd.Stdin = strings.NewReader(c.Stdin)
