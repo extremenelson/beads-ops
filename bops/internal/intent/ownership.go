@@ -1059,7 +1059,10 @@ func claimForce(ctx context.Context, env *Env, id string, from *string) (*ClaimO
 	if env.LockOff {
 		var pullErr error
 		if publish, pullErr = env.pullUnlessUnpublished(ctx, "claim --force", out); pullErr != nil {
-			out.Warnings = append(out.Warnings, "ledger not pulled: "+pullErr.Error())
+			// A stuck ledger takes no forced write, as a plain lock-off claim
+			// takes no claim: the push after it would fail.
+			env.event("claim", id, "pull_check", OutcomeError, "", pullErr)
+			return out.fail(pullErr)
 		}
 	} else if err := env.claimPull(ctx, "claim --force", id, false); err != nil {
 		if isLedgerConflict(err) {
