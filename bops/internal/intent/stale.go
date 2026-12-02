@@ -20,7 +20,11 @@ type StaleOpts struct {
 
 // StaleClaim is a claim nobody has touched for longer than OlderThan.
 type StaleClaim struct {
-	ID          string    `json:"id"`
+	ID string `json:"id"`
+	// Run is the claim ref's run, or for a claim with no ref the run its
+	// run: labels give (see ledgerRun), whatever order bd lists them in.
+	// SameMachine is true when Run, or for a claim with no ref any of its
+	// run: labels, is this clone's or was claimed on this machine.
 	Run         string    `json:"run"`
 	Actor       string    `json:"actor"`
 	LastEventAt time.Time `json:"last_event_at"`
@@ -186,7 +190,7 @@ func Stale(ctx context.Context, env *Env, o StaleOpts) (*StaleOut, error) {
 		claimed[i.ID] = i
 		c := StaleClaim{ID: i.ID, Actor: i.Assignee, issue: i}
 		if len(runs) > 0 {
-			c.Run = runs[0]
+			c.Run = ledgerRun(i) // the same in any label order
 		}
 		var comments []bdComment
 		if r, ok := refs[i.ID]; ok {
@@ -208,14 +212,21 @@ func Stale(ctx context.Context, env *Env, o StaleOpts) (*StaleOut, error) {
 			continue
 		}
 		c.AgeMinutes = int(now.Sub(c.LastEventAt).Minutes())
-		c.SameMachine = mine[c.Run]
-		if !c.SameMachine && c.Run != "" {
+		// A claim with a ref is judged by its ref's run; one with none by
+		// every run: label, so the answer does not depend on which bd
+		// lists first.
+		judged := []string{c.Run}
+		if c.Source == "ledger" {
+			judged = runs
+		}
+		c.SameMachine = anyRunMine(judged, mine)
+		if !c.SameMachine && hasRun(judged) {
 			if comments == nil {
 				if comments, err = env.comments(ctx, i.ID); err != nil {
 					return nil, err
 				}
 			}
-			c.SameMachine = claimedHere(comments, c.Run, env.Run.Machine)
+			c.SameMachine = anyClaimedHere(comments, judged, env.Run.Machine)
 		}
 		if c.SameMachine || o.AllMachines {
 			c.comments = comments
