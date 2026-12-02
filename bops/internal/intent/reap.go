@@ -68,6 +68,12 @@ type ReapDone struct {
 	// reap never judges a claim whose id is not a valid bead id (see
 	// claimSnapshot), so it is empty only as OnlyEntry's fallback.
 	Only string `json:"only,omitempty"`
+	// UnpinnableRun, on would_release, says a run of the claim cannot be
+	// pinned (see validRun), so a person should check its holder first: its
+	// ref's run, or for a claim with no ref any of its run: labels, empty and
+	// "-" included, whatever order bd lists them in (see unpinnable). Only
+	// may still pin another of its labels.
+	UnpinnableRun bool `json:"unpinnable_run,omitempty"`
 	// moved is a takeover refused or lost because the claim changed since
 	// it was judged.
 	moved bool
@@ -317,7 +323,7 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 			continue
 		}
 		if o.DryRun {
-			d.Only = OnlyEntry(d.ID, c.pinRun())
+			d.Only, d.UnpinnableRun = OnlyEntry(d.ID, c.pinRun()), c.unpinnable()
 			out.WouldRelease = append(out.WouldRelease, d)
 			continue
 		}
@@ -398,16 +404,21 @@ func (c StaleClaim) outsideBops() bool {
 // labelPin is the lexically largest of a ledger-only claim's run: labels that
 // can be pinned (see validRun), or "" when it has none, or has a ref.
 func (c StaleClaim) labelPin() string {
-	if c.Source != "ledger" || c.issue == nil {
-		return ""
-	}
-	pin := ""
-	for _, r := range c.issue.LabelsWithPrefix("run:") {
-		if validRun(r) && r > pin {
-			pin = r
-		}
-	}
+	pin, _, _ := c.runLabels()
 	return pin
+}
+
+// unpinnable reports whether a run of c cannot be pinned (see validRun). For
+// a claim with a ref it is the ref's run, unless that is empty or "-" (no run
+// to pin, as a claim made with plain bd); for one with none, any of its run:
+// labels, empty and "-" included, so the answer does not depend on the order
+// bd lists them in.
+func (c StaleClaim) unpinnable() bool {
+	if c.Source != "ledger" || c.issue == nil {
+		return c.Run != "" && c.Run != "-" && !validRun(c.Run)
+	}
+	_, _, bad := c.runLabels()
+	return bad
 }
 
 // takeoverRun is the run a real run takes c over by: its pin, or for a
@@ -418,13 +429,28 @@ func (c StaleClaim) takeoverRun() string {
 	if pin := c.pinRun(); validRun(pin) || c.Source != "ledger" || c.issue == nil {
 		return pin
 	}
-	run := ""
+	_, largest, _ := c.runLabels()
+	return largest
+}
+
+// runLabels is the one scan of a ledger-only claim's run: labels that
+// labelPin, takeoverRun and unpinnable read, so all three see the same labels
+// in any order: pin is the lexically largest that validRun accepts, largest
+// the lexically largest of all (empty only when every one is), and bad
+// whether any fails validRun. All are zero for a claim with a ref.
+func (c StaleClaim) runLabels() (pin, largest string, bad bool) {
+	if c.Source != "ledger" || c.issue == nil {
+		return "", "", false
+	}
 	for _, r := range c.issue.LabelsWithPrefix("run:") {
-		if r > run {
-			run = r
+		largest = max(largest, r)
+		if !validRun(r) {
+			bad = true
+		} else if r > pin {
+			pin = r
 		}
 	}
-	return run
+	return pin, largest, bad
 }
 
 // parseOnly splits --only entries into bead ids, in order and once each, and

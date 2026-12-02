@@ -805,6 +805,49 @@ func TestReapPreviewPinsALedgerClaimByItsSafeRunInEitherOrder(t *testing.T) {
 	}
 }
 
+// unpinnable_run says a run of a ledger-only claim cannot be pinned from all
+// of its run: labels, so a preview carries it (in JSON, and so on the
+// terminal line) whichever order bd lists a safe and an unsafe, "-" or empty
+// label in, and leaves it off a claim whose labels can all be pinned.
+func TestReapPreviewFlagsAnUnpinnableRunLabelInEitherOrder(t *testing.T) {
+	const safe = "run:01M8G1K10KYXH1EB0J8MTVJ295"
+	for _, tc := range []struct {
+		labels []string
+		want   bool
+	}{
+		{[]string{"run:A;$(id)", safe}, true},
+		{[]string{"run:-", safe}, true},
+		{[]string{"run:", safe}, true},
+		{[]string{safe, "run:01M8A00000000000000000000Z"}, false},
+		{[]string{safe}, false},
+	} {
+		for _, reversed := range []bool{false, true} {
+			labels := slices.Clone(tc.labels)
+			if reversed {
+				slices.Reverse(labels)
+			}
+			_, b, bdB := reapWorld(t)
+			n := bdB.add("x-raw")
+			n.Status, n.Assignee, n.Labels = "in_progress", "someone", labels
+			prev, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true})
+			if err != nil || len(prev.WouldRelease) != 1 {
+				t.Fatalf("%v: preview %v, %+v", labels, err, prev)
+			}
+			d := prev.WouldRelease[0]
+			if d.UnpinnableRun != tc.want || d.Only != "x-raw@"+strings.TrimPrefix(safe, "run:") {
+				t.Errorf("%v: unpinnable_run = %v, only = %q; want %v", labels, d.UnpinnableRun, d.Only, tc.want)
+			}
+			raw, err := json.Marshal(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(string(raw), `"unpinnable_run":true`); got != tc.want {
+				t.Errorf("%v: JSON %s", labels, raw)
+			}
+		}
+	}
+}
+
 func TestReapOnlyRejectsBadPins(t *testing.T) {
 	_, b, _ := reapWorld(t, "x-1")
 	for _, only := range [][]string{{"x-1@"}, {"x-1@A B"}, {"x-1@A@B"}, {"x-1@-"}, {"x-1@A\u200b"}, {"x-1@A;id"}, {"x-1@$(id)"}, {"x-1@A|B"}, {"x-1@`id`"}, {"x-1@${IFS}"}, {"x-1@A'B"}, {"@A"}, {"x-1@A", "x-1@B"}, {"x-1", "x-1@A"}, {"invalid-id:x\\x3bid"}, {"invalid-id:a", "x-1"}, {"invalid-id:xx3bid"}} {
@@ -1223,7 +1266,7 @@ func TestReapJudgesOutsideBopsFromAnyRunLabelInEitherOrder(t *testing.T) {
 			t.Fatalf("%q: %v, %+v", labels, err, out)
 		}
 		out, err = intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: []string{"x-raw"}})
-		if err != nil || reapIDs(out.WouldRelease) != "x-raw" || out.WouldRelease[0].Only != "x-raw" {
+		if err != nil || reapIDs(out.WouldRelease) != "x-raw" || out.WouldRelease[0].Only != "x-raw" || !out.WouldRelease[0].UnpinnableRun {
 			t.Fatalf("%q, named: %v, %+v", labels, err, out)
 		}
 	}
@@ -1299,8 +1342,14 @@ func TestReapKeepsAClaimWhoseRefNamesNoRun(t *testing.T) {
 		t.Fatalf("%v, %+v", err, out)
 	}
 	out, err = intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: []string{"x-ref"}})
-	if err != nil || reapIDs(out.WouldRelease) != "x-ref" {
+	if err != nil || reapIDs(out.WouldRelease) != "x-ref" || out.WouldRelease[0].UnpinnableRun {
 		t.Fatalf("named: %v, %+v", err, out)
+	}
+	// A ref whose run is there but not shell-safe is offered bare and flagged.
+	pushRefMessage(t, b, "x-ref", "run=A;$(id)\nactor=someone\nstate=held\nat=2020-01-01T00:00:00Z")
+	out, err = intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: []string{"x-ref"}})
+	if err != nil || reapIDs(out.WouldRelease) != "x-ref" || out.WouldRelease[0].Only != "x-ref" || !out.WouldRelease[0].UnpinnableRun {
+		t.Fatalf("unsafe ref run: %v, %+v", err, out)
 	}
 }
 

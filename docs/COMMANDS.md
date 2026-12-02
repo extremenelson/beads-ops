@@ -421,7 +421,8 @@ Output:
       "outcome": "string?",
       "detail": "string?",
       "saved_to": "string?",
-      "only": "string?"
+      "only": "string?",
+      "unpinnable_run": "bool? (true when a run of the claim cannot be pinned: its ref's run, or for a claim with no ref any run: label, empty or - included, in any order; check its holder first)"
     }
   ],
   "failed": [
