@@ -192,8 +192,10 @@ var errDoneUnfinished = errors.New("release --reason done not finished")
 // whose push met a stuck ledger (ledger_conflict) still fails a resume: the
 // resume would supersede that display, and writing it after the resume would
 // mark a reworked bead landing again; a resume needs the remote anyway; and
-// one on a stuck ledger puts the ref back and fails at its pull. Sync and release still fail on it, as does any
-// other failure here. It reports whether it warned.
+// one on a stuck ledger fails at its pre-check pull before any ref write
+// (pullIfStuck), or, for a conflict that first shows after the replace,
+// puts the ref back and fails at its pull. Sync and release still fail on
+// it, as does any other failure here. It reports whether it warned.
 func (e *Env) finishReleaseOrWarn(ctx context.Context, cmd, id string, warnings *[]string, resume bool) (bool, error) {
 	_, err := e.finishRelease(ctx, id)
 	if err == nil || !errors.Is(err, errDoneUnfinished) {

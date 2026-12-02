@@ -930,15 +930,16 @@ func (e *Env) giveBack(ctx context.Context, id, sha, why string, out *ClaimOut) 
 	return out, nil
 }
 
-// pullIfStuck is a plain claim's pre-check of a stuck ledger, run before the
-// claim ref is pushed. With no conflict recorded for this clone it does
-// nothing. With one recorded it pulls first: a pull that stops on
-// ledger_conflict again is returned, so the claim fails with that code
-// before any ref exists for another machine to see; one that succeeds
-// clears the record (doltPull), so a record left after a person resolved
-// the conflict with raw bd costs one pull and never blocks a claim. Any
-// other failure, or a record that cannot be read, lets the claim go on as
-// it would without a record: its pull after the ref decides.
+// pullIfStuck is a plain claim's and claim --resume's pre-check of a stuck
+// ledger, run before the claim ref is pushed or replaced. With no conflict
+// recorded for this clone it does nothing. With one recorded it pulls
+// first: a pull that stops on ledger_conflict again is returned, so the
+// claim fails with that code before any ref is written for another machine
+// to see (a resume displaces no landing ref or hold to put back); one that
+// succeeds clears the record (doltPull), so a record left after a person
+// resolved the conflict with raw bd costs one pull and never blocks a
+// claim. Any other failure, or a record that cannot be read, lets the
+// claim go on as it would without a record: its pull after the ref decides.
 func (e *Env) pullIfStuck(ctx context.Context, cmd, id string) error {
 	if e.Store == nil {
 		return nil
@@ -952,7 +953,9 @@ func (e *Env) pullIfStuck(ctx context.Context, cmd, id string) error {
 	if !isLedgerConflict(err) {
 		return nil
 	}
-	e.event(cmd, id, "pull_check", OutcomeError, "", err)
+	// Under "claim", as every pull_check event, resume's included: cmd names
+	// the command only in the ledger_pull event.
+	e.event("claim", id, "pull_check", OutcomeError, "", err)
 	return err
 }
 
@@ -1252,8 +1255,12 @@ func claimForce(ctx context.Context, env *Env, id string, from *string) (*ClaimO
 // own held bead from another machine (bops-xwr; resumeRefusal has the rule).
 // The ref's state, actor and machine decide, not the ledger's labels, and the
 // lease separates two machines sharing one actor name.
-// A pull after the ref write that stops on ledger_conflict puts the ref back
-// as it was and fails with that code, writing nothing (restoreStuck).
+// On a clone that records a ledger conflict, the resume pulls before it
+// replaces the ref (pullIfStuck): a pull that stops on ledger_conflict again
+// fails with that code before any ref write, so no landing ref or other
+// machine's hold is displaced and put back. A pull after the ref write that
+// stops on ledger_conflict, a conflict that first shows there, puts the ref
+// back as it was and fails with that code, writing nothing (restoreStuck).
 func ClaimResume(ctx context.Context, env *Env, id string) (*ClaimOut, error) {
 	if err := lock.ValidateID(id); err != nil {
 		return nil, err
@@ -1297,6 +1304,11 @@ func ClaimResume(ctx context.Context, env *Env, id string) (*ClaimOut, error) {
 	if why := resumeRefusal(ref, env.Run.Actor, env.Run.Machine); why != "" {
 		out.Holder = env.holder(ref)
 		return refuse(why)
+	}
+	// Before the replace, and before a pending release is superseded: a
+	// resume this stops must leave both as they were.
+	if err := env.pullIfStuck(ctx, "claim --resume", id); err != nil {
+		return out.fail(err)
 	}
 	if supersede {
 		if err := env.supersedeRelease(id); err != nil {

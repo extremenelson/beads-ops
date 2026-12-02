@@ -43,8 +43,8 @@ func (e *Env) pushEvent(tries int, err error) {
 // claim would show the failure. cmd names the command in the event. record
 // false logs the event only: for claim --force under the lock, which fails
 // rather than carry on without its pull, so there is no claim to check, and
-// for a plain claim's pre-check (pullIfStuck), whose pull after the ref
-// records a failure if that one fails too.
+// for a plain claim's or claim --resume's pre-check (pullIfStuck), whose
+// pull after the ref records a failure if that one fails too.
 func (e *Env) claimPull(ctx context.Context, cmd, id string, record bool) error {
 	start := e.now()
 	_, err := e.doltPull(ctx)
