@@ -22,7 +22,8 @@ type SessionStartOut struct {
 	LostClaims    []string `json:"lost_claims"`
 	StrandedHolds []string `json:"stranded_holds"`
 	// PendingReleases are removed worktrees' holds already given back, whose
-	// ledger push or ref delete is unfinished: run bops sync to finish them.
+	// ledger push or ref delete is unfinished, or whose ref is a done
+	// release's landing it never marked: run bops sync to finish them.
 	PendingReleases []string `json:"pending_releases"`
 	Deferred        []string `json:"deferred"`    // holds the sync left for the next one
 	Stale           int      `json:"stale"`       // idle claims and orphans, all machines
