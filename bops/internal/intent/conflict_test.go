@@ -796,6 +796,9 @@ func TestClaimResumeOnAStuckLedgerPutsTheLandingRefBack(t *testing.T) {
 	if _, held := b.env.Lock.Journal.Entry("x-1"); held {
 		t.Error("the resume is still journalled")
 	}
+	if slices.ContainsFunc(out.Warnings, isHeldPutBack) {
+		t.Errorf("a landing put-back warns of a dropped hold: %v", out.Warnings)
+	}
 	bd.fail = nil // resolved: a later resume takes it
 	c := rigAt(t, b.dir, "B", bd)
 	if out, err := intent.ClaimResume(bg, c.env, "x-1"); err != nil || out.Outcome != intent.OutcomeClaimed {
@@ -824,6 +827,77 @@ func TestClaimResumeOnAStuckLedgerPutsAHeldRefBack(t *testing.T) {
 	}
 	if _, ok := a.env.Lock.Journal.Entry("x-1"); ok {
 		t.Error("A still journals the resume")
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool { return isHeldPutBack(w) && strings.Contains(w, `machine "far"'s hold`) }) {
+		t.Errorf("no warning that far's hold may be gone: %v", out.Warnings)
+	}
+}
+
+// A held ref whose put-back fails stays this run's, so it gets no such warning.
+func TestClaimResumeWhoseHeldPutBackFailsDoesNotWarnOfADroppedHold(t *testing.T) {
+	a, b, _ := reapWorld(t, "x-1")
+	b.env.Lock.Machine = "far"
+	mustForce(t, b, "x-1")
+	held := liveSHA(t, b, "x-1")
+	stuckAfter(t, a.bd, 0)
+	a.env.Lock.Git = &pushOf{Git: a.git, sha: held}
+	out, err := intent.ClaimResume(bg, a.env, "x-1")
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || !out.LedgerPending {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	if slices.ContainsFunc(out.Warnings, isHeldPutBack) {
+		t.Errorf("a put-back that failed warns of a dropped hold: %v", out.Warnings)
+	}
+}
+
+// isHeldPutBack matches the warning a held put-back gives.
+func isHeldPutBack(w string) bool {
+	return strings.Contains(w, "its journal may have dropped it") && strings.Contains(w, "run bops claim --resume again from this machine")
+}
+
+// The window the warning names: the holder settles while the resume's ref
+// stands, so it drops its hold, and the ref put back belongs to no journal.
+// Resuming again once the conflict is resolved takes the bead back.
+func TestClaimResumeOnAStuckLedgerWarnsWhenTheHolderSettlesMeanwhile(t *testing.T) {
+	a, b, _ := reapWorld(t, "x-1")
+	b.env.Lock.Machine = "far"
+	mustForce(t, b, "x-1")
+	held := liveSHA(t, b, "x-1")
+	stuckAfter(t, a.bd, 0)
+	stuck := a.bd.fail
+	a.bd.fail = func(args []string) error {
+		if strings.Join(args, " ") == "dolt pull" {
+			if _, err := intent.Sync(bg, b.env, true); err != nil { // far settles mid-pull
+				t.Errorf("far's sync: %v", err)
+			}
+		}
+		return stuck(args)
+	}
+	out, err := intent.ClaimResume(bg, a.env, "x-1")
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || out.Outcome != intent.OutcomeError {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	if liveSHA(t, a, "x-1") != held {
+		t.Fatal("the held ref was not put back")
+	}
+	if _, ok := b.env.Lock.Journal.Entry("x-1"); ok {
+		t.Fatal("far still journals its hold; the window was not driven")
+	}
+	if _, ok := a.env.Lock.Journal.Entry("x-1"); ok {
+		t.Error("A journals the resume it gave back")
+	}
+	if !slices.ContainsFunc(out.Warnings, isHeldPutBack) {
+		t.Errorf("no warning that far's hold may be gone: %v", out.Warnings)
+	}
+	a.bd.fail = nil // resolved: resuming again recovers the orphaned ref
+	c := rigAt(t, a.dir, "A", a.bd)
+	c.env.Lock.Machine = a.env.Lock.Machine
+	out, err = intent.ClaimResume(bg, c.env, "x-1")
+	if err != nil || out.Outcome != intent.OutcomeClaimed {
+		t.Fatalf("resume once resolved: %+v, %v", out, err)
+	}
+	if e, ok := c.env.Lock.Journal.Entry("x-1"); !ok || e.SHA != liveSHA(t, c, "x-1") {
+		t.Errorf("the second resume's hold = %+v, %t", e, ok)
 	}
 }
 
