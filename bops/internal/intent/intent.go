@@ -453,28 +453,9 @@ func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, op, t
 		return true, nil, nil
 	}
 	if h.LedgerPending {
-		run, recorded := h.ReleaseRun, h.ReleaseOp
-		if !opIDPattern.MatchString(run) || !opIDPattern.MatchString(recorded) {
-			run, recorded = e.holdRun(id), "" // none recorded, or not fit for an event line
+		if err := e.writeOwedDone(ctx, id, h, op, text); err != nil {
+			return false, nil, err
 		}
-		if op == "" || run != e.Run.ID {
-			op, text = recorded, ""
-			if op == "" {
-				var err error
-				if op, err = opID("", "release", id, run, "done", ""); err != nil {
-					return false, nil, err
-				}
-			}
-		}
-		if err := e.releaseDisplayAs(ctx, id, run, "done", text, op, false); err != nil {
-			return false, nil, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", id, errDoneUnfinished, err)
-		}
-		if e.Store != nil {
-			if err := e.Store.SetLedgerPending(id, false); err != nil {
-				return false, nil, &lock.Error{Code: lock.CodeJournal, Err: err}
-			}
-		}
-		e.event("release", id, "ledger", "written", h.SHA, nil)
 	}
 	if err := e.pushLedger(ctx); err != nil {
 		return false, nil, fmt.Errorf("the release --reason done of %s is on this machine's ledger but not on the remote yet: %w: %w: %w", id, errReleasePush, errDoneUnfinished, err)
@@ -484,6 +465,52 @@ func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, op, t
 	}
 	e.event("release", id, "done", "finished", h.SHA, nil)
 	return true, nil, nil
+}
+
+// writeOwedDone is finishDone's display write: it writes the display a
+// release --reason done still owes on this machine's ledger, as the release
+// that marked the hold (see finishDone for whose run, op and text), and
+// clears ledger_pending. It pushes nothing.
+func (e *Env) writeOwedDone(ctx context.Context, id string, h runstate.Entry, op, text string) error {
+	return e.writeOwedDoneAs(ctx, id, h, "", op, text)
+}
+
+// writeOwedDoneAs is writeOwedDone for a hold held by holder, the run whose
+// release it is when none was recorded; "" looks it up (holdRun).
+func (e *Env) writeOwedDoneAs(ctx context.Context, id string, h runstate.Entry, holder, op, text string) error {
+	run, owed := e.owedDoneBy(id, h, holder)
+	if op == "" || run != e.Run.ID {
+		op, text = owed, ""
+	}
+	if err := e.releaseDisplayAs(ctx, id, run, "done", text, op, false); err != nil {
+		return fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", id, errDoneUnfinished, err)
+	}
+	if e.Store != nil {
+		if err := e.Store.SetLedgerPending(id, false); err != nil {
+			return &lock.Error{Code: lock.CodeJournal, Err: err}
+		}
+	}
+	e.event("release", id, "ledger", "written", h.SHA, nil)
+	return nil
+}
+
+// owedDoneBy is the run whose release --reason done h's owed display is
+// written as, and the op it is written under when that run's own op is not
+// at hand: the ones the release recorded, or else the hold's own run (holder,
+// or when that is "" the one holdRun finds) and the op id of a release
+// without text.
+func (e *Env) owedDoneBy(id string, h runstate.Entry, holder string) (run, op string) {
+	run, op = h.ReleaseRun, h.ReleaseOp
+	if !opIDPattern.MatchString(run) || !opIDPattern.MatchString(op) {
+		run, op = holder, "" // none recorded, or not fit for an event line
+		if run == "" {
+			run = e.holdRun(id)
+		}
+	}
+	if op == "" {
+		op, _ = opID("", "release", id, run, "done", "") // no given op, so no error
+	}
+	return run, op
 }
 
 // closed reports whether the ledger shows id closed; a failed read is no.

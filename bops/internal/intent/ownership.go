@@ -501,6 +501,9 @@ func (e *Env) readback(ctx context.Context, id string, after *ledger.Issue) (*le
 // stays false when bd left comments out (comments_omitted, or fewer listed
 // than comment_count), so that check reads them after all.
 func (e *Env) showWithComments(ctx context.Context, id string) (*ledger.Issue, error) {
+	if err := lock.ValidateID(id); err != nil { // as show: bd would read a leading '-' as a flag
+		return nil, err
+	}
 	raw, err := e.BD.Run(ctx, "show", id, "--json", "--include-comments")
 	if err != nil {
 		return nil, err
@@ -2124,6 +2127,87 @@ func (e *Env) syncHeld(ctx context.Context, name string, h cloneHold, refs map[s
 	}
 }
 
+// writeOwedDoneOff writes, under lock.mode none, the display a release
+// --reason done made under lock.mode ref still owes (ledger_pending), before
+// sync drops its given hold: with the lock off the ledger is the only lock,
+// and without that display it would keep showing the claim. It is owed while
+// the bead is in progress and the ledger shows the hold's claim and no
+// other run's (its run label, the only one), or shows the display only part
+// written (bops:landing, no run label, and no bops:released comment of that
+// release; written again, its update changes nothing). A bead closed,
+// reopened or parked owes nothing here: bops:landing on it is a label sweep,
+// reading in-progress beads only, would never take off. Neither does one bd
+// says does not exist, and another run's claim is never overwritten.
+// A release that was not a done one (its display written, its ledger_pending
+// left from its claim) shows neither, so it is not mistaken for one. Writing
+// it is finishDone's display write, as the release that marked the hold; the
+// sync's own push, when it makes one, carries it. A failure returns an
+// error, and the caller keeps the hold for the next sync.
+func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold) error {
+	if !h.entry.LedgerPending || !h.entry.ReleasePending || h.entry.DeletePending {
+		return nil
+	}
+	cur, err := e.showWithComments(ctx, h.id)
+	if err != nil {
+		if beadMissing(err) {
+			e.event("release", h.id, "ledger_check", "not_owed", h.entry.SHA, nil)
+			return nil
+		}
+		return fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", h.id, errDoneUnfinished, err)
+	}
+	owed, err := e.owesDoneOff(ctx, cur, h)
+	if err != nil {
+		return fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", h.id, errDoneUnfinished, err)
+	}
+	if !owed {
+		e.event("release", h.id, "ledger_check", "not_owed", h.entry.SHA, nil)
+		return nil
+	}
+	return e.writeOwedDoneAs(ctx, h.id, h.entry, h.run, "", "")
+}
+
+// owesDoneOff is writeOwedDoneOff's reading of the ledger. It reads the
+// comments only when cur was shown without them.
+func (e *Env) owesDoneOff(ctx context.Context, cur *ledger.Issue, h cloneHold) (bool, error) {
+	if cur.Status != "in_progress" || h.run == "" {
+		return false, nil
+	}
+	runs := cur.LabelsWithPrefix("run:")
+	for _, r := range runs {
+		if r != h.run {
+			return false, nil // another run's claim, or one bops cannot tell from it
+		}
+	}
+	if len(runs) > 0 {
+		return true, nil // the claim is still shown
+	}
+	if !cur.HasLabel("bops:landing") {
+		return false, nil
+	}
+	var texts []string
+	if cur.CommentsRead {
+		for _, c := range cur.Comments {
+			texts = append(texts, c.Text)
+		}
+	} else {
+		comments, err := e.comments(ctx, h.id)
+		if err != nil {
+			return false, err
+		}
+		for _, c := range comments {
+			texts = append(texts, c.Text)
+		}
+	}
+	run, op := e.owedDoneBy(h.id, h.entry, h.run)
+	ev := fmt.Sprintf("%s run=%s reason=done op=%s", evReleased, run, op)
+	for _, t := range texts {
+		if first, _, _ := strings.Cut(t, "\n"); first == ev {
+			return false, nil // written whole
+		}
+	}
+	return true, nil // the update landed and the comment did not
+}
+
 // syncHold settles one hold and reports whether it is still live here. The
 // order matters: an unfinished write or delete must be settled before an
 // absent ref can be read as a lost claim. A release waiting on its ledger
@@ -2131,7 +2215,11 @@ func (e *Env) syncHeld(ctx context.Context, name string, h cloneHold, refs map[s
 func (e *Env) syncHold(ctx context.Context, h cloneHold, refs map[string]lock.Ref, push bool, out *SyncOut) bool {
 	mine := h.run == e.Run.ID // only this run's live holds are re-displayed and heartbeat (bops-yr2)
 	if e.LockOff {            // no ref to settle against, so no hold is lost here
-		if h.entry.Given() { // released under the lock, which is off now: nothing left to settle
+		if h.entry.Given() { // released under the lock, which is off now: only an owed display is left
+			if err := e.writeOwedDoneOff(ctx, h); err != nil {
+				out.Warnings = append(out.Warnings, h.id+": "+lock.Scrub(err.Error())+"; the next bops sync retries it, or bops release "+h.id+" gives it back")
+				return false // kept, so that sync retries the display
+			}
 			if err := e.Lock.Journal.Drop(h.id); err != nil {
 				out.Warnings = append(out.Warnings, h.id+": "+err.Error())
 			}
