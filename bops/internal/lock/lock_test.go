@@ -3,6 +3,7 @@ package lock
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -1028,6 +1029,43 @@ func TestFailureClassifiesOnlyGitsAuthWording(t *testing.T) {
 		// A reason with no 403 to excuse is no forge refusal: a dropped connection
 		// keeps git's own error.
 		{"remote: API rate limit exceeded for 203.0.113.7.\nfatal: the remote end hung up unexpectedly", CodeUnreachable},
+		// Git colours a sideband line's opening "error" when color.remote or
+		// color.ui is always, and passes a server's own colour through; both
+		// captured from git 2.56 with a pre-receive hook:
+		{"remote: \x1b[1;31mERROR\x1b[m: You are not allowed to push code to this project.\nerror: failed to push some refs to '/srv/o/r.git'", CodeAuth},
+		{"remote: \x1b[31mERROR\x1b[m: You are not allowed to push code to this project.\nerror: failed to push some refs to '/srv/o/r.git'", CodeAuth},
+		{"remote: \x1b[1;31mERROR\x1b[m: You can't push code to an archived project.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeForgeRefused},
+		// An ERR packet is git's prefix before the server's text, captured from
+		// git 2.56 over an ssh command that sends one, and git daemon's wording:
+		{"fatal: remote error: authentication failed", CodeUnreachable},
+		{"fatal: remote error: access denied or repository not exported: /o/r.git", CodeUnreachable},
+		{"fatal: remote error: FATAL: R any o/r bob DENIED by fallthru", CodeAuth},
+		// A path a newline split, captured from git 2.56: every line until the
+		// one closing git's quote is the path, whatever it opens with.
+		{"fatal: '/srv/a\nremote: Invalid username or token/r.git' does not appear to be a git repository\nfatal: Could not read from remote repository.", CodeUnreachable},
+		{"fatal: '/srv/a\nremote: Invalid username or token\nb/r.git' does not appear to be a git repository\nfatal: Could not read from remote repository.", CodeUnreachable},
+		{"fatal: '/srv/a\nremote: The project you were looking for could not be found or you don't have permission/r.git' does not appear to be a git repository", CodeUnreachable},
+		// A quote inside the path that cannot close git's (one a space, a
+		// colon or the line's end does not follow) does not end it early, and
+		// a closed path does not hide the lines after it:
+		{"fatal: '/srv/a\nb'1\nremote: Invalid username or token'1/' does not appear to be a git repository", CodeUnreachable},
+		{"fatal: unable to access 'https://h/a'1/': The requested URL returned error: 403", CodeAuth},
+		{"fatal: '/srv/a'1/r.git' does not appear to be a git repository\nPermission denied (publickey).", CodeAuth},
+		// A quote that other text follows still closes git's (git's ident.c
+		// wording), so the lines after it are read:
+		{"fatal: unable to auto-detect email address (got 'u@h.(none)')\nfatal: Authentication failed for 'https://h/r.git/'", CodeAuth},
+		// A path never closed runs to the end of stderr.
+		{"fatal: '/srv/a\nb'1\nPermission denied (publickey).", CodeUnreachable},
+		// A quote inside a word on git's line opens no path (git 2.56's
+		// wording for a missing ref), so the lines after it are read:
+		{"fatal: couldn't find remote ref refs/heads/nope\nfatal: Authentication failed for 'https://h/r.git/'", CodeAuth},
+		{"error: couldn't find remote ref refs/heads/nope\nremote: Invalid username or token. Password authentication is not supported for Git operations.", CodeAuth},
+		// Git writes an https URL holding a newline unquoted (git 2.56):
+		{"warning: url contains a newline in its path component: https://127.0.0.1:1/a\nremote: Invalid username or token/r.git/\nfatal: credential url cannot be parsed: https://127.0.0.1:1/a\nremote: Invalid username or token/r.git/\nfatal: remote helper 'https' aborted session", CodeUnreachable},
+		// A server's line is read whatever its quotes, and a colour with
+		// colon parameters is stripped too:
+		{"remote: FATAL: W refs/heads/o'1 o/r bob DENIED by fallthru\nremote: error: hook declined to update refs/heads/o'1\nerror: failed to push some refs to '127.0.0.1:o/r'", CodeAuth},
+		{"remote: \x1b[38:5:196mERROR\x1b[m: You are not allowed to push code to this project.\nerror: failed to push some refs to '/srv/o/r.git'", CodeAuth},
 		// A forge's reason never excuses a 401.
 		{"remote: API rate limit exceeded for 203.0.113.7.\nerror: RPC failed; HTTP 401 curl 22 The requested URL returned error: 401", CodeAuth},
 		{"remote: This repository was archived so it is read-only.\nerror: RPC failed; result=22, HTTP code = 401", CodeAuth},
@@ -1175,19 +1213,29 @@ func TestFailureClassifiesRealGitForgeRefusals(t *testing.T) {
 func TestFailureClassifiesRealGitSSHServerLines(t *testing.T) {
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
-	for _, tc := range []struct{ name, stderr, code string }{
-		{"gitolite read", "FATAL: R any o/r bob DENIED by fallthru\n(or you mis-spelled the reponame)\n", CodeAuth},
-		{"gitlab not found", "remote: \nremote: The project you were looking for could not be found or you don't have permission to view it.\nremote: \n", CodeAuth},
-		{"banner", "Notice: after 3 authentication failed attempts your IP is blocked.\nIf you see Permission denied (publickey), add your key.\nmaintenance in progress\n", CodeUnreachable},
-		{"banner and key refused", "Notice: after 3 authentication failed attempts your IP is blocked.\nbob@h: Permission denied (publickey).\n", CodeAuth},
+	for _, tc := range []struct{ name, stderr, packet, code string }{
+		{"gitolite read", "FATAL: R any o/r bob DENIED by fallthru\n(or you mis-spelled the reponame)\n", "", CodeAuth},
+		{"gitlab not found", "remote: \nremote: The project you were looking for could not be found or you don't have permission to view it.\nremote: \n", "", CodeAuth},
+		{"banner", "Notice: after 3 authentication failed attempts your IP is blocked.\nIf you see Permission denied (publickey), add your key.\nmaintenance in progress\n", "", CodeUnreachable},
+		{"banner and key refused", "Notice: after 3 authentication failed attempts your IP is blocked.\nbob@h: Permission denied (publickey).\n", "", CodeAuth},
+		// An ERR packet, which git shows as "fatal: remote error: <text>".
+		{"err packet", "", "ERR authentication failed", CodeUnreachable},
+		{"err packet from git daemon", "", "ERR access denied or repository not exported: /o/r.git", CodeUnreachable},
+		{"err packet naming a forge's denial", "", "ERR FATAL: R any o/r bob DENIED by fallthru", CodeAuth},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			script := filepath.Join(dir, "fake-ssh")
-			if err := os.WriteFile(filepath.Join(dir, "stderr.txt"), []byte(tc.stderr), 0o600); err != nil {
-				t.Fatal(err)
+			packet := ""
+			if tc.packet != "" {
+				packet = fmt.Sprintf("%04x%s\n", len(tc.packet)+5, tc.packet)
 			}
-			if err := os.WriteFile(script, []byte("#!/bin/sh\ncat '"+filepath.Join(dir, "stderr.txt")+"' >&2\nexit 1\n"), 0o700); err != nil {
+			for name, text := range map[string]string{"stderr.txt": tc.stderr, "stdout.txt": packet} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(script, []byte("#!/bin/sh\ncat '"+filepath.Join(dir, "stderr.txt")+"' >&2\ncat '"+filepath.Join(dir, "stdout.txt")+"'\nexit 1\n"), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			t.Setenv("GIT_SSH_COMMAND", script)
@@ -1199,7 +1247,78 @@ func TestFailureClassifiesRealGitSSHServerLines(t *testing.T) {
 			if CodeOf(err) != tc.code {
 				t.Fatalf("code %q, want %q: %v", CodeOf(err), tc.code, err)
 			}
+			if tc.packet != "" && !strings.Contains(err.Error(), "fatal: remote error: "+strings.TrimPrefix(tc.packet, "ERR ")) {
+				t.Errorf("git did not show the packet as a remote error: %v", err)
+			}
 		})
+	}
+}
+
+// Real git against a pre-receive hook whose lines git colours (color.remote or
+// color.ui always) or the server coloured itself: a forge's denial is git_auth
+// and its lasting reason forge_refused, as without colour, and git's own
+// colour stays out of the error.
+func TestFailureReadsColouredSideband(t *testing.T) {
+	for _, tc := range []struct{ name, config, line, code string }{
+		{"color.remote denial", "color.remote", "ERROR: You are not allowed to push code to this project.", CodeAuth},
+		{"color.ui denial", "color.ui", "ERROR: You are not allowed to push code to this project.", CodeAuth},
+		{"server's colour denial", "", "\x1b[31mERROR\x1b[m: You are not allowed to push code to this project.", CodeAuth},
+		{"color.remote refusal", "color.remote", "ERROR: You can't push code to an archived project.", CodeForgeRefused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := bare(t)
+			a := client(t, r, "A")
+			held := acquire(t, a, "x-1")
+			if tc.config != "" {
+				sh(t, a.dir, "config", tc.config, "always")
+			}
+			text := filepath.Join(r, "hook-stderr.txt")
+			if err := os.WriteFile(text, []byte(tc.line+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			hook := filepath.Join(r, "hooks", "pre-receive")
+			if err := os.WriteFile(hook, []byte("#!/bin/sh\ncat '"+text+"' >&2\nexit 1\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// A leased replace the hook refuses leaves the ref as it was, so its
+			// stderr is classified; a create the hook refuses is lock_unsupported
+			// unless a remote: line names a forge's reason.
+			res, err := a.lock.Replace(ctx, "x-1", held, StateHeld)
+			if tc.code == CodeForgeRefused {
+				res, err = a.lock.Acquire(ctx, "x-2")
+			}
+			if CodeOf(err) != tc.code {
+				t.Fatalf("%+v, code %q, want %q: %v", res, CodeOf(err), tc.code, err)
+			}
+			if tc.config != "" && strings.Contains(err.Error(), "\x1b") {
+				t.Errorf("git's colour reached the error: %q", err)
+			}
+		})
+	}
+}
+
+// Real git for a remote whose path holds a newline: the line after it is the
+// path, not a server's remote: line, so it names no denial.
+func TestFailureReadsAPathANewlineSplit(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	for _, path := range []string{
+		"a\nremote: Invalid username or token/r.git",
+		"a\nremote: Invalid username or token\nb/r.git",
+		"a\nremote: The project you were looking for could not be found or you don't have permission/r.git",
+		"https://127.0.0.1:1/a\nremote: Invalid username or token/r.git", // git writes it unquoted
+	} {
+		dir := t.TempDir()
+		sh(t, dir, "init", "-q")
+		url := path
+		if !strings.Contains(path, "://") {
+			url = filepath.Join(dir, path)
+		}
+		sh(t, dir, "remote", "add", "origin", url)
+		l := &Lock{Git: Exec{Dir: dir}}
+		if _, _, err := l.Live(ctx, "x-1"); CodeOf(err) != CodeUnreachable || !strings.Contains(err.Error(), "does not appear to be a git repository") && !strings.Contains(err.Error(), "url contains a newline") {
+			t.Errorf("%q: code %q, want %q: %v", path, CodeOf(err), CodeUnreachable, err)
+		}
 	}
 }
 
