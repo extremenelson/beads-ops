@@ -61,7 +61,10 @@ type Entry struct {
 	// writes it as that release: a run that released another run's stranded
 	// hold must find its own record when it repeats. They are additive: a
 	// bops without them ignores them and drops them on its next write, and a
-	// hold without them is finished as the hold's own run's release.
+	// hold without them is finished as the hold's own run's release. On a
+	// hold not given away they are a done release's write-ahead
+	// (SetReleaseIntent), recorded before its ref goes landing, so a release
+	// killed before it marked the hold is still finished as its own.
 	ReleaseRun string `json:"release_run,omitempty"`
 	ReleaseOp  string `json:"release_op,omitempty"`
 	// Resumed is, on a claim --resume hold whose pull stopped on
@@ -544,9 +547,13 @@ func (s *Store) Confirm(id, sha string) error {
 		r := s.holder(id)
 		e := r.Held[id]
 		// A confirmed write supersedes a delete that never finished: the ref
-		// is this claim now, and sync must not go on to delete it.
+		// is this claim now, and sync must not go on to delete it. What a
+		// given hold recorded of its release goes with it; a done release's
+		// write-ahead stays, as the write confirmed may be its landing.
+		if e.Given() {
+			e.ReleaseRun, e.ReleaseOp = "", ""
+		}
 		e.SHA, e.Intended, e.Phase, e.DeletePending, e.ReleasePending = sha, "", PhaseHeld, false, false
-		e.ReleaseRun, e.ReleaseOp = "", ""
 		if r != s.run {
 			// Another run of this clone took the bead over (claim --force,
 			// reap): the hold's resume is not this claim's.
@@ -580,6 +587,9 @@ func (s *Store) IntendDelete(id string) error {
 	return s.update(func() {
 		r := s.holder(id)
 		if e, ok := r.Held[id]; ok {
+			if !e.Given() { // not a done release: drop a done release's write-ahead
+				e.ReleaseRun, e.ReleaseOp = "", ""
+			}
 			e.DeletePending = true
 			r.Held[id] = e
 		}
@@ -627,6 +637,9 @@ func (s *Store) SetReleasePending(id string, pending bool) error {
 		r := s.holder(id)
 		if e, ok := r.Held[id]; ok {
 			found = true
+			if pending && !e.Given() { // not a done release: drop a done release's write-ahead
+				e.ReleaseRun, e.ReleaseOp = "", ""
+			}
 			e.ReleasePending = pending
 			r.Held[id] = e
 		}
@@ -641,9 +654,11 @@ func (s *Store) SetReleasePending(id string, pending bool) error {
 // still to write, in one write: a release --reason done records this before
 // its ledger writes (and sync for one that stopped before it could), so a
 // process killed or a write that fails part way leaves a hold sync finishes.
-// run and op are the release's, which whoever finishes it writes; "" for a
-// release that stopped before it could record them (sync's), which is then
-// written as the hold's own run's.
+// run and op are the release's, which whoever finishes it writes. For one
+// that stopped before it marked the hold, sync and the other commands pass
+// the release's write-ahead or the landing commit's run (landingReleaser);
+// "" only when that commit names no run fit for an event line, and the
+// release is then written as the hold's own run's (owedDoneBy).
 func (s *Store) SetReleaseOwed(id, run, op string) error {
 	found := false
 	err := s.update(func() {
@@ -657,6 +672,28 @@ func (s *Store) SetReleaseOwed(id, run, op string) error {
 	})
 	if err == nil && !found {
 		err = fmt.Errorf("no hold of %s to mark release pending", id)
+	}
+	return err
+}
+
+// SetReleaseIntent records, on id's hold, the run and op of a release
+// --reason done before its ref goes landing (write-ahead): one killed before
+// it marks the hold owed (SetReleaseOwed) is then finished as that release,
+// not as the hold's own run's. It marks nothing pending, and a confirmed
+// write keeps it (the landing's own); SetReleaseOwed replaces it, and a
+// release that is not a done one (SetReleasePending, IntendDelete) drops it.
+func (s *Store) SetReleaseIntent(id, run, op string) error {
+	found := false
+	err := s.update(func() {
+		r := s.holder(id)
+		if e, ok := r.Held[id]; ok {
+			found = true
+			e.ReleaseRun, e.ReleaseOp = run, op
+			r.Held[id] = e
+		}
+	})
+	if err == nil && !found {
+		err = fmt.Errorf("no hold of %s to record a release on", id)
 	}
 	return err
 }

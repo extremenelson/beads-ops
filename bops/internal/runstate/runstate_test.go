@@ -1217,3 +1217,54 @@ func TestVersionFourStateLoadsAndIsStamped(t *testing.T) {
 		t.Fatalf("not stamped:\n%s", b)
 	}
 }
+
+// A done release's write-ahead survives the confirmed write of its landing,
+// marks nothing pending, and goes when the hold is released another way.
+func TestSetReleaseIntentSurvivesConfirm(t *testing.T) {
+	root, _ := repo(t)
+	s := open(t, root, Read)
+	if err := s.SetReleaseIntent("x-1", "run-a", "op-a"); err == nil {
+		t.Error("recorded a release on a bead no run holds")
+	}
+	if err := s.Confirm("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetReleaseIntent("x-1", "run-a", "op-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); e.Given() || e.LedgerPending || e.SHA != "bbb" || e.ReleaseRun != "run-a" || e.ReleaseOp != "op-a" {
+		t.Fatalf("reopened entry = %+v; want the write-ahead kept, nothing pending", e)
+	}
+	if err := s.SetReleasePending("x-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); !e.ReleasePending || e.ReleaseRun != "" || e.ReleaseOp != "" {
+		t.Fatalf("entry = %+v; a release that is not done records no done release", e)
+	}
+	// A ref delete of a hold not given (a release that is not done) drops it too.
+	if err := s.Confirm("x-2", "ccc"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetReleaseIntent("x-2", "run-a", "op-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.IntendDelete("x-2"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-2"); !e.DeletePending || e.ReleaseRun != "" || e.ReleaseOp != "" {
+		t.Fatalf("entry = %+v; a delete records no done release", e)
+	}
+	// A hold already owed keeps the release it records.
+	if err := s.SetReleaseOwed("x-1", "run-b", "op-b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetReleasePending("x-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); !e.ReleasePending || !e.LedgerPending || e.ReleaseRun != "run-b" || e.ReleaseOp != "op-b" {
+		t.Fatalf("entry = %+v; want the owed release kept", e)
+	}
+}
