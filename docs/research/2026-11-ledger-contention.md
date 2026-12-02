@@ -259,11 +259,20 @@ the one this measurement could not make. To make it:
    - machine B: `bash 2026-11-ledger-contention.sh run /tmp/lc <url> 1 1 4 5 $start`
 
    The third argument numbers the machine, so each works its own beads.
-   Clocks must agree to a second or so (NTP).
-4. When both have finished, copy machine B's work directory to machine A
-   (say to `/tmp/lc-b`), then on A run
-   `bash 2026-11-ledger-contention.sh verify /tmp/lc <url> /tmp/lc-b` and
-   `bash 2026-11-ledger-contention.sh report /tmp/lc /tmp/lc-b`.
+   The start can also be a UTC time of day, `HH:MM`, which reads the same
+   on both machines whatever their time zones. Clocks must agree to a second
+   or so (NTP). `preflight <workdir> <url>` checks the tools, that the remote
+   is reachable under the script's isolated config, and the clock against an
+   NTP server.
+4. When both have finished, on machine B run
+   `bash 2026-11-ledger-contention.sh pack /tmp/lc /tmp/lc-b.tgz` (results
+   only, no clones) and copy the file to machine A. Then on A run
+   `bash 2026-11-ledger-contention.sh verify /tmp/lc <url> /tmp/lc-b.tgz` and
+   `bash 2026-11-ledger-contention.sh report /tmp/lc /tmp/lc-b.tgz`. Both also
+   take B's work directory itself, copied whole.
+
+The [two-machine runbook](2026-12-two-machine-runbook.md) has the full
+procedure for a Mac and a Linux host on GitHub, shape by shape.
 
 A machine can also stand in for several: `run ... 0 2 4 5 $start` runs
 machines 0 and 1 on one host.
