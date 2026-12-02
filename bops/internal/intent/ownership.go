@@ -1789,6 +1789,17 @@ func (e *Env) verifyHold(ctx context.Context, id, reason string, out *ReleaseOut
 	if refused, err := e.refuseUnlanded(cur, id, reason, live, out); refused || err != nil {
 		return "", true, err
 	}
+	if e.Store != nil {
+		// Write-ahead: a release killed once its ref is landing and before
+		// it marks the hold owed is still finished as this release, with its
+		// op, rather than as the hold's own run's. One that cannot record it
+		// stops here, with nothing changed: going on could leave an earlier
+		// attempt's op on the hold, which would then be finished as that.
+		if err := e.Store.SetReleaseIntent(id, e.Run.ID, out.OpID); err != nil {
+			_, err = out.fail(&lock.Error{Code: lock.CodeJournal, Err: err})
+			return "", true, err
+		}
+	}
 	res, err := e.Lock.Replace(ctx, id, live, lock.StateLanding)
 	if err != nil {
 		_, err = out.fail(err)
@@ -2306,7 +2317,8 @@ func (e *Env) syncHold(ctx context.Context, h cloneHold, refs map[string]lock.Re
 		// A release --reason done that stopped after its ref went landing and
 		// before it marked the hold: its display is owed, as for one that
 		// marked it. Re-displaying the claim would undo the landing.
-		if err := e.Store.SetReleaseOwed(h.id, "", ""); err != nil {
+		run, op := landingReleaser(h.id, h.entry, &ref)
+		if err := e.Store.SetReleaseOwed(h.id, run, op); err != nil {
 			out.Warnings = append(out.Warnings, h.id+": "+err.Error())
 			return false
 		}

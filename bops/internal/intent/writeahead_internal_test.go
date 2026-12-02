@@ -1,0 +1,30 @@
+package intent
+
+import (
+	"testing"
+
+	"github.com/extremenelson/beads-ops/bops/internal/lock"
+	"github.com/extremenelson/beads-ops/bops/internal/runstate"
+)
+
+// The op recorded ahead is used only when it is the landing run's own: one
+// left by another run's attempt falls back to the landing run's plain op.
+func TestLandingReleaser(t *testing.T) {
+	plainB, _ := opID("", "release", "x-1", "B", "done", "")
+	for _, c := range []struct {
+		name    string
+		h       runstate.Entry
+		ref     *lock.Ref
+		run, op string
+	}{
+		{"recorded", runstate.Entry{ReleaseRun: "B", ReleaseOp: "op-7"}, &lock.Ref{Message: lock.Message{Run: "B"}}, "B", "op-7"},
+		{"another run's record", runstate.Entry{ReleaseRun: "A", ReleaseOp: "op-7"}, &lock.Ref{Message: lock.Message{Run: "B"}}, "B", plainB},
+		{"none recorded", runstate.Entry{}, &lock.Ref{Message: lock.Message{Run: "B"}}, "B", plainB},
+		{"no run named", runstate.Entry{ReleaseRun: "B", ReleaseOp: "op-7"}, &lock.Ref{}, "", ""},
+		{"no ref", runstate.Entry{}, nil, "", ""},
+	} {
+		if run, op := landingReleaser("x-1", c.h, c.ref); run != c.run || op != c.op {
+			t.Errorf("%s: %q %q, want %q %q", c.name, run, op, c.run, c.op)
+		}
+	}
+}

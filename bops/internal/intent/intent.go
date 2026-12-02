@@ -68,6 +68,7 @@ type HoldStore interface {
 	SetLedgerPending(id string, pending bool) error
 	SetReleasePending(id string, pending bool) error
 	SetReleaseOwed(id, run, op string) error
+	SetReleaseIntent(id, run, op string) error
 	SetResumeHeld(id, run string) error
 	Log(ev runstate.Event)
 	// LockBead, Refresh and Matches serialize work on one bead among the
@@ -415,20 +416,33 @@ func (e *Env) markLanding(ctx context.Context, id string, ref *lock.Ref) (*lock.
 		e.event("release", id, "ref_check", "landing", live, nil)
 		return ref, false, true, nil
 	}
-	// The landing commit names the run whose release wrote it, which for a
-	// stranded hold is not the hold's own run: the display is written as
-	// that release's, under its plain op, so its repeat replays.
-	run, op := "", ""
-	if opIDPattern.MatchString(ref.Run) {
-		if plain, err := opID("", "release", id, ref.Run, "done", ""); err == nil {
-			run, op = ref.Run, plain
-		}
-	}
+	run, op := landingReleaser(id, h, ref)
 	if err := e.Store.SetReleaseOwed(id, run, op); err != nil {
 		return nil, false, false, &lock.Error{Code: lock.CodeJournal, Err: err}
 	}
 	e.event("release", id, "ref_check", "landing", live, nil)
 	return ref, true, false, nil
+}
+
+// landingReleaser is the run and op a hold whose ref went landing at its sha,
+// unmarked, is marked owed with (SetReleaseOwed). The landing commit names
+// the run whose release wrote it, which for a stranded hold is not the
+// hold's own run: the display is written as that release's, so its repeat
+// replays. It is under the op the release recorded before its ref went
+// landing (SetReleaseIntent), when that was this run's, or else under the
+// run's plain op; "" when the commit names no run fit for an event line.
+func landingReleaser(id string, h runstate.Entry, ref *lock.Ref) (run, op string) {
+	if ref == nil || !opIDPattern.MatchString(ref.Run) {
+		return "", ""
+	}
+	if h.ReleaseRun == ref.Run && opIDPattern.MatchString(h.ReleaseOp) {
+		return h.ReleaseRun, h.ReleaseOp
+	}
+	plain, err := opID("", "release", id, ref.Run, "done", "")
+	if err != nil {
+		return "", ""
+	}
+	return ref.Run, plain
 }
 
 // finishDone finishes a release --reason done whose ledger writes did not all
