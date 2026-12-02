@@ -52,6 +52,53 @@ type StaleOut struct {
 	Stale    []StaleClaim `json:"stale"`
 	Orphans  []Orphan     `json:"orphans"`
 	Warnings []string     `json:"warnings"`
+	// InvalidIDs lists the claim refs and in-progress beads left out because
+	// their id is not a valid bead id. They never change the exit status.
+	InvalidIDs []InvalidID `json:"invalid_ids"`
+	invalid    *invalidSet
+}
+
+// Where an invalid id was seen.
+const (
+	SeenRef    = "ref"    // a claim ref
+	SeenLedger = "ledger" // an in-progress bead
+)
+
+// InvalidID is a claim ref or in-progress bead whose id is not a valid bead
+// id, so stale, gc and reap left it out (see InvalidIDReason).
+type InvalidID struct {
+	ID   string   `json:"id"`   // as lock.ShowID shows it, never raw
+	Seen []string `json:"seen"` // SeenRef, SeenLedger or both
+}
+
+// invalidSet collects invalid ids once each, keyed by the raw id, and warns
+// once for each.
+type invalidSet struct {
+	ids []InvalidID
+	at  map[string]int // raw id to its index in ids
+}
+
+func newInvalidSet() *invalidSet { return &invalidSet{ids: []InvalidID{}, at: map[string]int{}} }
+
+// add records that id, not a valid bead id, was seen where, and warns the
+// first time it sees id.
+func (s *invalidSet) add(warnings *[]string, id, where string) {
+	if k, ok := s.at[id]; ok {
+		if !slices.Contains(s.ids[k].Seen, where) {
+			s.ids[k].Seen = append(s.ids[k].Seen, where)
+		}
+		return
+	}
+	s.at[id] = len(s.ids)
+	s.ids = append(s.ids, InvalidID{ID: lock.ShowID(id), Seen: []string{where}})
+	*warnings = append(*warnings, lock.ShowID(id)+": "+InvalidIDReason)
+}
+
+// list is the ids, sorted, for output.
+func (s *invalidSet) list() []InvalidID {
+	out := slices.Clone(s.ids)
+	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
+	return out
 }
 
 // Stale lists claims idle for longer than o.OlderThan, and held refs whose
@@ -65,17 +112,19 @@ type StaleOut struct {
 // PR and is neither stale nor an orphan. A ref whose `at` is unreadable or in
 // the future is never stale, matching claim --force.
 //
-// A claim or ref whose id is not a valid bead id is left out, with a warning
-// (see claimSnapshot): no comments are read for it.
+// A claim or ref whose id is not a valid bead id is left out, with a warning,
+// and listed under invalid_ids (see claimSnapshot): no comments are read for
+// it.
 func Stale(ctx context.Context, env *Env, o StaleOpts) (*StaleOut, error) {
 	if o.OlderThan == 0 {
 		o.OlderThan = env.staleAfter()
 	}
-	out := &StaleOut{Stale: []StaleClaim{}, Orphans: []Orphan{}, Warnings: []string{}}
-	refs, issues, _, err := env.claimSnapshot(ctx, &out.Warnings)
+	out := &StaleOut{Stale: []StaleClaim{}, Orphans: []Orphan{}, Warnings: []string{}, invalid: newInvalidSet()}
+	refs, issues, _, err := env.claimSnapshot(ctx, &out.Warnings, out.invalid)
 	if err != nil {
 		return nil, err
 	}
+	out.InvalidIDs = out.invalid.list()
 
 	now := env.now()
 	mine := env.clonesRuns()
@@ -149,10 +198,10 @@ func Stale(ctx context.Context, env *Env, o StaleOpts) (*StaleOut, error) {
 // claimSnapshot fetches the claim refs (keeping the last sync's copy, with a
 // warning, when the fetch fails) and reads every in-progress bead. refs is
 // empty under lock.mode none, which adds its warning. A ref or bead whose id
-// is not a valid bead id is left out of both, with a warning, so nothing
-// built on the snapshot passes it to bd or the forge. fetched is false when
-// the fetch failed or was not tried.
-func (e *Env) claimSnapshot(ctx context.Context, warnings *[]string) (refs map[string]lock.Ref, issues []ledger.Issue, fetched bool, err error) {
+// is not a valid bead id is left out of both, recorded in invalid (which
+// warns once per id), so nothing built on the snapshot passes it to bd or the
+// forge. fetched is false when the fetch failed or was not tried.
+func (e *Env) claimSnapshot(ctx context.Context, warnings *[]string, invalid *invalidSet) (refs map[string]lock.Ref, issues []ledger.Issue, fetched bool, err error) {
 	refs = map[string]lock.Ref{}
 	if e.LockOff {
 		*warnings = append(*warnings, lock.OffWarning) // every claim ages from the ledger
@@ -166,7 +215,7 @@ func (e *Env) claimSnapshot(ctx context.Context, warnings *[]string) (refs map[s
 		if err != nil {
 			return nil, nil, false, err
 		}
-		for _, r := range validRefs(seen, warnings) {
+		for _, r := range validRefs(seen, warnings, invalid) {
 			refs[r.ID] = r
 		}
 	}
@@ -180,7 +229,7 @@ func (e *Env) claimSnapshot(ctx context.Context, warnings *[]string) (refs map[s
 	valid := issues[:0]
 	for _, i := range issues {
 		if lock.ValidateID(i.ID) != nil {
-			warnInvalidID(warnings, i.ID)
+			invalid.add(warnings, i.ID, SeenLedger)
 			continue
 		}
 		valid = append(valid, i)
@@ -194,27 +243,20 @@ func (e *Env) claimSnapshot(ctx context.Context, warnings *[]string) (refs map[s
 // a failing bd or forge call copies it, raw, into its error.
 const InvalidIDReason = "not a valid bead id, so bops neither passes it to bd or the forge nor acts on it; a lead removes it by hand"
 
-// validRefs returns the refs in seen whose id is a valid bead id, and warns
-// once for each of the rest, shown as lock.ShowID shows it. Every Lock.Seen
-// consumer that passes a ref's id to bd or the forge reads the refs through
-// it.
-func validRefs(seen []lock.Ref, warnings *[]string) []lock.Ref {
+// validRefs returns the refs in seen whose id is a valid bead id, and records
+// the rest in invalid, which warns once for each, shown as lock.ShowID shows
+// it. Every Lock.Seen consumer that passes a ref's id to bd or the forge
+// reads the refs through it.
+func validRefs(seen []lock.Ref, warnings *[]string, invalid *invalidSet) []lock.Ref {
 	valid := make([]lock.Ref, 0, len(seen))
 	for _, r := range seen {
 		if lock.ValidateID(r.ID) != nil {
-			warnInvalidID(warnings, r.ID)
+			invalid.add(warnings, r.ID, SeenRef)
 			continue
 		}
 		valid = append(valid, r)
 	}
 	return valid
-}
-
-// warnInvalidID warns, once, that id is not a valid bead id.
-func warnInvalidID(warnings *[]string, id string) {
-	if w := lock.ShowID(id) + ": " + InvalidIDReason; !slices.Contains(*warnings, w) {
-		*warnings = append(*warnings, w)
-	}
 }
 
 // ledgerActivity is the last sign of life of a claim with no ref: the latest

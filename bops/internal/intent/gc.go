@@ -67,6 +67,10 @@ type GCOut struct {
 	Failed      []GCRef  `json:"failed"`
 	Skipped     []GCRef  `json:"skipped"`
 	Warnings    []string `json:"warnings"`
+	// InvalidIDs lists the claim refs and in-progress beads gc never judged
+	// because their id is not a valid bead id. They never make the run
+	// negative.
+	InvalidIDs []InvalidID `json:"invalid_ids"`
 	// namedKept counts ids --only named that a real run kept on its re-check.
 	namedKept int
 }
@@ -115,7 +119,8 @@ func (w *gcWork) listing(ctx context.Context, e *Env) ([]workBranch, error) {
 // matching claim.
 //
 // A ref whose name is not a valid bead id is never judged: it is left alone,
-// with a warning, and its id is never passed to bd or the forge.
+// with a warning, listed under invalid_ids, and its id is never passed to bd
+// or the forge.
 //
 // A closed bead's ref is kept while it is younger than stale_minutes and was
 // written after the bead's last ledger change: that is a claim of a reopened
@@ -140,7 +145,7 @@ func (w *gcWork) listing(ctx context.Context, e *Env) ([]workBranch, error) {
 // clone still names, is listed under kept.
 func GC(ctx context.Context, env *Env, o GCOpts) (*GCOut, error) {
 	out := &GCOut{DryRun: o.DryRun, Deleted: []GCRef{}, WouldDelete: []GCRef{}, Kept: []GCRef{},
-		Failed: []GCRef{}, Skipped: []GCRef{}, Warnings: []string{}}
+		Failed: []GCRef{}, Skipped: []GCRef{}, Warnings: []string{}, InvalidIDs: []InvalidID{}}
 	if env.LockOff || env.Lock == nil {
 		return out, fmt.Errorf("%w: gc needs the claim lock (lock.mode is none)", ErrPrecondition)
 	}
@@ -175,7 +180,8 @@ func GC(ctx context.Context, env *Env, o GCOpts) (*GCOut, error) {
 	if err != nil {
 		return out, err
 	}
-	seen = validRefs(seen, &out.Warnings) // never judged: gcJudge and the forge would be handed its id
+	seen = validRefs(seen, &out.Warnings, st.invalid) // never judged: gcJudge and the forge would be handed its id
+	out.InvalidIDs = st.invalid.list()
 	w := &gcWork{fs: forgeSearch{clock: o.ForgeClock}}
 	w.fs.s, _ = o.Forge.(forge.Searcher)
 	defer func() {
