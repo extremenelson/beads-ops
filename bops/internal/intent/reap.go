@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/extremenelson/beads-ops/bops/internal/config"
 	"github.com/extremenelson/beads-ops/bops/internal/forge"
@@ -213,7 +214,7 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 			} else if pin, ok := pins[id]; ok && !st.Stale[k].heldBy(pin) {
 				// Taken over since the preview: not the holder the operator saw.
 				s := doneAs(st.Stale[k])
-				s.Detail = "held now by run " + orDash(s.Run) + ", not run " + pin + " that --only named; run reap --dry-run again"
+				s.Detail = "held now by run " + orDash(ShowRun(s.Run)) + ", not run " + pin + " that --only named; run reap --dry-run again"
 				out.Skipped = append(out.Skipped, s)
 			} else {
 				c := st.Stale[k]
@@ -409,9 +410,70 @@ func parseOnly(entries []string) (ids []string, pins map[string]string, err erro
 // offers a pin that a shell would expand, a terminal would alter, or that
 // would not parse back as the same single entry.
 func validRun(s string) bool {
-	return s != "" && s != "-" && len(s) <= 128 && !strings.ContainsFunc(s, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == ':' || r == '-')
-	})
+	return s != "" && s != "-" && len(s) <= 128 && !strings.ContainsFunc(s, notRunRune)
+}
+
+func notRunRune(r rune) bool {
+	return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == ':' || r == '-')
+}
+
+// ShowRun is a ref or ledger run label as a terminal line shows it: the label
+// itself when it is in validRun's set (or is "" or "-"), else as
+// lock.ShowText shows it, invalid-run: and the label with every byte outside
+// A-Z a-z 0-9 . _ - escaped. Nothing in that form is a character a shell
+// acts on, and its backslashes keep it from parsing back as a run label. A
+// label that already starts invalid- is escaped too (its colon), so no label
+// can pass for the escaped form of another.
+func ShowRun(run string) string {
+	ok := (run == "" || run == "-" || validRun(run)) && !strings.HasPrefix(run, "invalid-")
+	return lock.ShowText("invalid-run", run, ok, func(r rune) bool { return r != ':' && !notRunRune(r) })
+}
+
+// ShowActor is a ref or ledger actor (a BEADS_ACTOR or git user.name) as a
+// terminal line shows it: the actor itself when it is plain, else as
+// lock.ShowText shows it, invalid-actor: and the actor with every rune but a
+// letter, digit or . _ - @ + escaped (a space and a combining mark included).
+// Plain is at most 128 bytes of those runes and single spaces, with no space
+// at either end, no mark that encloses or follows anything but a letter or
+// digit, no more than two marks in a row, no rune Unicode calls default-ignorable (fillers and
+// variation selectors show as nothing), and not starting invalid-. So the
+// line shows no character a shell acts on and no name that hides, blanks or
+// overdraws what is beside it. A leading - is left as it is.
+func ShowActor(actor string) string {
+	return lock.ShowText("invalid-actor", actor, plainActor(actor), func(r rune) bool { return r != ' ' && !unicode.IsMark(r) && actorRune(r) })
+}
+
+func plainActor(a string) bool {
+	if len(a) > 128 || strings.HasPrefix(a, "invalid-") || a != strings.TrimSpace(a) || strings.Contains(a, "  ") {
+		return false
+	}
+	marks, base := 0, false // base: the last non-mark was a letter or digit
+	for _, r := range a {
+		if !actorRune(r) {
+			return false
+		}
+		if !unicode.IsMark(r) {
+			marks, base = 0, unicode.IsLetter(r) || unicode.IsDigit(r)
+			continue
+		}
+		if marks++; !base || marks > 2 {
+			return false
+		}
+	}
+	return true
+}
+
+func actorRune(r rune) bool {
+	switch r {
+	case ' ', '.', '_', '-', '@', '+':
+		return true
+	case 0x16FE4: // KHITAN SMALL SCRIPT FILLER, a mark that shows as nothing
+		return false
+	}
+	if unicode.In(r, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector, unicode.Me) {
+		return false // shows as nothing, or encloses what is beside it
+	}
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r)
 }
 
 // OnlyEntry is the --only entry naming claim id held by run: id@run when run
@@ -631,7 +693,7 @@ func (e *Env) reapOne(ctx context.Context, c StaleClaim, d *ReapDone, warnings *
 	if cl.Outcome != OutcomeClaimed {
 		why := cl.Reason
 		if cl.Holder != nil {
-			why = strings.TrimSpace(why + " held by " + orDash(cl.Holder.Actor) + " (run " + orDash(cl.Holder.Run) + ")")
+			why = strings.TrimSpace(why + " held by " + orDash(ShowActor(cl.Holder.Actor)) + " (run " + orDash(ShowRun(cl.Holder.Run)) + ")")
 		}
 		d.Outcome, d.Detail, d.moved = cl.Outcome, "takeover: "+why, cl.moved
 		if cl.moved {

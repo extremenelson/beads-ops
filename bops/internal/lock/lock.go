@@ -21,6 +21,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/extremenelson/beads-ops/bops/internal/runstate"
 )
@@ -162,27 +163,45 @@ func isID(id string) bool {
 // whole id's SHA-256 after, so two long ids that share the first showIDMax
 // bytes still show as two ids.
 func ShowID(id string) string {
-	if isID(id) {
-		return id
+	return ShowText("invalid-id", id, isID(id), func(r rune) bool {
+		return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-'
+	})
+}
+
+// ShowText is ref or ledger text of one kind as a terminal shows it, in
+// ShowID's form: s itself when ok, else kind, a colon, and s with every rune
+// safe refuses, and every byte that is not valid UTF-8, written as \xNN per
+// byte, cut past showIDMax bytes as ShowID cuts. safe must refuse the colon,
+// the backslash, whitespace and every character a shell or terminal acts on,
+// so the escaped form is one word no shell expands or splits.
+func ShowText(kind, s string, ok bool, safe func(rune) bool) string {
+	if ok {
+		return s
 	}
 	var b strings.Builder
-	b.WriteString("invalid-id:")
-	for i := 0; i < len(id) && i < showIDMax; i++ {
-		c := id[i]
-		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-' {
-			b.WriteByte(c)
-		} else {
-			fmt.Fprintf(&b, `\x%02x`, c)
+	b.WriteString(kind + ":")
+	for i := 0; i < len(s) && i < showIDMax; {
+		r, n := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && n <= 1 || !safe(r) {
+			fmt.Fprintf(&b, `\x%02x`, s[i])
+			i++
+			continue
 		}
+		if i+n > showIDMax {
+			break // a safe rune is shown whole or not at all
+		}
+		b.WriteString(s[i : i+n])
+		i += n
 	}
-	if len(id) > showIDMax {
-		sum := sha256.Sum256([]byte(id))
+	if len(s) > showIDMax {
+		sum := sha256.Sum256([]byte(s))
 		b.WriteString("...sha256-" + hex.EncodeToString(sum[:16]))
 	}
 	return b.String()
 }
 
-// showIDMax is how many bytes of an invalid id ShowID shows.
+// showIDMax is how many bytes of an invalid id ShowID, or of any text
+// ShowText escapes, shows.
 const showIDMax = 128
 
 // Acquire creates the ref, succeeding only if it does not exist.

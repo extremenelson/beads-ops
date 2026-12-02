@@ -1070,3 +1070,27 @@ func TestCleanTextKeepsJoiners(t *testing.T) {
 		t.Errorf("cleanText = %q", got)
 	}
 }
+
+// gc's and reap's terminal lines show a ref's run or actor that a shell would
+// act on escaped, as ShowID shows an id, and a plain one as it is.
+func TestGCAndReapDetailsEscapeShellRunAndActor(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcDetails(f, &intent.GCOut{
+		WouldDelete: []intent.GCRef{{ID: "x-1", Why: intent.GCClosed, State: "held", Run: "R;rm -rf ~", Actor: "$(id)`id`"}},
+		Kept:        []intent.GCRef{{ID: "x-2", State: "held", Run: "01M8T1H4KY", Actor: "José O Brien"}},
+		Deleted:     []intent.GCRef{{ID: "x-3", State: "held", Run: "a|b>c", Actor: "it's & \\"}},
+	})
+	reapDetails(f, &intent.ReapOut{WouldRelease: []intent.ReapDone{{ID: "x-4", Run: "R4", Actor: "a;$(id)"}, {ID: "x-5", Run: "R5", Actor: "Alex Nelson"}}})
+	b, _ := os.ReadFile(f.Name())
+	want := `would delete x-1 (closed held, run invalid-run:R\x3brm\x20-rf\x20\x7e by invalid-actor:\x24\x28id\x29\x60id\x60)` + "\n" +
+		`deleted x-3 (held, run invalid-run:a\x7cb\x3ec by invalid-actor:it\x27s\x20\x26\x20\x5c)` + "\n" +
+		"kept x-2 (held, run 01M8T1H4KY by José O Brien)\n" +
+		`would release x-4@R4 (another machine, invalid-actor:a\x3b\x24\x28id\x29, idle 0m)` + "\n" +
+		"would release x-5@R5 (another machine, Alex Nelson, idle 0m)\n"
+	if got := string(b); got != want {
+		t.Errorf("printed %q, want %q", got, want)
+	}
+}

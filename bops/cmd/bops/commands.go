@@ -826,7 +826,8 @@ func gcDetails(w io.Writer, out *intent.GCOut) {
 		for _, g := range list.gs {
 			what := strings.TrimSpace(g.Why + " " + g.State)
 			if g.Run != "" {
-				what += ", run " + g.Run + " by " + orDashText(g.Actor)
+				// ref commit text: shown escaped when a shell would act on it
+				what += ", run " + intent.ShowRun(g.Run) + " by " + orDashText(intent.ShowActor(g.Actor))
 			}
 			what = cleanText(what)
 			if list.paste && intent.OnlyEntry(g.ID, "") == "" {
@@ -916,7 +917,7 @@ func reapDetails(w io.Writer, out *intent.ReapOut) {
 			// pinned by another of its labels; this one was written outside bops
 			note = "; another run label not pinnable, check its holder first"
 		}
-		fmt.Fprintf(w, "would release %s (%s, %s, idle %dm%s)\n", name, where(d.Same), clean(d.Actor), d.Age, note)
+		fmt.Fprintf(w, "would release %s (%s, %s, idle %dm%s)\n", name, where(d.Same), orDashText(intent.ShowActor(d.Actor)), d.Age, note)
 	}
 	for _, d := range out.Released { // only what needs a follow-up: pending writes, saved text
 		if d.Detail != "" || d.SavedTo != "" {

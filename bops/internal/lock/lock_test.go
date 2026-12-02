@@ -999,3 +999,20 @@ func TestFailureClassifiesRealGitAuthRefusals(t *testing.T) {
 		})
 	}
 }
+
+// ShowText escapes every rune safe refuses and every invalid UTF-8 byte, and
+// keeps a safe multibyte rune whole, dropping it rather than splitting it at
+// the cut.
+func TestShowText(t *testing.T) {
+	letters := func(r rune) bool { return r == 'é' || r >= 'a' && r <= 'z' }
+	if got := ShowText("k", "a;b", true, letters); got != "a;b" {
+		t.Errorf("ok text shown as %q", got)
+	}
+	if got, want := ShowText("k", "é;\xffa\u202e", false, letters), `k:é\x3b\xffa\xe2\x80\xae`; got != want {
+		t.Errorf("ShowText = %s, want %s", got, want)
+	}
+	cut := ShowText("k", strings.Repeat("a", showIDMax-1)+"éé", false, letters)
+	if !regexp.MustCompile(`^k:a{127}\.\.\.sha256-[0-9a-f]{32}$`).MatchString(cut) {
+		t.Errorf("a safe rune split at the cut: %s", cut)
+	}
+}
