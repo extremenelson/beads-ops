@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -59,9 +60,14 @@ func failed(id string, err error, next string) Check {
 	return Check{ID: id, Status: CheckFail, Detail: Scrub(err.Error()), Code: CodeOf(err), Next: next}
 }
 
-// nextFor gives the step that fixes a remote failure, by its code.
-func nextFor(code, auth, other string) string {
-	if code == CodeAuth {
+// nextFor gives the step that fixes a remote failure, by its code, or for a
+// forge that named a reason other than credentials, by that.
+func nextFor(err error, remote, auth, other string) string {
+	var e *Error
+	switch {
+	case errors.As(err, &e) && e.forgeReason:
+		return "read the reason " + remote + " gave in the remote: lines of detail: wait out a rate limit, connect from a network its IP allow list permits, or point " + remote + " at a repository that is not disabled, archived or read-only"
+	case CodeOf(err) == CodeAuth:
 		return auth
 	}
 	return other
@@ -86,7 +92,7 @@ func (l *Lock) Doctor(ctx context.Context) *Diagnosis {
 	d.Add(Check{ID: "origin", Status: CheckOK, Detail: r + " is " + d.Remote})
 
 	if _, _, err := l.lsRemote(ctx, claimsRoot+"*"); err != nil {
-		d.Add(failed("fetch", err, nextFor(CodeOf(err),
+		d.Add(failed("fetch", err, nextFor(err, r,
 			"fix the credentials for "+r+": `git ls-remote "+r+"` must work with no prompt (GIT_TERMINAL_PROMPT=0, ssh BatchMode=yes)",
 			"check the network and "+r+"'s URL: `git ls-remote "+r+"`")))
 		d.skip("push", "lock")
@@ -109,7 +115,7 @@ func (l *Lock) Doctor(ctx context.Context) *Diagnosis {
 	}
 
 	if err := l.dryRun(ctx, d.ProbeRef, first); err != nil {
-		d.Add(failed("push", err, nextFor(CodeOf(err),
+		d.Add(failed("push", err, nextFor(err, r,
 			"give this account push access to "+r+", or fix its credentials: `git push --dry-run "+r+" HEAD` must work with no prompt",
 			"check the network and "+r+"'s URL: `git push --dry-run "+r+" HEAD`")))
 		d.skip("lock")
@@ -146,7 +152,8 @@ func (l *Lock) probeLock(ctx context.Context, ref, first string) Check {
 	case rejected:
 		return Check{ID: "lock", Status: CheckFail, Code: CodeLockUnsupported, Detail: r + " refused a create-only push to " + ref + ": " + Scrub(out.Stdout+" "+out.Stderr), Next: unsupported}
 	case noStatus:
-		return failed("lock", l.failure(out, err), "rerun bops doctor; if it keeps failing, check "+r+" with `git push --dry-run "+r+" HEAD`")
+		err = l.failure(out, err)
+		return failed("lock", err, nextFor(err, r, "fix the credentials for "+r+": `git push --dry-run "+r+" HEAD` must work with no prompt", "rerun bops doctor; if it keeps failing, check "+r+" with `git push --dry-run "+r+" HEAD`"))
 	}
 	second, cerr := l.commit(ctx, "probe", 0)
 	if cerr != nil {
@@ -157,7 +164,8 @@ func (l *Lock) probeLock(ctx context.Context, ref, first string) Check {
 	case pushed:
 		return Check{ID: "lock", Status: CheckFail, Code: CodeLockUnsupported, Detail: write + "a second create-only push overwrote it, so two runs could both claim one bead", Next: unsupported}
 	case noStatus:
-		return failed("lock", l.failure(out, err), "rerun bops doctor")
+		err = l.failure(out, err)
+		return failed("lock", err, nextFor(err, r, "fix the credentials for "+r+": `git push --dry-run "+r+" HEAD` must work with no prompt", "rerun bops doctor"))
 	}
 	return Check{ID: "lock", Status: CheckOK, Detail: write + "a create-only push succeeded and a second one was refused"}
 }
