@@ -1073,8 +1073,8 @@ func TestPrintKVListsNoInvalidIDToPaste(t *testing.T) {
 	}
 }
 
-// invalid_ids already holds each id in ShowID's form, so stale, status, reap
-// and gc print it as it is, not escaped a second time, with the total.
+// invalid_ids already holds each id in ShowID's form, so stale, status, reap,
+// gc and sweep print it as it is, not escaped a second time, with the total.
 func TestPrintKVShowsInvalidIDsOnce(t *testing.T) {
 	ids := []intent.InvalidID{{ID: lock.ShowID("x;id"), Seen: []string{intent.SeenRef}}}
 	for _, out := range []any{
@@ -1082,6 +1082,7 @@ func TestPrintKVShowsInvalidIDsOnce(t *testing.T) {
 		&intent.StatusOut{InvalidIDs: ids, InvalidIDsTotal: 21},
 		&intent.ReapOut{InvalidIDs: ids, InvalidIDsTotal: 21},
 		&intent.GCOut{InvalidIDs: ids, InvalidIDsTotal: 21},
+		&intent.SweepOut{InvalidIDs: ids, InvalidIDsTotal: 21},
 	} {
 		f, err := os.CreateTemp(t.TempDir(), "out")
 		if err != nil {

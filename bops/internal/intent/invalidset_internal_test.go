@@ -53,15 +53,3 @@ func TestInvalidSetCapsEachKindApart(t *testing.T) {
 		t.Errorf("%d cap warnings and %d per-id warnings for %d listed: %q", capped, per, len(list), warnings)
 	}
 }
-
-// newInvalidSet, which sweep uses, still lists and warns about every id.
-func TestInvalidSetUncappedListsEvery(t *testing.T) {
-	s := newInvalidSet()
-	var warnings []string
-	for k := range InvalidIDsMax + 5 {
-		s.add(&warnings, fmt.Sprintf("b;%02d", k), SeenLedger)
-	}
-	if n := len(s.list()); n != InvalidIDsMax+5 || s.total() != n || len(warnings) != n || slices.Contains(warnings, InvalidIDsCapped) {
-		t.Errorf("listed %d, total %d, warnings %q", n, s.total(), warnings)
-	}
-}

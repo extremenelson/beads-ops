@@ -1220,8 +1220,11 @@ type SweepOut struct {
 	Unknown    []string `json:"unknown"`
 	Warnings   []string `json:"warnings,omitempty"`
 	// InvalidIDs lists the in-progress beads left out because their id is not
-	// a valid bead id. They never change the exit status.
+	// a valid bead id, up to InvalidIDsMax of them, as stale, status, reap and
+	// gc do. They never change the exit status.
 	InvalidIDs []InvalidID `json:"invalid_ids"`
+	// InvalidIDsTotal counts them all, listed or not.
+	InvalidIDsTotal int `json:"invalid_ids_total"`
 	// namedLeft counts ids --only named that a real run did not close.
 	namedLeft int
 }
@@ -1245,8 +1248,9 @@ type sweepCandidate struct {
 //
 // An in-progress bead sweep would judge (labelled bops:landing, or with a
 // landed record, parseable or not) whose id is not a valid bead id is left out, with a warning,
-// and listed under invalid_ids: its id is never passed to bd or the forge,
-// and it never fails the run.
+// and listed under invalid_ids (the first InvalidIDsMax, all counted in
+// invalid_ids_total): its id is never passed to bd or the forge, and it never
+// fails the run.
 func Sweep(ctx context.Context, env *Env, f forge.Forge, dryRun bool) (*SweepOut, error) {
 	return SweepOnly(ctx, env, f, dryRun, nil)
 }
@@ -1296,7 +1300,7 @@ func SweepOnly(ctx context.Context, env *Env, f forge.Forge, dryRun bool, only [
 		return nil, err
 	}
 	merged := []sweepCandidate{}
-	invalid := newInvalidSet()
+	invalid := newCappedInvalidSet()
 	found := map[string]bool{} // named ids among the landings listed
 	for k := range issues {
 		i := &issues[k]
@@ -1332,7 +1336,7 @@ func SweepOnly(ctx context.Context, env *Env, f forge.Forge, dryRun bool, only [
 			merged = append(merged, sweepCandidate{i, last})
 		}
 	}
-	out.InvalidIDs = invalid.list()
+	out.InvalidIDs, out.InvalidIDsTotal = invalid.list(), invalid.total()
 	if env.LockOff {
 		out.Warnings = append(out.Warnings, lock.OffWarning)
 	}
