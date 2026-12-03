@@ -211,7 +211,7 @@ var errDoneUnfinished = errors.New("release --reason done not finished")
 // puts the ref back and fails at its pull. Sync and release still fail on
 // it, as does any other failure here. It reports whether it warned.
 func (e *Env) finishReleaseOrWarn(ctx context.Context, cmd, id string, warnings *[]string, resume bool) (bool, error) {
-	_, err := e.finishRelease(ctx, id)
+	_, err := e.finishRelease(ctx, cmd, id)
 	if err == nil || !errors.Is(err, errDoneUnfinished) {
 		return false, err
 	}
@@ -265,23 +265,26 @@ func (e *Env) holdsHere(id string) bool {
 // on a closed bead is written without bops:landing (doneOnClosed). A
 // pending hold whose ref is gone and whose bead is closed is dropped, once
 // a done release's display still owed is written so. It reports whether it
-// removed the hold. The caller holds the bead's lock.
-func (e *Env) finishRelease(ctx context.Context, id string) (bool, error) {
-	finished, _, err := e.settleRelease(ctx, id)
+// removed the hold. Its ref_check lines name cmd, the command that found
+// the release unfinished. The caller holds the bead's lock.
+func (e *Env) finishRelease(ctx context.Context, cmd, id string) (bool, error) {
+	finished, _, err := e.settleRelease(ctx, cmd, id)
 	return finished, err
 }
 
 // settleRelease is finishRelease that also returns, for a pending release
 // whose ref another run took meanwhile, that run as the holder: the hold is
 // dropped and nothing is pushed or deleted for it.
-func (e *Env) settleRelease(ctx context.Context, id string) (bool, *Holder, error) {
-	return e.settleReleaseAs(ctx, id, "", "")
+func (e *Env) settleRelease(ctx context.Context, cmd, id string) (bool, *Holder, error) {
+	return e.settleReleaseAs(ctx, cmd, id, "", "")
 }
 
 // settleReleaseAs is settleRelease for a release --reason done by this run
 // with op and text: a done release whose display is still owed is written
 // with them, so that release finds its own record and answers replayed.
-func (e *Env) settleReleaseAs(ctx context.Context, id, op, text string) (bool, *Holder, error) {
+// What cmd finds on the ref or ledger (ref_check) is logged under cmd; the
+// release's own steps it finishes are logged as release's.
+func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string) (bool, *Holder, error) {
 	if e.LockOff || e.Lock == nil {
 		return false, nil, nil
 	}
@@ -294,7 +297,7 @@ func (e *Env) settleReleaseAs(ctx context.Context, id, op, text string) (bool, *
 	if !h.Given() {
 		var marked, dropped bool
 		var err error
-		ref, marked, dropped, err = e.markLandingHold(ctx, id, h)
+		ref, marked, dropped, err = e.markLandingHold(ctx, cmd, id, h)
 		if err != nil || dropped {
 			return dropped, nil, err
 		}
@@ -353,14 +356,18 @@ func (e *Env) settleReleaseAs(ctx context.Context, id, op, text string) (bool, *
 			if err := e.Lock.Journal.Drop(id); err != nil {
 				return false, nil, err
 			}
-			e.event("release", id, "ref_check", "closed", "", nil)
+			e.event(cmd, id, "ref_check", "closed", "", nil)
 			return true, nil, nil
 		}
 		if ref == nil || ref.SHA != h.SHA {
 			if err := e.Lock.Journal.Drop(id); err != nil {
 				return false, nil, err
 			}
-			e.event("release", id, "ref_check", OutcomeLost, "", nil)
+			live := ""
+			if ref != nil {
+				live = ref.SHA
+			}
+			e.event(cmd, id, "ref_check", OutcomeLost, live, nil)
 			holder := e.holder(ref)
 			if holder == nil {
 				holder = &Holder{}
@@ -401,8 +408,9 @@ func (e *Env) settleReleaseAs(ctx context.Context, id, op, text string) (bool, *
 // in flight), is left to the caller, which settles and reports it as before.
 // With no store to mark it in, the hold is dropped and sweep closes the
 // landing. It returns the ref it read, and whether it marked or dropped the
-// hold. The caller holds the bead's lock.
-func (e *Env) markLandingHold(ctx context.Context, id string, h runstate.Entry) (ref *lock.Ref, marked, dropped bool, err error) {
+// hold, and logs the landing it found under cmd. The caller holds the bead's
+// lock.
+func (e *Env) markLandingHold(ctx context.Context, cmd, id string, h runstate.Entry) (ref *lock.Ref, marked, dropped bool, err error) {
 	if h.Legacy() {
 		return nil, false, false, nil
 	}
@@ -434,7 +442,7 @@ func (e *Env) markLandingHold(ctx context.Context, id string, h runstate.Entry) 
 		if state, err := e.Lock.Settle(id, ref.SHA); err != nil || state != want {
 			return nil, false, false, err
 		}
-		return e.markLanding(ctx, id, ref)
+		return e.markLanding(ctx, cmd, id, ref)
 	}
 	if e.Lock.LocalState(ctx, h.SHA) == lock.StateHeld {
 		return nil, false, false, nil // the usual case: a plain claim, with no network
@@ -442,12 +450,12 @@ func (e *Env) markLandingHold(ctx context.Context, id string, h runstate.Entry) 
 	if ref, err = e.Lock.Read(ctx, id); err != nil {
 		return nil, false, false, err
 	}
-	return e.markLanding(ctx, id, ref)
+	return e.markLanding(ctx, cmd, id, ref)
 }
 
 // markLanding is markLandingHold once ref, the live ref, is read and any
 // write in flight settled.
-func (e *Env) markLanding(ctx context.Context, id string, ref *lock.Ref) (*lock.Ref, bool, bool, error) {
+func (e *Env) markLanding(ctx context.Context, cmd, id string, ref *lock.Ref) (*lock.Ref, bool, bool, error) {
 	live := ""
 	if ref != nil {
 		live = ref.SHA
@@ -460,14 +468,14 @@ func (e *Env) markLanding(ctx context.Context, id string, ref *lock.Ref) (*lock.
 		if err := e.Lock.Journal.Drop(id); err != nil {
 			return nil, false, false, err
 		}
-		e.event("release", id, "ref_check", "landing", live, nil)
+		e.event(cmd, id, "ref_check", "landing", live, nil)
 		return ref, false, true, nil
 	}
 	run, op := landingReleaser(id, h, ref)
 	if err := e.Store.SetReleaseOwed(id, run, op); err != nil {
 		return nil, false, false, &lock.Error{Code: lock.CodeJournal, Err: err}
 	}
-	e.event("release", id, "ref_check", "landing", live, nil)
+	e.event(cmd, id, "ref_check", "landing", live, nil)
 	return ref, true, false, nil
 }
 
@@ -1213,7 +1221,7 @@ func (e *Env) lockHeld(ctx context.Context, cmd, id string, warnings *[]string) 
 	if err != nil {
 		return nil, false, err
 	}
-	if _, err := e.finishRelease(ctx, id); err != nil {
+	if _, err := e.finishRelease(ctx, cmd, id); err != nil {
 		unlock()
 		return nil, false, err
 	}
@@ -1925,7 +1933,7 @@ func (e *Env) sweepOne(ctx context.Context, c sweepCandidate, refs map[string]lo
 	defer unlock()
 	// A done release of this clone still owing its display or push finishes
 	// first, so the bead is not closed with its claim still shown.
-	if _, err := e.finishRelease(ctx, id); err != nil {
+	if _, err := e.finishRelease(ctx, "sweep", id); err != nil {
 		out.Pending = append(out.Pending, id)
 		out.Warnings = append(out.Warnings, id+": "+lock.Scrub(err.Error()))
 		e.event("sweep", id, "release", eventDeferred, "", err)

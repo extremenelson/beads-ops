@@ -683,7 +683,7 @@ func claimOne(ctx context.Context, env *Env, id string, force bool) (*ClaimOut, 
 
 // claimLocked is claimOne once the bead's lock is held.
 func claimLocked(ctx context.Context, env *Env, id string, force bool, from *string, out *ClaimOut) (*ClaimOut, error) {
-	if _, err := env.finishRelease(ctx, id); err != nil {
+	if _, err := env.finishRelease(ctx, "claim", id); err != nil {
 		return out.fail(err)
 	}
 	if force {
@@ -1523,13 +1523,11 @@ func newRelease(env *Env, id, reason, text, op string) (*ReleaseOut, error) {
 // Without it the ref is deleted either way and sync pushes the ledger later.
 func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, keepRef bool) (*ReleaseOut, error) {
 	id, reason, op := out.ID, out.Reason, out.OpID
-	settle := env.settleRelease
+	sop, stext := "", ""
 	if reason == "done" {
-		settle = func(ctx context.Context, id string) (bool, *Holder, error) {
-			return env.settleReleaseAs(ctx, id, op, text)
-		}
+		sop, stext = op, text
 	}
-	finished, lost, err := settle(ctx, id)
+	finished, lost, err := env.settleReleaseAs(ctx, "release", id, sop, stext)
 	if err != nil {
 		return out.fail(err)
 	}
@@ -2078,8 +2076,9 @@ type cloneHold struct {
 // holds, which a plain claim refuses and --force waits stale_minutes on. It
 // acts only on a bead still in progress under this run's label. Another
 // run's claim repairs the display itself; a landing bead with no ref is
-// sweep's crash-recovery case; a closed bead is done.
-func (e *Env) clearOwnDisplay(ctx context.Context, h cloneHold) error {
+// sweep's crash-recovery case; a closed bead is done. It logs under name,
+// the command running it (sync or session-start).
+func (e *Env) clearOwnDisplay(ctx context.Context, name string, h cloneHold) error {
 	cur, err := e.show(ctx, h.id)
 	if err != nil {
 		return err
@@ -2090,7 +2089,7 @@ func (e *Env) clearOwnDisplay(ctx context.Context, h cloneHold) error {
 	if _, err := e.BD.Run(ctx, "update", h.id, "--assignee", "", "--status", "open", "--remove-label", "run:"+h.run); err != nil {
 		return err
 	}
-	e.event("sync", h.id, "display_cleared", OutcomeLost, "", nil)
+	e.event(name, h.id, "display_cleared", OutcomeLost, "", nil)
 	return nil
 }
 
@@ -2324,7 +2323,7 @@ func (e *Env) syncHeld(ctx context.Context, name string, h cloneHold, refs map[s
 			return
 		}
 	}
-	if e.syncHold(ctx, h, refs, push, out) {
+	if e.syncHold(ctx, name, h, refs, push, out) {
 		// Under the lock, so a bead released meanwhile is not heartbeat.
 		_, _ = e.BD.Run(ctx, "heartbeat", h.id) // best effort; the ref decides ownership
 	}
@@ -2423,8 +2422,9 @@ func (e *Env) owesDoneOff(ctx context.Context, cur *ledger.Issue, h cloneHold) (
 // syncHold settles one hold and reports whether it is still live here. The
 // order matters: an unfinished write or delete must be settled before an
 // absent ref can be read as a lost claim. A release waiting on its ledger
-// push is pushed, and its ref deleted, only when push is set.
-func (e *Env) syncHold(ctx context.Context, h cloneHold, refs map[string]lock.Ref, push bool, out *SyncOut) bool {
+// push is pushed, and its ref deleted, only when push is set. What it finds
+// on the ref (ref_check) is logged under name, sync or session-start.
+func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[string]lock.Ref, push bool, out *SyncOut) bool {
 	mine := h.run == e.Run.ID // only this run's live holds are re-displayed and heartbeat (bops-yr2)
 	if e.LockOff {            // no ref to settle against, so no hold is lost here
 		if h.entry.Given() { // released under the lock, which is off now: only an owed display is left
@@ -2477,7 +2477,7 @@ func (e *Env) syncHold(ctx context.Context, h cloneHold, refs map[string]lock.Re
 			if err := e.Lock.Journal.Drop(h.id); err != nil {
 				out.Warnings = append(out.Warnings, h.id+": "+err.Error())
 			}
-			e.event("sync", h.id, "ref_check", "landing", live, nil)
+			e.event(name, h.id, "ref_check", "landing", live, nil)
 			return false
 		}
 		h.entry, _ = e.Lock.Journal.Entry(h.id)
@@ -2492,7 +2492,7 @@ func (e *Env) syncHold(ctx context.Context, h cloneHold, refs map[string]lock.Re
 			return false
 		}
 		h.entry, _ = e.Lock.Journal.Entry(h.id)
-		e.event("sync", h.id, "ref_check", "landing", live, nil)
+		e.event(name, h.id, "ref_check", "landing", live, nil)
 	}
 	if h.entry.ReleasePending && !h.entry.DeletePending {
 		if !push || out.pushFailed {
@@ -2507,7 +2507,7 @@ func (e *Env) syncHold(ctx context.Context, h cloneHold, refs map[string]lock.Re
 			}
 			return false
 		}
-		_, lost, err := e.settleRelease(ctx, h.id)
+		_, lost, err := e.settleRelease(ctx, name, h.id)
 		if err != nil {
 			out.Warnings = append(out.Warnings, h.id+": "+lock.Scrub(err.Error()))
 			out.pushFailed = errors.Is(err, errReleasePush)
@@ -2532,12 +2532,12 @@ func (e *Env) syncHold(ctx context.Context, h cloneHold, refs map[string]lock.Re
 	}
 	if live != h.entry.SHA {
 		out.LostClaims = append(out.LostClaims, h.id)
-		e.event("sync", h.id, "ref_check", OutcomeLost, live, nil)
+		e.event(name, h.id, "ref_check", OutcomeLost, live, nil)
 		if err := e.Lock.Journal.Drop(h.id); err != nil {
 			out.Warnings = append(out.Warnings, h.id+": "+err.Error())
 		}
 		if !found {
-			if err := e.clearOwnDisplay(ctx, h); err != nil {
+			if err := e.clearOwnDisplay(ctx, name, h); err != nil {
 				out.Warnings = append(out.Warnings, h.id+": claim display not cleared: "+err.Error())
 			}
 		}
