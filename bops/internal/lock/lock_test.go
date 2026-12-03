@@ -1122,6 +1122,19 @@ func TestFailureReadsSSHRefusals(t *testing.T) {
 		{"API rate limit exceeded for 203.0.113.7.\n" + gitsLine, CodeUnreachable, false},
 		{"ERROR: The repository owner has an IP allow list enabled, and 203.0.113.7 is not permitted to access this repository.\n" + gitsLine, CodeForgeRefused, true},
 		{"remote: GitLab: You can't push code to an archived project.\n" + gitsLine, CodeForgeRefused, true},
+		// Git's tracing between them, timed, bare or cut from the end of a
+		// line, reads as it does untraced.
+		{"ERROR: This repository was archived so it is read-only.\n07:33:21.214965 run-command.c:765       trace: start_command: ssh git@h 'git-upload-pack '\\''o/r.git'\\'''\n07:33:21.215001 pkt-line.c:80           packet:        fetch< 0000\n" + gitsLine, CodeForgeRefused, true},
+		{"ERROR: This repository was archived so it is read-only.\ntrace: run_command: ssh git@h\npacket:        fetch< 0000\n07:33:28.939955 usage.c:73                        error Could not read from remote repository.\n" + gitsLine, CodeForgeRefused, true},
+		{"ERROR: This repository was archived so it is read-only.07:33:21.215001 pkt-line.c:80           packet:        fetch< 0000\n" + gitsLine, CodeForgeRefused, true},
+		{"remote: The repository is temporarily read-only. Please try again later.\npacket:        fetch< 0000\n" + gitsLine, CodeUnreachable, true},
+		// Text that looks like tracing inside git's quoted path is not cut,
+		// so the quote closes and git's next line still reads.
+		{"fatal: '/srv/a == Info: b' does not appear to be a git repository\nfatal: Authentication failed for 'https://h/o/r.git/'", CodeAuth, false},
+		{"fatal: '/srv/a\nb == Info: c' does not appear to be a git repository\nfatal: Authentication failed for 'https://h/o/r.git/'", CodeAuth, false},
+		{"fatal: '/srv/a\ntrace: b' does not appear to be a git repository\nfatal: Authentication failed for 'https://h/o/r.git/'", CodeAuth, false},
+		// A banner's wording stays unnamed with tracing too.
+		{"ERROR: This repository was archived so it is read-only.\ntrace: run_command: ssh git@h\nConnection closed by 203.0.113.1 port 22\n" + gitsLine, CodeUnreachable, false},
 		// No git line after it, or another of git's lines (not ssh's hang-up).
 		{"ERROR: This repository was archived so it is read-only.", CodeUnreachable, false},
 		{"remote: API rate limit exceeded for 203.0.113.7.\nfatal: the remote end hung up unexpectedly", CodeUnreachable, false},
@@ -1402,6 +1415,55 @@ func TestFailureClassifiesRealGitSSHServerLines(t *testing.T) {
 			}
 			if tc.packet != "" && !strings.Contains(err.Error(), "fatal: remote error: "+strings.TrimPrefix(tc.packet, "ERR ")) {
 				t.Errorf("git did not show the packet as a remote error: %v", err)
+			}
+		})
+	}
+}
+
+// Real git, traced, over an ssh command that writes a forge's lasting refusal
+// and exits: git's trace lines between the refusal and git's "fatal: Could
+// not read from remote repository." leave it forge_refused. Git traces
+// nothing there itself under GIT_TRACE or GIT_TRACE_PACKET, so the command
+// runs a git under the same tracing after the refusal, as a wrapper around
+// ssh may, whose trace lines git's stderr then holds.
+func TestFailureReadsARealTracedSSHRefusal(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	const refusal = "ERROR: This repository was archived so it is read-only."
+	for _, env := range [][]string{nil, {"GIT_TRACE"}, {"GIT_TRACE_PACKET"}, {"GIT_TRACE", "GIT_TRACE_PACKET", "GIT_TRACE_BARE"}} {
+		t.Run("trace="+strings.Join(env, "+"), func(t *testing.T) {
+			for _, k := range []string{"GIT_TRACE", "GIT_TRACE_PACKET", "GIT_TRACE_BARE"} {
+				t.Setenv(k, "") // restored after the test
+				os.Unsetenv(k)
+			}
+			dir := t.TempDir()
+			repo := filepath.Join(dir, "repo")
+			sh(t, dir, "init", "-q", repo)
+			sh(t, repo, "remote", "add", "origin", "git@h:o/r.git")
+			body := "#!/bin/sh\necho '" + refusal + "' >&2\n"
+			if env != nil {
+				body += "git ls-remote '" + repo + "' >/dev/null\n"
+			}
+			script := filepath.Join(dir, "fake-ssh")
+			if err := os.WriteFile(script, []byte(body+"exit 1\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GIT_SSH_COMMAND", script)
+			for _, k := range env {
+				t.Setenv(k, "1")
+			}
+			l := &Lock{Git: Exec{Dir: repo}}
+
+			out, _ := l.Git.Run(ctx, Cmd{Args: []string{"ls-remote", "origin"}})
+			_, after, ok := strings.Cut(out.Stderr, refusal+"\n")
+			between, _, ok2 := strings.Cut(after, "fatal: Could not read from remote repository.")
+			if traced := strings.TrimSpace(between) != ""; !ok || !ok2 || traced != (env != nil) || Scrub(between) != "" {
+				t.Fatalf("want only trace lines (%v) between the refusal and git's line:\n%s", env != nil, out.Stderr)
+			}
+			_, _, err := l.Live(ctx, "x-1")
+			var e *Error
+			if CodeOf(err) != CodeForgeRefused || !errors.As(err, &e) || !e.forgeReason {
+				t.Fatalf("code %q, want %q: %v", CodeOf(err), CodeForgeRefused, err)
 			}
 		})
 	}
