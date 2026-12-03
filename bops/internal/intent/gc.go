@@ -40,6 +40,9 @@ const GCForgeUnanswered = "the forge search did not answer, so refs whose beads 
 const (
 	GCClosed = "closed" // the bead is closed
 	GCOrphan = "orphan" // a held ref with no claim on the ledger, as stale lists it
+	// GCReopened is a done release's landing ref whose bead, closed by hand
+	// and reopened, is open again without bops:landing: no landing shows it.
+	GCReopened = "reopened"
 )
 
 // GCRef is a claim ref gc deleted, would delete, kept or could not delete.
@@ -120,6 +123,14 @@ func (w *gcWork) listing(ctx context.Context, e *Env) ([]workBranch, error) {
 // ledger counts). Landing refs of beads still in progress are sweep's, and are
 // left alone, as is every ref whose bead is open or in progress with a
 // matching claim.
+//
+// A landing ref whose bead is neither closed nor in progress (closed by hand
+// and reopened, say) and carries no bops:landing is deleted too (why
+// reopened), once the bead's comments show the ref's run's release --reason
+// done: no landing shows it any more, and the bead's next claim would meet
+// it. Without that comment the landing's ledger write may be pending, and
+// the ref is kept. One whose bead carries bops:landing is a live landing,
+// left alone.
 //
 // A ref whose name is not a valid bead id is never judged: it is left alone,
 // with a warning, listed under invalid_ids, and its id is never passed to bd
@@ -372,7 +383,16 @@ func (e *Env) gcJudge(ctx context.Context, r lock.Ref, orphan bool) (*gcCandidat
 	case err != nil:
 		return nil, gcUnread + lock.Scrub(err.Error())
 	}
-	return e.gcVerdict(cur, r, orphan)
+	c, keep := e.gcVerdict(cur, r, orphan)
+	if c != nil && c.why == GCReopened {
+		if keep, err := e.gcDoneShown(ctx, r); err != nil || keep != "" {
+			if err != nil {
+				return nil, gcUnread + lock.Scrub(err.Error())
+			}
+			return nil, keep
+		}
+	}
+	return c, keep
 }
 
 // gcUnread begins the detail of a ref whose bead could not be read.
@@ -417,6 +437,15 @@ func (e *Env) gcVerdict(cur *ledger.Issue, r lock.Ref, orphan bool) (*gcCandidat
 		// skew while the ref is younger than stale_minutes.
 		return &gcCandidate{ref: r, why: GCClosed, work: r.At.After(cur.UpdatedAt), cur: cur}, ""
 	}
+	if r.State == lock.StateLanding && cur.Status != "in_progress" {
+		if cur.HasLabel("bops:landing") {
+			return nil, "" // a live landing, however the bead's status was set
+		}
+		// Reopened after a hand close: the release display was written
+		// without bops:landing, or someone took it off. gcDoneShown checks
+		// that display is there before the ref goes.
+		return &gcCandidate{ref: r, why: GCReopened, cur: cur}, ""
+	}
 	if !orphan {
 		return nil, ""
 	}
@@ -429,6 +458,31 @@ func (e *Env) gcVerdict(cur *ledger.Issue, r lock.Ref, orphan bool) (*gcCandidat
 		return nil, "the bead is " + cur.Status + " but still carries this ref's claim (its run label or assignee): a parked claim, released by its holder"
 	}
 	return &gcCandidate{ref: r, why: GCOrphan, work: true, cur: cur}, ""
+}
+
+// gcDoneShown reads the comments of the bead of r, a landing ref gcVerdict
+// judged reopened, and returns why to keep r unless they show the
+// bops:released reason=done of r's run, written no earlier than r (less
+// gcSkew): the display its landing wrote, which a hand close and reopen
+// leaves. An older one is an earlier landing's by the same run. Without it,
+// the landing's ledger write may not have reached this ledger (the bead
+// reads open as its claim never did), and the ref may be live.
+func (e *Env) gcDoneShown(ctx context.Context, r lock.Ref) (string, error) {
+	cs, err := e.comments(ctx, r.ID)
+	if err != nil {
+		return "", err
+	}
+	for _, c := range cs {
+		// Written after the ref went landing, so one older than the ref (less
+		// skew) is an earlier landing's by the same run, not this one's.
+		if c.CreatedAt.IsZero() || r.At.IsZero() || c.CreatedAt.Before(r.At.Add(-gcSkew)) {
+			continue
+		}
+		if k, f := eventFields(c.Text); k == evReleased && f["reason"] == "done" && r.Run != "" && f["run"] == r.Run {
+			return "", nil
+		}
+	}
+	return "the bead is not in progress and has no bops:landing, but shows no release --reason done by the ref's run since the ref was written: a landing whose ledger write may be pending; check it by hand (PROCESS.md, an orphan ref)", nil
 }
 
 // bdNoIssue is bd's --json error for an id with no bead (bd 1.3.x and the
@@ -480,6 +534,19 @@ func (e *Env) gcOne(ctx context.Context, c gcCandidate, g *GCRef, warnings *[]st
 			g.Detail = keep
 			e.event("gc", id, "ledger_changed", eventDeferred, c.ref.SHA, nil)
 			return gcKept, nil
+		}
+		g.Why = again.why // a closed bead reopened since is deleted as reopened
+		if again.why == GCReopened {
+			keep, err := e.gcDoneShown(ctx, c.ref)
+			switch {
+			case err != nil:
+				g.Detail = "re-read: " + lock.Scrub(err.Error())
+				return gcLost, err
+			case keep != "":
+				g.Detail = keep
+				e.event("gc", id, "ledger_changed", eventDeferred, c.ref.SHA, nil)
+				return gcKept, nil
+			}
 		}
 	}
 	if again.work {
