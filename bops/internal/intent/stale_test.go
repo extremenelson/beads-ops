@@ -219,6 +219,14 @@ func TestStaleJudgesSameMachineFromAnyRunLabelInEitherOrder(t *testing.T) {
 		// A note by the run not reported: last_note_minutes must not follow
 		// the label bd lists first.
 		{"note by another label", []string{"run:FAR", "run:ZZZ"}, []string{"bops:claimed run=FAR actor=bob machine=box", "bops:note run=FAR\nNEXT: x"}, true, "ZZZ"},
+		// A bops run (a ULID, which starts with a digit) outranks a
+		// letter-leading label lexically larger than it, and the newest of
+		// two bops runs is the run; with no bops run, the largest label is.
+		{"bops run beside a hand-written label", []string{"run:01M8G1K10KYXH1EB0J8MTVJ295", "run:zzz"}, nil, false, "01M8G1K10KYXH1EB0J8MTVJ295"},
+		{"newest of two bops runs", []string{"run:01M8G1K10KYXH1EB0J8MTVJ295", "run:Z", "run:01M8A00000000000000000000Z"}, nil, false, "01M8G1K10KYXH1EB0J8MTVJ295"},
+		{"no bops run", []string{"run:abc", "run:zzz"}, nil, false, "zzz"},
+		// Lowercase or a first digit above 7 is not as bops writes a run.
+		{"not as bops writes a run", []string{"run:01m8g1k10kyxh1eb0j8mtvj295", "run:81M8G1K10KYXH1EB0J8MTVJ295", "run:Z"}, nil, false, "Z"},
 	} {
 		reversed := slices.Clone(tc.labels)
 		slices.Reverse(reversed)

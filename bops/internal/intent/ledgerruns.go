@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/extremenelson/beads-ops/bops/internal/ledger"
+	"github.com/extremenelson/beads-ops/bops/internal/runstate"
 )
 
 // A claim with no claim ref is held on the ledger by its run: labels. It may
@@ -14,26 +15,35 @@ import (
 
 // ledgerRuns is the one scan of a ledger-only claim's run: labels that the
 // run it is reported by, pinned by and taken over by, and whether a run of
-// it cannot be pinned, are read from: pin is the lexically largest label
-// validRun accepts (among bops' uppercase ULID runs, the newest), largest
-// the lexically largest of all (empty only when every one is), and bad
-// whether any fails validRun.
+// it cannot be pinned, are read from: pin is the newest label that is a bops
+// run (see runstate.IsID; such runs sort lexically in time order), else the
+// lexically largest label validRun accepts, so a hand-written label such as
+// run:zzz beside a bops run does not take its place; largest is the
+// lexically largest of all (empty only when every one is), and bad whether
+// any fails validRun.
 func ledgerRuns(i *ledger.Issue) (pin, largest string, bad bool) {
+	var newest string // the newest bops run among the labels
 	for _, r := range i.LabelsWithPrefix("run:") {
 		largest = max(largest, r)
-		if !validRun(r) {
+		switch {
+		case !validRun(r):
 			bad = true
-		} else if r > pin {
-			pin = r
+		case runstate.IsID(r):
+			newest = max(newest, r)
+		default:
+			pin = max(pin, r)
 		}
+	}
+	if newest != "" {
+		pin = newest
 	}
 	return pin, largest, bad
 }
 
-// ledgerRun is the run a ledger-only claim is reported by: its pin, else the
-// lexically largest of its run: labels (claim --force accepts any of them,
-// but not an empty one, as the run judged). It is "" when the bead has no
-// run: label, or only empty ones.
+// ledgerRun is the run a ledger-only claim is reported, pinned and taken
+// over by: its pin, else the lexically largest of its run: labels (claim
+// --force accepts any of them, but not an empty one, as the run judged). It
+// is "" when the bead has no run: label, or only empty ones.
 func ledgerRun(i *ledger.Issue) string {
 	pin, largest, _ := ledgerRuns(i)
 	if pin != "" {
