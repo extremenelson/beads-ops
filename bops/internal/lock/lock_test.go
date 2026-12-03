@@ -1575,6 +1575,126 @@ func TestScrubRemovesControlSequences(t *testing.T) {
 	}
 }
 
+// Scrub drops every line of git's tracing, whose curl lines carry a forge's
+// Set-Cookie response header (git redacts only its request credentials), and
+// writes a credential header's value as *** wherever else it appears. The
+// trace lines are git 2.56's, from GIT_TRACE_CURL, GIT_CURL_VERBOSE and
+// GIT_TRACE_BARE.
+func TestScrubDropsGitTraceAndCredentialHeaders(t *testing.T) {
+	const (
+		timed = "18:58:47.444466 http.c:994              == Info: Could not find host 127.0.0.1 in the .netrc file; using defaults\n" +
+			"18:58:47.444866 http.c:953              => Send header: GET /o/r.git/info/refs?service=git-upload-pack HTTP/1.1\r\n" +
+			"18:58:47.444867 http.c:953              => Send header: Authorization: Basic <redacted>\n" +
+			"18:58:47.445331 http.c:953              <= Recv header: HTTP/1.0 429 Too Many Requests\n" +
+			"18:58:47.445349 http.c:953              <= Recv header: Set-Cookie: _gitlab_session=SECRET; path=/; HttpOnly\n" +
+			"18:58:47.445352 http.c:953              <= Recv header: Retry-After: 42\n" +
+			"18:58:47.445353 http.c:1053             <= Recv data: SECRET body\n" +
+			"18:58:47.445359 http.c:994              == Info: shutting down connection #0\n"
+		bare = "== Info:   Trying 127.0.0.1:18734...\n=> Send header, 0000000237 bytes (0x000000ed)\n" +
+			"<= Recv header: Set-Cookie: _gitlab_session=SECRET; path=/\n<= Recv SSL data, 5 bytes\n=> Send data: SECRET\n"
+		git = "remote: Retry later\nfatal: unable to access 'http://127.0.0.1:18734/o/r.git/': The requested URL returned error: 429"
+	)
+	for in, want := range map[string]string{
+		timed + git: git,
+		bare + git:  git,
+		// A progress line ends in a carriage return, so a trace line can follow one.
+		"Receiving objects:  10% (1/10)\r18:58:47.445349 http.c:953              <= Recv header: Set-Cookie: s=SECRET\n" + git: "Receiving objects:  10% (1/10)\n" + git,
+		// An error that put git's raw stderr after its own text.
+		"exit status 128: " + timed + git: "exit status 128: \n" + git,
+		// A bare curl line indented, or after bops's text on its line.
+		"  <= Recv header: x-token: SECRET\nexit status 128: <= Recv data, 6 bytes (0x6)\n" + git: "exit status 128: \n" + git,
+		// Other git tracing (GIT_TRACE, GIT_TRACE_PACKET), timed or bare, goes too.
+		"18:58:47.444466 git.c:476               trace: built-in: git ls-remote https://u:SECRET@h/r\n18:58:47.444467 pkt-line.c:80           packet:          git< SECRET\n" + git: git,
+		"trace: built-in: git ls-remote SECRET\npacket:          git< SECRET\n" + git:                                                                                               git,
+		// A credential header outside git's tracing keeps its name only.
+		"remote: Set-Cookie: s=SECRET; path=/\nremote: cookie:SECRET\n< authorization: Bearer SECRET\nProxy-Authorization: Basic SECRET\n{\"Cookie\": \"SECRET\"}": "remote: Set-Cookie: ***\nremote: cookie:***\n< authorization: ***\nProxy-Authorization: ***\n{\"Cookie\": ***",
+		"> PRIVATE-TOKEN: SECRET\n> Job-Token: SECRET": "> PRIVATE-TOKEN: ***\n> Job-Token: ***",
+		"< Set-Cookie2: s=SECRET\n> Cookie2: SECRET":   "< Set-Cookie2: ***\n> Cookie2: ***",
+		// A quoted ref or path that ends in a header name keeps git's reason.
+		"error: cannot lock ref 'refs/heads/authorization': is at 1234 but expected 5678":       "error: cannot lock ref 'refs/heads/authorization': is at 1234 but expected 5678",
+		"fatal: could not read Password for 'https://h/x/job-token': terminal prompts disabled": "fatal: could not read Password for 'https://h/x/job-token': terminal prompts disabled",
+		`{\"Set-Cookie\":\"s=SECRET\"} {'cookie': 'SECRET'}`:                                    `{\"Set-Cookie\":***`,
+		"exit status 1: Set-Cookie: s=SECRET; check credentials":                                "exit status 1: Set-Cookie: ***",
+		// An empty value is written as *** too, so text added after it later stays.
+		"remote: Cookie:\nok": "remote: Cookie:***\nok",
+		// Text that only looks like tracing, or a header named in prose, stays.
+		"at 18:58 the remote said == Info x":       "at 18:58 the remote said == Info x",
+		"remote: Info: <= Recv ok":                 "remote: Info: <= Recv ok",
+		"remote: set a cookie, then authorization": "remote: set a cookie, then authorization",
+		"remote: a trace: of it":                   "remote: a trace: of it",
+	} {
+		got := Scrub(in)
+		if got != want {
+			t.Errorf("Scrub(%q)\n got %q\nwant %q", in, got, want)
+		}
+		if strings.Contains(got, "SECRET") {
+			t.Errorf("Scrub(%q) = %q keeps the secret", in, got)
+		}
+		// Scrubbing again, as an error holding scrubbed text is, changes nothing.
+		for _, after := range []string{"; run bops sync", "): run bops sync"} {
+			if again := Scrub("x (" + got + after); again != "x ("+got+after {
+				t.Errorf("Scrub is not stable on %q: %q", got, again)
+			}
+		}
+	}
+}
+
+// Real git 2.56 under each way it traces curl, against a local server that
+// rate-limits and sets a session cookie: the error holds git's own lines and
+// neither the cookie nor any trace line.
+func TestFailureKeepsGitsCurlTraceOutOfTheError(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	const cookie = "_gitlab_session=c0ffee5ecret"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Set-Cookie", cookie+"; path=/; HttpOnly")
+		w.Header().Set("Retry-After", "42")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, "Retry later\n")
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	sh(t, dir, "init", "-q")
+	sh(t, dir, "remote", "add", "origin", srv.URL+"/o/r.git")
+	l := &Lock{Git: Exec{Dir: dir}}
+	for _, env := range [][]string{{"GIT_TRACE_CURL"}, {"GIT_CURL_VERBOSE"}, {"GIT_TRACE_CURL", "GIT_TRACE_BARE"}} {
+		t.Run(strings.Join(env, "+"), func(t *testing.T) {
+			for _, k := range []string{"GIT_TRACE_CURL", "GIT_CURL_VERBOSE", "GIT_TRACE_BARE"} {
+				t.Setenv(k, "") // restored after the test; git counts a set but empty GIT_CURL_VERBOSE
+				os.Unsetenv(k)
+			}
+			for _, k := range env {
+				t.Setenv(k, "1")
+			}
+			out, _ := l.Git.Run(ctx, Cmd{Args: []string{"ls-remote", "origin"}})
+			if !strings.Contains(out.Stderr, "Set-Cookie: "+cookie) {
+				t.Fatalf("git did not trace the cookie, so this test shows nothing:\n%s", out.Stderr)
+			}
+			_, _, err := l.Live(ctx, "x-1")
+			// The classifier read the traced Retry-After before Scrub dropped
+			// it; a bare trace line is not one (waitNamed), so a 429 waits a minute.
+			wait := 42
+			if len(env) > 1 {
+				wait = rateLimitWait
+			}
+			if CodeOf(err) != CodeUnreachable || RetryAfterOf(err) != wait {
+				t.Fatalf("code %q, retry after %d; want unreachable, %d: %v", CodeOf(err), RetryAfterOf(err), wait, err)
+			}
+			for _, text := range []string{err.Error(), Scrub(err.Error())} {
+				for _, bad := range []string{"c0ffee5ecret", "Recv header", "Send header", "== Info", "http.c:"} {
+					if strings.Contains(text, bad) {
+						t.Errorf("%q reached the error: %q", bad, text)
+					}
+				}
+				if !strings.Contains(text, "Retry later") || !strings.Contains(text, "returned error: 429") {
+					t.Errorf("git's own lines are gone: %q", text)
+				}
+			}
+		})
+	}
+}
+
 // The classifier drops git's masked CSI and terminated OSC, and leaves a
 // masked OSC cut short, so it cannot drop the rest of its line.
 func TestStderrLinesDropsMaskedSequences(t *testing.T) {

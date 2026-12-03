@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/bdx"
@@ -249,7 +248,7 @@ func ReadLedgerPublish(ctx context.Context, bd bdx.Runner, lockURL string) (*Led
 		}
 		r := LedgerRemote{Name: peer.Status.Peer, Ahead: peer.Status.LocalAhead, Behind: peer.Status.LocalBehind, Fetched: peer.Reachable}
 		if !peer.Reachable {
-			r.FetchError = lock.Scrub(firstLine(strings.TrimSpace(peer.ReachError))) // bd runs on with credential hints
+			r.FetchError = firstLine(lock.Scrub(peer.ReachError)) // bd runs on with credential hints; scrubbed first, as git trace lines can lead
 		}
 		p.Remotes = append(p.Remotes, r)
 	}

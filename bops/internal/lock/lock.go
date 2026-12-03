@@ -1079,24 +1079,67 @@ func SameRemote(a, b string) bool { return normalizeRemote(a) == normalizeRemote
 
 var urlCredentials = regexp.MustCompile(`://[^/@\s]+@`)
 
-// Scrub makes git's output, or an error holding it, safe to print: it removes
-// credentials embedded in remote URLs, drops terminal control sequences
-// (controlSeq), which a server can send, turns a carriage return into a line
-// break, so later text cannot overwrite earlier, and writes every other
-// control rune, and every rune that hides or reorders text (HidesText), as ?,
-// keeping line breaks and tabs. Credentials are removed before the sequences
-// and again after, as removing one can join a URL split by it; a sequence
-// leaves any @ it held, so it cannot take a URL's @ with it.
+// traceCut is where a line of git's tracing starts, as git 2.56 writes it:
+// the time and source of every trace (GIT_TRACE_CURL, GIT_CURL_VERBOSE,
+// GIT_TRACE, GIT_TRACE_PACKET, GIT_TRACE2 and the rest), "18:58:47.445349
+// http.c:953              <= Recv header: Set-Cookie: ...", or, under
+// GIT_TRACE_BARE, a curl line's opening ("== Info: ", "=> Send header: ",
+// "<= Recv data, 12 bytes"). Its curl lines carry every request and response
+// header and body; git redacts only Authorization, Proxy-Authorization and
+// Cookie request headers, not a Set-Cookie response header, which carries a
+// forge's session cookie. It is cut where it starts, also mid-line, where an
+// error that put git's raw stderr after its own text holds it. traceBare is a
+// bare GIT_TRACE or GIT_TRACE_PACKET line, dropped whole.
+var (
+	traceCut  = regexp.MustCompile(`\d\d:\d\d:\d\d\.\d{6} +[\w./-]+\.c:\d+ |== Info: |(?:=> Send|<= Recv) (?:header|data|SSL data)[:,]`)
+	traceBare = regexp.MustCompile(`^\s*(?:trace|packet): `)
+)
+
+// secretHeader is a header that carries a credential, with its value: the
+// rest of the line, also as a quoted or escaped JSON key, and the obsolete
+// Cookie2 and Set-Cookie2. A value already written as *** is matched as that alone,
+// so scrubbing again (an error holding scrubbed text) keeps the text after it.
+var secretHeader = regexp.MustCompile(func() string {
+	names := `(?:proxy-authorization|authorization|set-cookie2?|cookie2?|private-token|job-token)`
+	// A quote counts only around the name, so a quoted ref or path that ends
+	// in one ('refs/heads/cookie': ...) keeps git's reason after it.
+	return `(?i)(\\?"` + names + `\\?"|'` + names + `'|\b` + names + `)([ \t]*:[ \t]*)(\*\*\*|[^\n]*)`
+}())
+
+// Scrub makes git's output, or an error holding it, safe to print and to log:
+// it removes credentials embedded in remote URLs, drops terminal control
+// sequences (controlSeq), which a server can send, turns a carriage return
+// into a line break, so later text cannot overwrite earlier, drops git's
+// tracing (traceCut, traceBare), writes the value of an Authorization,
+// Proxy-Authorization, Cookie, Set-Cookie, Private-Token or Job-Token header
+// anywhere else as ***, and writes every other control rune, and every rune
+// that hides or reorders text (HidesText), as ?, keeping line breaks and
+// tabs. Credentials are removed before the sequences and again after, as
+// removing one can join a URL split by it; a sequence leaves any @ it held,
+// so it cannot take a URL's @ with it. The lock's classifier reads the raw
+// text, tracing included (waitNamed reads a traced Retry-After), before
+// Scrub drops it.
 func Scrub(s string) string {
 	s = urlCredentials.ReplaceAllString(s, "://***@")
 	s = controlSeq.ReplaceAllStringFunc(s, func(seq string) string {
 		return strings.Repeat("@", strings.Count(seq, "@")) // a URL's @ the sequence held, for the second pass
 	})
-	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+	lines := strings.Split(s, "\n")
+	kept := lines[:0]
+	for _, line := range lines {
+		if loc := traceCut.FindStringIndex(line); loc != nil {
+			if line = line[:loc[0]]; strings.TrimSpace(line) == "" {
+				continue
+			}
+		}
+		if !traceBare.MatchString(line) {
+			kept = append(kept, line)
+		}
+	}
+	s = secretHeader.ReplaceAllString(strings.Join(kept, "\n"), "${1}${2}***")
 	s = strings.Map(func(r rune) rune {
 		switch {
-		case r == '\r':
-			return '\n'
 		case r == '\n', r == '\t':
 			return r
 		case unicode.IsControl(r), HidesText(r):
