@@ -119,9 +119,9 @@ Record where I am, keep the claim
 | `--op-id` | string? |  | Names this write (op=<id> on its event comment). Running the same op again (same run) writes nothing and answers with replayed:true, so a write that hit a busy bead, a rejected push, a timeout or a lost answer is simply re-run. Default: derived from command, bead, run and content. |
 | `--file <path>` | stdin\|file |  | Never on the command line. |
 
-Preconditions: this run holds the bead and its ref still matches; no other bops process on this machine is working on the bead (waits up to 10 seconds, then ref_contention).
+Preconditions: this run holds the bead and its ref still matches; the ledger does not show the bead closed (refused, next says what to do; a failed read is a warning); no other bops process on this machine is working on the bead (waits up to 10 seconds, then ref_contention).
 
-Wraps: `bd comments <id> --json (op id check)`, `git push refs/bops/claims/<id> (lease; a network failure is a warning)`, `bd comments add <id> -f <file>`, `bd heartbeat <id>`.
+Wraps: `bd comments <id> --json (op id check)`, `bd show <id> --json (closed check)`, `git push refs/bops/claims/<id> (lease; a network failure is a warning)`, `bd comments add <id> -f <file>`, `bd heartbeat <id>`.
 
 Output:
 
@@ -135,7 +135,8 @@ Output:
   "reason": "string?",
   "saved_to": "string?",
   "op_id": "string?",
-  "replayed": "bool?"
+  "replayed": "bool?",
+  "next": "string?"
 }
 ```
 
@@ -147,11 +148,11 @@ Heartbeat my claims, no comment
 |---|---|---|---|
 | `<id>` (positional) | string |  | The bead to renew; the command line takes several, space-separated, each with its own outcome. Run as the run that claimed (the same checkout and BOPS_RUN). On any non-zero exit, read beads[].outcome: a run with a bead not refreshed exits 1 even when another is lost. |
 
-Preconditions: the claim lock is on (lock.mode is not none); this run holds the bead and its ref still matches (an invalid id is refused, code bad_id); the hold has a claim ref: one taken before the claim lock is refused, code legacy_hold; no other bops process on this machine is working on the bead (waits up to 10 seconds, then ref_contention).
+Preconditions: the claim lock is on (lock.mode is not none); this run holds the bead and its ref still matches (an invalid id is refused, code bad_id); the hold has a claim ref: one taken before the claim lock is refused, code legacy_hold; the ledger does not show the bead closed (refused, next says what to do; one read for every bead, and a failed read is a warning); no other bops process on this machine is working on the bead (waits up to 10 seconds, then ref_contention).
 
 Never: write the ledger (no comment, no bd heartbeat).
 
-Wraps: `git push refs/bops/claims/<id> (lease), per bead; after an unreachable, git_auth or forge_refused failure the rest are not tried`, `git push (lease): delete the ref of a release whose delete never finished, as note does`.
+Wraps: `bd show <id>... --json (closed check, one read; each bead alone if that read fails)`, `git push refs/bops/claims/<id> (lease), per bead; after an unreachable, git_auth or forge_refused failure the rest are not tried`, `git push (lease): delete the ref of a release whose delete never finished, as note does`.
 
 Output:
 
@@ -163,7 +164,8 @@ Output:
       "outcome": "renewed|lost|refused|unreachable|error",
       "reason": "string?",
       "code": "string?",
-      "holder": "object?"
+      "holder": "object?",
+      "next": "string?"
     }
   ],
   "warnings": "string[]"

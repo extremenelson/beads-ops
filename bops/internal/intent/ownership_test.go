@@ -127,6 +127,19 @@ func (b *fakeBD) Run(_ context.Context, args ...string) ([]byte, error) {
 		}
 		return b.diff, nil
 	case "show":
+		if ids := slices.DeleteFunc(slices.Clone(args[1:]), func(a string) bool { return strings.HasPrefix(a, "-") }); len(ids) > 1 {
+			// Several ids, as bd: the ones that exist, an error if none does.
+			out := []map[string]any{}
+			for _, id := range ids {
+				if n, ok := b.beads[id]; ok {
+					out = append(out, b.issue(id, n))
+				}
+			}
+			if len(out) == 0 {
+				return nil, errors.New("no issues found matching the provided IDs")
+			}
+			return json.Marshal(out)
+		}
 		n, ok := b.beads[args[1]]
 		if !ok {
 			return nil, fmt.Errorf("no bead %s", args[1])
@@ -4264,7 +4277,7 @@ func TestReleaseDoneOnAClosedBeadWhoseWriteFailsIsRetried(t *testing.T) {
 		t.Fatalf("%+v, %v", out, err)
 	}
 	closedReleased(t, bd.beads["x-1"], "A")
-	claimLeftForGC(t, a, bd, "x-1", false)
+	claimRefDeleted(t, a, "x-1")
 }
 
 // A done release whose display was written before the bead was closed by
@@ -4654,7 +4667,7 @@ func TestReleaseDoneOnABeadClosedByHandIsCleanedUp(t *testing.T) {
 		t.Fatalf("repeat: %+v, %v; want it replayed", again, err)
 	}
 	closedReleased(t, bd.beads["x-1"], "A")
-	claimLeftForGC(t, a, bd, "x-1", true)
+	claimRefDeleted(t, a, "x-1")
 }
 
 // A first done release on a closed bead whose ledger push fails still
@@ -4760,23 +4773,13 @@ func noLandingAdded(t *testing.T, bd *fakeBD, before int, id string) {
 	}
 }
 
-// claimLeftForGC checks a done release that ended on a closed bead left its
-// claim ref held, as claimed before the close, and, with gc set, that gc
-// would delete it as a closed bead's ref.
-func claimLeftForGC(t *testing.T, a *rig, bd *fakeBD, id string, gc bool) {
+// claimRefDeleted checks a done release that ended on a closed bead deleted
+// the claim ref it verified, rather than leave it for gc: a ref renewed
+// after the close is one gc would keep for good.
+func claimRefDeleted(t *testing.T, a *rig, id string) {
 	t.Helper()
-	if ref, err := a.env.Lock.Read(bg, id); err != nil || ref == nil || ref.State != lock.StateHeld {
-		t.Fatalf("ref = %+v, %v; want the claim ref still held", ref, err)
-	}
-	if !gc {
-		return
-	}
-	now := time.Now().UTC()
-	bd.beads[id].Updated = now // the close, after the claim
-	a.env.Now = func() time.Time { return now.Add(3 * time.Hour) }
-	g, err := intent.GC(bg, a.env, intent.GCOpts{DryRun: true})
-	if err != nil || gcIDs(g.WouldDelete) != id || g.WouldDelete[0].Why != intent.GCClosed {
-		t.Errorf("gc = %+v, %v; want the closed bead's claim ref listed", g, err)
+	if ref, err := a.env.Lock.Read(bg, id); err != nil || ref != nil {
+		t.Fatalf("ref = %+v, %v; want the claim ref deleted", ref, err)
 	}
 }
 
@@ -4818,7 +4821,7 @@ func TestReleaseDoneOnABeadClosedByHandWithoutAStoreOrARemoteIsCleanedUp(t *test
 					t.Errorf("warning %q given twice: %v", w, out.Warnings)
 				}
 			}
-			claimLeftForGC(t, a, bd, "x-1", a.env.Store != nil)
+			claimRefDeleted(t, a, "x-1")
 		})
 	}
 }
@@ -4894,7 +4897,7 @@ func TestReleaseDoneRepeatWhoseHoldWasNeverMarkedOnAClosedBeadIsCleanedUp(t *tes
 	if _, ok := a.store.Entry("x-1"); ok {
 		t.Error("hold kept")
 	}
-	claimLeftForGC(t, a, bd, "x-1", true)
+	claimRefDeleted(t, a, "x-1")
 }
 
 // countingGit counts git commands by name.
