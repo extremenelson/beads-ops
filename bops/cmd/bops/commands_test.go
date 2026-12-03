@@ -1019,6 +1019,20 @@ func TestPrintKVCleansListItems(t *testing.T) {
 	}
 }
 
+// A top-level string, such as a reason or detail carrying bd or git stderr,
+// is cleaned as list items are: one line, control runes shown as ?.
+func TestPrintKVCleansTopLevelStrings(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	printKV(f, &intent.ClaimOut{Outcome: intent.OutcomeClaimed, Reason: "bd failed\nok=true\x1b[31m"})
+	b, _ := os.ReadFile(f.Name())
+	if got := string(b); !strings.Contains(got, "reason=bd failed ok=true?[31m\n") || strings.Contains(got, "\nok=true") {
+		t.Errorf("printKV printed:\n%q", got)
+	}
+}
+
 // A warning carrying multi-line git or bd stderr prints on its key's line,
 // its lines joined with a space and control runes cleaned; white space
 // within a line, as in a quoted argument, is kept.

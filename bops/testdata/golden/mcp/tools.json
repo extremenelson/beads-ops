@@ -134,7 +134,7 @@
           },
           "stale": {
             "default": false,
-            "description": "Only stale, orphan, parked and unknown claims (unknown: staleness could not be judged, so it may be stale). A held ref that is stale and does not match its ledger claim is one orphan row, where stale lists it under both.",
+            "description": "Only stale, orphan, parked, closed and unknown claims (unknown: staleness could not be judged, so it may be stale; closed: a closed bead's leftover ref, which gc deletes unless it finds work; a ref younger than stale_minutes written after the close shows live, or landing, as gc keeps it). A held ref that is stale and does not match its ledger claim is one orphan row, where stale lists it under both.",
             "type": "boolean"
           }
         },

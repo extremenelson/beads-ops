@@ -86,9 +86,12 @@ func TestStatusListsEveryClaim(t *testing.T) {
 	}
 	for _, c := range bd.calls {
 		if c[0] != "list" && !(c[0] == "comments" && c[1] != "add") && strings.Join(c, " ") != "federation status --json" &&
-			strings.Join(c, " ") != "show x-orphan --json" { // whether the orphan is a parked claim
+			strings.Join(c, " ") != "show x-orphan x-young --json" { // the ref rows' beads, in one call
 			t.Errorf("status must only read the ledger, ran bd %v", c)
 		}
+	}
+	if n := bd.count("show"); n != 1 {
+		t.Errorf("read the ref rows' beads in %d bd calls, want one", n)
 	}
 }
 
@@ -116,6 +119,7 @@ func TestStatusFilters(t *testing.T) {
 // A held bead a person parked as blocked or deferred still carries its
 // claim: its old ref is parked on the board, as stale lists it, not an
 // orphan, and --stale keeps it, as stale lists it. The cells match stale's.
+// A closed bead's ref is closed, which --stale keeps too: gc deletes it.
 func TestStatusShowsAParkedClaimAsParked(t *testing.T) {
 	for _, tc := range []struct {
 		status, assignee string
@@ -127,7 +131,9 @@ func TestStatusShowsAParkedClaimAsParked(t *testing.T) {
 		{"blocked", "", []string{"run:C"}, intent.StatusParked}, // by its run label alone
 		{"deferred", "tester", nil, intent.StatusParked},        // by its assignee alone
 		{"blocked", "someone", []string{"run:Z"}, intent.StatusOrphan},
-		{"closed", "tester", []string{"run:C"}, intent.StatusOrphan},
+		{"open", "", nil, intent.StatusOrphan},
+		{"closed", "tester", []string{"run:C"}, intent.StatusClosed},
+		{"closed", "", nil, intent.StatusClosed},
 	} {
 		a, bd, _ := staleWorld(t)
 		n := bd.beads["x-orphan"]
@@ -155,19 +161,21 @@ func TestStatusShowsAParkedClaimAsParked(t *testing.T) {
 	}
 }
 
-// A bead status cannot read stays an orphan, with one warning that it may
-// be parked; one bd says does not exist is an orphan with no warning.
-func TestStatusKeepsAnUnreadBeadAnOrphanAndSaysSo(t *testing.T) {
+// Ref rows' beads status cannot read leave each judged from its ref alone,
+// an old held one an orphan, with one warning that says what that may hide;
+// beads bd says do not exist are orphans with no warning.
+func TestStatusKeepsUnreadBeadsOrphansAndSaysSo(t *testing.T) {
 	for _, tc := range []struct {
 		err  string
 		warn bool
 	}{
 		{"bd down", true},
-		{"bd show x-orphan --json: exit status 1: no issues found matching the provided IDs", false},
+		{"bd show x-orphan x-young --json: exit status 1: no issues found matching the provided IDs", false},
 	} {
 		a, bd, _ := staleWorld(t)
+		bd.beads["x-orphan"].Status = "closed" // unread, so judged from the ref alone
 		bd.fail = func(args []string) error {
-			if args[0] == "show" && args[1] == "x-orphan" {
+			if args[0] == "show" {
 				return errors.New(tc.err)
 			}
 			return nil
@@ -181,25 +189,77 @@ func TestStatusKeepsAnUnreadBeadAnOrphanAndSaysSo(t *testing.T) {
 		}
 		n := 0
 		for _, w := range out.Warnings {
-			if strings.Contains(w, "x-orphan: bead not read, so this orphan may be a parked") {
+			if strings.HasPrefix(w, "beads of 2 claim refs not read") && strings.Contains(w, "a closed bead's ref may show as landing or orphan") {
 				n++
 			}
 		}
-		if (n == 1) != tc.warn || n > 1 || len(out.Warnings) != n {
+		if (n == 1) != tc.warn || len(out.Warnings) != n {
 			t.Errorf("%s: warnings %q", tc.err, out.Warnings)
 		}
 	}
 }
 
-// Many unread beads warn once with a count; once the deadline has passed no
-// more beads are read, and their refs are orphans under one warning.
-func TestStatusUnreadBeadsWarnOnceAndADeadlineFails(t *testing.T) {
+// A closed bead's ref, held or landing, is closed, with the bead's title,
+// as is the ref of a bead closed with a plain bd close after its landing;
+// --stale keeps it. As gc keeps them, a young ref written after the bead's
+// last ledger change (a reopened bead's claim whose ledger write may be
+// pending) is live, and one dated ahead is unknown.
+func TestStatusShowsAClosedBeadsRefAsClosed(t *testing.T) {
+	a, bd, now := staleWorld(t)
+	land := bd.beads["x-land"] // landing ref; then closed by hand
+	land.Status, land.Labels, land.Title = "closed", nil, "landed work"
+	orphan := bd.beads["x-orphan"] // an old held ref
+	orphan.Status, orphan.Assignee, orphan.Labels = "closed", "tester", []string{"run:C"}
+	young := bd.beads["x-young"] // a fresh held ref, newer than the close
+	young.Status, young.Updated = "closed", now.Add(-3*time.Hour)
+	future := bd.beads["x-future"] // a ref dated ahead
+	future.Status, future.Assignee, future.Labels = "closed", "", nil
+	bd.calls = nil
+	out, err := intent.Status(bg, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := statusByID(out)
+	if c := m["x-land"]; c.State != intent.StatusClosed || c.Source != "ref" || c.Title != "landed work" || c.LastEventAt == nil {
+		t.Errorf("x-land: %+v, want closed", c)
+	}
+	if c := m["x-orphan"]; c.State != intent.StatusClosed {
+		t.Errorf("x-orphan: %+v, want closed", c)
+	}
+	if c := m["x-young"]; c.State != intent.StatusLive {
+		t.Errorf("x-young: %+v, want live: gc keeps it as a claim whose ledger write may be pending", c)
+	}
+	if c := m["x-future"]; c.State != intent.StatusUnknown || c.LastEventAt != nil || c.IdleMinutes != nil {
+		t.Errorf("x-future: %+v, want unknown with no last event", c)
+	}
+	if n := bd.count("show"); n != 1 || len(out.Warnings) != 0 {
+		t.Errorf("%d bd show calls, want one; warnings %q", n, out.Warnings)
+	}
+	out, err = intent.Status(bg, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour, Stale: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := statusIDs(out); !slices.Contains(got, "x-land") || !slices.Contains(got, "x-orphan") || slices.Contains(got, "x-young") {
+		t.Errorf("--stale = %v, want the closed beads' refs, not the live one", got)
+	}
+	// The window is gc's stale_minutes, whatever --older-than says.
+	out, err = intent.Status(bg, a.env, intent.StatusOpts{OlderThan: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := statusByID(out)["x-young"]; c.State != intent.StatusLive {
+		t.Errorf("--older-than 1m: x-young %+v, want live, as gc keeps it", c)
+	}
+}
+
+// When the one call fails, as one id bd rejects fails it for all, each bead
+// is read alone, and only the beads still not read are judged from the ref.
+func TestStatusReadsRefBeadsAloneWhenTheBatchFails(t *testing.T) {
 	a, bd, _ := staleWorld(t)
-	here := bd.beads["x-here"]
-	here.Status, here.Assignee, here.Labels = "open", "", nil // x-here's old ref is an orphan too
+	bd.beads["x-orphan"].Status = "closed"
 	bd.fail = func(args []string) error {
-		if args[0] == "show" {
-			return errors.New("bd down")
+		if args[0] == "show" && (len(args) > 3 || args[1] == "x-young") {
+			return errors.New("bd: bad id")
 		}
 		return nil
 	}
@@ -207,38 +267,42 @@ func TestStatusUnreadBeadsWarnOnceAndADeadlineFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got []string
-	for _, w := range out.Warnings {
-		if strings.Contains(w, "not read") && strings.Contains(w, "parked") {
-			got = append(got, w)
-		}
+	if c := statusByID(out)["x-orphan"]; c.State != intent.StatusClosed {
+		t.Errorf("x-orphan: %+v, want closed from its own read", c)
 	}
-	if len(got) != 2 || !strings.HasPrefix(got[0], "x-here: bead not read") || !strings.HasPrefix(got[1], "beads not read for 1 more orphans") {
-		t.Errorf("warnings %q", out.Warnings)
+	if len(out.Warnings) != 1 || !strings.HasPrefix(out.Warnings[0], "beads of 1 claim refs not read") {
+		t.Errorf("warnings %q, want one for x-young alone", out.Warnings)
 	}
-	for _, id := range []string{"x-here", "x-orphan"} {
-		if c := statusByID(out)[id]; c.State != intent.StatusOrphan {
-			t.Errorf("%s: %+v, want orphan", id, c)
-		}
-	}
+}
 
+// Once the command's time has run out, no more comments are read, and the
+// board says so rather than leaving the rows' cells silently empty.
+func TestStatusSaysWhenTheBudgetCutTheCommentsShort(t *testing.T) {
+	a, bd, _ := staleWorld(t)
 	ctx, cancel := context.WithCancel(bg)
 	defer cancel()
+	bd.calls = nil
 	bd.fail = func(args []string) error {
-		if args[0] == "show" {
+		if args[0] == "comments" {
 			cancel()
 			return context.Canceled
 		}
 		return nil
 	}
-	out, err = intent.Status(ctx, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour})
+	out, err := intent.Status(ctx, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c := statusByID(out)["x-orphan"]; c.State != intent.StatusOrphan || !slices.ContainsFunc(out.Warnings, func(w string) bool {
-		return strings.Contains(w, "time ran out before 2 orphans' beads were read")
-	}) {
-		t.Errorf("x-orphan %+v, warnings %q", c, out.Warnings)
+	if n := bd.count("comments"); n != 1 {
+		t.Errorf("%d comment reads, want one (the read the deadline stopped) and none after it", n)
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool {
+		return strings.HasPrefix(w, "the command's time ran out before 10 beads' comments were read")
+	}) || slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.HasPrefix(w, "comments not read") }) {
+		t.Errorf("warnings %q", out.Warnings)
+	}
+	if c := statusByID(out)["x-raw"]; c.State != intent.StatusUnknown {
+		t.Errorf("x-raw: %+v, want unknown without its comments", c)
 	}
 }
 
@@ -273,22 +337,30 @@ func TestStatusFailures(t *testing.T) {
 	if c := statusByID(out)["x-raw"]; c.AgeMinutes != nil || c.Machine != "" {
 		t.Errorf("x-raw without comments: %+v", c)
 	}
-	if len(out.Warnings) != 5 {
-		t.Errorf("warnings = %q, want the fetch, the publication not read, branches, first comments and the rest", out.Warnings)
+	if len(out.Warnings) != 5 || !slices.Contains(out.Warnings, "remote branches not read: the lock remote did not answer the fetch") {
+		t.Errorf("warnings = %q, want the fetch, the publication not read, first comments, the rest and remote branches", out.Warnings)
 	}
 }
 
-// Under lock.mode none every claim comes from the ledger.
+// Under lock.mode none every claim comes from the ledger, and the branch
+// from this clone's local branches, with no remote asked.
 func TestStatusLockOff(t *testing.T) {
 	a, _, _ := staleWorld(t)
 	a.env.LockOff = true
+	git(t, a.dir, "-c", "user.name=t", "-c", "user.email=t@invalid", "commit", "-q", "--allow-empty", "-m", "work")
+	git(t, a.dir, "branch", "work/x-raw")
+	a.git.lsRemote = true // a remote asked would add a warning
 	out, err := intent.Status(bg, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range out.Claims {
-		if c.Source != "ledger" || c.Branch != "" {
-			t.Errorf("%s: %+v, want ledger only", c.ID, c)
+		want := ""
+		if c.ID == "x-raw" {
+			want = "work/x-raw"
+		}
+		if c.Source != "ledger" || c.Branch != want {
+			t.Errorf("%s: %+v, want ledger only, branch %q", c.ID, c, want)
 		}
 	}
 	if slices.Contains(statusIDs(out), "x-orphan") || len(out.Warnings) != 1 {
@@ -433,9 +505,10 @@ func TestStatusRefRowKeepsTheTitleAndUnreadableAtIsUnknown(t *testing.T) {
 	}
 }
 
-// --mine reads no bead for another machine's ref, whose row it drops; the
-// full board reads it and shows it parked.
-func TestStatusMineReadsNoBeadOfAnotherMachinesRef(t *testing.T) {
+// --mine reads another machine's ref's bead in the same one call (the row
+// may still be this machine's by a bops:claimed comment) and drops its row;
+// the full board shows it parked.
+func TestStatusMineReadsRefBeadsInOneCall(t *testing.T) {
 	a, bd, _ := staleWorld(t)
 	n := bd.beads["x-away"] // held by B, on machine "far"
 	n.Status = "blocked"    // keeps B's claim
@@ -445,13 +518,43 @@ func TestStatusMineReadsNoBeadOfAnotherMachinesRef(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		reads := bd.count("show x-away")
 		c, listed := statusByID(out)["x-away"]
-		if mineOnly && (reads != 0 || listed) {
-			t.Errorf("--mine: x-away read %d times, listed %v", reads, listed)
+		if reads := bd.count("show"); reads != 1 {
+			t.Errorf("mine %v: %d bd show calls, want one", mineOnly, reads)
 		}
-		if !mineOnly && (reads != 1 || c.State != intent.StatusParked) {
-			t.Errorf("x-away read %d times, %+v", reads, c)
+		if mineOnly && listed {
+			t.Errorf("--mine listed x-away: %+v", c)
 		}
+		if !mineOnly && c.State != intent.StatusParked {
+			t.Errorf("x-away: %+v, want parked", c)
+		}
+	}
+}
+
+// A landing ref whose bead was closed soon after the landing shows landing,
+// not live, while gc keeps it; a ref-only bead claimed since the bead list
+// is judged as in progress, not as an orphan.
+func TestStatusALandingClosedSoonAfterAndABeadClaimedSince(t *testing.T) {
+	a, bd, now := staleWorld(t)
+	land := bd.beads["x-land"]
+	land.Status, land.Labels, land.Updated = "closed", nil, now.Add(-3*time.Hour)
+	a.env.StaleAfter = 4 * time.Hour // the landing ref, 3h old, is young to gc
+	orphan := bd.beads["x-orphan"]
+	bd.fail = func(args []string) error {
+		if args[0] == "show" { // C's claim reaches the ledger after the list
+			orphan.Status, orphan.Assignee, orphan.Labels = "in_progress", "tester", []string{"run:C"}
+		}
+		return nil
+	}
+	out, err := intent.Status(bg, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := statusByID(out)
+	if c := m["x-land"]; c.State != intent.StatusLanding {
+		t.Errorf("x-land: %+v, want landing", c)
+	}
+	if c := m["x-orphan"]; c.State != intent.StatusStale || c.Source != "ref+ledger" {
+		t.Errorf("x-orphan: %+v, want stale, its claim read", c)
 	}
 }

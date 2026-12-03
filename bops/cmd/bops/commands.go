@@ -176,6 +176,8 @@ func printKV(w *os.File, v any) {
 			fmt.Fprintf(w, "%s=%s\n", k, strings.Join(parts, ","))
 		case map[string]any:
 			// nested objects only in JSON mode
+		case string: // free text too (reason, detail): it cannot forge a line or hide text
+			fmt.Fprintf(w, "%s=%s\n", k, cleanText(flattenLines(x)))
 		default:
 			fmt.Fprintf(w, "%s=%v\n", k, x)
 		}
