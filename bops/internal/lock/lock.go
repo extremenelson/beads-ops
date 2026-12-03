@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -75,6 +76,9 @@ type Error struct {
 	// forgeReason marks an unreachable or forge_refused error the forge
 	// explained with a reason no credential fixes, so doctor can say what to do.
 	forgeReason bool
+	// retryAfter is, on unreachable, the seconds the remote named to wait
+	// before a retry (waitNamed); 0 when it named none.
+	retryAfter int
 }
 
 func (e *Error) Error() string {
@@ -93,6 +97,16 @@ func CodeOf(err error) string {
 		return e.Code
 	}
 	return ""
+}
+
+// RetryAfterOf returns the seconds err's remote named to wait before a
+// retry, or 0 if it named none or err is not unreachable.
+func RetryAfterOf(err error) int {
+	var e *Error
+	if errors.As(err, &e) && e.Code == CodeUnreachable {
+		return e.retryAfter
+	}
+	return 0
 }
 
 // Journal records hold state around ref writes. runstate.Store implements it.
@@ -946,9 +960,80 @@ func (l *Lock) failure(out Output, err error) error {
 		if lasting {
 			return &Error{Code: CodeForgeRefused, forgeReason: true, Err: fmt.Errorf("%s refused the request for a reason other than credentials, which its lines name and which lasts until a person acts, so do not retry (%w): %s", l.remote(), err, Scrub(out.Stderr))}
 		}
-		return &Error{Code: CodeUnreachable, forgeReason: true, Err: fmt.Errorf("%s refused the request for a reason other than credentials, which its lines name (%w): %s", l.remote(), err, Scrub(out.Stderr))}
+		return &Error{Code: CodeUnreachable, forgeReason: true, retryAfter: waitNamed(out.Stderr, true), Err: fmt.Errorf("%s refused the request for a reason other than credentials, which its lines name (%w): %s", l.remote(), err, Scrub(out.Stderr))}
 	}
-	return &Error{Code: CodeUnreachable, Err: fmt.Errorf("%w: %s", err, Scrub(out.Stderr))}
+	return &Error{Code: CodeUnreachable, retryAfter: waitNamed(out.Stderr, false), Err: fmt.Errorf("%w: %s", err, Scrub(out.Stderr))}
+}
+
+// Waits a remote names, in seconds. GitHub documents that a client told
+// neither retry-after nor x-ratelimit-reset waits at least one minute after
+// a rate limit; GitLab's rate limits count requests per period, 60 seconds
+// unless an administrator changed it. A Retry-After past maxRetryAfter is cut
+// to it, and the claim's advice doubles the wait for each of its 3 retries
+// only up to it, so a server-named wait stalls an agent at most 45 minutes.
+const (
+	rateLimitWait = 60
+	maxRetryAfter = 900
+)
+
+// traceHeader is a response header line, lower-cased, as git shows it under
+// GIT_TRACE_CURL or GIT_CURL_VERBOSE (captured from git 2.56):
+// "18:16:24.710268 http.c:953 <= Recv header: Retry-After: 42". A status
+// line ("... <= Recv header: HTTP/1.0 429 Too Many Requests") starts each
+// response. Git shows no header otherwise.
+var traceHeader = regexp.MustCompile(`^\d\d:\d\d:\d\d\.\d+\s+http\.c:\d+\s+<= recv header: (?:(http/\S+ \d{3})\b|retry-after:\s*(\d+)$)`)
+
+// httpStatus is git's own text, lower-cased, for an HTTP error status:
+// curl's "The requested URL returned error: 429", "error: RPC failed; HTTP
+// 429 curl 56 ...", or "HTTP code = 429" from a git before 2.11.
+var httpStatus = regexp.MustCompile(`(?:returned error: |rpc failed; http |http code = )(\d{3})\b`)
+
+// waitNamed returns the seconds an unreachable remote named to wait before a
+// retry, or 0. It is the Retry-After of the last response git traced, when
+// git itself reports an HTTP error status. Otherwise it is rateLimitWait when
+// the remote refused with HTTP 429 (GitLab's text/plain body says "Retry
+// later"), or, for a passing forge reason (forgePassing), when that reason
+// names a rate limit. A maintenance window or a temporarily read-only
+// repository names no wait. A server's text cannot open with git's trace
+// prefix over HTTPS, where git prefixes it with "remote:". But over ssh, or
+// after a newline in an ERR packet, it can mimic any line git writes. No
+// header is read from stderr that has an ERR packet (remoteError). Over ssh
+// the cap bounds what a server can ask.
+func waitNamed(stderr string, passing bool) int {
+	lines := messages(stderr)
+	status429, statusSeen := false, false
+	for _, line := range lines {
+		if m := httpStatus.FindStringSubmatch(line.text); line.own && m != nil {
+			statusSeen, status429 = true, status429 || m[1] == "429"
+		}
+	}
+	if statusSeen && !strings.Contains(strings.ToLower(stderr), remoteError) {
+		secs := 0
+		for _, line := range stderrLines(stderr) {
+			switch m := traceHeader.FindStringSubmatch(strings.ToLower(line)); {
+			case m == nil:
+			case m[1] != "":
+				secs = 0 // a new response: an earlier one's header is not its
+			default:
+				secs = maxRetryAfter // more digits than the cap's are past it
+				if len(strings.TrimLeft(m[2], "0")) <= 4 {
+					secs, _ = strconv.Atoi(m[2])
+				}
+			}
+		}
+		if secs > 0 {
+			return min(secs, maxRetryAfter)
+		}
+	}
+	if status429 {
+		return rateLimitWait
+	}
+	for _, line := range lines {
+		if passing && !line.own && (forgeRefusal.MatchString(line.text) || sshRefusal.MatchString(line.text)) && strings.Contains(line.text, "rate limit") {
+			return rateLimitWait
+		}
+	}
+	return 0
 }
 
 // localFailure also separates contention on a local ref from a network fault.

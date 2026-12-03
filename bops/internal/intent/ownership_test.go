@@ -1056,24 +1056,69 @@ func TestOfflineClaimIsUnreachableWithNoLedgerWrite(t *testing.T) {
 	if lock.CodeOf(err) != lock.CodeUnreachable || out.Outcome != intent.OutcomeUnreachable || out.Retry == "" || out.SideEffects == "" {
 		t.Fatalf("%+v, %v", out, err)
 	}
+	if out.RetryAfter != 0 || strings.Contains(out.Retry, "retry_after") {
+		t.Errorf("a remote that named no wait gets the fixed retry: %+v", out)
+	}
 	if bd.wrote("x-1") {
 		t.Errorf("no ledger write expected: %v", bd.calls)
 	}
 }
 
+// A named rate limit's retry advice differs from a plain unreachable's: it
+// carries the forge's wait in retry_after and points retry at it, where an
+// unreachable remote that named none keeps the fixed 30 seconds.
+func TestClaimRateLimitRetryAdviceDiffersFromPlainUnreachable(t *testing.T) {
+	claim := func(setup func(*flakyGit)) *intent.ClaimOut {
+		remote, bd := bareRemote(t), newBD()
+		bd.add("x-1")
+		a := client(t, remote, "A", bd)
+		setup(a.git)
+		out, err := intent.Claim(bg, a.env, "x-1", false)
+		if lock.CodeOf(err) != lock.CodeUnreachable || out == nil || out.Outcome != intent.OutcomeUnreachable {
+			t.Fatalf("%+v, %v", out, err)
+		}
+		return out
+	}
+	plain := claim(func(g *flakyGit) { g.offline = true })
+	limited := claim(func(g *flakyGit) {
+		g.forge = "You have exceeded a secondary rate limit. Please wait a few minutes before you try again."
+	})
+	if plain.RetryAfter != 0 || limited.RetryAfter != 60 || plain.Retry == limited.Retry {
+		t.Fatalf("plain %+v\nrate-limited %+v", plain, limited)
+	}
+	// Agents read the JSON key, which is omitted when the remote named no wait.
+	for _, tc := range []struct {
+		out  *intent.ClaimOut
+		want any
+	}{{limited, float64(60)}, {plain, nil}} {
+		b, err := json.Marshal(tc.out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(b, &m); err != nil || m["retry_after"] != tc.want {
+			t.Errorf("retry_after in %s, want %v", b, tc.want)
+		}
+	}
+}
+
 // A forge refusing for a reason that lasts until a person acts (an archived
 // or disabled repository, an IP allow list) gives no retry advice and a code
-// to stop on; a rate limit or maintenance window is still retried.
+// to stop on; a rate limit or maintenance window is still retried, and a rate
+// limit names the wait (retry_after) its retry advice points to.
 func TestClaimForgeRefusalRetriesOnlyWhatPasses(t *testing.T) {
 	for _, tc := range []struct {
 		reason, code, outcome string
 		retry                 bool
+		retryAfter            int
 	}{
-		{"This repository was archived so it is read-only.", lock.CodeForgeRefused, intent.OutcomeError, false},
-		{"Repository 'o/r' is disabled. Please ask the owner to check their account.", lock.CodeForgeRefused, intent.OutcomeError, false},
-		{"The repository owner has an IP allow list enabled, and 203.0.113.7 is not permitted to access this repository.", lock.CodeForgeRefused, intent.OutcomeError, false},
-		{"You have exceeded a secondary rate limit. Please wait a few minutes before you try again.", lock.CodeUnreachable, intent.OutcomeUnreachable, true},
-		{"Git push is not allowed because this GitLab instance is currently in (read-only) maintenance mode.", lock.CodeUnreachable, intent.OutcomeUnreachable, true},
+		{"This repository was archived so it is read-only.", lock.CodeForgeRefused, intent.OutcomeError, false, 0},
+		{"Repository 'o/r' is disabled. Please ask the owner to check their account.", lock.CodeForgeRefused, intent.OutcomeError, false, 0},
+		{"The repository owner has an IP allow list enabled, and 203.0.113.7 is not permitted to access this repository.", lock.CodeForgeRefused, intent.OutcomeError, false, 0},
+		{"You have exceeded a secondary rate limit. Please wait a few minutes before you try again.", lock.CodeUnreachable, intent.OutcomeUnreachable, true, 60},
+		{"API rate limit exceeded for 203.0.113.7.", lock.CodeUnreachable, intent.OutcomeUnreachable, true, 60},
+		{"Git push is not allowed because this GitLab instance is currently in (read-only) maintenance mode.", lock.CodeUnreachable, intent.OutcomeUnreachable, true, 0},
+		{"The repository is temporarily read-only. Please try again later.", lock.CodeUnreachable, intent.OutcomeUnreachable, true, 0},
 	} {
 		t.Run(tc.reason, func(t *testing.T) {
 			remote, bd := bareRemote(t), newBD()
@@ -1083,6 +1128,9 @@ func TestClaimForgeRefusalRetriesOnlyWhatPasses(t *testing.T) {
 			out, err := intent.Claim(bg, a.env, "x-1", false)
 			if lock.CodeOf(err) != tc.code || out.Outcome != tc.outcome || (out.Retry != "") != tc.retry || out.SideEffects == "" {
 				t.Fatalf("%+v, %v", out, err)
+			}
+			if out.RetryAfter != tc.retryAfter || strings.Contains(out.Retry, "retry_after") != (tc.retryAfter > 0) {
+				t.Errorf("retry_after %d, retry %q; want retry_after %d", out.RetryAfter, out.Retry, tc.retryAfter)
 			}
 			if bd.wrote("x-1") {
 				t.Errorf("no ledger write expected: %v", bd.calls)

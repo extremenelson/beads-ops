@@ -1259,6 +1259,107 @@ func TestFailureClassifiesRealGitForgeRefusals(t *testing.T) {
 	}
 }
 
+// An unreachable remote that names a wait carries it as retryAfter: the last
+// Retry-After git's curl tracing shows, else a minute for a rate limit (a 429,
+// or a passing forge reason naming one); a lasting refusal, a credential
+// refusal, a maintenance window and a dropped connection carry none.
+func TestFailureNamesTheForgesWait(t *testing.T) {
+	l := &Lock{}
+	const (
+		gh403  = "\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403"
+		gl429  = "remote: Retry later\nfatal: unable to access 'https://gitlab.com/o/r.git/': The requested URL returned error: 429"
+		header = "18:16:24.710258 http.c:953              <= Recv header: HTTP/1.0 429 Too Many Requests\n18:16:24.710268 http.c:953              <= Recv header: Retry-After: %s\n"
+	)
+	for _, tc := range []struct {
+		stderr, code string
+		wait         int
+	}{
+		{"remote: You have exceeded a secondary rate limit. Please wait a few minutes before you try again." + gh403, CodeUnreachable, rateLimitWait},
+		{"remote: API rate limit exceeded for 203.0.113.7.\nerror: RPC failed; result=22, HTTP code = 403", CodeUnreachable, rateLimitWait},
+		{gl429, CodeUnreachable, rateLimitWait},
+		{"error: RPC failed; HTTP 429 curl 22 The requested URL returned error: 429\nfatal: expected flush after ref listing", CodeUnreachable, rateLimitWait},
+		{"error: RPC failed; result=22, HTTP code = 429\nfatal: the remote end hung up unexpectedly", CodeUnreachable, rateLimitWait},
+		{"error: RPC failed; HTTP 429 curl 56 Recv failure: Connection reset by peer\nfatal: expected flush after ref listing", CodeUnreachable, rateLimitWait},
+		// Only the last response's header counts: an earlier 200's is not its.
+		{"18:16:24.700000 http.c:953              <= Recv header: HTTP/1.1 200 OK\n18:16:24.700001 http.c:953              <= Recv header: Retry-After: 42\n18:16:24.710258 http.c:953              <= Recv header: HTTP/1.1 429 Too Many Requests\n" + gl429, CodeUnreachable, rateLimitWait},
+		{fmt.Sprintf(header, "42") + gl429, CodeUnreachable, 42},
+		{fmt.Sprintf(header, "7") + fmt.Sprintf(header, "42") + gl429, CodeUnreachable, 42},
+		{fmt.Sprintf(header, "86400") + gl429, CodeUnreachable, maxRetryAfter},
+		{fmt.Sprintf(header, "99999999999999999999") + gl429, CodeUnreachable, maxRetryAfter},
+		{fmt.Sprintf(header, "600") + gl429, CodeUnreachable, 600},
+		{"< Retry-After: 42\n" + gl429, CodeUnreachable, rateLimitWait}, // not git's tracing
+		{fmt.Sprintf(header, "0") + gl429, CodeUnreachable, rateLimitWait},
+		{fmt.Sprintf(header, "Wed, 21 Oct 2026 07:28:00 GMT") + gl429, CodeUnreachable, rateLimitWait},
+		// A 503 that names a wait, with no rate limit.
+		{fmt.Sprintf(header, "120") + "fatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 503", CodeUnreachable, 120},
+		// A server's line naming a wait is not git's tracing: a remote: line,
+		// a bare line (over ssh, or after a newline in an ERR packet's text)
+		// with no 429 or other status error from git, or one without the
+		// trace's prefix.
+		{"remote: <= Recv header: Retry-After: 42\nfatal: the remote end hung up unexpectedly", CodeUnreachable, 0},
+		{"fatal: remote error: busy\n18:16:24.710268 http.c:953              <= Recv header: Retry-After: 42", CodeUnreachable, 0},
+		{"fatal: remote error: x\nfatal: unable to access 'u': The requested URL returned error: 503\n18:16:24.710268 http.c:953              <= Recv header: Retry-After: 900", CodeUnreachable, 0},
+		{fmt.Sprintf(header, "42") + "fatal: Could not read from remote repository.", CodeUnreachable, 0},
+		{"<= Recv header: Retry-After: 42\n" + gl429, CodeUnreachable, rateLimitWait},
+		// Passing reasons that name no wait, and a quoted URL that only looks like a 429.
+		{"remote: Git push is not allowed because this GitLab instance is currently in (read-only) maintenance mode." + gh403, CodeUnreachable, 0},
+		{"remote: The repository is temporarily read-only. Please try again later." + gh403, CodeUnreachable, 0},
+		{"fatal: unable to access 'https://h/returned error: 429/r.git/': Could not resolve host: h", CodeUnreachable, 0},
+		{"fatal: unable to access remote", CodeUnreachable, 0},
+		// A rate limit beside a lasting reason, or with no 403 to excuse it, or a credential refusal.
+		{"remote: API rate limit exceeded for 203.0.113.7.\nremote: This repository was archived so it is read-only." + gh403, CodeForgeRefused, 0},
+		{"remote: API rate limit exceeded for 203.0.113.7.\nfatal: the remote end hung up unexpectedly", CodeUnreachable, 0},
+		{"remote: API rate limit exceeded for 203.0.113.7.\nerror: RPC failed; HTTP 401 curl 22 The requested URL returned error: 401", CodeAuth, 0},
+		{fmt.Sprintf(header, "42") + "fatal: Authentication failed for 'https://h/o/r.git/'", CodeAuth, 0},
+	} {
+		err := l.failure(Output{Stderr: tc.stderr}, errors.New("exit status 128"))
+		if got, wait := CodeOf(err), RetryAfterOf(err); got != tc.code || wait != tc.wait {
+			t.Errorf("%q: code %q, retry after %d; want %q, %d", tc.stderr, got, wait, tc.code, tc.wait)
+		}
+	}
+	if RetryAfterOf(errors.New("plain")) != 0 || RetryAfterOf(&Error{Code: CodeAuth, retryAfter: 9}) != 0 {
+		t.Error("only an unreachable lock error carries a wait")
+	}
+}
+
+// Real git against a server that rate-limits as GitLab does (429, a
+// text/plain "Retry later" and a Retry-After header): git shows the header
+// only under GIT_TRACE_CURL or GIT_CURL_VERBOSE, so the wait is the header's
+// there and a minute otherwise.
+func TestFailureReadsARealRetryAfter(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Retry-After", "42")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, "Retry later\n")
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	sh(t, dir, "init", "-q")
+	sh(t, dir, "remote", "add", "origin", srv.URL+"/o/r.git")
+	l := &Lock{Git: Exec{Dir: dir}}
+	for _, tc := range []struct {
+		trace string
+		wait  int
+	}{{"", rateLimitWait}, {"GIT_TRACE_CURL", 42}, {"GIT_CURL_VERBOSE", 42}} {
+		t.Run("trace="+tc.trace, func(t *testing.T) {
+			for _, k := range []string{"GIT_TRACE_CURL", "GIT_CURL_VERBOSE"} {
+				t.Setenv(k, "") // restored after the test; git counts a set but empty GIT_CURL_VERBOSE
+				os.Unsetenv(k)
+			}
+			if tc.trace != "" {
+				t.Setenv(tc.trace, "1")
+			}
+			_, _, err := l.Live(ctx, "x-1")
+			if CodeOf(err) != CodeUnreachable || RetryAfterOf(err) != tc.wait {
+				t.Fatalf("code %q, retry after %d; want unreachable, %d: %v", CodeOf(err), RetryAfterOf(err), tc.wait, err)
+			}
+		})
+	}
+}
+
 // Real git over an ssh command that writes what a server wrote before git
 // started (captured from gitolite and an sshd banner) and exits: the server's
 // lines reach stderr with no remote: prefix, beside git's own.
