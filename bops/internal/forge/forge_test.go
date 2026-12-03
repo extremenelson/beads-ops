@@ -233,10 +233,10 @@ func searcher(t *testing.T, name, remote string, s *stub) Searcher {
 }
 
 func TestGitHubSearchMRs(t *testing.T) {
-	key := `gh pr list --repo github.com/o/r --state all --search "bops-1" in:title,body --limit 100 --json url,title,headRefName,state,author`
-	s := &stub{out: map[string]string{key: `[{"url":"https://github.com/o/r/pull/3","title":"t (bops-1)","headRefName":"work/bops-1","state":"MERGED","author":{"login":"alice"}},{"url":"u","title":"x","headRefName":"b","state":"OPEN","author":{"login":"bad\nlogin"}}]`}}
+	key := `gh pr list --repo github.com/o/r --state all --search "bops-1" in:title,body --limit 100 --json url,title,headRefName,state,author,mergedAt`
+	s := &stub{out: map[string]string{key: `[{"url":"https://github.com/o/r/pull/3","title":"t (bops-1)","headRefName":"work/bops-1","state":"MERGED","author":{"login":"alice"},"mergedAt":"2026-11-02T10:00:00Z"},{"url":"u","title":"x","headRefName":"b","state":"OPEN","author":{"login":"bad\nlogin"},"mergedAt":null}]`}}
 	got, err := searcher(t, "auto", "git@github.com:o/r.git", s).SearchMRs(context.Background(), "bops-1")
-	want := []MR{{"https://github.com/o/r/pull/3", "t (bops-1)", "work/bops-1", "merged", "alice"}, {"u", "x", "b", "open", ""}}
+	want := []MR{{"https://github.com/o/r/pull/3", "t (bops-1)", "work/bops-1", "merged", "alice", time.Date(2026, 11, 2, 10, 0, 0, 0, time.UTC)}, {"u", "x", "b", "open", "", time.Time{}}}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, %v; calls %v", got, err, s.calls)
 	}
@@ -244,9 +244,13 @@ func TestGitHubSearchMRs(t *testing.T) {
 
 func TestGitLabSearchMRs(t *testing.T) {
 	key := "glab api --hostname gitlab.com projects/g%2Fp/merge_requests?per_page=100&search=bops-1&state=all"
-	s := &stub{out: map[string]string{key: `[{"web_url":"w","title":"t","source_branch":"work/bops-1","state":"opened","author":{"username":"bob"}},{"web_url":"m","title":"t","source_branch":"b","state":"merged"},{"web_url":"c","title":"t","source_branch":"b","state":"closed"},{"web_url":"l","title":"t","source_branch":"b","state":"locked"}]`}}
+	s := &stub{out: map[string]string{key: `[{"web_url":"w","title":"t","source_branch":"work/bops-1","state":"opened","author":{"username":"bob"}},{"web_url":"m","title":"t","source_branch":"b","state":"merged","merged_at":"2026-11-02T10:00:00.123+01:00"},{"web_url":"c","title":"t","source_branch":"b","state":"closed","merged_at":"soon"},{"web_url":"l","title":"t","source_branch":"b","state":"locked"}]`}}
 	got, err := searcher(t, "auto", "https://gitlab.com/g/p.git", s).SearchMRs(context.Background(), "bops-1")
-	want := []MR{{"w", "t", "work/bops-1", "open", "bob"}, {"m", "t", "b", "merged", ""}, {"c", "t", "b", "closed", ""}, {"l", "t", "b", "open", ""}}
+	want := []MR{{"w", "t", "work/bops-1", "open", "bob", time.Time{}}, {"m", "t", "b", "merged", "", time.Date(2026, 11, 2, 9, 0, 0, 123e6, time.UTC)},
+		{"c", "t", "b", "closed", "", time.Time{}}, {"l", "t", "b", "open", "", time.Time{}}}
+	for k := range got {
+		got[k].MergedAt = got[k].MergedAt.UTC() // DeepEqual compares the zone too
+	}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, %v; calls %v", got, err, s.calls)
 	}
@@ -270,7 +274,7 @@ func TestSearchFailuresAreErrors(t *testing.T) {
 	}
 	// A full page may have missed some.
 	page := "[" + strings.TrimSuffix(strings.Repeat(`{"url":"u","state":"OPEN"},`, SearchLimit), ",") + "]"
-	key = `gh pr list --repo github.com/o/r --state all --search "x-1" in:title,body --limit 100 --json url,title,headRefName,state,author`
+	key = `gh pr list --repo github.com/o/r --state all --search "x-1" in:title,body --limit 100 --json url,title,headRefName,state,author,mergedAt`
 	got, err := searcher(t, "github", "https://github.com/o/r", &stub{out: map[string]string{key: page}}).SearchMRs(ctx, "x-1")
 	if !errors.Is(err, ErrIncomplete) || len(got) != SearchLimit {
 		t.Errorf("full page: %d results, %v", len(got), err)
@@ -286,7 +290,7 @@ func TestSearchFailuresAreErrors(t *testing.T) {
 // asked about (a config may send them to an ssh-only host), and an https
 // remote never is. A failed or unusable answer keeps the alias.
 func TestSelectResolvesSSHHostAliases(t *testing.T) {
-	const ghSearch = `gh pr list --repo %s/o/r --state all --search "x-1" in:title,body --limit 100 --json url,title,headRefName,state,author`
+	const ghSearch = `gh pr list --repo %s/o/r --state all --search "x-1" in:title,body --limit 100 --json url,title,headRefName,state,author,mergedAt`
 	for _, tc := range []struct {
 		remote, ssh, wantForge, wantHost string
 		asked                            bool

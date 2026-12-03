@@ -74,7 +74,7 @@ func TestReapKeepsAClaimWithAnOpenOrMergedMROnTheForge(t *testing.T) {
 	if kept["x-open"] != "mr "+forkPR+" (open, found on the forge)" {
 		t.Errorf("x-open evidence = %q", kept["x-open"])
 	}
-	if kept["x-merged"] != "mr https://github.com/o/r/pull/3 (merged, found on the forge)" {
+	if kept["x-merged"] != "mr https://github.com/o/r/pull/3 (merged, found on the forge)"+override("x-merged") {
 		t.Errorf("x-merged evidence = %q", kept["x-merged"])
 	}
 	if kept["x-odd"] != "mr https://github.com/o/r/pull/6 (draft, found on the forge)" {
@@ -320,7 +320,7 @@ func TestReapShowsTheMRAuthor(t *testing.T) {
 	}
 	ev := keptEvidence(out)
 	if ev["x-1"] != "mr "+forkPR+" (open, found on the forge, author someone)" ||
-		ev["x-2"] != "mr https://github.com/o/r/pull/4 (merged, found on the forge)" {
+		ev["x-2"] != "mr https://github.com/o/r/pull/4 (merged, found on the forge)"+override("x-2") {
 		t.Fatalf("evidence = %q", ev)
 	}
 }
@@ -341,5 +341,281 @@ func TestReapSaysWhenTheForgeCannotSearchTheRepository(t *testing.T) {
 	}
 	if !slices.Contains(out.Warnings, intent.ReapForgeCannotSearch) || slices.Contains(out.Warnings, intent.ReapForgeUnanswered) {
 		t.Errorf("warnings = %v", out.Warnings)
+	}
+}
+
+// override is the evidence a merged merge request that keeps id's claim adds.
+func override(id string) string {
+	return ";if a merged merge request above finished this claim's work, a person releases it with bops reap --dry-run=false --forge none --only " + id + "@A"
+}
+
+// claimedAt gives id's claim, by run A, a bops:claimed comment written at at.
+func claimedAt(bd *fakeBD, id string, at time.Time) {
+	n := bd.beads[id]
+	n.Comments = append(n.Comments, "bops:claimed run=A actor=tester machine=box")
+	for len(n.CommentTimes) < len(n.Comments)-1 {
+		n.CommentTimes = append(n.CommentTimes, time.Time{})
+	}
+	n.CommentTimes = append(n.CommentTimes, at)
+}
+
+// A merged merge request counts only when it merged after the claim was made
+// (less ten minutes of clock skew): one merged before is an earlier claim's
+// work, as on a reopened bead or an epic whose child merged, and would keep
+// the claim for good. With no time for either, it still counts.
+func TestReapCountsAMergedMROnlyWhenItMergedAfterTheClaim(t *testing.T) {
+	ids := []string{"x-before", "x-child", "x-after", "x-skew", "x-unmerged-time", "x-unclaimed-time", "x-started", "x-first", "x-open"}
+	_, b, bdB := reapWorld(t, ids...)
+	claim := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	for _, id := range ids {
+		if id != "x-unclaimed-time" && id != "x-started" {
+			claimedAt(bdB, id, claim)
+		}
+	}
+	// A claim taken twice by the same run is as old as its first claim.
+	claimedAt(bdB, "x-first", claim.Add(3*time.Hour))
+	// No bops:claimed comment: started_at, which a takeover or display write
+	// rewrites, does not stand in for one, so the merge still counts.
+	started := claim
+	bdB.beads["x-started"].Started = &started
+	// Another run's claim says nothing of this one.
+	bdB.beads["x-unclaimed-time"].Comments = []string{"bops:claimed run=Z actor=tester machine=box"}
+	bdB.beads["x-unclaimed-time"].CommentTimes = []time.Time{claim}
+	mr := func(n int, title string, merged time.Time) forge.MR {
+		return forge.MR{URL: fmt.Sprintf("https://github.com/o/r/pull/%d", n), Title: title, State: "merged", MergedAt: merged}
+	}
+	f := &searchForge{mrs: map[string][]forge.MR{
+		"x-before":         {mr(1, "x-before", claim.Add(-time.Hour))},
+		"x-child":          {mr(2, "x-child.1: part", claim.Add(-24*time.Hour))},
+		"x-after":          {mr(3, "x-after", claim.Add(time.Hour))},
+		"x-skew":           {mr(4, "x-skew", claim.Add(-5*time.Minute))},
+		"x-unmerged-time":  {mr(5, "x-unmerged-time", time.Time{})},
+		"x-unclaimed-time": {mr(6, "x-unclaimed-time", claim.Add(-time.Hour))},
+		"x-started":        {mr(7, "x-started", claim.Add(-time.Hour))},
+		"x-first":          {mr(8, "x-first", claim.Add(time.Hour))},
+		// An open one counts whenever it was opened.
+		"x-open": {{URL: forkPR, Title: "x-open", State: "open"}, mr(9, "x-open", claim.Add(-time.Hour))},
+	}}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reapIDs(out.WouldRelease); got != "x-before,x-child" {
+		t.Errorf("would_release = %q, want x-before,x-child", got)
+	}
+	kept := keptEvidence(out)
+	for id, n := range map[string]int{"x-after": 3, "x-skew": 4, "x-unmerged-time": 5, "x-unclaimed-time": 6, "x-started": 7, "x-first": 8} {
+		if want := fmt.Sprintf("mr https://github.com/o/r/pull/%d (merged, found on the forge)", n) + override(id); kept[id] != want {
+			t.Errorf("%s evidence = %q, want %q", id, kept[id], want)
+		}
+	}
+	if kept["x-open"] != "mr "+forkPR+" (open, found on the forge)" {
+		t.Errorf("x-open evidence = %q", kept["x-open"])
+	}
+
+	// The real run releases the one merged before its claim, and keeps the
+	// one merged after.
+	out, err = intent.Reap(bg, b.env, intent.ReapOpts{Forge: f, Only: []string{"x-before", "x-after"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reapIDs(out.Released); got != "x-before" || keptEvidence(out)["x-after"] == "" {
+		t.Fatalf("released = %q, want x-before, x-after kept: %+v", got, out)
+	}
+	if bdB.beads["x-before"].Status == "in_progress" || bdB.beads["x-after"].Status != "in_progress" {
+		t.Errorf("ledger: x-before %+v, x-after %+v", bdB.beads["x-before"], bdB.beads["x-after"])
+	}
+}
+
+// After the takeover the forge is asked against the claim reap judged, not
+// its own takeover: a merge request merged since that claim was made keeps
+// it, and one merged before does not.
+func TestReapJudgesTheMergeAfterTheTakeoverAgainstTheOldClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		merged time.Duration // after the claim
+		held   bool
+	}{{"after", time.Hour, true}, {"before", -time.Hour, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, b, bdB := reapWorld(t, "x-1")
+			claim := time.Now().UTC().Add(-2 * time.Hour)
+			claimedAt(bdB, "x-1", claim)
+			f := &searchForge{later: map[string][]forge.MR{"x-1": {{URL: "https://github.com/o/r/pull/3", Title: "x-1", State: "merged", MergedAt: claim.Add(tc.merged)}}}}
+			out, err := intent.Reap(bg, b.env, intent.ReapOpts{Forge: f})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(f.asked) != 2 {
+				t.Errorf("forge asked %d times, want 2", len(f.asked))
+			}
+			if !tc.held {
+				if reapIDs(out.Released) != "x-1" {
+					t.Fatalf("want x-1 released: %+v", out)
+				}
+				return
+			}
+			if len(out.Released) != 0 || len(out.Failed) != 1 || out.Failed[0].Outcome != intent.OutcomeHeld ||
+				!strings.Contains(out.Failed[0].Detail, "taken over, then found work: mr https://github.com/o/r/pull/3 (merged") {
+				t.Fatalf("want the claim held after the takeover: %+v", out)
+			}
+		})
+	}
+}
+
+// The override is offered only when the forge found merged merge requests and
+// nothing else: --forge none would drop an open one, live work, too.
+func TestReapOffersNoOverrideBesideAnOpenMR(t *testing.T) {
+	_, b, bdB := reapWorld(t, "x-1", "x-2")
+	claim := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	claimedAt(bdB, "x-1", claim)
+	claimedAt(bdB, "x-2", claim)
+	merged := forge.MR{URL: "https://github.com/o/r/pull/3", Title: "x-1", State: "merged", MergedAt: claim.Add(time.Hour)}
+	odd := forge.MR{URL: "https://github.com/o/r/pull/5", Title: "x-2", State: "draft"}
+	f := &searchForge{mrs: map[string][]forge.MR{
+		"x-1": {merged, {URL: forkPR, Title: "x-1 again", State: "open"}},
+		"x-2": {{URL: "https://github.com/o/r/pull/4", Title: "x-2", State: "merged", MergedAt: claim.Add(time.Hour)}, odd},
+	}}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, ev := range keptEvidence(out) {
+		if strings.Contains(ev, "--forge none") {
+			t.Errorf("%s offered --forge none beside live work: %q", id, ev)
+		}
+	}
+	if len(out.Kept) != 2 {
+		t.Fatalf("want both kept: %+v", out)
+	}
+}
+
+// A claim with no ref is held by any of its run: labels, so its time is the
+// earliest bops:claimed comment of any of them, not only its reported run's.
+func TestReapTimesALedgerClaimByAllItsRuns(t *testing.T) {
+	const older, newer = "01M8A00000000000000000000Z", "01M8G1K10KYXH1EB0J8MTVJ295"
+	_, b, bdB := reapWorld(t)
+	n := bdB.add("x-raw")
+	n.Status, n.Assignee, n.Labels = "in_progress", "someone", []string{"run:" + older, "run:" + newer}
+	claim := time.Date(2026, 9, 20, 12, 0, 0, 0, time.UTC)
+	n.Comments = []string{"bops:claimed run=" + older + " actor=someone machine=box", "bops:claimed run=" + newer + " actor=someone machine=box"}
+	n.CommentTimes = []time.Time{claim, claim.Add(3 * time.Hour)}
+	f := &searchForge{mrs: map[string][]forge.MR{"x-raw": {{URL: "https://github.com/o/r/pull/3", Title: "x-raw", State: "merged", MergedAt: claim.Add(time.Hour)}}}}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "mr https://github.com/o/r/pull/3 (merged, found on the forge)" + strings.Replace(override("x-raw"), "@A", "@"+newer, 1)
+	if got := keptEvidence(out)["x-raw"]; got != want {
+		t.Fatalf("x-raw evidence = %q, want %q: %+v", got, want, out)
+	}
+}
+
+// A run that claims a bead again after its own release writes no second
+// bops:claimed comment, so its claim is timed from that release: a merge
+// before it was the earlier claim's work.
+func TestReapTimesARunsReclaimFromItsRelease(t *testing.T) {
+	_, b, bdB := reapWorld(t, "x-1", "x-2")
+	first := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	released := first.Add(48 * time.Hour)
+	for _, id := range []string{"x-1", "x-2"} {
+		n := bdB.beads[id]
+		n.Comments = []string{"bops:claimed run=A actor=tester machine=box", "bops:released run=A reason=abandoned op=o1"}
+		n.CommentTimes = []time.Time{first, released}
+	}
+	mr := func(id string, merged time.Time) []forge.MR {
+		return []forge.MR{{URL: "https://github.com/o/r/pull/3", Title: id, State: "merged", MergedAt: merged}}
+	}
+	f := &searchForge{mrs: map[string][]forge.MR{
+		"x-1": mr("x-1", first.Add(time.Hour)),    // the first claim's merge
+		"x-2": mr("x-2", released.Add(time.Hour)), // since the claim again
+	}}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reapIDs(out.WouldRelease); got != "x-1" || keptEvidence(out)["x-2"] == "" {
+		t.Fatalf("would_release = %q, want x-1, x-2 kept: %+v", got, out)
+	}
+}
+
+// No override after a search that hit its limit (it may have missed an open
+// merge request), nor for a run that cannot be pinned.
+func TestReapOffersNoOverrideWithoutACompleteSearchOrAPin(t *testing.T) {
+	claim := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	merged := func(id string) []forge.MR {
+		return []forge.MR{{URL: "https://github.com/o/r/pull/3", Title: id, State: "merged", MergedAt: claim.Add(time.Hour)}}
+	}
+	t.Run("incomplete", func(t *testing.T) {
+		_, b, bdB := reapWorld(t, "x-1")
+		claimedAt(bdB, "x-1", claim)
+		f := &searchForge{mrs: map[string][]forge.MR{"x-1": merged("x-1")}, err: forge.ErrIncomplete}
+		out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: f})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ev := keptEvidence(out)["x-1"]; ev != "mr https://github.com/o/r/pull/3 (merged, found on the forge)" {
+			t.Fatalf("x-1 evidence = %q", ev)
+		}
+	})
+	t.Run("unpinnable", func(t *testing.T) {
+		_, b, bdB := reapWorld(t)
+		n := bdB.add("x-raw")
+		n.Status, n.Assignee, n.Labels = "in_progress", "someone", []string{"run:A;$(id)"}
+		n.Comments = []string{"bops:claimed run=A;$(id) actor=someone machine=box"}
+		n.CommentTimes = []time.Time{claim}
+		f := &searchForge{mrs: map[string][]forge.MR{"x-raw": merged("x-raw")}}
+		out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: f, Only: []string{"x-raw"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ev := keptEvidence(out)["x-raw"]; ev != "mr https://github.com/o/r/pull/3 (merged, found on the forge)" {
+			t.Fatalf("x-raw evidence = %q: %+v", ev, out)
+		}
+	})
+}
+
+// A release --reason done writes its comment before it clears the claim, so
+// one stopped part way leaves the claim with a release newer than it: that
+// release is no floor, and the landing's own merge still keeps the claim.
+func TestReapTakesNoFloorFromADoneRelease(t *testing.T) {
+	_, b, bdB := reapWorld(t, "x-1")
+	claim := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	n := bdB.beads["x-1"]
+	n.Comments = []string{"bops:claimed run=A actor=tester machine=box", "bops:released run=A reason=done op=o1"}
+	n.CommentTimes = []time.Time{claim, claim.Add(2 * time.Hour)}
+	f := &searchForge{mrs: map[string][]forge.MR{"x-1": {{URL: "https://github.com/o/r/pull/3", Title: "x-1", State: "merged", MergedAt: claim.Add(time.Hour)}}}}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.WouldRelease) != 0 || keptEvidence(out)["x-1"] == "" {
+		t.Fatalf("want x-1 kept on its landing's merge: %+v", out)
+	}
+}
+
+// A claim with no ref whose run: labels include one of unknown time is not
+// timed by the rest: that run may have claimed first, so the merge counts.
+// And a release comment without the op bops writes sets no floor.
+func TestReapTimesConservatively(t *testing.T) {
+	const older, newer = "01M8A00000000000000000000Z", "01M8G1K10KYXH1EB0J8MTVJ295"
+	_, b, bdB := reapWorld(t, "x-bare")
+	claim := time.Date(2026, 9, 20, 12, 0, 0, 0, time.UTC)
+	n := bdB.add("x-raw")
+	n.Status, n.Assignee, n.Labels = "in_progress", "someone", []string{"run:" + older, "run:" + newer}
+	n.Comments = []string{"bops:claimed run=" + newer + " actor=someone machine=box"}
+	n.CommentTimes = []time.Time{claim.Add(3 * time.Hour)}
+	bare := bdB.beads["x-bare"]
+	bare.Comments = []string{"bops:claimed run=A actor=tester machine=box", "bops:released run=A reason=abandoned"}
+	bare.CommentTimes = []time.Time{claim, claim.Add(2 * time.Hour)}
+	mr := func(id string) []forge.MR {
+		return []forge.MR{{URL: "https://github.com/o/r/pull/3", Title: id, State: "merged", MergedAt: claim.Add(time.Hour)}}
+	}
+	f := &searchForge{mrs: map[string][]forge.MR{"x-raw": mr("x-raw"), "x-bare": mr("x-bare")}}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.WouldRelease) != 0 || keptEvidence(out)["x-raw"] == "" || keptEvidence(out)["x-bare"] == "" {
+		t.Fatalf("want both kept on the merge: %+v", out)
 	}
 }

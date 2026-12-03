@@ -362,7 +362,7 @@ func (e *Env) gcCheckWork(ctx context.Context, c *gcCandidate, w *gcWork, forge 
 		if !w.fs.timeFor(ctx) {
 			return "", gcNoTime
 		}
-		ev, cut = w.fs.evidence(ctx, c.ref.ID)
+		ev, cut = w.fs.evidence(ctx, c.ref.ID, nil)
 	}
 	switch {
 	case cut:
