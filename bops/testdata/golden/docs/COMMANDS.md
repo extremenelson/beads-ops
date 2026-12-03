@@ -98,6 +98,7 @@ Output:
   "age_minutes": "int?",
   "stale_minutes": "int?",
   "retry": "string?",
+  "retry_after": "int? (unreachable, rate-limited: seconds to wait before the first retry, from a Retry-After or a rate limit's documented default)",
   "side_effects": "string?",
   "next_candidate": "string?",
   "skipped": "object[]?",

@@ -21,7 +21,7 @@ A claim is held by a git ref on `origin`, safe across machines; raw `bd update -
    cd .worktrees/<id>
    bops claim <id>
    ```
-   If `bd worktree create` refuses, use `git worktree add .worktrees/<id> -b {branch}` instead. If the outcome is `lost` or `refused`, run `git worktree remove .worktrees/<id>` and choose again: `next_candidate` names one. `held`: this run already has it; carry on. `ledger_pending: true` means you own the bead and `bops sync` will finish the bookkeeping. Never `--force` a claim: a takeover (only after `stale_minutes` idle, `.bops.json`, default 120) is a person's call.
+   If `bd worktree create` refuses, use `git worktree add .worktrees/<id> -b {branch}`. If the outcome is `lost` or `refused`, run `git worktree remove .worktrees/<id>` and choose again: `next_candidate` names one. `held`: this run already has it; carry on. `ledger_pending: true` means you own the bead and `bops sync` will finish the bookkeeping. Never `--force` a claim: a takeover (only after `stale_minutes` idle, `.bops.json`, default 120) is a person's call.
 4. **Work.** Run `bops` commands from inside the worktree until you remove it in step 7. Put the bead id in commit titles.
 5. **Note your progress.** Run `bops note` at each milestone, **at least once an hour during long turns**, and before you stop. After `stale_minutes` with no note, a claim counts as abandoned on other machines. `note` refreshes the claim, and works offline:
    ```bash
@@ -38,11 +38,11 @@ A claim is held by a git ref on `origin`, safe across machines; raw `bd update -
    ```
    `land` records evidence; it never merges or closes. `--verify` checks the PR is at that commit. Add `--forge github|gitlab` only if `--verify` says no forge is configured.
 7. **Let go.** Run `bops release <id> --reason done`, then remove the worktree with `git worktree remove .worktrees/<id>` from the main checkout.
-8. **Before you stop,** run `bops sync`, from the main checkout if you have removed the worktree.
+8. **Before you stop,** run `bops sync`, from the main checkout if the worktree is gone.
 
 ## Giving a bead back
 
-Use `bops release <id> --reason <reason>`, with your explanation in a `bops note` first.
+Run `bops note` saying why, then `bops release <id> --reason <reason>`.
 
 | Reason | When | What happens |
 |---|---|---|
@@ -62,7 +62,7 @@ Do not close beads yourself. `bops sweep` previews landed beads with merged PRs;
 - **`release --reason done` is `refused` with `no land record`:** rerun `bops land`, then release again; you still hold the bead. With no PR to land, use `--reason scope`.
 - **`lost`:** another run holds it now; `holder` says who. Stop and tell the person. A refused note's text is at `saved_to`.
 - **`sync` lists `lost_claims`:** taken over; stop work on them.
-- **`unreachable`, `git_auth`:** follow `retry`, or run the credential command in `error`. **`forge_refused`:** stop; report the forge's reason.
+- **`unreachable`, `git_auth`:** follow `retry` (`retry_after`: seconds to wait), or run the credential command in `error`. **`forge_refused`:** stop; report the forge's reason.
 - **`could not save run state`, `state lock`:** another `bops` process is busy. Retry once, shortly.
 - **`ref_contention`:** another `bops` process here has the bead briefly. Rerun after a few seconds, at most 3 times. A refused note's text is at `saved_to`.
 - **A write failed or lost its answer:** rerun it unchanged; if it landed, it answers `replayed: true`.

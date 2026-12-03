@@ -38,6 +38,7 @@ const maxPushTries = 5
 
 const (
 	retryAdvice       = "retry after 30 seconds, at most 3 times, then stop and report it"
+	waitAdvice        = "the remote asked to wait: retry after retry_after seconds, doubling the wait each time to at most 900, at most 3 times, then stop and report it"
 	contentionAdvice  = "another process is updating this bead; retry in a few seconds, at most 3 times, then stop and report it"
 	sideEffectsAdvice = "no ledger writes were made; if the ref was written, the local journal records it and the next claim or sync settles it"
 )
@@ -578,7 +579,11 @@ type ClaimOut struct {
 	AgeMinutes    int     `json:"age_minutes,omitempty"`
 	StaleMinutes  int     `json:"stale_minutes,omitempty"`
 	Retry         string  `json:"retry,omitempty"`
-	SideEffects   string  `json:"side_effects,omitempty"`
+	// RetryAfter is, on unreachable, the seconds to wait before the retry
+	// Retry advises: the lock remote's Retry-After, or a rate limit's
+	// documented default; omitted when the remote named neither.
+	RetryAfter  int    `json:"retry_after,omitempty"`
+	SideEffects string `json:"side_effects,omitempty"`
 	// NextCandidate is, on lost or refused, the bead `next` would offer now.
 	NextCandidate string `json:"next_candidate,omitempty"`
 	// Skipped lists, for claim --next, the candidates lost or refused first.
@@ -610,6 +615,9 @@ func (o *ClaimOut) fail(err error) (*ClaimOut, error) {
 	switch lock.CodeOf(err) {
 	case lock.CodeUnreachable, lock.CodeAuth:
 		o.Outcome, o.Retry, o.SideEffects = OutcomeUnreachable, retryAdvice, sideEffectsAdvice
+		if o.RetryAfter = lock.RetryAfterOf(err); o.RetryAfter > 0 {
+			o.Retry = waitAdvice
+		}
 	case lock.CodeForgeRefused:
 		o.SideEffects = sideEffectsAdvice // no retry: it lasts until a person acts
 	case lock.CodeContention:
