@@ -1122,6 +1122,15 @@ const contractVersion = 1
 
 var hexSHA = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
 
+// showSHA is a landed sha, which is ledger text, as a line shows it: itself
+// when it is a lowercase hex commit id, else a placeholder.
+func showSHA(sha string) string {
+	if hexSHA.MatchString(sha) {
+		return sha
+	}
+	return "(not a hex commit id)"
+}
+
 // LandOut is the `land` output.
 type LandOut struct {
 	ID       string        `json:"id"`
@@ -1344,9 +1353,14 @@ type SweepOut struct {
 	DryRun     bool     `json:"dry_run"`
 	Closed     []string `json:"closed"`
 	WouldClose []string `json:"would_close"`
-	Pending    []string `json:"pending"`
-	Unknown    []string `json:"unknown"`
-	Warnings   []string `json:"warnings,omitempty"`
+	// WouldCloseOnly is the --only entry for each would_close id, in the same
+	// order: id@sha, the latest landed sha the preview judged, so a real run
+	// closes the bead only through that landing; the bare id when that sha is
+	// not a lowercase hex commit id (ledger text, so not offered to a shell).
+	WouldCloseOnly []string `json:"would_close_only"`
+	Pending        []string `json:"pending"`
+	Unknown        []string `json:"unknown"`
+	Warnings       []string `json:"warnings,omitempty"`
 	// InvalidIDs lists the in-progress beads left out because their id is not
 	// a valid bead id, up to InvalidIDsMax of them, as stale, status, reap and
 	// gc do. They never change the exit status.
@@ -1383,24 +1397,21 @@ func Sweep(ctx context.Context, env *Env, f forge.Forge, dryRun bool) (*SweepOut
 	return SweepOnly(ctx, env, f, dryRun, nil)
 }
 
-// SweepOnly is Sweep limited to the bead ids in only, normally the ones a
-// preview listed under would_close, so a person's real run closes what they
-// approved and nothing it found since; nil means every landing. A named bead
-// gets every check an unnamed one does, again at real-run time (the pull, the
-// forge's merge state, the re-read under the bead lock). One that is not an
-// in-progress landing any more is listed under pending with a warning, unless
-// it is closed already (a warning only). A real run that leaves a named bead
-// under pending or unknown is negative.
+// SweepOnly is Sweep limited to the bead ids in only, normally the
+// would_close_only entries a preview listed, so a person's real run closes
+// what they approved and nothing it found since; nil means every landing. An
+// entry is an id, or id@sha to pin the landing too: the bead closes only while
+// sha is its latest landed sha. A named bead gets every check an unnamed one
+// does, again at real-run time (the pull, the forge's merge state, the re-read
+// under the bead lock). One landed again since its pin, or that is not an
+// in-progress landing any more, is listed under pending with a warning,
+// unless it is closed already (a warning only). A real run that leaves a
+// named bead under pending or unknown is negative.
 func SweepOnly(ctx context.Context, env *Env, f forge.Forge, dryRun bool, only []string) (*SweepOut, error) {
-	out := &SweepOut{DryRun: dryRun, Closed: []string{}, WouldClose: []string{}, Pending: []string{}, Unknown: []string{}, InvalidIDs: []InvalidID{}}
-	var named []string
-	for _, id := range only {
-		if err := lock.ValidateID(id); err != nil {
-			return out, err
-		}
-		if !slices.Contains(named, id) {
-			named = append(named, id)
-		}
+	out := &SweepOut{DryRun: dryRun, Closed: []string{}, WouldClose: []string{}, WouldCloseOnly: []string{}, Pending: []string{}, Unknown: []string{}, InvalidIDs: []InvalidID{}}
+	named, pins, err := parsePinned(only, onlyPin{"sha", "a landed sha after @ (7 to 64 lowercase hex digits)", hexSHA.MatchString})
+	if err != nil {
+		return out, err
 	}
 	if only != nil && len(named) == 0 {
 		// An empty list must not widen into every landing.
@@ -1455,6 +1466,12 @@ func SweepOnly(ctx context.Context, env *Env, f forge.Forge, dryRun bool, only [
 			continue
 		}
 		last := landed[len(landed)-1]
+		if pin, ok := pins[i.ID]; ok && last.SHA != pin {
+			// Landed again since the preview: not the landing the person saw.
+			out.Pending = append(out.Pending, i.ID)
+			out.Warnings = append(out.Warnings, i.ID+": latest landed sha "+showSHA(last.SHA)+" is not "+pin+" that --only named, so sweep does not close it; run sweep --dry-run again")
+			continue
+		}
 		switch f.IsMerged(ctx, last.Ref) {
 		case forge.No:
 			out.Pending = append(out.Pending, i.ID)
@@ -1470,7 +1487,7 @@ func SweepOnly(ctx context.Context, env *Env, f forge.Forge, dryRun bool, only [
 	}
 	for _, id := range named {
 		if !found[id] {
-			env.sweepGone(ctx, id, out)
+			env.sweepGone(ctx, id, pins[id], out)
 		}
 	}
 	if !dryRun {
@@ -1518,19 +1535,24 @@ func SweepOnly(ctx context.Context, env *Env, f forge.Forge, dryRun bool, only [
 	return out, errors.Join(failures...)
 }
 
-// sweepGone sorts a bead --only named that is not an in-progress landing:
+// sweepGone sorts a bead --only named, pinned to landed sha pin if not "",
+// that is not an in-progress landing:
 // closed already (a rerun of a run cut short), what was asked for holds and it
 // is a warning only; unreadable, under unknown; otherwise under pending. Sweep pushes only
 // what it closed itself, so a close an earlier run could not push is left to
 // bops sync, which the warning names: pushing here would publish whatever else
 // the local ledger holds, from a run that closed nothing.
-func (e *Env) sweepGone(ctx context.Context, id string, out *SweepOut) {
+func (e *Env) sweepGone(ctx context.Context, id, pin string, out *SweepOut) {
 	cur, err := e.show(ctx, id)
 	if err == nil && cur.ID != id {
 		err = fmt.Errorf("bd show returned %s", lock.ShowID(cur.ID)) // not the bead named: never its verdict
 	}
 	if err == nil && cur.Status == "closed" {
-		out.Warnings = append(out.Warnings, id+": closed already, so nothing to close (if an earlier sweep's push failed, bops sync pushes it)")
+		w := id + ": closed already, so nothing to close (if an earlier sweep's push failed, bops sync pushes it)"
+		if pin != "" { // it may have closed through another landing
+			w += "; whether it closed through landed sha " + pin + " was not checked"
+		}
+		out.Warnings = append(out.Warnings, w)
 		return
 	}
 	if err != nil { // no verdict on it: unknown, as sweepOne lists a bead it cannot re-read
@@ -1571,6 +1593,13 @@ func (e *Env) sweepOne(ctx context.Context, c sweepCandidate, refs map[string]lo
 	}
 	if dryRun {
 		out.WouldClose = append(out.WouldClose, id)
+		entry := id
+		if hexSHA.MatchString(c.last.SHA) {
+			entry += "@" + c.last.SHA
+		} else {
+			out.Warnings = append(out.Warnings, id+": its latest landed sha is not a hex commit id, so its would_close_only entry is the bare id and does not pin the landing")
+		}
+		out.WouldCloseOnly = append(out.WouldCloseOnly, entry)
 		return nil
 	}
 	unlock, err := e.lockBead(ctx, "sweep", id, &out.Warnings, 0) // a busy bead waits for the next sweep

@@ -430,11 +430,11 @@ func cmdLand(ctx context.Context, m *manifest.Manifest, args []string, asJSON bo
 func cmdSweep(ctx context.Context, m *manifest.Manifest, args []string, asJSON bool, stdout, stderr *os.File) int {
 	fs := newFlagSet("sweep", stderr)
 	dryRun := fs.Bool("dry-run", true, "report what would close without closing it")
-	only := fs.String("only", "", "comma-separated bead ids: act on these only")
+	only := fs.String("only", "", "comma-separated bead ids, or id@sha to pin the landing: act on these only")
 	fs.String("forge", "auto", "auto|github|gitlab|none")
 	fs.Bool("json", false, "")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: bops sweep [--dry-run=false] [--only <id>,<id>] [--forge auto|github|gitlab|none]")
+		fmt.Fprintln(stderr, "usage: bops sweep [--dry-run=false] [--only <id>[@<sha>],<id>] [--forge auto|github|gitlab|none]")
 		return exitUsage
 	}
 	ids, ok := onlyIDs(fs, *only)

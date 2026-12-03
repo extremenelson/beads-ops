@@ -449,26 +449,40 @@ func (c StaleClaim) runLabels() (pin, largest string, bad bool) {
 // the runs pinned by id@run entries. An id named twice must name the same
 // run, or none both times.
 func parseOnly(entries []string) (ids []string, pins map[string]string, err error) {
+	return parsePinned(entries, onlyPin{"run", "a run after @ that can be pinned (A-Z a-z 0-9 . _ : -)", validRun})
+}
+
+// onlyPin is what an id@pin --only entry pins: reap's run, or sweep's landed
+// sha.
+type onlyPin struct {
+	name, want string // "run"; what a valid one is, for the refusal
+	valid      func(string) bool
+}
+
+// parsePinned splits --only entries into bead ids, in order and once each,
+// and the pins of id@pin entries. An id named twice must name the same pin,
+// or none both times.
+func parsePinned(entries []string, p onlyPin) (ids []string, pins map[string]string, err error) {
 	pins = map[string]string{}
 	pinned := map[string]string{} // as given, "" for a bare id
 	for _, e := range entries {
-		id, run, hasRun := strings.Cut(e, "@")
+		id, pin, hasPin := strings.Cut(e, "@")
 		if err := lock.ValidateID(id); err != nil {
 			return nil, nil, err
 		}
-		if hasRun && !validRun(run) {
-			return nil, nil, &lock.Error{Code: lock.CodeBadID, Err: fmt.Errorf("%q does not name a run after @ that can be pinned (A-Z a-z 0-9 . _ : -); pass the bare id %s instead", e, id)}
+		if hasPin && !p.valid(pin) {
+			return nil, nil, &lock.Error{Code: lock.CodeBadID, Err: fmt.Errorf("%q does not name %s; pass the bare id %s instead", e, p.want, id)}
 		}
 		if prev, seen := pinned[id]; seen {
-			if prev != run {
-				return nil, nil, fmt.Errorf("%w: --only names %s twice, with different runs", ErrPrecondition, id)
+			if prev != pin {
+				return nil, nil, fmt.Errorf("%w: --only names %s twice, with different %ss", ErrPrecondition, id, p.name)
 			}
 			continue
 		}
-		pinned[id] = run
+		pinned[id] = pin
 		ids = append(ids, id)
-		if hasRun {
-			pins[id] = run
+		if hasPin {
+			pins[id] = pin
 		}
 	}
 	return ids, pins, nil

@@ -1060,7 +1060,7 @@ func TestPrintKVListsNoInvalidIDToPaste(t *testing.T) {
 			[]string{"would_delete=x-1\n", "kept=" + strings.Join(shown, ",") + "\n"}},
 		{"stale", &intent.StaleOut{Stale: stale}, []string{"stale=" + strings.Join(shown, ",") + "\n"}},
 		// invalid_ids already holds the ShowID form: printed once, not escaped again.
-		{"sweep", &intent.SweepOut{InvalidIDs: invalid}, []string{"invalid_ids=" + strings.Join(shown, ",") + ",invalid-id:invalid-id\\x3ax\\x3bid,invalid-id:invalid-id\\x3aab\\x5c\n"}},
+		{"sweep", &intent.SweepOut{InvalidIDs: invalid, WouldCloseOnly: []string{"x-1@abc1234", "x-2"}}, []string{"would_close_only=x-1@abc1234,x-2\n", "invalid_ids=" + strings.Join(shown, ",") + ",invalid-id:invalid-id\\x3ax\\x3bid,invalid-id:invalid-id\\x3aab\\x5c\n"}},
 	} {
 		f, err := os.CreateTemp(t.TempDir(), "out")
 		if err != nil {

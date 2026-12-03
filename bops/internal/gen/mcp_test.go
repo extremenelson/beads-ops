@@ -88,7 +88,7 @@ func TestMCPPreviewsAreReadOnlyAndClaimTakesNoForce(t *testing.T) {
 		t.Errorf("RealRun(gc) = %q", got)
 	}
 	sweep, _ := m.Lookup("sweep")
-	if got := gen.RealRun(sweep); got != "bops sweep --dry-run=false --only <id>,... (the would_close ids)" {
+	if got := gen.RealRun(sweep); got != "bops sweep --dry-run=false --only <only>,... (the would_close_only entries: <id>@<sha>, pinning the landing shown)" {
 		t.Errorf("RealRun(sweep) = %q", got)
 	}
 }
