@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/extremenelson/beads-ops/bops/internal/ledger"
 )
 
 // Only a name carrying the whole id counts, a remote first; this checkout's
@@ -85,5 +87,25 @@ func TestShellWordsQuotesWhatTheLedgerMayHold(t *testing.T) {
 	want := `update x-1 --assignee '' --add-label 'run:x;rm -rf ~' --add-label 'it'\''s' --remove-label run:01ABC`
 	if got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+// newestMR reports merge requests only: a commit or note: landing (land
+// --forge none) is skipped for an older landed PR, else a URL in the text.
+func TestNewestMRSkipsLandingsWithNoMergeRequest(t *testing.T) {
+	const pr = "https://github.com/o/r/pull/7"
+	for _, c := range []struct {
+		name   string
+		landed []ledger.Landed
+		notes  string
+		want   string
+	}{
+		{"a PR before a note", []ledger.Landed{{Ref: pr}, {Ref: "note:x"}}, "", pr},
+		{"a commit only, a PR in the notes", []ledger.Landed{{Ref: "abc1234"}}, "see https://github.com/o/r/pull/9", "https://github.com/o/r/pull/9"},
+		{"a note only", []ledger.Landed{{Ref: "note:x"}}, "", ""},
+	} {
+		if got := newestMR(c.landed, c.notes, nil); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
 	}
 }

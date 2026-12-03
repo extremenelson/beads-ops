@@ -764,3 +764,27 @@ func TestSweepOnlyPinnedClosedAlreadySaysThePinWasNotChecked(t *testing.T) {
 		t.Errorf("warnings %q, want %q", out.Warnings, want)
 	}
 }
+
+// A landing with no merge request (land --forge none) is pending with a
+// warning, never asked of the forge; a ref of no kind land writes (a hand edit,
+// say) is unknown, as the forge would answer, not taken for one.
+func TestSweepNeverAsksTheForgeAboutALandingWithNoMergeRequest(t *testing.T) {
+	list := "[" + landedBead("x-note", `["bops:landing"]`, "note:rotated-key") + "," +
+		landedBead("x-commit", `["bops:landing"]`, "0123456789abcdef0123456789abcdef01234567") + "," +
+		landedBead("x-odd", `["bops:landing"]`, "pr one") + "]"
+	b := &bdx.Fake{Responses: map[string][]byte{"list --status in_progress --limit 0 --json": []byte(list)}}
+	f := &fakeForge{merged: map[string]forge.Merged{}}
+	out, err := intent.Sweep(context.Background(), sweepEnv(t, b), f, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(out.Pending, ",") != "x-note,x-commit" || strings.Join(out.Unknown, ",") != "x-odd" || len(out.WouldClose) != 0 {
+		t.Fatalf("%+v", out)
+	}
+	if f.calls != 1 {
+		t.Errorf("forge calls = %d, want 1 (x-odd only)", f.calls)
+	}
+	if w := strings.Join(out.Warnings, ";"); strings.Count(w, "a lead closes it with bd close") != 2 {
+		t.Errorf("warnings = %v", out.Warnings)
+	}
+}

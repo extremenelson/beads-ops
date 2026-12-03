@@ -213,18 +213,18 @@ Record that work reached its destination
 
 | Arg | Type | Default | Doc |
 |---|---|---|---|
-| `--forge` | enum: auto \| github \| gitlab \| none | `auto` |  |
+| `--forge` | enum: auto \| github \| gitlab \| none | `auto` | The forge --verify asks; none, given here, also takes a commit or note: ref. |
 | `<id>` (positional) | string |  |  |
-| `--op-id` | string? |  | As for note. A repeat of the same ref and sha adds no record; the op id also answers one retried after the release. A replay pushes the ledger again. |
-| `--ref` | url |  |  |
-| `--sha` | string |  |  |
-| `--verify` | bool | `false` |  |
+| `--op-id` | string? |  | As for note. A repeat of the newest landing's ref and sha adds no record (an older one is appended again, so the newest landing decides); the op id also answers one retried after the release. A replay pushes the ledger again. |
+| `--ref` | string |  | The merge request's http(s) URL. With --forge none, for work with no merge request, also a commit sha, recorded as the full id it names in this clone, or note:<text> (letters, digits and ._:/#-, no //), which sweep never closes: a lead closes it with bd close. |
+| `--sha` | string? |  | The commit the work landed as. Required, except for a commit ref, whose commit it defaults to and must name. |
+| `--verify` | bool | `false` | Check the ref first: the merge request is at sha on the forge; a commit ref is on a branch of the lock remote, after a pruning fetch made before the bead lock; a note checks nothing, with a warning. |
 
-Preconditions: this run holds the bead and its ref still matches; no other bops process on this machine is working on the bead (waits up to 10 seconds, then ref_contention).
+Preconditions: this run holds the bead and its ref still matches; a ref that is not an http(s) URL: --forge none given; no other bops process on this machine is working on the bead (waits up to 10 seconds, then ref_contention).
 
 Never: merge, push a branch, close.
 
-Wraps: `bd comments <id> --json (op id check, when not held or a repeat)`, `bd update <id> --metadata @<file> (merge bops.landed)`, `bd comments add <id>`, `bd dolt commit, then bd dolt push (up to 5 tries, each after the first preceded by bd dolt pull)`.
+Wraps: `a commit ref, before the bead lock: git fetch --prune <lock.remote> (with --verify), git rev-parse --verify <ref>^{commit}, git for-each-ref --contains <sha> refs/remotes/<lock.remote>/ (with --verify)`, `bd comments <id> --json (op id check, when not held or a repeat)`, `bd update <id> --metadata @<file> (merge bops.landed)`, `bd comments add <id>`, `bd dolt commit, then bd dolt push (up to 5 tries, each after the first preceded by bd dolt pull)`.
 
 Output:
 
@@ -258,7 +258,7 @@ Close landed beads whose refs are merged
 
 Agents: preview only. The MCP tool is served read-only, without `--enable-writes`, and refuses `dry-run: false`; the generated skills tell the agent to leave the real run to a person (instructions only: an agent with a shell can still type it). `--dry-run=false` runs at the CLI, decided by a person (or a job a person scheduled).
 
-Never: close a bead --only did not name, when it is given, close a bead through a landing other than the one its --only <id>@<sha> entry pinned (it is listed under pending), skip a bops:landing bead with no landed record (it is listed under unknown, or under invalid_ids when its id is not a valid bead id), wait for a bead another bops process on this machine is working on (it is listed under unknown), close a bead that changed since sweep read it: re-held, resumed or given back (it is listed under pending).
+Never: close a bead --only did not name, when it is given, close a bead through a landing other than the one its --only <id>@<sha> entry pinned (it is listed under pending), skip a bops:landing bead with no landed record (it is listed under unknown, or under invalid_ids when its id is not a valid bead id), wait for a bead another bops process on this machine is working on (it is listed under unknown), close a bead that changed since sweep read it: re-held, resumed or given back (it is listed under pending), close a bead whose latest landed ref is a commit or note: ref (land --forge none), or ask the forge about it: it is listed under pending, with a warning, for a lead's bd close.
 
 Wraps: `bd dolt pull`, `bd list --status in_progress --limit 0 --json`, `forge.is_merged(ref)`, `git fetch --prune refs/bops/claims/*`, `bd show <id> --json (under the bead lock; and a bead --only named that is not an in-progress landing)`, `git push (lease): delete the ref`, `bd close <id> --reason 'merged via <ref> (<sha>)'`, `bd label remove <id> bops:landing (after the close; a failure is a warning)`, `bd dolt commit, then bd dolt push (up to 5 tries, each after the first preceded by bd dolt pull)`.
 

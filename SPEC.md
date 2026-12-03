@@ -37,7 +37,7 @@ Non-goals: `bops` is not a tracker, not a sync protocol, not a merge tool, and n
 | **note** | milestone state written while *keeping* the claim; also refreshes the claim ref's time | release |
 | **renew** | refreshes the claim ref's time and nothing else: no ledger write; an orchestrator's heartbeat | note |
 | **release** | returning a claim with a classified reason; the claim ref is deleted and the bead goes back to the pool, except `done`, which keeps the ref as `landing`. `done` needs a landed record (`land` first): without one it is refused (exit 3) before the ref or the ledger changes, in both lock modes, and the hold is kept | close |
-| **land** | recording evidence that work reached its destination (PR/MR URL + sha); **never** performs the merge | close |
+| **land** | recording evidence that work reached its destination (PR/MR URL + sha; with `--forge none`, for work with no PR, a commit sha or `note:<text>`, which `sweep` never closes: a lead does, with `bd close`); **never** performs the merge | close |
 | **landing** | a bead released `done` whose PR is not yet merged; its ref has `state=landing` and only `sweep` or `claim --resume` acts on it | held |
 | **close** | terminal status; only `bops sweep` or a human closes, never a worker mid-run | land |
 | **gate** | a beads gate (`bd gate`: human, timer, CI, PR) that blocks progress | dep |
@@ -107,7 +107,7 @@ bops:note run=<ulid> op=<op-id>
 <free text, ≥1 line; last paragraph SHOULD start with NEXT: / BLOCKER: / KEY DECISION: / REF:>
 bops:released run=<ulid> reason=<done|blocked|scope|abandoned|human> op=<op-id>
 [<optional free text from --file <path> or --file - (stdin); written only with a successful release>]
-bops:landed run=<ulid> ref=<url> sha=<sha> op=<op-id>
+bops:landed run=<ulid> ref=<url|commit-sha|note:text> sha=<sha> op=<op-id>
 bops:heartbeat run=<ulid>            (only if lease heartbeats are configured to be recorded)
 ```
 
@@ -118,7 +118,7 @@ bops:heartbeat run=<ulid>            (only if lease heartbeats are configured to
 ```json
 { "bops": {
     "contract": 1,
-    "landed":  [{ "ref": "<url>", "sha": "<sha>", "run": "<ulid>", "at": "<iso8601>" }],
+    "landed":  [{ "ref": "<url|commit-sha|note:text>", "sha": "<sha>", "run": "<ulid>", "at": "<iso8601>" }],
     "acceptance_checked_at": "<iso8601>"
 } }
 ```
@@ -202,7 +202,7 @@ Rules the bead alone cannot answer (W09 needs comments, W10 needs the whole list
 
 ## 7. Forge adapter
 
-Only `sweep`, `reap` and (optionally) `land --verify` touch a forge. Adapter interface: `is_merged(ref) → true|false|unknown`, `ref_sha(ref)`, and for `github` and `gitlab` `search_mrs(text) → [{url, title, branch, state: open|merged|closed}]` (at most 100; a full page is reported incomplete) in the repository named by the lock remote's URL, which `reap` uses for a stale claim with no other evidence, before and after its takeover, and treats a failure, a 20 s timeout or an incomplete page with no match as evidence. Implementations: `github` (`gh api`, and `gh pr list --search` for `search_mrs`), `gitlab` (`glab api`), `none`. Selection: `--forge` when given, else `forge` in config (§10), else (`auto`) inferred from the host of `git remote get-url <lock.remote>` (default `origin`), github or gitlab by name and `none` otherwise or when that remote is missing. Inference reads `lock.remote` even under `lock.mode: none`: it is the remote the repo is configured to share through. Nothing else in `bops` knows what a PR is.
+Only `sweep`, `reap` and (optionally) `land --verify` touch a forge. `land --forge none` also takes a ref that is no merge request, for work finished without one: a commit sha, which must name a commit in this clone and is recorded as its full id (`--sha` defaults to it and must name the same commit; `--verify` first fetches the lock remote with `--prune`, before the bead lock, and requires the commit on one of its branches) or `note:` and 1-200 of `[A-Za-z0-9._:/#-]`, starting alphanumeric, with no `//` (`--sha` required; `--verify` checks nothing and warns). `land` adds no record only for a repeat of the newest landing; an older ref and sha landed again is appended, so the newest landing is always the one `sweep` judges. `sweep` never asks the forge about such a landing: it lists it under `pending` with a warning, for a lead's `bd close`. Adapter interface: `is_merged(ref) → true|false|unknown`, `ref_sha(ref)`, and for `github` and `gitlab` `search_mrs(text) → [{url, title, branch, state: open|merged|closed}]` (at most 100; a full page is reported incomplete) in the repository named by the lock remote's URL, which `reap` uses for a stale claim with no other evidence, before and after its takeover, and treats a failure, a 20 s timeout or an incomplete page with no match as evidence. Implementations: `github` (`gh api`, and `gh pr list --search` for `search_mrs`), `gitlab` (`glab api`), `none`. Selection: `--forge` when given, else `forge` in config (§10), else (`auto`) inferred from the host of `git remote get-url <lock.remote>` (default `origin`), github or gitlab by name and `none` otherwise or when that remote is missing. Inference reads `lock.remote` even under `lock.mode: none`: it is the remote the repo is configured to share through. Nothing else in `bops` knows what a PR is.
 
 ## 8. Harness bindings (generated)
 

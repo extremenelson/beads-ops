@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/bdx"
 	"github.com/extremenelson/beads-ops/bops/internal/forge"
@@ -44,10 +46,15 @@ type metaRunner struct {
 	bdx.Fake
 	metadata string
 	event    string // the bops:landed comment
+	ref, sha string // the event's ref and sha; "" is prURL and sha
 }
 
 func (r *metaRunner) Run(ctx context.Context, args ...string) ([]byte, error) {
-	if len(args) == 4 && args[0] == "comments" && args[1] == "add" && strings.HasPrefix(args[3], "bops:landed run=RUN1 ref="+prURL+" sha="+sha+" op=") {
+	ref, s := r.ref, r.sha
+	if ref == "" {
+		ref, s = prURL, sha
+	}
+	if len(args) == 4 && args[0] == "comments" && args[1] == "add" && strings.HasPrefix(args[3], "bops:landed run=RUN1 ref="+ref+" sha="+s+" op=") {
 		r.Calls = append(r.Calls, args)
 		r.event = args[3]
 		return []byte(``), nil
@@ -227,5 +234,193 @@ func TestLandRepeatOfAnotherRunsLandingPostsNoEvent(t *testing.T) {
 	}
 	if w := writeCalls(r.Calls); len(w) != 0 || r.event != "" {
 		t.Errorf("must not write; calls = %v", w)
+	}
+}
+
+// With --forge none, land takes a note:<text> ref (and a commit sha, which
+// the rig tests below cover, as it is resolved in git); without it, or in
+// another shape, it refuses before any call.
+func TestLandRefWithNoMergeRequest(t *testing.T) {
+	const note = "note:rotated-the-deploy-key"
+	for _, tc := range []struct {
+		name string
+		o    intent.LandOpts
+		ok   bool
+	}{
+		{"a commit without --forge none", intent.LandOpts{Ref: "abc1234def", SHA: "abc1234def"}, false},
+		{"a note without --forge none", intent.LandOpts{Ref: note, SHA: sha}, false},
+		{"a note with a space", intent.LandOpts{Ref: "note:rotated the key", SHA: sha, NoForge: true}, false},
+		{"an empty note", intent.LandOpts{Ref: "note:", SHA: sha, NoForge: true}, false},
+		{"a note with a quote", intent.LandOpts{Ref: `note:a"b`, SHA: sha, NoForge: true}, false},
+		{"a note holding a URL", intent.LandOpts{Ref: "note:see//host/o/r/pull/5", SHA: sha, NoForge: true}, false},
+		{"a note with no sha", intent.LandOpts{Ref: note, NoForge: true}, false},
+		{"an upper-case commit", intent.LandOpts{Ref: "ABC1234", NoForge: true}, false},
+		{"a PR URL with no sha", intent.LandOpts{Ref: prURL, NoForge: true}, false},
+		{"a note and a sha", intent.LandOpts{Ref: note, SHA: sha, NoForge: true}, true},
+		{"a PR URL still lands", intent.LandOpts{Ref: prURL, SHA: sha, NoForge: true}, true},
+	} {
+		r := landRunner(heldWith(`{}`))
+		r.ref, r.sha = tc.o.Ref, tc.o.SHA
+		out, err := intent.Land(context.Background(), noteEnv(r), "x-1", tc.o)
+		if !tc.ok {
+			if !errors.Is(err, intent.ErrPrecondition) || len(r.Calls) != 0 {
+				t.Errorf("%s: want a refusal before any call: %+v, %v, calls %v", tc.name, out, err, r.Calls)
+			}
+			continue
+		}
+		if err != nil || out.Outcome != intent.OutcomeLanded || out.Landed.Ref != tc.o.Ref || out.Landed.SHA != sha || r.event == "" {
+			t.Errorf("%s: %+v, %v, event %q", tc.name, out, err, r.event)
+		}
+	}
+	r := landRunner(heldWith(`{}`))
+	if _, err := intent.Land(context.Background(), noteEnv(r), "x-1", intent.LandOpts{Ref: note, NoForge: true}); err == nil || !strings.Contains(err.Error(), "note: ref needs --sha") {
+		t.Errorf("a note with no sha: %v", err)
+	}
+}
+
+// --verify of a note checks nothing and says so; it never asks the forge.
+func TestLandVerifyOfANoteChecksNothingAndSaysSo(t *testing.T) {
+	const note = "note:ledger-only"
+	r := landRunner(heldWith(`{}`))
+	r.ref, r.sha = note, sha
+	f := &fakeForge{err: errors.New("no forge configured")}
+	out, err := intent.Land(context.Background(), noteEnv(r), "x-1", intent.LandOpts{Ref: note, SHA: sha, NoForge: true, Verify: f})
+	if err != nil || out.Outcome != intent.OutcomeLanded {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if f.calls != 0 {
+		t.Errorf("forge calls = %d, want 0", f.calls)
+	}
+	if !strings.Contains(strings.Join(out.Warnings, ";"), "--verify checked nothing") {
+		t.Errorf("warnings = %v", out.Warnings)
+	}
+}
+
+// A commit ref is resolved in git to the full id it names: an unknown one, or
+// a --sha naming another commit, is refused; --verify needs it on a branch of
+// the lock remote, after a pruning fetch, so a deleted branch does not count.
+func TestLandCommitRefIsResolvedAndVerified(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	commit(t, a.dir)
+	older := git(t, a.dir, "rev-parse", "HEAD")
+	commit(t, a.dir)
+	head := git(t, a.dir, "rev-parse", "HEAD")
+	git(t, a.dir, "tag", "beefcafe") // a tag whose name is hex
+	land := func(ref, s string, verify bool) (*intent.LandOut, error) {
+		o := intent.LandOpts{Ref: ref, SHA: s, NoForge: true}
+		if verify {
+			o.Verify = &fakeForge{}
+		}
+		return intent.Land(bg, a.env, "x-1", o)
+	}
+	for _, tc := range []struct {
+		name, ref, sha, want string
+		verify               bool
+	}{
+		{"an unknown commit", "deadbeefdeadbeef", "", "names no commit", false},
+		{"a number, not a commit", "1234567", "", "names no commit", false},
+		{"another commit's sha", head[:12], older, "is not the commit ref", false},
+		{"a tag's hex name", "beefcafe", "", "names no commit", false},
+		{"a sha that is no hex", head[:12], "HEAD", "not a lowercase hex commit id", false},
+		{"an unpushed commit, verified", head[:12], "", "on no branch", true},
+	} {
+		if _, err := land(tc.ref, tc.sha, tc.verify); !errors.Is(err, intent.ErrPrecondition) || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want %q", tc.name, err, tc.want)
+		}
+	}
+	git(t, a.dir, "push", "-q", "origin", "HEAD:refs/heads/work/x-1")
+	git(t, a.dir, "fetch", "-q", "origin")
+	other := filepath.Join(t.TempDir(), "other")
+	git(t, filepath.Dir(other), "clone", "-q", remote, other)
+	git(t, other, "push", "-q", "origin", ":refs/heads/work/x-1") // deleted there; A's tracking ref stays
+	if _, err := land(head[:12], "", true); !errors.Is(err, intent.ErrPrecondition) || !strings.Contains(err.Error(), "on no branch") {
+		t.Errorf("a commit on a deleted branch must not verify: %v", err)
+	}
+	git(t, a.dir, "push", "-q", "origin", "HEAD:refs/heads/work/x-1")
+	out, err := land(head[:12], head, true)
+	if err != nil || out.Outcome != intent.OutcomeLanded || out.Landed.Ref != head || out.Landed.SHA != head {
+		t.Fatalf("a short pushed commit lands as its full id: %+v, %v", out, err)
+	}
+}
+
+// A bead finished with no merge request goes through the normal bops finish:
+// land --forge none, release done. Sweep never closes it, since nothing will
+// merge; a lead's bd close does, and gc then deletes its landing ref.
+func TestLandWithNoMergeRequestIsClosedByALeadAndCollectedByGC(t *testing.T) {
+	for _, kind := range []string{"commit", "note"} {
+		t.Run(kind, func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			mustClaim(t, a, "x-1")
+			commit(t, a.dir)
+			head := git(t, a.dir, "rev-parse", "HEAD")
+			git(t, a.dir, "push", "-q", "origin", "HEAD:refs/heads/work/x-1")
+			o := intent.LandOpts{Ref: head, NoForge: true, Verify: &fakeForge{}}
+			if kind == "note" {
+				o = intent.LandOpts{Ref: "note:rotated-the-key", SHA: head, NoForge: true}
+			}
+			if out, err := intent.Land(bg, a.env, "x-1", o); err != nil || out.Outcome != intent.OutcomeLanded {
+				t.Fatalf("land: %+v, %v", out, err)
+			}
+			a.env.Lock.Now = func() time.Time { return time.Now().UTC().Add(-30 * time.Minute) } // the lead closes it later
+			if rel, err := intent.Release(bg, a.env, "x-1", "done"); err != nil || rel.Outcome != intent.OutcomeReleased {
+				t.Fatalf("release: %+v, %v", rel, err)
+			}
+			a.env.Lock.Now = nil
+			for _, dry := range []bool{true, false} {
+				sw, err := intent.Sweep(bg, a.env, mergedForge{}, dry)
+				if err != nil || len(sw.WouldClose)+len(sw.Closed) != 0 || strings.Join(sw.Pending, ",") != "x-1" ||
+					!strings.Contains(strings.Join(sw.Warnings, ";"), "a lead closes it with bd close") {
+					t.Fatalf("sweep (dry %v) must leave it for a lead: %+v, %v", dry, sw, err)
+				}
+			}
+			if bd.beads["x-1"].Status == "closed" || liveSHA(t, a, "x-1") == "" {
+				t.Fatal("sweep closed the bead or deleted its ref")
+			}
+			n := bd.beads["x-1"] // the lead's bd close
+			n.Status, n.Updated = "closed", time.Now().UTC()
+			g := client(t, remote, "G", bd)
+			gc, err := intent.GC(bg, g.env, intent.GCOpts{})
+			if err != nil || gcIDs(gc.Deleted) != "x-1" {
+				t.Fatalf("gc: %+v, %v", gc, err)
+			}
+			if liveSHA(t, a, "x-1") != "" {
+				t.Error("the landing ref survived gc")
+			}
+		})
+	}
+}
+
+// The newest landing decides. A PR landed after a note is swept closed once it
+// merges, and so is a PR landed again after a note that followed it: landing
+// an older ref and sha anew appends it, where it once matched the old record.
+func TestLandingAPRAfterANoteLetsSweepCloseIt(t *testing.T) {
+	for _, order := range [][]string{{"note", "pr"}, {"pr", "note", "pr"}} {
+		t.Run(strings.Join(order, ","), func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			mustClaim(t, a, "x-1")
+			for _, ref := range order {
+				o := intent.LandOpts{Ref: prRef, SHA: prSHA}
+				if ref == "note" {
+					o = intent.LandOpts{Ref: "note:operator-step", SHA: prSHA, NoForge: true}
+				}
+				if out, err := intent.Land(bg, a.env, "x-1", o); err != nil || out.Outcome != intent.OutcomeLanded || out.Replayed {
+					t.Fatalf("land %s: %+v, %v", ref, out, err)
+				}
+			}
+			if rel, err := intent.Release(bg, a.env, "x-1", "done"); err != nil || rel.Outcome != intent.OutcomeReleased {
+				t.Fatalf("release: %+v, %v", rel, err)
+			}
+			sw, err := intent.Sweep(bg, a.env, mergedForge{}, false)
+			if err != nil || strings.Join(sw.Closed, ",") != "x-1" {
+				t.Fatalf("sweep: %+v, %v", sw, err)
+			}
+		})
 	}
 }

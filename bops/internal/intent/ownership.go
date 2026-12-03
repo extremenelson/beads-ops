@@ -1861,7 +1861,7 @@ func (e *Env) refuseUnlanded(cur *ledger.Issue, id, reason, sha string, out *Rel
 		return false, nil
 	}
 	out.Outcome = OutcomeRefused
-	out.Detail = id + " has no land record: run `bops land " + id + " --ref <pr-url> --sha <sha>` first, or give it back with --reason scope"
+	out.Detail = id + " has no land record: run `bops land " + id + " --ref <pr-url> --sha <sha>` first (with no PR, `--forge none --ref <commit-sha>|note:<text>`), or give it back with --reason scope"
 	e.event("release", id, "land_check", OutcomeRefused, sha, nil)
 	return true, nil
 }

@@ -1,6 +1,7 @@
 package ledger
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -89,5 +90,25 @@ func TestDecodeCommentIDRawAndEnvelope(t *testing.T) {
 		if id, err := DecodeCommentID(fixture(t, f)); err != nil || id == "" {
 			t.Errorf("%s: id %q, err %v", f, id, err)
 		}
+	}
+}
+
+// Only a repeat of the newest landing adds nothing; an older ref and sha
+// landed again is appended, so the newest landing is always the last.
+func TestMergeLandedDedupesOnlyTheNewestLanding(t *testing.T) {
+	pr := Landed{Ref: "https://github.com/o/r/pull/1", SHA: "abc1234", Run: "R", At: "t1"}
+	note := Landed{Ref: "note:step", SHA: "abc1234", Run: "R", At: "t2"}
+	i := &Issue{ID: "x-1", Metadata: json.RawMessage(`{"bops":{"landed":[{"ref":"note:step","sha":"abc1234","run":"R","at":"t2"}]}}`)}
+	if merged, existing, err := MergeLanded(i, note, 1); err != nil || existing == nil || merged != nil {
+		t.Fatalf("a repeat of the newest: %s, %+v, %v", merged, existing, err)
+	}
+	i.Metadata = json.RawMessage(`{"bops":{"landed":[{"ref":"https://github.com/o/r/pull/1","sha":"abc1234","run":"R","at":"t1"},{"ref":"note:step","sha":"abc1234","run":"R","at":"t2"}]}}`)
+	merged, existing, err := MergeLanded(i, pr, 1)
+	if err != nil || existing != nil {
+		t.Fatalf("an older repeat: %+v, %v", existing, err)
+	}
+	got, err := (&Issue{ID: "x-1", Metadata: merged}).Landed()
+	if err != nil || len(got) != 3 || got[2] != pr {
+		t.Fatalf("landed = %+v, %v", got, err)
 	}
 }

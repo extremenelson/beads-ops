@@ -185,7 +185,7 @@ bops release demo-iq1 --reason done --json | jq '{outcome, detail}'
 ```json
 {
   "outcome": "refused",
-  "detail": "demo-iq1 has no land record: run `bops land demo-iq1 --ref <pr-url> --sha <sha>` first, or give it back with --reason scope"
+  "detail": "demo-iq1 has no land record: run `bops land demo-iq1 --ref <pr-url> --sha <sha>` first (with no PR, `--forge none --ref <commit-sha>|note:<text>`), or give it back with --reason scope"
 }
 ```
 
