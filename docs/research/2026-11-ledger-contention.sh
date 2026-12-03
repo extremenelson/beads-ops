@@ -13,17 +13,26 @@
 #       Seed an EMPTY scratch git repository (never a real project) with a
 #       ledger of <beads> beads. Run once, from one machine. Refuses a remote
 #       that has any ref, or that it cannot read.
-#   measure run    <workdir> <remote-url> <first-machine> <machines> <agents> <iters> [start-epoch]
+#   measure run    <workdir> <remote-url> <first-machine> <machines> <agents> <iters> [start]
 #       Clone the seeded remote once per local "machine" (numbered from
 #       <first-machine>) and run <agents> agents in each. Give every real
 #       machine its own <first-machine> and the same <agents>, <iters> and
-#       start-epoch (date +%s of a moment a minute ahead) to start together.
-#       Refuses a ledger that seed did not make.
-#   measure verify <workdir> <remote-url> [other-workdir...]
+#       start to start together: start is a whole epoch second (date +%s) or
+#       HH:MM in UTC (the occurrence nearest now), so two hosts in different
+#       time zones agree on it. Refuses a ledger that seed did not make.
+#   measure preflight <workdir> <remote-url>
+#       Before a run on real machines: tool versions, whether the remote is
+#       reachable with this script's isolated config (and empty or seeded),
+#       and this host's clock against an NTP server. Exits 1 on a problem.
+#   measure pack <workdir> <out.tgz>
+#       After a run: one file with what verify and report read from
+#       <workdir> (results, calls, events.jsonl, status, host), without the
+#       clones, to copy to the machine that writes the report.
+#   measure verify <workdir> <remote-url> [other-workdir|pack.tgz...]
 #       After every run has finished: a fresh clone checks each bead worked in
 #       <workdir> and the other workdirs kept its note, landed record and
 #       release (lost writes).
-#   measure report <workdir>...
+#   measure report <workdir|pack.tgz>...
 #       Latency and failure tables from one or more workdirs' results: per
 #       command, the bd dolt push calls behind them, how long a claim's
 #       display took to reach the remote (a claim does not push under
@@ -46,6 +55,8 @@
 # Env: MEASURE_DELAY_MS (default 0, whole milliseconds) sleeps before every
 # git fetch, push and ls-remote, bops's claim-ref traffic and the git calls
 # Dolt makes inside bd dolt pull/push alike, to emulate a slower link.
+# MEASURE_NTP (default pool.ntp.org) is the server preflight reads the clock
+# from. A run on two real machines: 2026-12-two-machine-runbook.md.
 #
 # Needs bash, bd, bops, git, jq and perl on PATH. <workdir> must be new, or
 # one this script made. Writes inside <workdir> and the remote:
@@ -74,7 +85,7 @@ common() {
 	"$REAL_GIT" -C "$W" rev-parse --is-inside-work-tree >/dev/null 2>&1 && die "$W is inside a git work tree: use a scratch directory"
 	for f in "$W"/* "$W"/.[!.]*; do
 		case ${f##*/} in
-		bin | config | state | tmp | seed | m[0-9]* | verify | verify.tsv | verify.c | calls.tsv | started | finished | shape | origin.git | setup.log | cases | pulls.tsv) ;;
+		bin | config | state | tmp | seed | m[0-9]* | verify | verify.tsv | verify.c | calls.tsv | started | finished | shape | start | host.txt | origin.git | setup.log | cases | pulls.tsv) ;;
 		*) die "$W holds $f, which this script did not make: use a new directory" ;;
 		esac
 	done
@@ -229,10 +240,39 @@ agent() {
 	bops_timed "$g" "$a" "$iters" - sync
 }
 
+# start_epoch START: START as a whole epoch second. 0 or a number passes
+# through; HH:MM (or HH:MMZ) is that UTC time of day, the occurrence nearest
+# now, so a time that has just passed is late, not tomorrow.
+start_epoch() {
+	case $1 in
+	'' | *[!0-9]*) ;;
+	*) echo "$1"; return ;;
+	esac
+	case $1 in
+	[0-2][0-9]:[0-5][0-9] | [0-2][0-9]:[0-5][0-9]Z) ;;
+	*) die "start must be epoch seconds or HH:MM (UTC), not '$1'" ;;
+	esac
+	perl -e 'my ($h, $m) = $ARGV[0] =~ /^(\d\d):(\d\d)/; die "hour $h\n" if $h > 23;
+		my $t = time; my $s = $t - $t % 86400 + $h * 3600 + $m * 60;
+		$s -= 86400 if $s - $t > 43200; $s += 86400 if $t - $s > 43200; print $s' "$1" ||
+		die "start must be epoch seconds or HH:MM (UTC), not '$1'"
+}
+
+# host_info: this host and the versions in play, for host.txt.
+host_info() {
+	printf 'host\t%s\n' "$(uname -srm)"
+	printf 'bd\t%s\n' "$(bd version 2>&1 | head -1)"
+	printf 'bops\t%s\n' "$(bops version 2>/dev/null | jq -r '"\(.bops // "-") \(.revision // "-")\(if .modified then " modified" else "" end)"' 2>/dev/null)"
+	printf 'git\t%s\n' "$("$REAL_GIT" --version)"
+	printf 'delay_ms\t%s\n' "${MEASURE_DELAY_MS:-0}"
+}
+
 # run_machines REMOTE FIRST MACHINES AGENTS ITERS [START]
 run_machines() {
 	local remote=$1 first=$2 n=$3 agents=$4 iters=$5 start=${6:-0} g a pids=() need m p
-	num first-machine "$first"; num machines "$n"; num agents "$agents"; num iters "$iters"; num start-epoch "$start"
+	num first-machine "$first"; num machines "$n"; num agents "$agents"; num iters "$iters"
+	start=$(start_epoch "$start") || exit 1
+	host_info >"$W/host.txt"
 	for m in "$W"/m[0-9]*; do die "$W already holds $m from an earlier run: use a new directory"; done
 	need=$(((first + n) * agents * iters))
 	g=$first
@@ -243,6 +283,7 @@ run_machines() {
 		printf 'machine\tagent\titer\tbead\tcmd\tstart\tsecs\texit\toutcome\tledger_pending\tref_pending\twarnings\n' >"$W/m$g/results.tsv"
 		g=$((g + 1))
 	done
+	echo "$start" >"$W/start"
 	if [ "$start" -gt 0 ]; then
 		local wait=$((start - $(date +%s)))
 		if [ "$wait" -gt 0 ]; then
@@ -296,6 +337,7 @@ verify() {
 	local remote=$1 b d results=()
 	shift
 	for d in "$W" "$@"; do
+		d=$(unpacked "$d") || exit 1
 		d=$(cd "$d" && pwd) || die "no workdir $d"
 		results+=("$d"/m*/results.tsv)
 	done
@@ -330,17 +372,96 @@ verify() {
 		V="$W/verify.tsv" "${results[@]}" "$W/verify.tsv"
 }
 
+# pack WORKDIR OUT: tar WORKDIR's results (not its clones or Dolt stores)
+# into OUT, under a top directory named after the workdir.
+pack() {
+	local d=$1 out=$2 base files=() f
+	[ -d "$d" ] || die "no workdir $d"
+	d=$(cd "$d" && pwd)
+	[ -f "$d/finished" ] || die "$d has no finished run to pack"
+	case $out in *.tgz | *.tar.gz) ;; *) die "pack: name the output <something>.tgz" ;; esac
+	base=${d##*/}
+	# What verify and report read; globs expand inside the workdir.
+	for f in "$d"/calls.tsv "$d"/shape "$d"/start "$d"/started "$d"/finished "$d"/host.txt "$d"/setup.log \
+		"$d"/m[0-9]*/results.tsv "$d"/m[0-9]*/beads.tsv "$d"/m[0-9]*/status.json "$d"/m[0-9]*/status.err \
+		"$d"/m[0-9]*/status.exit "$d"/m[0-9]*/runs "$d"/m[0-9]*/state/bops/*/events.jsonl \
+		"$d"/m[0-9]*/state/bops/*/events.jsonl.1; do
+		[ -e "$f" ] && files+=("$base/${f#"$d"/}")
+	done
+	tar -czf "$out" -C "${d%/*}" "${files[@]}" || die "cannot write $out"
+	echo "packed $d into $out ($(du -k "$out" | cut -f1) KB)"
+}
+
+# unpacked SET: SET itself when it is a directory; when it is a pack file,
+# the directory it unpacks to (once per pack, beside it in <pack>.d).
+unpacked() {
+	local p=$1 x top
+	if [ -d "$p" ]; then echo "$p"; return; fi
+	case $p in *.tgz | *.tar.gz) ;; *) die "no workdir or pack $p" ;; esac
+	[ -f "$p" ] || die "no pack $p"
+	x="$p.d"
+	if [ ! -d "$x" ]; then
+		{ mkdir -p "$x" && tar -xzf "$p" -C "$x"; } || { rm -rf "$x"; die "cannot unpack $p"; }
+	fi
+	top=$(find "$x" -mindepth 1 -maxdepth 1 -type d | head -2)
+	[ "$(printf '%s\n' "$top" | wc -l)" -eq 1 ] && [ -n "$top" ] || die "$p is not a pack this script made"
+	echo "$top"
+}
+
+# preflight REMOTE: tools, the remote under this script's isolated config,
+# and the clock against an NTP server.
+preflight() {
+	local remote=$1 refs skew bad=0
+	host_info | tr '\t' ' '
+	if refs=$("$REAL_GIT" ls-remote "$remote" 2>&1); then
+		if [ -z "$refs" ]; then
+			echo "remote: reachable and empty (seed it from one machine)"
+		elif printf '%s\n' "$refs" | grep -q 'refs/dolt/data$'; then
+			echo "remote: reachable and holds a ledger (seeded; run needs a ledger seed made)"
+		else
+			echo "remote: reachable, has refs but no ledger: not a scratch repository seed made"
+			bad=1
+		fi
+	else
+		echo "remote: cannot read $remote with this script's config: $refs"
+		echo "  (XDG_CONFIG_HOME is isolated, so a credential helper set in ~/.config/git or gh's config is not used: use an SSH URL)"
+		bad=1
+	fi
+	# One SNTP query (UDP 123): this host's clock minus the server's, with
+	# the round trip halved. MEASURE_NTP names another server.
+	skew=$(perl -MIO::Socket::INET -MTime::HiRes=time -e '
+		my $s = IO::Socket::INET->new(Proto => "udp", PeerAddr => $ARGV[0], PeerPort => 123) or exit 1;
+		my $t0 = time; $s->send(pack("C x47", 0x23)) or exit 1;
+		my ($r, $rin) = ("", ""); vec($rin, fileno($s), 1) = 1;
+		select($rin, undef, undef, 3) or exit 1; $s->recv($r, 48); my $t3 = time;
+		length($r) >= 48 or exit 1; my ($sec, $frac) = unpack("N2", substr($r, 40, 8));
+		printf "%.3f", ($t0 + $t3) / 2 - ($sec - 2208988800 + $frac / 2**32)' "${MEASURE_NTP:-pool.ntp.org}" 2>/dev/null)
+	if [ -n "$skew" ]; then
+		echo "clock: this host minus ${MEASURE_NTP:-pool.ntp.org} = ${skew} s (keep both machines within 1 s)"
+		perl -e 'exit(abs($ARGV[0]) <= 1 ? 0 : 1)' -- "$skew" || bad=1
+	else
+		echo "clock: no answer from ${MEASURE_NTP:-pool.ntp.org} (UDP 123); check NTP by hand"
+	fi
+	echo "utc now: $(date -u +%H:%M:%S)"
+	return "$bad"
+}
+
 # report WORKDIR...: per-command latency and outcomes, the ledger pushes
 # behind them, and where the time goes. Ops are keyed by workdir too, so two
 # local runs' machine 0 never merge.
 report() {
-	local d f rc results=() calls=()
+	local d f rc results=() calls=() sets=()
+	for d in "$@"; do f=$(unpacked "$d") || exit 1; sets+=("$f"); done
+	set -- "${sets[@]}"
 	for d in "$@"; do
 		[ -d "$d" ] || die "no workdir $d"
 		results+=("$d"/m*/results.tsv)
 		[ -f "$d/calls.tsv" ] && calls+=("$d/calls.tsv")
 		[ -f "$d/shape" ] && printf 'shape %s: first machine, machines, agents, iters, delay_ms = %s\n' "$d" "$(tr '\t' ' ' <"$d/shape")"
 		[ -f "$d/started" ] && [ -f "$d/finished" ] && echo "wall: $(($(cat "$d/finished") - $(cat "$d/started"))) s"
+		[ -s "$d/start" ] && [ "$(cat "$d/start")" -gt 0 ] && [ -f "$d/started" ] &&
+			echo "start: agreed $(cat "$d/start"), began $(cat "$d/started") ($(($(cat "$d/started") - $(cat "$d/start"))) s late)"
+		[ -f "$d/host.txt" ] && tr '\t' ' ' <"$d/host.txt" | sed 's/^/  /'
 	done
 	[ "${#results[@]}" -gt 0 ] || die "no results.tsv under $*"
 	echo
@@ -694,20 +815,29 @@ seed)
 	seed "$2" "$3"
 	;;
 run)
-	[ $# -ge 6 ] || die "usage: run <workdir> <remote-url> <first-machine> <machines> <agents> <iters> [start-epoch]"
+	[ $# -ge 6 ] || die "usage: run <workdir> <remote-url> <first-machine> <machines> <agents> <iters> [start]"
 	common "$1"
 	run_machines "$2" "$3" "$4" "$5" "$6" "${7:-0}"
 	report "$W"
 	;;
+preflight)
+	[ $# -eq 2 ] || die "usage: preflight <workdir> <remote-url>"
+	common "$1"
+	preflight "$2"
+	;;
+pack)
+	[ $# -eq 2 ] || die "usage: pack <workdir> <out.tgz>"
+	pack "$1" "$2"
+	;;
 verify)
-	[ $# -ge 2 ] || die "usage: verify <workdir> <remote-url> [other-workdir...]"
+	[ $# -ge 2 ] || die "usage: verify <workdir> <remote-url> [other-workdir|pack.tgz...]"
 	common "$1"
 	r=$2
 	shift 2
 	verify "$r" "$@"
 	;;
 report)
-	[ $# -ge 1 ] || die "usage: report <workdir>..."
+	[ $# -ge 1 ] || die "usage: report <workdir|pack.tgz>..."
 	report "$@"
 	;;
 pulls)
