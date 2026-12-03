@@ -234,6 +234,20 @@ func (n *noPush) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
 	return n.Git.Run(ctx, c)
 }
 
+// atRemoteCheck sets on at the first git remote get-url, a claim's remote
+// check, which comes after its finish of a pending release.
+type atRemoteCheck struct {
+	lock.Git
+	on bool
+}
+
+func (a *atRemoteCheck) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
+	if len(c.Args) >= 2 && c.Args[0] == "remote" && c.Args[1] == "get-url" {
+		a.on = true
+	}
+	return a.Git.Run(ctx, c)
+}
+
 // recordStuck records a ledger conflict in r's clone, as an earlier command
 // that met one would have.
 func recordStuck(t *testing.T, r *rig) {
@@ -1005,6 +1019,200 @@ func TestClaimResumeOnAStuckLedgerWarnsWhenTheHolderSettlesMeanwhile(t *testing.
 	if e, ok := c.env.Lock.Journal.Entry("x-1"); !ok || e.SHA != liveSHA(t, c, "x-1") {
 		t.Errorf("the second resume's hold = %+v, %t", e, ok)
 	}
+}
+
+// claim --resume on a clone whose conflict record is current pulls first
+// and, still stuck, fails with ledger_conflict before replacing the ref: the
+// landing ref is never displaced, so there is nothing to put back.
+func TestClaimResumeOnARecordedStuckLedgerReplacesNoRef(t *testing.T) {
+	_, b, bd, landing := resumeOnAStuckLedger(t)
+	recordStuck(t, b)
+	b.env.Lock.Git = &noPush{Git: b.git, t: t}
+	out, err := intent.ClaimResume(bg, b.env, "x-1")
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || out.Outcome != intent.OutcomeError || out.LedgerPending || out.RefPending || out.Held || out.Next != "" {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	if liveSHA(t, b, "x-1") != landing || bd.wrote("x-1") || bd.count("dolt pull") != 1 {
+		t.Errorf("the ref moved, the ledger was written or a second pull ran: %v", bd.calls)
+	}
+	if _, held := b.env.Lock.Journal.Entry("x-1"); held {
+		t.Error("the refused resume is journalled")
+	}
+	if slices.ContainsFunc(out.Warnings, isHeldPutBack) {
+		t.Errorf("a resume that replaced nothing warns of a put-back: %v", out.Warnings)
+	}
+	if rec, _ := b.store.LedgerConflict(); rec == nil {
+		t.Error("the record went though the ledger is still stuck")
+	}
+	// Logged as every pull_check event is, under claim.
+	if evs := eventsAt(t, "pull_check"); len(evs) != 1 || evs[0].Command != "claim" || evs[0].Code != lock.CodeLedgerConflict {
+		t.Errorf("pull_check events = %+v", evs)
+	}
+}
+
+// The same for another machine's hold: it stays that machine's, untouched,
+// so its journal cannot drop it in a window the resume opened.
+func TestClaimResumeOnARecordedStuckLedgerLeavesAHeldRef(t *testing.T) {
+	a, b, _ := reapWorld(t, "x-1")
+	b.env.Lock.Machine = "far"
+	mustForce(t, b, "x-1")
+	held := liveSHA(t, b, "x-1")
+	recordStuck(t, a)
+	stuckAfter(t, a.bd, 0)
+	a.bd.calls = nil
+	a.env.Lock.Git = &noPush{Git: a.git, t: t}
+	out, err := intent.ClaimResume(bg, a.env, "x-1")
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || out.Outcome != intent.OutcomeError {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	if liveSHA(t, a, "x-1") != held || a.bd.wrote("x-1") {
+		t.Fatalf("the held ref moved, or the ledger was written: %v", a.bd.calls)
+	}
+	if e, ok := b.env.Lock.Journal.Entry("x-1"); !ok || e.SHA != held {
+		t.Errorf("far's hold = %+v, %t", e, ok)
+	}
+	if slices.ContainsFunc(out.Warnings, isHeldPutBack) {
+		t.Errorf("a resume that replaced nothing warns of a dropped hold: %v", out.Warnings)
+	}
+}
+
+// A record left after a person resolved the conflict with raw bd does not
+// block a resume: the pre-check's pull clears it and the resume goes on.
+func TestClaimResumeClearsAStaleConflictRecordAndResumes(t *testing.T) {
+	_, b, bd, _ := resumeOnAStuckLedger(t)
+	bd.fail = nil // resolved with raw bd; the record stayed
+	recordStuck(t, b)
+	out, err := intent.ClaimResume(bg, b.env, "x-1")
+	if err != nil || out.Outcome != intent.OutcomeClaimed {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	if rec, _ := b.store.LedgerConflict(); rec != nil {
+		t.Errorf("the stale record stayed: %+v", rec)
+	}
+	if n := bd.count("dolt pull"); n != 2 {
+		t.Errorf("pulls = %d, want the pre-check's and the one after the ref", n)
+	}
+	if e, ok := b.env.Lock.Journal.Entry("x-1"); !ok || e.SHA != liveSHA(t, b, "x-1") {
+		t.Errorf("the resume's hold = %+v, %t", e, ok)
+	}
+}
+
+// A stale record does not block a resume of another machine's hold either:
+// the pre-check clears it and the hold moves to this machine.
+func TestClaimResumeOfAHeldRefClearsAStaleConflictRecord(t *testing.T) {
+	a, b, _ := reapWorld(t, "x-1")
+	b.env.Lock.Machine = "far"
+	mustForce(t, b, "x-1")
+	recordStuck(t, a)
+	a.bd.calls = nil
+	out, err := intent.ClaimResume(bg, a.env, "x-1")
+	if err != nil || out.Outcome != intent.OutcomeClaimed {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	if rec, _ := a.store.LedgerConflict(); rec != nil {
+		t.Errorf("the stale record stayed: %+v", rec)
+	}
+	if n := a.bd.count("dolt pull"); n != 2 {
+		t.Errorf("pulls = %d, want the pre-check's and the one after the ref", n)
+	}
+	if ref, err := a.env.Lock.Read(bg, "x-1"); err != nil || ref.Machine != a.env.Lock.Machine || ref.Run != a.env.Run.ID {
+		t.Errorf("ref = %+v, %v; want this machine's hold", ref, err)
+	}
+}
+
+// Over a pending release, a stale record is cleared and the resume goes on
+// to supersede the release, as it would with no record.
+func TestClaimResumeOverAPendingReleaseClearsAStaleConflictRecord(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	donePushFails(t, a, bd)
+	r := rigAt(t, a.dir, "A", bd)
+	recordStuck(t, r)
+	// Pulls fail as an unreachable remote does until the resume's own remote
+	// check, so the release's retry leaves the record; the pre-check's pull
+	// then succeeds.
+	armed, pulls := &atRemoteCheck{Git: r.git}, 0
+	bd.fail = func(args []string) error {
+		switch strings.Join(args, " ") {
+		case "dolt push":
+			return errors.New("remote down")
+		case "dolt pull":
+			if !armed.on {
+				return errors.New("bd dolt pull: exit status 1: Error: fetch: connection refused")
+			}
+			pulls++
+		}
+		return nil
+	}
+	r.env.Lock.Git = armed
+	out, err := intent.ClaimResume(bg, r.env, "x-1")
+	if err != nil || out.Outcome != intent.OutcomeClaimed {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	if pulls != 2 {
+		t.Errorf("pulls after the release = %d, want the pre-check's and the one after the ref", pulls)
+	}
+	if rec, _ := r.store.LedgerConflict(); rec != nil {
+		t.Errorf("the stale record stayed: %+v", rec)
+	}
+	if e, ok := r.store.Entry("x-1"); !ok || e.Given() || e.ReleasePending {
+		t.Errorf("journal = %+v, %v; want the resume's own claim", e, ok)
+	}
+	if ref, err := r.env.Lock.Read(bg, "x-1"); err != nil || ref == nil || ref.State != lock.StateHeld {
+		t.Errorf("ref = %+v, %v; want a held claim", ref, err)
+	}
+}
+
+// With no record, a resume makes no extra pull.
+func TestClaimResumeWithNoConflictRecordPullsOnce(t *testing.T) {
+	_, b, bd, _ := resumeOnAStuckLedger(t)
+	bd.fail = nil
+	if out, err := intent.ClaimResume(bg, b.env, "x-1"); err != nil || out.Outcome != intent.OutcomeClaimed {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	if n := bd.count("dolt pull"); n != 1 {
+		t.Errorf("pulls = %d, want 1", n)
+	}
+}
+
+// A resume the pre-check stops leaves a pending release as it was: the
+// check runs before the release is superseded, so the given hold stays for
+// sync to finish.
+func TestClaimResumeStoppedByThePreCheckKeepsAPendingRelease(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	donePushFails(t, a, bd)
+	r := rigAt(t, a.dir, "A", bd)
+	recordStuck(t, r)
+	// The release's retry fails as an unreachable remote does, so the resume
+	// would supersede the release and the record stays; from the resume's
+	// own remote check on, a pull (the pre-check's) is still stuck.
+	stop, pulls := operatorResolution(t), 0
+	armed := &atRemoteCheck{Git: &noPush{Git: r.git, t: t}}
+	bd.fail = func(args []string) error {
+		switch strings.Join(args, " ") {
+		case "dolt push":
+			return errors.New("remote down")
+		case "dolt pull":
+			if !armed.on {
+				return errors.New("bd dolt pull: exit status 1: Error: fetch: connection refused")
+			}
+			pulls++
+			return stop
+		}
+		return nil
+	}
+	r.env.Lock.Git = armed
+	out, err := intent.ClaimResume(bg, r.env, "x-1")
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || out.Outcome != intent.OutcomeError || pulls != 1 {
+		t.Fatalf("out %+v, err %v, pulls after the release %d", out, err, pulls)
+	}
+	if e, ok := r.store.Entry("x-1"); !ok || !e.ReleasePending || !e.Given() {
+		t.Errorf("journal = %+v, %v; want the release still pending", e, ok)
+	}
+	stillLanding(t, r)
 }
 
 // pushOf fails every push of one commit, as an unreachable remote would.
