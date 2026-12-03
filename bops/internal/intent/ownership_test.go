@@ -3006,39 +3006,83 @@ func TestSweepLeavesABeadWithAnIntentInFlight(t *testing.T) {
 	if err != nil || strings.Join(out.Pending, ",") != "x-1" || liveSHA(t, a, "x-1") != sha || bd.beads["x-1"].Status == "closed" {
 		t.Fatalf("%+v, %v", out, err)
 	}
+	// A write that is neither the hold's landing nor the landing itself is
+	// another claim of the bead: hold_changed, with no write_in_flight warning.
+	if len(out.Warnings) != 0 || len(eventsAt(t, "hold_changed")) != 1 || len(eventsAt(t, "write_in_flight")) != 0 {
+		t.Errorf("want hold_changed and no warning: %+v", out)
+	}
+}
+
+// With no landing ref left, a bead still labelled bops:landing whose hold has
+// a write in flight is left as before: the write is not the landing's, so it
+// is hold_changed, never write_in_flight, and never closed.
+func TestSweepLeavesALabelledLandingWithNoRefWhoseHoldHasAWriteInFlight(t *testing.T) {
+	a, bd := landed(t)
+	sha := liveSHA(t, a, "x-1")
+	if res, err := a.env.Lock.Delete(bg, "x-1", sha); err != nil || res.Outcome != lock.Gone {
+		t.Fatal(res, err)
+	}
+	if !slices.Contains(bd.beads["x-1"].Labels, "bops:landing") {
+		t.Fatalf("want the landing label: %v", bd.beads["x-1"].Labels)
+	}
+	writeEntry(t, a.dir, "A", "x-1", runstate.Entry{Phase: runstate.PhasePushing, Intended: "2222222222222222222222222222222222222222"})
+	out, err := intent.Sweep(bg, rigAt(t, a.dir, "A", bd).env, mergedForge{}, false)
+	if err != nil || strings.Join(out.Pending, ",") != "x-1" || len(out.Warnings) != 0 || bd.beads["x-1"].Status == "closed" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if len(eventsAt(t, "hold_changed")) != 1 || len(eventsAt(t, "write_in_flight")) != 0 {
+		t.Errorf("want hold_changed only: %+v", allEvents(t))
+	}
 }
 
 // A landing whose hold is at the landing's sha but has a write in flight (a
 // refresh killed as it pushed) is not swept while that write is unsettled:
 // here the read that would settle it fails, though the remote is back by the
 // time sweep would delete the ref, so only the hold's Intended stops it. The
-// refresh's commit is a held claim in this clone, or no longer here.
+// refresh's commit is a held claim in this clone, or no longer here. So is
+// one whose hold is still at its claim and whose write in flight is the
+// landing itself (its push landed and its reply was lost). Sweep warns,
+// naming the write, and logs write_in_flight, not hold_changed.
 func TestSweepLeavesALandingWhoseWriteInFlightCouldNotBeSettled(t *testing.T) {
-	for _, here := range []bool{true, false} {
-		t.Run(fmt.Sprintf("commit here %v", here), func(t *testing.T) {
+	for _, tc := range []string{"commit here", "commit gone", "landing in flight"} {
+		t.Run(tc, func(t *testing.T) {
 			remote, bd := bareRemote(t), newBD()
 			bd.add("x-1")
 			a := client(t, remote, "A", bd)
 			mustClaim(t, a, "x-1")
-			intended := liveSHA(t, a, "x-1") // a held claim commit of this clone
-			if !here {
-				intended = "2222222222222222222222222222222222222222"
-			}
+			claim := liveSHA(t, a, "x-1") // a held claim commit of this clone
 			landAndFinish(t, a, "x-1")
 			sha := liveSHA(t, a, "x-1")
-			writeEntry(t, a.dir, "A", "x-1", runstate.Entry{Phase: runstate.PhaseHeld, SHA: sha, Intended: intended})
+			hold, intended := sha, claim
+			switch tc {
+			case "commit gone":
+				intended = "2222222222222222222222222222222222222222"
+			case "landing in flight":
+				hold, intended = claim, sha
+			}
+			writeEntry(t, a.dir, "A", "x-1", runstate.Entry{Phase: runstate.PhaseHeld, SHA: hold, Intended: intended})
 			r := rigAt(t, a.dir, "A", bd)
 			r.git.afterSeen = func() { r.git.offline = true }   // the settling read fails
 			r.git.beforePush = func() { r.git.offline = false } // a ref delete would land
 			out, err := intent.Sweep(bg, r.env, mergedForge{}, false)
-			// No warning: the hold check deferred it, not a failed finishRelease.
-			if err != nil || strings.Join(out.Pending, ",") != "x-1" || len(out.Closed) != 0 || len(out.Warnings) != 0 || bd.beads["x-1"].Status == "closed" {
+			// One warning, from the hold check, not a failed finishRelease: it
+			// names the unsettled write and what settles it.
+			if err != nil || strings.Join(out.Pending, ",") != "x-1" || len(out.Closed) != 0 || len(out.Warnings) != 1 || bd.beads["x-1"].Status == "closed" {
 				t.Fatalf("%+v, %v", out, err)
+			}
+			if w := out.Warnings[0]; !strings.HasPrefix(w, "x-1: its hold has a write in flight (to "+intended+")") || !strings.Contains(w, "bops sync settles it once the remote is reachable, and a later sweep then closes the landing") {
+				t.Errorf("warning = %q", w)
+			}
+			if evs := eventsAt(t, "write_in_flight"); len(evs) != 1 || evs[0].Command != "sweep" || evs[0].Bead != "x-1" || evs[0].Outcome != "deferred" || evs[0].SHA != sha {
+				t.Errorf("write_in_flight events = %+v", evs)
+			}
+			if evs := eventsAt(t, "hold_changed"); len(evs) != 0 {
+				t.Errorf("the hold did not change: %+v", evs)
 			}
 			if liveSHA(t, a, "x-1") != sha {
 				t.Error("the landing ref must stay")
 			}
-			if e, ok := openStore(t, a.dir, "A").Entry("x-1"); !ok || e.SHA != sha || e.Intended != intended {
+			if e, ok := openStore(t, a.dir, "A").Entry("x-1"); !ok || e.SHA != hold || e.Intended != intended {
 				t.Errorf("the hold must be kept as it was: %+v", e)
 			}
 		})

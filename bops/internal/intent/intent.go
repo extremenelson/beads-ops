@@ -1664,17 +1664,34 @@ func (e *Env) sweepOne(ctx context.Context, c sweepCandidate, refs map[string]lo
 	// of this clone resumed or re-claimed since holds it at another ref: its
 	// hold stands, and sweep leaves it (bops-yph). So does a hold with a
 	// write in flight that finishRelease left unsettled (its read of the ref
-	// failed, say): the write may yet land over the landing ref.
+	// failed, say): the write may yet land over the landing ref, or be the
+	// landing itself, its push landed and its reply lost. Only that case
+	// warns, since its hold did not change and nothing else names why; it
+	// wins over another hold of the bead, so the step does not depend on
+	// the order the holds are listed in.
 	want := ""
 	if found {
 		want = ref.SHA
 	}
+	step, inFlight := "", ""
 	for _, h := range e.holds() {
-		if h.ID == id && (h.Entry.SHA != want || h.Entry.Intended != "") {
-			out.Pending = append(out.Pending, id)
-			e.event("sweep", id, "hold_changed", eventDeferred, want, nil)
-			return nil
+		switch {
+		case h.ID != id:
+		case want != "" && h.Entry.Intended != "" && (h.Entry.SHA == want || h.Entry.Intended == want):
+			if inFlight == "" { // the first, so the warning names one write
+				step, inFlight = "write_in_flight", h.Entry.Intended
+			}
+		case (h.Entry.SHA != want || h.Entry.Intended != "") && step == "":
+			step = "hold_changed" // with no landing ref, a write in flight is not the landing's
 		}
+	}
+	if step != "" {
+		out.Pending = append(out.Pending, id)
+		if inFlight != "" {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("%s: its hold has a write in flight (to %s) that sweep could not settle, so sweep does not close it; bops sync settles it once the remote is reachable, and a later sweep then closes the landing", id, lock.Scrub(inFlight)))
+		}
+		e.event("sweep", id, step, eventDeferred, want, nil)
+		return nil
 	}
 	// The ledger was read before the lock too: a bead resumed and given back
 	// since is no longer this landing, though it has no hold or ref left.
