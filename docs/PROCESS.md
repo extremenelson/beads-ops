@@ -57,7 +57,7 @@ Rule: **in_progress beats ready.** Finish or hand off before claiming new work. 
 ```bash
 bd show <id> --long                   # read description, design, acceptance, notes, deps
 bops claim <id>                       # the lock: one git ref per bead, then assignee + in_progress
-bops claim --next                     # or: claim next's first free bead, moving on if one is lost
+bops claim --next                     # or: claim a free bead from next (order rotated per run), moving on if one is lost
 ```
 
 Never start editing files before the claim lands. In a multi-agent setup the claim *is* the lock, and on a `bops` ledger the lock is the claim ref, not the assignee. Act on the exit code:

@@ -30,6 +30,7 @@ var bg = context.Background()
 
 type bead struct {
 	Status, Assignee string
+	Parent           string
 	Labels, Comments []string
 	Notes            string
 	Description      string
@@ -261,6 +262,9 @@ func (b *fakeBD) Run(_ context.Context, args ...string) ([]byte, error) {
 func (b *fakeBD) issue(id string, n *bead) map[string]any {
 	out := map[string]any{"id": id, "status": n.Status, "assignee": n.Assignee, "labels": n.Labels, "comment_count": len(n.Comments),
 		"created_at": "2026-10-01T00:00:00Z", "updated_at": n.Updated.Format(time.RFC3339)}
+	if n.Parent != "" {
+		out["parent"] = n.Parent
+	}
 	if n.Metadata != nil {
 		out["metadata"] = n.Metadata
 	}
@@ -385,7 +389,8 @@ func rigAt(t *testing.T, dir, run string, bd *fakeBD) *rig {
 	s := openStore(t, dir, run)
 	g := &flakyGit{Exec: lock.Exec{Dir: dir}}
 	env := &intent.Env{BD: bd, Run: s.Run(), Store: s, Sleep: func(time.Duration) {},
-		Lock: &lock.Lock{Git: g, Journal: s, Run: run, Actor: "tester", Machine: s.Run().Machine}}
+		ClaimSeed: func() uint64 { return 0 }, // claim --next walks next's order
+		Lock:      &lock.Lock{Git: g, Journal: s, Run: run, Actor: "tester", Machine: s.Run().Machine}}
 	return &rig{env: env, bd: bd, store: s, git: g, dir: dir}
 }
 

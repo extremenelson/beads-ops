@@ -278,7 +278,7 @@ func cmdClaim(ctx context.Context, m *manifest.Manifest, args []string, asJSON b
 	fs := newFlagSet("claim", stderr)
 	force := fs.Bool("force", false, "take over an expired claim or an orphan")
 	resume := fs.Bool("resume", false, "take back a landing bead for PR rework")
-	next := fs.Bool("next", false, "claim the first free bead next offers")
+	next := fs.Bool("next", false, "claim a free bead from next, its equal-ranked beads rotated per run")
 	fs.Bool("json", false, "")
 	err := parseAnyOrder(fs, args)
 	if err == nil && *next && (fs.NArg() != 0 || *force || *resume) {

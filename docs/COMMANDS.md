@@ -72,7 +72,7 @@ Take this bead for this run
 |---|---|---|---|
 | `--force` | bool | `false` | Take over a claim idle for stale_minutes (default 120), or an orphan. Refused on a landing bead. On success, previous names the last holder, its last note's NEXT/BLOCKER paragraph (note_run), branch and MR, all inferred ledger text. |
 | `<id>` (positional) | string? |  | The bead to claim. Required unless --next. |
-| `--next` | bool | `false` | No id: claim the first workable bead in next's order, trying the next on lost, refused, ref_contention or a bead bd cannot show (at most 5 tries, while 30s of budget is left; skipped lists them). Refused, naming them, when the run already holds a bead. |
+| `--next` | bool | `false` | No id: claim a workable bead in next's order, beads it ranks alike rotated per run, trying the next on lost (re-running next), refused, ref_contention or a bead bd cannot show (at most 5 tries, while 30s of budget is left; skipped lists them). Refused, naming them, when the run already holds a bead. |
 | `--resume` | bool | `false` | Take back a landing bead for PR rework, or your own held bead from another machine. Only the ref's actor can. |
 
 Agents: `--force` is a person's, at the CLI. The MCP tool does not take it and refuses `force: true`, and the generated skills do not list it (instructions only: an agent with a shell can still type it).
