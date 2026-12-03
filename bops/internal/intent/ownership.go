@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -1409,11 +1410,8 @@ type ReleaseOut struct {
 	// the local ledger, where the next push publishes it.
 	committed bool
 	// textMissing is set when a replay's record lacks the text this run
-	// passed, or a release on a closed bead wrote none, so keepText saves it.
+	// passed, so keepText saves it.
 	textMissing bool
-	// closedBead is set when a done release met a bead closed by hand and
-	// wrote no display (releasedOnClosed).
-	closedBead bool
 }
 
 // Negative reports a run that worked and an answer of no.
@@ -1476,9 +1474,6 @@ func ReleaseOp(ctx context.Context, env *Env, id, reason, text, op string) (*Rel
 func (o *ReleaseOut) keepText(text string) {
 	if o != nil && text != "" && !o.committed && (o.Outcome != OutcomeReleased || o.LedgerPending || o.textMissing) {
 		o.SavedTo = saveText("release", text, &o.Warnings)
-		if o.closedBead && o.SavedTo != "" {
-			o.Warnings = append(o.Warnings, "release text not on the ledger, as no display was written on the closed bead; it is saved to a file (saved_to)")
-		}
 	}
 }
 
@@ -1587,7 +1582,7 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 		if !entry.Legacy() {
 			var done bool
 			var err error
-			if sha, done, err = env.verifyHold(ctx, id, reason, entry, out); done || err != nil {
+			if sha, done, err = env.verifyHold(ctx, id, reason, text, entry, out); done || err != nil {
 				return out, err
 			}
 		}
@@ -1600,7 +1595,7 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 	if (env.LockOff || entry.Legacy()) && reason == "done" {
 		// With no ref, the closed check comes here, before any write;
 		// verifyHold makes it for a ref, before the ref goes landing.
-		if done, err := env.releasedOnClosed(ctx, out, reason, entry); done || err != nil {
+		if done, err := env.releasedOnClosed(ctx, out, reason, text, entry); done || err != nil {
 			return out, err
 		}
 	}
@@ -1663,13 +1658,15 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 
 // releasedOnClosed settles a done release on a bead this clone's ledger
 // shows closed (bd close by hand) once its land record is checked and before
-// anything is written, the ref included: doneOnClosed decides what it gets,
-// as it does when finishDone finishes one. verifyHold calls it for a hold
-// with a ref, and releaseLocked for a legacy hold's and one with the lock
-// off. It answers released, with no display, and the text, which is not on
-// the ledger, saved to a file (keepText says so). It reports whether the
-// release ended there.
-func (e *Env) releasedOnClosed(ctx context.Context, out *ReleaseOut, reason string, entry runstate.Entry) (bool, error) {
+// anything else is written, the ref included: doneOnClosed writes its
+// display, minus bops:landing, as it does when finishDone finishes one. It
+// is this run's release, under out's op and with text, so a repeat replays.
+// verifyHold calls it for a hold with a ref, and releaseLocked for a legacy
+// hold's and one with the lock off. The hold is dropped and the ledger
+// pushed; a failed push sets ledger_pending with a warning (bops sync
+// publishes it), and it answers released. A failed write fails the release and keeps the hold, so its
+// repeat writes it. It reports whether the release ended there.
+func (e *Env) releasedOnClosed(ctx context.Context, out *ReleaseOut, reason, text string, entry runstate.Entry) (bool, error) {
 	if reason != "done" {
 		return false, nil
 	}
@@ -1677,7 +1674,7 @@ func (e *Env) releasedOnClosed(ctx context.Context, out *ReleaseOut, reason stri
 	if !ok {
 		return false, nil
 	}
-	closed, err := e.doneOnClosed(ctx, out.ID, h)
+	closed, err := e.doneOnClosed(ctx, out.ID, h, e.Run.ID, out.OpID, text)
 	if err != nil {
 		_, err = out.fail(err)
 		return true, err
@@ -1685,11 +1682,39 @@ func (e *Env) releasedOnClosed(ctx context.Context, out *ReleaseOut, reason stri
 	if !closed {
 		return false, nil
 	}
-	out.Outcome, out.textMissing, out.closedBead = OutcomeReleased, true, true
-	out.Detail = out.ID + " is closed on the ledger, so no release display was written"
+	out.committed = true // the text is in the local ledger
+	if err := e.Lock.Journal.Drop(out.ID); err != nil {
+		_, err = out.fail(err)
+		return true, err
+	}
+	out.Outcome = OutcomeReleased
+	out.Detail = out.ID + " is closed on the ledger, so its release display was written without bops:landing"
 	if !e.LockOff && !entry.Legacy() {
 		out.Detail += "; gc deletes its claim ref"
 	}
+	warn := func(w string) {
+		if !slices.Contains(out.Warnings, w) { // releaseLocked may have said it already
+			out.Warnings = append(out.Warnings, w)
+		}
+	}
+	switch w := e.noLedgerRemoteWarning(ctx); {
+	case e.unpublished(ctx):
+		warn(noDoltRemoteWarning)
+	case w != "":
+		warn(w)
+	default:
+		if err := e.pushLedger(ctx); err != nil {
+			// The hold is gone, so no command finishes it: sync's push does.
+			out.LedgerPending = true
+			w := "ledger push pending: bops sync from this checkout pushes it: "
+			if isLedgerConflict(err) {
+				w = "ledger push pending: the ledger is stuck until a person resolves it; after that bops sync from this checkout pushes it: "
+			}
+			warn(w + lock.Scrub(err.Error()))
+			e.event("release", out.ID, "ledger", "pending", h.SHA, err)
+		}
+	}
+	e.event("release", out.ID, "done", "closed", h.SHA, nil)
 	return true, nil
 }
 
@@ -1816,7 +1841,7 @@ func (e *Env) refuseUnlanded(cur *ledger.Issue, id, reason, sha string, out *Rel
 // clone's ledger shows closed ends here, before the ref changes
 // (releasedOnClosed): a landing ref written after the close would look to gc
 // like a reopened bead's claim, and be kept. It returns the ref's sha.
-func (e *Env) verifyHold(ctx context.Context, id, reason string, entry runstate.Entry, out *ReleaseOut) (string, bool, error) {
+func (e *Env) verifyHold(ctx context.Context, id, reason, text string, entry runstate.Entry, out *ReleaseOut) (string, bool, error) {
 	ref, err := e.Lock.Read(ctx, id)
 	if err != nil {
 		_, err = out.fail(err)
@@ -1853,7 +1878,7 @@ func (e *Env) verifyHold(ctx context.Context, id, reason string, entry runstate.
 	if refused, err := e.refuseUnlanded(cur, id, reason, live, out); refused || err != nil {
 		return "", true, err
 	}
-	if done, err := e.releasedOnClosed(ctx, out, reason, entry); done || err != nil {
+	if done, err := e.releasedOnClosed(ctx, out, reason, text, entry); done || err != nil {
 		return "", true, err
 	}
 	if e.Store != nil {
@@ -2244,10 +2269,13 @@ func (e *Env) syncHeld(ctx context.Context, name string, h cloneHold, refs map[s
 // the bead is in progress and the ledger shows the hold's claim and no
 // other run's (its run label, the only one), or shows the display only part
 // written (bops:landing, no run label, and no bops:released comment of that
-// release; written again, its update changes nothing). A bead closed,
-// reopened or parked owes nothing here: bops:landing on it is a label sweep,
-// reading in-progress beads only, would never take off. Neither does one bd
-// says does not exist, and another run's claim is never overwritten.
+// release; written again, its update changes nothing). A bead closed by
+// hand that shows the same owes it too, and doneOnClosed writes it without
+// bops:landing (taking off a half-written one), as a release on a closed
+// bead does with the lock on. A bead reopened or parked owes nothing here:
+// bops:landing on it is a label sweep, reading in-progress beads only, would
+// never take off. Neither does one bd says does not exist, and another
+// run's claim is never overwritten.
 // A release that was not a done one (its display written, its ledger_pending
 // left from its claim) shows neither, so it is not mistaken for one. Writing
 // it is finishDone's display write, as the release that marked the hold; the
@@ -2273,13 +2301,19 @@ func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold) error {
 		e.event("release", h.id, "ledger_check", "not_owed", h.entry.SHA, nil)
 		return nil
 	}
+	if cur.Status == "closed" {
+		run, op, text := e.owedDoneAs(h.id, h.entry, h.run, "", "")
+		if closed, err := e.doneOnClosed(ctx, h.id, h.entry, run, op, text); closed || err != nil {
+			return err
+		}
+	}
 	return e.writeOwedDoneAs(ctx, h.id, h.entry, h.run, "", "")
 }
 
 // owesDoneOff is writeOwedDoneOff's reading of the ledger. It reads the
 // comments only when cur was shown without them.
 func (e *Env) owesDoneOff(ctx context.Context, cur *ledger.Issue, h cloneHold) (bool, error) {
-	if cur.Status != "in_progress" || h.run == "" {
+	if (cur.Status != "in_progress" && cur.Status != "closed") || h.run == "" {
 		return false, nil
 	}
 	runs := cur.LabelsWithPrefix("run:")
@@ -2292,7 +2326,7 @@ func (e *Env) owesDoneOff(ctx context.Context, cur *ledger.Issue, h cloneHold) (
 		return true, nil // the claim is still shown
 	}
 	if !cur.HasLabel("bops:landing") {
-		return false, nil
+		return false, nil // doneOnClosed writes its comment first, so leaves the claim shown
 	}
 	var texts []string
 	if cur.CommentsRead {
