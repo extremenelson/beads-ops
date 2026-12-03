@@ -106,7 +106,7 @@ bops release <id> --reason done --file - <<'EOF'
 EOF
 ```
 
-`release --reason` takes only `done`, `blocked`, `scope`, `abandoned` or `human`, so the verification goes in the release's `--file` text (on its `bops:released` comment) or a `bops note`, and in the PR. After the PR merges, `bops sweep --dry-run=false --only <id>` (a person's run, or a scheduled job's) closes the bead with the reason `merged via <pr-url> (<sha>)` and deletes its ref.
+`release --reason` takes only `done`, `blocked`, `scope`, `abandoned` or `human`, so the verification goes in the release's `--file` text (on its `bops:released` comment) or a `bops note`, and in the PR. After the PR merges, preview `bops sweep`, then a person (or a scheduled job) runs `bops sweep --dry-run=false --only <would_close_only>`: each entry is `<id>@<landed sha>`, so the real run closes only the landing the preview showed (`--only` also takes a bare id). It closes the bead with the reason `merged via <pr-url> (<sha>)` and deletes its ref.
 
 **No PR** (an operator task, a ledger-only change): land with `--forge none` and a ref that is not a merge request, then release `done` as above:
 
