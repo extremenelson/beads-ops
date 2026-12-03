@@ -39,8 +39,20 @@ type Forge interface {
 
 // MR is a merge request a search found. State is open, merged or closed.
 // Author is its author's login, "" when the forge did not give one.
+// MergedAt is when a merged one merged, zero when the forge did not say.
 type MR struct {
 	URL, Title, Branch, State, Author string
+	MergedAt                          time.Time
+}
+
+// mergedAt parses a forge's merge time, zero when it is missing or not
+// RFC 3339.
+func mergedAt(s string) time.Time {
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
 }
 
 // ErrCannotSearch is wrapped by a search refused because the lock remote's
@@ -319,6 +331,7 @@ type githubSearchHit struct {
 	Title       string `json:"title"`
 	HeadRefName string `json:"headRefName"`
 	State       string `json:"state"` // OPEN, CLOSED or MERGED
+	MergedAt    string `json:"mergedAt"`
 	Author      struct {
 		Login string `json:"login"`
 	} `json:"author"`
@@ -344,7 +357,7 @@ func (g *github) SearchMRs(ctx context.Context, text string) ([]MR, error) {
 	}
 	out, err := g.run(ctx, "gh", "pr", "list", "--repo", g.host+"/"+g.repo, "--state", "all",
 		"--search", `"`+strings.ReplaceAll(text, `"`, "")+`" in:title,body`, "--limit", strconv.Itoa(SearchLimit),
-		"--json", "url,title,headRefName,state,author")
+		"--json", "url,title,headRefName,state,author,mergedAt")
 	if err != nil {
 		return nil, err
 	}
@@ -354,7 +367,7 @@ func (g *github) SearchMRs(ctx context.Context, text string) ([]MR, error) {
 	}
 	mrs := make([]MR, 0, len(hits))
 	for _, h := range hits {
-		mrs = append(mrs, MR{URL: h.URL, Title: h.Title, Branch: h.HeadRefName, State: strings.ToLower(h.State), Author: login(h.Author.Login)})
+		mrs = append(mrs, MR{URL: h.URL, Title: h.Title, Branch: h.HeadRefName, State: strings.ToLower(h.State), Author: login(h.Author.Login), MergedAt: mergedAt(h.MergedAt)})
 	}
 	if len(hits) >= SearchLimit {
 		return mrs, ErrIncomplete
@@ -423,6 +436,7 @@ type gitlabSearchHit struct {
 	Title        string `json:"title"`
 	SourceBranch string `json:"source_branch"`
 	State        string `json:"state"` // opened, closed, locked or merged
+	MergedAt     string `json:"merged_at"`
 	Author       struct {
 		Username string `json:"username"`
 	} `json:"author"`
@@ -450,7 +464,7 @@ func (g *gitlab) SearchMRs(ctx context.Context, text string) ([]MR, error) {
 		if state == "opened" || state == "locked" {
 			state = "open"
 		}
-		mrs = append(mrs, MR{URL: h.WebURL, Title: h.Title, Branch: h.SourceBranch, State: state, Author: login(h.Author.Username)})
+		mrs = append(mrs, MR{URL: h.WebURL, Title: h.Title, Branch: h.SourceBranch, State: state, Author: login(h.Author.Username), MergedAt: mergedAt(h.MergedAt)})
 	}
 	if len(hits) >= SearchLimit {
 		return mrs, ErrIncomplete

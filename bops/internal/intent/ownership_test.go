@@ -39,6 +39,7 @@ type bead struct {
 	Metadata         json.RawMessage
 	Updated          time.Time
 	Heartbeat        *time.Time
+	Started          *time.Time
 }
 
 type fakeBD struct {
@@ -279,6 +280,9 @@ func (b *fakeBD) issue(id string, n *bead) map[string]any {
 	}
 	if n.Heartbeat != nil {
 		out["heartbeat_at"] = n.Heartbeat.Format(time.RFC3339)
+	}
+	if n.Started != nil {
+		out["started_at"] = n.Started.Format(time.RFC3339)
 	}
 	return out
 }

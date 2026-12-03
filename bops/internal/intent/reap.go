@@ -301,6 +301,9 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 	}
 	for k, c := range st.Stale {
 		d := doneAs(c, pins)
+		// When the claim was made, read once if a merged merge request
+		// asks, and judged by again after the takeover.
+		claimed := env.claimedAt(ctx, c)
 		if !o.DryRun && !timeFor(ctx) {
 			skipRest(k, reapNoTime)
 			break
@@ -345,7 +348,8 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 			break
 		}
 		if len(ev) == 0 && !cut { // one forge call, only for a claim it may save
-			ev, cut = fs.evidence(ctx, c.ID)
+			ev, cut = fs.evidence(ctx, c.ID, claimed)
+			ev = withOverride(ev, fs.mergedOnly, c.ID, d.Run)
 		}
 		if cut {
 			skipRest(k, reapNoTime)
@@ -373,7 +377,12 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 		// entry, the re-check and the note agree in any label order. The
 		// re-check accepts any of the claim's labels.
 		c.Run = d.Run
-		if err := env.reapOne(ctx, c, &d, &out.Warnings, &fs); err != nil {
+		if fs.s != nil && fs.unanswered == nil {
+			// Resolved now, on the command's clock, not under the bead lock:
+			// the search after the takeover judges by the same time.
+			claimed()
+		}
+		if err := env.reapOne(ctx, c, &d, &out.Warnings, &fs, claimed); err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", lock.ShowID(c.ID), err))
 		}
 		if d.Reason == ReapMoved {
@@ -620,6 +629,11 @@ type forgeSearch struct {
 	// unanswered is the first search that failed or timed out; later ones
 	// are not made, so a dead forge costs one clock, not one per claim.
 	unanswered error
+	// mergedOnly reports whether the last search's evidence was merged merge
+	// requests only: no open one, none in a state this code does not know,
+	// and no unanswered search. Only then may --forge none release the claim
+	// without dropping live work.
+	mergedOnly bool
 }
 
 // warning is unanswered's warning: cannot when the forge refused to search
@@ -653,13 +667,18 @@ func (f *forgeSearch) timeFor(ctx context.Context) bool {
 }
 
 // evidence asks the forge for merge requests naming id and lists the ones
-// not closed unmerged whose title or source branch carries it. The forge's
+// not closed unmerged whose title or source branch carries it. With claimed
+// set, a merged one counts only if it merged after the claim was made
+// (claimed's answer, less claimSkew): one merged before is an earlier
+// claim's work, as on a reopened bead or an epic whose child merged, and
+// would keep the claim for good. Either time unknown counts it. The forge's
 // search matches titles and descriptions, so one that names id only in its
 // branch is not found. A search that fails, times out, or hit its result
 // limit without such a match is evidence too: an unanswered forge keeps the
 // claim. With no forge it finds nothing. cut is a search that failed because
 // ctx itself ended: no answer, and no reason to doubt the forge.
-func (f *forgeSearch) evidence(ctx context.Context, id string) (ev []string, cut bool) {
+func (f *forgeSearch) evidence(ctx context.Context, id string, claimed func() time.Time) (ev []string, cut bool) {
+	f.mergedOnly = false
 	if f.s == nil {
 		return nil, false
 	}
@@ -673,6 +692,7 @@ func (f *forgeSearch) evidence(ctx context.Context, id string) (ev []string, cut
 	fctx, cancel := context.WithTimeout(ctx, f.clockOr())
 	defer cancel()
 	mrs, err := f.s.SearchMRs(fctx, id)
+	merged := 0
 	for _, m := range mrs {
 		// Closed unmerged is the one state that is not work; one this code
 		// does not know keeps the claim.
@@ -681,6 +701,11 @@ func (f *forgeSearch) evidence(ctx context.Context, id string) (ev []string, cut
 		}
 		if !BranchNamesBead(m.Branch, id) && !titleNamesBead(m.Title, id) {
 			continue
+		}
+		if m.State == "merged" && claimed != nil {
+			if at := claimed(); !at.IsZero() && !m.MergedAt.IsZero() && m.MergedAt.Before(at.Add(-claimSkew)) {
+				continue
+			}
 		}
 		u := mrURL.FindString(m.URL)
 		if u == "" {
@@ -693,6 +718,9 @@ func (f *forgeSearch) evidence(ctx context.Context, id string) (ev []string, cut
 			by = ", author " + lock.Scrub(m.Author)
 		}
 		ev = append(ev, "mr "+u+" ("+m.State+", found on the forge"+by+")")
+		if m.State == "merged" {
+			merged++
+		}
 	}
 	if len(ev) == 0 && err != nil {
 		if ctx.Err() != nil {
@@ -703,8 +731,112 @@ func (f *forgeSearch) evidence(ctx context.Context, id string) (ev []string, cut
 		}
 		return []string{unansweredAs(err) + lock.Scrub(err.Error())}, false
 	}
+	f.mergedOnly = len(ev) > 0 && merged == len(ev) && err == nil
 	slices.Sort(ev)
 	return slices.Compact(ev), false
+}
+
+// claimSkew is how much earlier than its claim a merge request may have
+// merged and still count: the claim's time is the claimer's clock, the
+// merge's the forge's.
+const claimSkew = 10 * time.Minute
+
+// withOverride adds to ev, the forge's evidence, how a person releases the
+// claim anyway when that evidence is merged merge requests only (mergedOnly):
+// a merge may have finished the claim's work. With an open one too, or after
+// a search that hit its limit and may have missed one, --forge none would
+// drop live work, so nothing is added; nor without a run to pin the holder
+// by, or an id OnlyEntry cannot name.
+func withOverride(ev []string, mergedOnly bool, id, run string) []string {
+	if !mergedOnly || !validRun(run) || OnlyEntry(id, run) == "" {
+		return ev // a bare id would release whoever holds the claim by then
+	}
+	only := OnlyEntry(id, run)
+	return append(ev, "if a merged merge request above finished this claim's work, a person releases it with bops reap --dry-run=false --forge none --only "+only)
+}
+
+// claimedAt returns, once asked, when the claim c was made: runClaimedAt of
+// its run, or for a claim with no ref the earliest of any of its run: labels
+// (any of them holds it, see heldBy), zero if any of those is unknown; zero
+// when there is none,
+// or the comments cannot be read, which counts the merge. The earliest
+// claimed comment, not the newest as claimedBy takes, so a later one (a
+// re-claim, or one anyone can add) can only move the claim earlier and keep
+// more. A claimed comment sync wrote late, repairing a claim whose ledger
+// write failed, times the claim late: a limit, documented in PROCESS.md. The bead's
+// started_at is not used: a takeover or display write rewrites it, so it can
+// be later than the claim. c.comments, when not nil, are the bead's comments
+// already read. It reads them at most once, on its own clock, and only if
+// asked: a merged merge request is the only evidence that needs it. ctx is
+// the first caller's: Reap's, or reapOne's recheck clock after the takeover.
+func (e *Env) claimedAt(ctx context.Context, c StaleClaim) func() time.Time {
+	var at time.Time
+	done := false
+	return func() time.Time {
+		if done {
+			return at
+		}
+		done = true
+		comments := c.comments
+		if comments == nil {
+			// The caller's clock bounds it: a read cut short counts the merge.
+			rctx, cancel := context.WithTimeout(ctx, recheckClock)
+			defer cancel()
+			var err error
+			if comments, err = e.comments(rctx, c.ID); err != nil {
+				return at
+			}
+		}
+		runs := []string{c.Run}
+		if c.Source == "ledger" && c.issue != nil {
+			runs = c.issue.LabelsWithPrefix("run:")
+		}
+		for _, run := range runs {
+			t := runClaimedAt(comments, run)
+			if t.IsZero() {
+				return time.Time{} // a run of unknown time may be the earliest
+			}
+			if at.IsZero() || t.Before(at) {
+				at = t
+			}
+		}
+		return at
+	}
+}
+
+// runClaimedAt is when run's current claim was made, from comments: its
+// earliest bops:claimed comment since its last bops:released one. A run that
+// claims again after its own release writes no second claimed comment
+// (addClaimComment keeps the first), so with none since, the release is the
+// claim's lower bound: the claim came after it. Zero when neither shows.
+// Only a release whose ledger update came before its comment counts: a
+// release --reason done writes its comment first (finishDone), so one
+// stopped part way leaves the claim it released on the bead, its comment
+// newer than the claim, and the comment alone does not say which path wrote
+// it. A done release is so never a floor, which errs towards keeping.
+func runClaimedAt(comments []bdComment, run string) time.Time {
+	if noRun(run) {
+		return time.Time{}
+	}
+	prefix := "bops:claimed run=" + run + " "
+	var released time.Time
+	for _, cm := range comments {
+		// Only a release as bops writes it (with its op): a bare one moves
+		// the floor later, and so drops merges, on anyone's say.
+		if k, f := eventFields(cm.Text); k == evReleased && f["run"] == run && f["op"] != "" && f["reason"] != "" && f["reason"] != "done" && cm.CreatedAt.After(released) {
+			released = cm.CreatedAt
+		}
+	}
+	var at time.Time
+	for _, cm := range comments {
+		if strings.HasPrefix(cm.Text, prefix) && !cm.CreatedAt.IsZero() && !cm.CreatedAt.Before(released) && (at.IsZero() || cm.CreatedAt.Before(at)) {
+			at = cm.CreatedAt
+		}
+	}
+	if at.IsZero() {
+		return released
+	}
+	return at
 }
 
 // unansweredAs is the start of the evidence a search that found nothing
@@ -777,7 +909,7 @@ func (e *Env) evidenceOrUnread(ctx context.Context, id string, known *StaleClaim
 // fails the ref stays, marked release pending, and the next sync (or command
 // on the bead) from this clone pushes and then deletes it. So no machine sees
 // the ref gone while the remote ledger still shows the old holder.
-func (e *Env) reapOne(ctx context.Context, c StaleClaim, d *ReapDone, warnings *[]string, fs *forgeSearch) error {
+func (e *Env) reapOne(ctx context.Context, c StaleClaim, d *ReapDone, warnings *[]string, fs *forgeSearch, claimed func() time.Time) error {
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), takeoverClock)
 	defer cancel()
 	warn := func(ws []string) {
@@ -842,7 +974,9 @@ func (e *Env) reapOne(ctx context.Context, c StaleClaim, d *ReapDone, warnings *
 	if len(ev) == 0 {
 		// Under the bead lock, on its own clock: a merge request opened
 		// since the first search keeps the claim too.
-		ev, _ = fs.evidence(context.WithoutCancel(ctx), c.ID)
+		// The claim judged is c's, not this run's takeover of it: claimed
+		// is the time the first search judged by.
+		ev, _ = fs.evidence(context.WithoutCancel(ctx), c.ID, claimed)
 	}
 	if len(ev) > 0 {
 		d.Outcome, d.Detail = OutcomeHeld, "taken over, then found work: "+strings.Join(ev, "; ")+held()
