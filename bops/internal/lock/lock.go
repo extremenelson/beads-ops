@@ -754,10 +754,25 @@ type stderrLine struct {
 // and every later line up to the closing quote is the path, whatever it opens
 // with ("remote: "). After a line naming the URL unquoted (bareURL), every line
 // up to git's next is the URL. A server's line is read whatever its quotes.
+// Git's tracing (GIT_TRACE, GIT_TRACE_PACKET, GIT_TRACE_CURL, and GIT_TRACE2's
+// timed formats) is neither git's message nor the server's, so its lines are
+// dropped as Scrub drops them (untraced), and the lines around them read as
+// they do untraced. Only a server's line is cut where tracing starts mid-line:
+// on git's own line, or a line of a path a newline split, the match may sit
+// inside git's quoted URL or path, and a cut there would leave the quote open.
 func messages(stderr string) []stderrLine {
 	var out []stderrLine
 	inPath, inURL := false, false // inside a quoted path, or an unquoted URL, a newline split
 	for _, raw := range stderrLines(stderr) {
+		if !inPath { // a line inside git's quoted path is the path's, whatever it holds
+			cut, ok := untraced(raw)
+			if !ok {
+				continue
+			}
+			if !gitsOwn(raw) {
+				raw = strings.TrimSpace(cut)
+			}
+		}
 		line := strings.ToLower(raw)
 		if inPath {
 			last := closingQuote(line, 0)
@@ -846,15 +861,16 @@ func forgeReasons(stderr string) (named, lasting bool) {
 // sshReasons reports whether stderr holds a forge's refusal written over ssh
 // (sshRefusal), and whether one of its reasons lasts (not forgePassing). A
 // line counts only when the next one past the server's blank or ruled lines
-// is git's "fatal: Could not read from remote repository." (sshHungUp), which
-// git writes when an ssh (or git://) server hung up before git started, never
-// over HTTP. An ssh banner may hold the same wording, but OpenSSH shows a
-// banner only at LogLevel INFO or more verbose and reports a connection it
-// lost at ERROR ("Connection closed by <host> port 22"), so after a banner
-// comes more banner, ssh's own line, or the server's real answer, never git's
-// line straight away. A server that says nothing after a banner (a forced
-// command that exits silently), an ssh client other than OpenSSH, or a
-// server that writes git's line itself is not told apart.
+// (and git's tracing, which messages drops) is git's "fatal: Could not read
+// from remote repository." (sshHungUp), which git writes when an ssh (or
+// git://) server hung up before git started, never over HTTP. An ssh banner
+// may hold the same wording, but OpenSSH shows a banner only at LogLevel INFO
+// or more verbose and reports a connection it lost at ERROR ("Connection
+// closed by <host> port 22"), so after a banner comes more banner, ssh's own
+// line, or the server's real answer, never git's line straight away. A server
+// that says nothing after a banner (a forced command that exits silently), an
+// ssh client other than OpenSSH, or a server that writes git's line itself is
+// not told apart.
 func sshReasons(stderr string) (named, lasting bool) {
 	lines := messages(stderr)
 	for i, line := range lines {
@@ -1095,6 +1111,17 @@ var (
 	traceBare = regexp.MustCompile(`^\s*(?:trace|packet): `)
 )
 
+// untraced returns line without git's tracing (traceCut, traceBare), and
+// whether any of it is left to keep.
+func untraced(line string) (string, bool) {
+	if loc := traceCut.FindStringIndex(line); loc != nil {
+		if line = line[:loc[0]]; strings.TrimSpace(line) == "" {
+			return "", false
+		}
+	}
+	return line, !traceBare.MatchString(line)
+}
+
 // secretHeader is a header that carries a credential, with its value: the
 // rest of the line, also as a quoted or escaped JSON key, and the obsolete
 // Cookie2 and Set-Cookie2. A value already written as *** is matched as that alone,
@@ -1116,9 +1143,9 @@ var secretHeader = regexp.MustCompile(func() string {
 // that hides or reorders text (HidesText), as ?, keeping line breaks and
 // tabs. Credentials are removed before the sequences and again after, as
 // removing one can join a URL split by it; a sequence leaves any @ it held,
-// so it cannot take a URL's @ with it. The lock's classifier reads the raw
-// text, tracing included (waitNamed reads a traced Retry-After), before
-// Scrub drops it.
+// so it cannot take a URL's @ with it. The lock's classifier drops the same
+// tracing from the lines it reads (messages), but waitNamed reads the raw
+// text for a traced Retry-After, before Scrub drops it.
 func Scrub(s string) string {
 	s = urlCredentials.ReplaceAllString(s, "://***@")
 	s = controlSeq.ReplaceAllStringFunc(s, func(seq string) string {
@@ -1128,12 +1155,7 @@ func Scrub(s string) string {
 	lines := strings.Split(s, "\n")
 	kept := lines[:0]
 	for _, line := range lines {
-		if loc := traceCut.FindStringIndex(line); loc != nil {
-			if line = line[:loc[0]]; strings.TrimSpace(line) == "" {
-				continue
-			}
-		}
-		if !traceBare.MatchString(line) {
+		if line, ok := untraced(line); ok {
 			kept = append(kept, line)
 		}
 	}
