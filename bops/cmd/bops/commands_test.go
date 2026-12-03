@@ -326,7 +326,8 @@ func runDoctorWith(t *testing.T, prepare func(clone string), remotes func(origin
 	clone := filepath.Join(root, "clone")
 	origin, _ := exec.Command("git", "-C", clone, "remote", "get-url", "origin").Output()
 	fake := &bdx.Fake{Responses: map[string][]byte{
-		"federation status --json": []byte(`{"peers":[{"URL":"git+file://` + strings.TrimSpace(string(origin)) + `","Reachable":true,"ReachError":"","Status":{"LocalAhead":0,"LocalBehind":0,"Peer":"origin"}}],"pendingChanges":0,"schema_version":1}`),
+		"federation status --json":           []byte(`{"peers":[{"URL":"git+file://` + strings.TrimSpace(string(origin)) + `","Reachable":true,"ReachError":"","Status":{"LocalAhead":0,"LocalBehind":0,"Peer":"origin"}}],"pendingChanges":0,"schema_version":1}`),
+		"config get dolt.auto-commit --json": []byte(`{"key":"dolt.auto-commit","location":"config.yaml","schema_version":1,"value":"on"}`),
 	}}
 	if list := remotes(strings.TrimSpace(string(origin))); list != "" {
 		fake.Responses["dolt remote list --json"] = []byte(list)
@@ -683,6 +684,63 @@ func TestDoctorSaysWhenItCouldNotCheckBlockingLabels(t *testing.T) {
 	if named := blockingWarnings(got); len(named) != 1 || !strings.HasPrefix(named[0], "blocking_labels not checked") {
 		t.Fatalf("want a not-checked warning, got %q", named)
 	}
+}
+
+// Under batch or off, every ledger push publishes other writers' uncommitted
+// bd work, so doctor warns, without failing; under on it says nothing. Under
+// lock.mode none the ledger is still pushed, so the warning stays.
+func TestDoctorWarnsWhenDoltAutoCommitIsNotOn(t *testing.T) {
+	for _, tc := range []struct{ name, mode, cfg string }{
+		{"batch", "batch", ""},
+		{"off", "off", ""},
+		{"batch, lock off", "batch", `{"lock":{"mode":"none"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, got := runDoctor(t, func(clone string) {
+				if tc.cfg != "" {
+					if err := os.WriteFile(filepath.Join(clone, ".bops.json"), []byte(tc.cfg), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				doctorBD.(*bdx.Fake).Responses["config get dolt.auto-commit --json"] = []byte(`{"key":"dolt.auto-commit","location":"config.yaml","schema_version":1,"value":"` + tc.mode + `"}`)
+			})
+			if code != exitVerdict || got["ok"] != true {
+				t.Fatalf("a warning must not fail doctor: exit %d: %v", code, got)
+			}
+			named := autoCommitWarnings(got)
+			if len(named) != 1 || !strings.HasPrefix(named[0], "dolt.auto-commit is "+tc.mode+", not on: ") {
+				t.Fatalf("want one auto-commit warning, got %q", named)
+			}
+		})
+	}
+	_, got := runDoctor(t, nil)
+	if named := autoCommitWarnings(got); len(named) != 0 {
+		t.Fatalf("auto-commit on: unexpected warning %q", named)
+	}
+}
+
+// A policy bd cannot give is said, not read as on.
+func TestDoctorSaysWhenItCouldNotCheckAutoCommit(t *testing.T) {
+	code, got := runDoctor(t, func(string) {
+		delete(doctorBD.(*bdx.Fake).Responses, "config get dolt.auto-commit --json")
+	})
+	if code != exitVerdict || got["ok"] != true {
+		t.Fatalf("exit %d: %v", code, got)
+	}
+	if named := autoCommitWarnings(got); len(named) != 1 || !strings.HasPrefix(named[0], "dolt.auto-commit not checked: ") {
+		t.Fatalf("want a not-checked warning, got %q", named)
+	}
+}
+
+func autoCommitWarnings(got map[string]any) []string {
+	var named []string
+	warnings, _ := got["warnings"].([]any)
+	for _, w := range warnings {
+		if s, _ := w.(string); strings.HasPrefix(s, "dolt.auto-commit") {
+			named = append(named, s)
+		}
+	}
+	return named
 }
 
 func blockingWarnings(got map[string]any) []string {
