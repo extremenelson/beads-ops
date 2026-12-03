@@ -275,11 +275,11 @@ func (e *Env) ledgerHolder(cur *ledger.Issue) *Holder {
 // comments uncommitted, and bd vc status does not show them, so a push
 // straight after it publishes a merge commit without them. bd dolt commit
 // exits 0 with "Nothing to commit." when the working set is clean; a commit
-// that fails is that try's error, and that try pushes nothing. If no try
-// succeeds and no commit succeeded after the last failed one, that commit
-// failure stays in the error returned even when a later try failed at its
-// pull (refused over the same dirty working set, say), so the cause is not
-// hidden behind its symptom.
+// that fails is that try's error, and that try pushes nothing. A retry pulls
+// first only when the try before it reached its push or failed at its pull:
+// after a failed commit nothing was pushed, so there is no rejection to
+// resolve, and the retry goes straight back to the commit rather than ask
+// for a pull over the same dirty working set.
 //
 // A pull that stops on a merge conflict needing a person ends the retries at
 // once, and a later pushLedger in the same command returns that error
@@ -300,11 +300,14 @@ func (e *Env) pushLedgerTries(ctx context.Context, tries *int) error {
 	if e.ledgerConflict != nil {
 		return e.ledgerConflict
 	}
-	var err, commitFailed error
+	var err error
+	pull := false // the first try publishes what the command's own pull left
 	for try := 0; try < maxPushTries; try++ {
 		*tries = try + 1
 		if try > 0 {
 			e.sleepFor(time.Duration(try) * 500 * time.Millisecond)
+		}
+		if pull {
 			if _, pullErr := e.doltPull(ctx); pullErr != nil {
 				err = pullErr
 				if ctx.Err() != nil || isLedgerConflict(pullErr) {
@@ -315,24 +318,19 @@ func (e *Env) pushLedgerTries(ctx context.Context, tries *int) error {
 		}
 		if _, commitErr := withLockRetry(ctx, e, "dolt", "commit"); commitErr != nil {
 			err = fmt.Errorf("commit the ledger's working set before pushing it: %w", commitErr)
-			commitFailed = err
+			pull = false // nothing was pushed, so nothing was rejected
 			if ctx.Err() != nil {
 				break
 			}
 			continue
 		}
-		commitFailed = nil // this try committed; a later failure is not the commit's
+		pull = true
 		if _, err = withLockRetry(ctx, e, "dolt", "push"); err == nil {
 			return nil
 		}
 		if ctx.Err() != nil {
 			break
 		}
-	}
-	if commitFailed != nil && err != commitFailed {
-		// Unlike errors.Join this adds no newline of its own; errors.Is
-		// still sees both.
-		return fmt.Errorf("%w; an earlier try: %w", err, commitFailed)
 	}
 	return err
 }
