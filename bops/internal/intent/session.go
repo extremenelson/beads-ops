@@ -26,7 +26,7 @@ type SessionStartOut struct {
 	// release's landing it never marked: run bops sync to finish them.
 	PendingReleases []string `json:"pending_releases"`
 	Deferred        []string `json:"deferred"`    // holds the sync left for the next one
-	Stale           int      `json:"stale"`       // idle claims and orphans, all machines
+	Stale           int      `json:"stale"`       // idle claims and orphans, all machines; reads no beads, so parked refs count as orphans
 	ReadyCount      int      `json:"ready_count"` // workable candidates for this run
 	Synced          bool     `json:"synced"`
 	Prime           string   `json:"prime"`
@@ -100,7 +100,7 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 	}
 	sort.Strings(out.Mine)
 
-	if st, err := Stale(ctx, env, StaleOpts{AllMachines: true}); err != nil {
+	if st, err := Stale(ctx, env, StaleOpts{AllMachines: true, claimsOnly: true}); err != nil { // a count: no bead reads, so next keeps its budget
 		warn("stale", err)
 	} else {
 		out.Stale = len(st.Stale) + len(st.Orphans)

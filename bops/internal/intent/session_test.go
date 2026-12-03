@@ -159,3 +159,26 @@ func TestSessionStartLeavesTimeAfterASlowPull(t *testing.T) {
 		t.Errorf("the rest of the document must still come: %+v", out)
 	}
 }
+
+// session-start's stale count is a count of idle claims and orphans read
+// within its budget, which next needs: it reads no beads to tell a parked
+// claim from an orphan, so a parked claim counts, as it did before.
+func TestSessionStartReadsNoBeadsForItsStaleCount(t *testing.T) {
+	for _, st := range []string{"blocked", "open"} {
+		remote, bd := bareRemote(t), newBD()
+		bd.add("x-old")
+		a := client(t, remote, "A", bd)
+		other := client(t, remote, "B", bd)
+		other.env.Lock.Now = func() time.Time { return time.Now().Add(-3 * time.Hour) }
+		mustClaim(t, other, "x-old")
+		bd.beads["x-old"].Status = st
+		bd.calls = nil
+		out, err := intent.SessionStart(bg, a.env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Stale != 1 || bd.count("show") != 0 {
+			t.Errorf("%s: stale = %d, show calls %d (%+v)", st, out.Stale, bd.count("show"), out)
+		}
+	}
+}

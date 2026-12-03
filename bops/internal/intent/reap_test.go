@@ -1869,3 +1869,18 @@ func TestSyncTriesOnePendingReleasePushPerRun(t *testing.T) {
 		t.Errorf("warnings = %v", s.Warnings)
 	}
 }
+
+// reap judges claims only: it never reads the bead of an old held ref with
+// no in-progress claim, as stale does to tell a parked claim from an orphan.
+func TestReapDoesNotReadTheBeadsOfOrphanRefs(t *testing.T) {
+	a, bd, _ := staleWorld(t)
+	bd.calls = nil
+	if _, err := intent.Reap(bg, a.env, intent.ReapOpts{DryRun: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range bd.calls {
+		if c[0] == "show" && c[1] == "x-orphan" {
+			t.Fatalf("reap read the orphan's bead: %v", bd.calls)
+		}
+	}
+}

@@ -238,7 +238,7 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 			return out, fmt.Errorf("reap: ledger pull failed, so nothing was released: %w", err)
 		}
 	}
-	st, err := Stale(ctx, env, StaleOpts{OlderThan: o.OlderThan, AllMachines: true})
+	st, err := Stale(ctx, env, StaleOpts{OlderThan: o.OlderThan, AllMachines: true, claimsOnly: true}) // reap judges claims only
 	if err != nil {
 		return out, err
 	}

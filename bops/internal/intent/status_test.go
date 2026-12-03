@@ -1,6 +1,7 @@
 package intent_test
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -84,7 +85,8 @@ func TestStatusListsEveryClaim(t *testing.T) {
 		t.Errorf("warnings: %v", out.Warnings)
 	}
 	for _, c := range bd.calls {
-		if c[0] != "list" && !(c[0] == "comments" && c[1] != "add") && strings.Join(c, " ") != "federation status --json" {
+		if c[0] != "list" && !(c[0] == "comments" && c[1] != "add") && strings.Join(c, " ") != "federation status --json" &&
+			strings.Join(c, " ") != "show x-orphan --json" { // whether the orphan is a parked claim
 			t.Errorf("status must only read the ledger, ran bd %v", c)
 		}
 	}
@@ -108,6 +110,135 @@ func TestStatusFilters(t *testing.T) {
 		if got := statusIDs(out); !slices.Equal(got, tc.want) {
 			t.Errorf("%+v: %v, want %v", tc.o, got, tc.want)
 		}
+	}
+}
+
+// A held bead a person parked as blocked or deferred still carries its
+// claim: its old ref is parked on the board, as stale lists it, not an
+// orphan, and --stale keeps it, as stale lists it. The cells match stale's.
+func TestStatusShowsAParkedClaimAsParked(t *testing.T) {
+	for _, tc := range []struct {
+		status, assignee string
+		labels           []string
+		want             string
+	}{
+		{"blocked", "tester", []string{"run:C"}, intent.StatusParked},
+		{"deferred", "tester", []string{"run:C"}, intent.StatusParked},
+		{"blocked", "", []string{"run:C"}, intent.StatusParked}, // by its run label alone
+		{"deferred", "tester", nil, intent.StatusParked},        // by its assignee alone
+		{"blocked", "someone", []string{"run:Z"}, intent.StatusOrphan},
+		{"closed", "tester", []string{"run:C"}, intent.StatusOrphan},
+	} {
+		a, bd, _ := staleWorld(t)
+		n := bd.beads["x-orphan"]
+		n.Status, n.Assignee, n.Labels = tc.status, tc.assignee, tc.labels
+		out, err := intent.Status(bg, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c := statusByID(out)["x-orphan"]; c.State != tc.want || c.Run != "C" || !near(c.IdleMinutes, 180) {
+			t.Errorf("%+v: %+v, want %s", tc, c, tc.want)
+		}
+		if c := statusByID(out)["x-young"]; c.State != intent.StatusLive {
+			t.Errorf("%+v: x-young %+v, want live", tc, c)
+		}
+		if len(out.Warnings) != 0 {
+			t.Errorf("%+v: warnings %v", tc, out.Warnings)
+		}
+		out, err = intent.Status(bg, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour, Stale: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(statusIDs(out), "x-orphan") {
+			t.Errorf("%+v: --stale dropped x-orphan: %v", tc, statusIDs(out))
+		}
+	}
+}
+
+// A bead status cannot read stays an orphan, with one warning that it may
+// be parked; one bd says does not exist is an orphan with no warning.
+func TestStatusKeepsAnUnreadBeadAnOrphanAndSaysSo(t *testing.T) {
+	for _, tc := range []struct {
+		err  string
+		warn bool
+	}{
+		{"bd down", true},
+		{"bd show x-orphan --json: exit status 1: no issues found matching the provided IDs", false},
+	} {
+		a, bd, _ := staleWorld(t)
+		bd.fail = func(args []string) error {
+			if args[0] == "show" && args[1] == "x-orphan" {
+				return errors.New(tc.err)
+			}
+			return nil
+		}
+		out, err := intent.Status(bg, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c := statusByID(out)["x-orphan"]; c.State != intent.StatusOrphan {
+			t.Errorf("%s: %+v, want orphan", tc.err, c)
+		}
+		n := 0
+		for _, w := range out.Warnings {
+			if strings.Contains(w, "x-orphan: bead not read, so this orphan may be a parked") {
+				n++
+			}
+		}
+		if (n == 1) != tc.warn || n > 1 || len(out.Warnings) != n {
+			t.Errorf("%s: warnings %q", tc.err, out.Warnings)
+		}
+	}
+}
+
+// Many unread beads warn once with a count; once the deadline has passed no
+// more beads are read, and their refs are orphans under one warning.
+func TestStatusUnreadBeadsWarnOnceAndADeadlineFails(t *testing.T) {
+	a, bd, _ := staleWorld(t)
+	here := bd.beads["x-here"]
+	here.Status, here.Assignee, here.Labels = "open", "", nil // x-here's old ref is an orphan too
+	bd.fail = func(args []string) error {
+		if args[0] == "show" {
+			return errors.New("bd down")
+		}
+		return nil
+	}
+	out, err := intent.Status(bg, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, w := range out.Warnings {
+		if strings.Contains(w, "not read") && strings.Contains(w, "parked") {
+			got = append(got, w)
+		}
+	}
+	if len(got) != 2 || !strings.HasPrefix(got[0], "x-here: bead not read") || !strings.HasPrefix(got[1], "beads not read for 1 more orphans") {
+		t.Errorf("warnings %q", out.Warnings)
+	}
+	for _, id := range []string{"x-here", "x-orphan"} {
+		if c := statusByID(out)[id]; c.State != intent.StatusOrphan {
+			t.Errorf("%s: %+v, want orphan", id, c)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	bd.fail = func(args []string) error {
+		if args[0] == "show" {
+			cancel()
+			return context.Canceled
+		}
+		return nil
+	}
+	out, err = intent.Status(ctx, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := statusByID(out)["x-orphan"]; c.State != intent.StatusOrphan || !slices.ContainsFunc(out.Warnings, func(w string) bool {
+		return strings.Contains(w, "time ran out before 2 orphans' beads were read")
+	}) {
+		t.Errorf("x-orphan %+v, warnings %q", c, out.Warnings)
 	}
 }
 
@@ -299,5 +430,28 @@ func TestStatusRefRowKeepsTheTitleAndUnreadableAtIsUnknown(t *testing.T) {
 	}
 	if c := statusByID(out)["x-bare"]; c.Source != "ref+ledger" || c.State != intent.StatusUnknown || c.Run != "Z" {
 		t.Errorf("x-bare: %+v", c)
+	}
+}
+
+// --mine reads no bead for another machine's ref, whose row it drops; the
+// full board reads it and shows it parked.
+func TestStatusMineReadsNoBeadOfAnotherMachinesRef(t *testing.T) {
+	a, bd, _ := staleWorld(t)
+	n := bd.beads["x-away"] // held by B, on machine "far"
+	n.Status = "blocked"    // keeps B's claim
+	for _, mineOnly := range []bool{true, false} {
+		bd.calls = nil
+		out, err := intent.Status(bg, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour, Mine: mineOnly})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reads := bd.count("show x-away")
+		c, listed := statusByID(out)["x-away"]
+		if mineOnly && (reads != 0 || listed) {
+			t.Errorf("--mine: x-away read %d times, listed %v", reads, listed)
+		}
+		if !mineOnly && (reads != 1 || c.State != intent.StatusParked) {
+			t.Errorf("x-away read %d times, %+v", reads, c)
+		}
 	}
 }

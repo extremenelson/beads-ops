@@ -70,7 +70,7 @@ Do not close beads yourself. `bops sweep` previews landed beads with merged PRs;
 - **Moving machines:** after `bops note` and a branch push, the person runs `bops claim --resume <id>` in the new machine's worktree; never in an autonomous loop.
 - **A reviewer asks for changes after `release --reason done`:** run `bops claim --resume <id>` (lander only) in a worktree, then step 4. Exit 1 with `held: true`: follow `next`.
 - **`stranded_holds`:** a removed worktree's hold; if abandoned, run `bops release <id> --reason abandoned` from any worktree of this clone. **`pending_releases`:** given back, not yet pushed or deleted; run `bops sync`.
-- **A bead looks abandoned:** `bops stale` lists idle claims, orphan refs; `bops reap` previews workless claims, `bops gc` refs to delete. Only a person acts (`--dry-run=false --only`, each entry's `only`) or `claim --force`: tell them. See PROCESS §12.
+- **A bead looks abandoned:** `bops stale` lists idle claims, orphan/parked refs; `bops reap` previews workless claims, `bops gc` refs to delete. Only a person acts (`--dry-run=false --only`, each entry's `only`) or `claim --force`: tell them. See PROCESS §12.
 
 ## Command reference (contract 1)
 

@@ -421,21 +421,123 @@ func TestGCOnlyAnAbsentRefIsNotNegative(t *testing.T) {
 	}
 }
 
-// A held bead a person parked (blocked or deferred) is still held, though
-// stale reads in-progress beads only and lists its old ref as an orphan.
+// A held bead a person parked (blocked or deferred) is still held: gc keeps
+// its ref, as stale lists it under parked. One showing another claim is an
+// orphan gc deletes.
 func TestGCKeepsTheRefOfAParkedClaim(t *testing.T) {
+	for _, tc := range []struct {
+		status, assignee string
+		labels           []string
+		kept             bool
+	}{
+		{"blocked", "tester", []string{"run:C"}, true},
+		{"deferred", "tester", []string{"run:C"}, true},
+		{"blocked", "", []string{"run:C"}, true},
+		{"deferred", "tester", nil, true},
+		{"blocked", "someone", []string{"run:Z"}, false},
+	} {
+		_, c, g, bd := gcWorld(t)
+		n := bd.beads["x-orphan"]
+		n.Status, n.Assignee, n.Labels = tc.status, tc.assignee, tc.labels
+		out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.kept {
+			if gcIDs(out.Kept) != "x-orphan" || !strings.Contains(out.Kept[0].Detail, "parked claim") || len(out.Deleted) != 0 {
+				t.Errorf("%+v: %+v", tc, out)
+			}
+			if liveSHA(t, c, "x-orphan") == "" {
+				t.Errorf("%+v: gc deleted a parked claim's ref", tc)
+			}
+		} else if gcIDs(out.Deleted) != "x-orphan" {
+			t.Errorf("%+v: want the orphan deleted: %+v", tc, out)
+		}
+	}
+}
+
+// An orphan is re-judged under the bead's lock: one whose bead a holder has
+// since parked with the ref's claim (a claim's ledger write that arrived
+// late, then a block) is kept as a parked claim, not deleted.
+func TestGCKeepsAnOrphanParkedSinceItWasRead(t *testing.T) {
 	_, c, g, bd := gcWorld(t)
-	n := bd.beads["x-orphan"]
-	n.Status, n.Assignee, n.Labels = "blocked", "tester", []string{"run:C"}
+	shows := 0
+	prev := bd.fail
+	bd.fail = func(args []string) error {
+		if args[0] == "show" && args[1] == "x-orphan" {
+			if shows++; shows == 2 { // the re-read under the lock
+				n := bd.beads["x-orphan"]
+				n.Status, n.Assignee, n.Labels = "blocked", "tester", []string{"run:C"}
+			}
+		}
+		return prev(args)
+	}
 	out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gcIDs(out.Kept) != "x-orphan" || !strings.Contains(out.Kept[0].Detail, "parked claim") || len(out.Deleted) != 0 {
+	if gcIDs(out.Kept) != "x-orphan" || !strings.Contains(out.Kept[0].Detail, "parked claim") || liveSHA(t, c, "x-orphan") == "" {
+		t.Fatalf("%+v", out)
+	}
+}
+
+// gc reads an orphan's bead once to judge it, the read stale made, and again
+// under the bead's lock before deleting; a preview reads it once.
+func TestGCReadsAnOrphansBeadOnceBeforeTheLock(t *testing.T) {
+	for _, dry := range []bool{true, false} {
+		_, _, g, bd := gcWorld(t)
+		bd.calls = nil
+		if _, err := intent.GC(bg, g.env, intent.GCOpts{DryRun: dry, Only: []string{"x-orphan"}}); err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, c := range bd.calls {
+			if c[0] == "show" && c[1] == "x-orphan" {
+				n++
+			}
+		}
+		if want := map[bool]int{true: 1, false: 2}[dry]; n != want {
+			t.Errorf("dry run %v: x-orphan read %d times, want %d", dry, n, want)
+		}
+	}
+}
+
+// An old ref whose bead is in progress under another run's claim is an
+// orphan stale never reads: gc reads it itself, and deletes the ref.
+func TestGCDeletesAnOrphanWhoseBeadIsInProgressUnderAnotherClaim(t *testing.T) {
+	_, c, g, bd := gcWorld(t)
+	n := bd.beads["x-orphan"]
+	n.Status, n.Assignee, n.Labels = "in_progress", "someone", []string{"run:Z"}
+	out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gcIDs(out.Deleted) != "x-orphan" || liveSHA(t, c, "x-orphan") != "" {
+		t.Fatalf("%+v", out)
+	}
+}
+
+// A deadline that cuts short stale's read of an orphan's bead deletes
+// nothing: the run stops (here at its next read of the refs) with the ref
+// unjudged.
+func TestGCDeletesNothingWhenTheDeadlineCutsStalesReadShort(t *testing.T) {
+	_, c, g, bd := gcWorld(t)
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	prev := bd.fail
+	bd.fail = func(args []string) error {
+		if args[0] == "show" && args[1] == "x-orphan" {
+			cancel()
+			return context.Canceled
+		}
+		return prev(args)
+	}
+	out, err := intent.GC(ctx, g.env, intent.GCOpts{})
+	if err == nil && len(out.Deleted) != 0 {
 		t.Fatalf("%+v", out)
 	}
 	if liveSHA(t, c, "x-orphan") == "" {
-		t.Error("gc deleted a parked claim's ref")
+		t.Error("gc deleted a ref after its run was cut short")
 	}
 }
 
@@ -593,5 +695,17 @@ func TestGCAReadCutOffByTheBudgetIsFailed(t *testing.T) {
 	k := slices.IndexFunc(out.Failed, func(x intent.GCRef) bool { return x.ID == "x-young" })
 	if k < 0 || !strings.Contains(out.Failed[k].Detail, "not reached") || !out.Negative() {
 		t.Fatalf("%+v", out)
+	}
+}
+
+// gc --only reads the beads of the refs it names, not every orphan's.
+func TestGCOnlyReadsOnlyTheNamedBeads(t *testing.T) {
+	_, _, g, bd := gcWorld(t)
+	bd.calls = nil
+	if _, err := intent.GC(bg, g.env, intent.GCOpts{DryRun: true, Only: []string{"x-closed"}}); err != nil {
+		t.Fatal(err)
+	}
+	if n := bd.count("show x-orphan"); n != 0 {
+		t.Errorf("x-orphan read %d times by gc --only x-closed", n)
 	}
 }

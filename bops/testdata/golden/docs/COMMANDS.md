@@ -289,10 +289,10 @@ Claims nobody is working
 
 | Arg | Type | Default | Doc |
 |---|---|---|---|
-| `--all-machines` | bool | `true` | false hides claims and orphans from other machines. |
+| `--all-machines` | bool | `true` | false hides claims, orphans and parked refs from other machines. |
 | `--older-than` | duration | `stale_minutes` | Idle longer than this is stale; defaults to the stale_minutes config (120). Age is from the claim ref's at, which note refreshes; a claim with no ref uses updated_at, heartbeat_at and its newest bops: comment. |
 
-Wraps: `git fetch --prune refs/bops/claims/* (the last sync's copy if offline, with a warning)`, `bd list --status in_progress --limit 0 --json`, `bd comments <id> --json`.
+Wraps: `git fetch --prune refs/bops/claims/* (the last sync's copy if offline, with a warning)`, `bd list --status in_progress --limit 0 --json`, `bd comments <id> --json`, `bd show <id> --json (each old held ref with no in-progress claim: parked or orphan)`.
 
 Output:
 
@@ -319,6 +319,17 @@ Output:
       "same_machine": "bool"
     }
   ],
+  "parked": [
+    {
+      "id": "string",
+      "status": "string (the bead's: blocked, deferred, or another neither in progress nor closed)",
+      "run": "string",
+      "actor": "string",
+      "at": "string",
+      "age_minutes": "int",
+      "same_machine": "bool"
+    }
+  ],
   "warnings": "string[]",
   "invalid_ids": [
     {
@@ -338,11 +349,11 @@ Every claim on every machine
 |---|---|---|---|
 | `--mine` | bool | `false` | Only claims made on this machine (same_machine: a run of this clone, or a ref or bops:claimed comment naming this machine). |
 | `--older-than` | duration | `stale_minutes` | Idle longer than this is stale, as for stale. |
-| `--stale` | bool | `false` | Only stale, orphan and unknown claims (unknown: staleness could not be judged, so it may be stale). A held ref that is stale and does not match its ledger claim is one orphan row, where stale lists it under both. |
+| `--stale` | bool | `false` | Only stale, orphan, parked and unknown claims (unknown: staleness could not be judged, so it may be stale). A held ref that is stale and does not match its ledger claim is one orphan row, where stale lists it under both. |
 
 Never: write the ledger or a ref, call a claim stale when stale would not: a ref whose state or at is unreadable or whose at is in the future, or a no-ref claim whose comments could not be read, is unknown, ask the forge: branch and mr are inferred from branch names and the ledger, as claim --force's previous infers them.
 
-Wraps: `git fetch --prune refs/bops/claims/* (the last sync's copy if offline, with a warning)`, `bd list --status in_progress --limit 0 --json`, `bd comments <id> --json`, `git ls-remote --heads <lock remote> (and origin)`, `git for-each-ref refs/heads refs/remotes`, `ledger-conflict.json in this clone's state directory (read only: the record a command's stopped ledger pull left)`, `ledger-pull-failed.json in this clone's state directory (read only: a claim's failed ledger pull)`, `state.json in this clone's state directory (read only: resume_holds)`, `bd federation status --json, lock.mode ref only (fetches each Dolt remote, merges nothing): commits the local ledger has that the remote lacks`.
+Wraps: `git fetch --prune refs/bops/claims/* (the last sync's copy if offline, with a warning)`, `bd list --status in_progress --limit 0 --json`, `bd comments <id> --json`, `bd show <id> --json (a held ref older than --older-than with no in-progress bead: parked or orphan)`, `git ls-remote --heads <lock remote> (and origin)`, `git for-each-ref refs/heads refs/remotes`, `ledger-conflict.json in this clone's state directory (read only: the record a command's stopped ledger pull left)`, `ledger-pull-failed.json in this clone's state directory (read only: a claim's failed ledger pull)`, `state.json in this clone's state directory (read only: resume_holds)`, `bd federation status --json, lock.mode ref only (fetches each Dolt remote, merges nothing): commits the local ledger has that the remote lacks`.
 
 Output:
 
@@ -352,7 +363,7 @@ Output:
     {
       "id": "string",
       "title": "string?",
-      "state": "live|stale|landing|orphan|unknown",
+      "state": "live|stale|landing|orphan|parked|unknown",
       "actor": "string",
       "machine": "string?",
       "run": "string",
