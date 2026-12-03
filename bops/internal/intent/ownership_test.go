@@ -39,6 +39,7 @@ type bead struct {
 	Metadata         json.RawMessage
 	Updated          time.Time
 	Heartbeat        *time.Time
+	Title            string
 	Started          *time.Time
 }
 
@@ -281,6 +282,9 @@ func (b *fakeBD) issue(id string, n *bead) map[string]any {
 	if n.Heartbeat != nil {
 		out["heartbeat_at"] = n.Heartbeat.Format(time.RFC3339)
 	}
+	if n.Title != "" {
+		out["title"] = n.Title
+	}
 	if n.Started != nil {
 		out["started_at"] = n.Started.Format(time.RFC3339)
 	}
@@ -336,6 +340,7 @@ func openStore(t *testing.T, dir, run string) *runstate.Store {
 type flakyGit struct {
 	lock.Exec
 	offline    bool
+	lsRemote   bool   // ls-remote fails, though the fetch works
 	authFail   bool   // remote calls fail as a refused credential (git_auth)
 	forge      string // remote calls fail as an HTTP 403 whose remote: line names this reason
 	beforePush func()
@@ -349,7 +354,7 @@ func (g *flakyGit) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
 		g.beforePush = nil
 		hook()
 	}
-	if g.offline && (c.Args[0] == "push" || c.Args[0] == "ls-remote" || c.Args[0] == "fetch") {
+	if g.offline && (c.Args[0] == "push" || c.Args[0] == "ls-remote" || c.Args[0] == "fetch") || g.lsRemote && c.Args[0] == "ls-remote" {
 		return lock.Output{Stderr: "fatal: unable to access remote"}, errors.New("exit status 128")
 	}
 	if g.authFail && (c.Args[0] == "push" || c.Args[0] == "ls-remote" || c.Args[0] == "fetch") {

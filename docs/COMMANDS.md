@@ -351,11 +351,11 @@ Every claim on every machine
 |---|---|---|---|
 | `--mine` | bool | `false` | Only claims made on this machine (same_machine: a run of this clone, or a ref or bops:claimed comment naming this machine). |
 | `--older-than` | duration | `stale_minutes` | Idle longer than this is stale, as for stale. |
-| `--stale` | bool | `false` | Only stale, orphan, parked and unknown claims (unknown: staleness could not be judged, so it may be stale). A held ref that is stale and does not match its ledger claim is one orphan row, where stale lists it under both. |
+| `--stale` | bool | `false` | Only stale, orphan, parked, closed and unknown claims (unknown: staleness could not be judged, so it may be stale; closed: a closed bead's leftover ref, which gc deletes unless it finds work; a ref younger than stale_minutes written after the close shows live, or landing, as gc keeps it). A held ref that is stale and does not match its ledger claim is one orphan row, where stale lists it under both. |
 
 Never: write the ledger or a ref, call a claim stale when stale would not: a ref whose state or at is unreadable or whose at is in the future, or a no-ref claim whose comments could not be read, is unknown, ask the forge: branch and mr are inferred from branch names and the ledger, as claim --force's previous infers them.
 
-Wraps: `git fetch --prune refs/bops/claims/* (the last sync's copy if offline, with a warning)`, `bd list --status in_progress --limit 0 --json`, `bd comments <id> --json`, `bd show <id> --json (a held ref older than --older-than with no in-progress bead: parked or orphan)`, `git ls-remote --heads <lock remote> (and origin)`, `git for-each-ref refs/heads refs/remotes`, `ledger-conflict.json in this clone's state directory (read only: the record a command's stopped ledger pull left)`, `ledger-pull-failed.json in this clone's state directory (read only: a claim's failed ledger pull)`, `state.json in this clone's state directory (read only: resume_holds)`, `bd federation status --json, lock.mode ref only (fetches each Dolt remote, merges nothing): commits the local ledger has that the remote lacks`.
+Wraps: `git fetch --prune refs/bops/claims/* (the last sync's copy if offline, with a warning)`, `bd list --status in_progress --limit 0 --json`, `bd comments <id> --json`, `bd show <id>... --json (one call for every held or landing ref with no in-progress bead: closed, parked or as its ref shows; each alone if that call fails)`, `git ls-remote --heads <lock remote> (and origin; lock.mode ref after a claim-ref fetch that worked)`, `git for-each-ref refs/heads refs/remotes, git worktree list --porcelain (also under lock.mode none and offline)`, `ledger-conflict.json in this clone's state directory (read only: the record a command's stopped ledger pull left)`, `ledger-pull-failed.json in this clone's state directory (read only: a claim's failed ledger pull)`, `state.json in this clone's state directory (read only: resume_holds)`, `bd federation status --json, lock.mode ref only (fetches each Dolt remote, merges nothing): commits the local ledger has that the remote lacks`.
 
 Output:
 
@@ -365,7 +365,7 @@ Output:
     {
       "id": "string",
       "title": "string?",
-      "state": "live|stale|landing|orphan|parked|unknown",
+      "state": "live|stale|landing|orphan|parked|closed|unknown",
       "actor": "string",
       "machine": "string?",
       "run": "string",

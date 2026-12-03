@@ -21,10 +21,16 @@ import (
 type noGit struct {
 	t     *testing.T
 	calls [][]string
+	// local allows the local branch listings status makes under lock.mode
+	// none, which answer with no branch.
+	local bool
 }
 
 func (g *noGit) Run(_ context.Context, c lock.Cmd) (lock.Output, error) {
 	g.calls = append(g.calls, c.Args)
+	if g.local && (c.Args[0] == "for-each-ref" && !strings.Contains(strings.Join(c.Args, " "), "refs/bops") || c.Args[0] == "worktree") {
+		return lock.Output{}, nil
+	}
 	g.t.Errorf("lock.mode none ran git %v", c.Args)
 	return lock.Output{Stderr: "fatal: 'origin' does not appear to be a git repository"}, errors.New("exit status 128")
 }

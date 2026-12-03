@@ -1105,10 +1105,10 @@ type workBranch struct{ name, where string }
 // workBranches lists branch names on the lock remote and on origin, this
 // clone's local branches, and for each worktree of this clone its branch and
 // its directory name (a detached worktree has only the latter). It stops at
-// the first listing that fails: reap, gc and status must not take a partial
+// the first listing that fails: reap and gc must not take a partial
 // list as complete.
 func (e *Env) workBranches(ctx context.Context) ([]workBranch, error) {
-	out, errs := e.listWorkBranches(ctx, false)
+	out, errs := e.listWorkBranches(ctx, false, true)
 	if len(errs) > 0 {
 		return nil, errs[0]
 	}
@@ -1120,14 +1120,22 @@ func (e *Env) workBranches(ctx context.Context) ([]workBranch, error) {
 // found with an error for each one that failed. The local listings run
 // first, so a remote that hangs until ctx's deadline cannot cut them.
 func (e *Env) someWorkBranches(ctx context.Context) ([]workBranch, []error) {
-	return e.listWorkBranches(ctx, true)
+	return e.listWorkBranches(ctx, true, true)
+}
+
+// localWorkBranches is someWorkBranches without the remote listings, for a
+// reader that must not use the network (lock.mode none) or whose remotes did
+// not answer: this clone's branches, its last fetch of other remotes, and its
+// worktrees.
+func (e *Env) localWorkBranches(ctx context.Context) ([]workBranch, []error) {
+	return e.listWorkBranches(ctx, true, false)
 }
 
 // listWorkBranches runs the remote listings, then the local ones, stopping at
 // the first that fails; with partial, it runs the local ones first, asks the
 // remotes at once and does not stop. Remote names come first in its list
-// either way.
-func (e *Env) listWorkBranches(ctx context.Context, partial bool) ([]workBranch, []error) {
+// either way. A partial listing without withRemotes skips the remotes.
+func (e *Env) listWorkBranches(ctx context.Context, partial, withRemotes bool) ([]workBranch, []error) {
 	var remote, local []workBranch
 	var errs []error
 	listRemotes := func() bool {
@@ -1223,7 +1231,9 @@ func (e *Env) listWorkBranches(ctx context.Context, partial bool) ([]workBranch,
 	}
 	if partial {
 		listLocal()
-		listRemotes()
+		if withRemotes {
+			listRemotes()
+		}
 	} else if listRemotes() {
 		listLocal()
 	}
