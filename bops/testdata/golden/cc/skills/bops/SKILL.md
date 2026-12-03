@@ -62,7 +62,7 @@ Do not close beads yourself. `bops sweep` previews which landed beads have merge
 - **`release --reason done` is `refused` with `no land record`:** rerun `bops land`, then release again; you still hold the bead. With no PR to land, use `--reason scope`.
 - **`lost`:** another run holds it now; `holder` says who. Stop and tell the person. A refused note's text is at `saved_to`.
 - **`sync` lists `lost_claims`:** taken over; stop work on them.
-- **`unreachable`, `git_auth`:** follow `retry`, or run the credential command in `error`. **`forge_refused`:** stop; report its `remote:` reason.
+- **`unreachable`, `git_auth`:** follow `retry`, or run the credential command in `error`. **`forge_refused`:** stop; report the forge's reason.
 - **`could not save run state`, `state lock`:** another `bops` process is busy. Retry once, shortly.
 - **`ref_contention`:** another `bops` process here has the bead briefly. Rerun after a few seconds, at most 3 times. A refused note's text is at `saved_to`.
 - **A write failed or lost its answer:** rerun it unchanged; if it landed, it answers `replayed: true`.

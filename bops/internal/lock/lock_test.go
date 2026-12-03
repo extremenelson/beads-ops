@@ -1027,7 +1027,7 @@ func TestFailureClassifiesOnlyGitsAuthWording(t *testing.T) {
 		// GitHub's disabled wording counts only where it opens the line.
 		{"remote: note: your repository o/r is disabled for wikis\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeAuth},
 		// A reason with no 403 to excuse is no forge refusal: a dropped connection
-		// keeps git's own error.
+		// keeps git's own error (over ssh, see TestFailureReadsSSHRefusals).
 		{"remote: API rate limit exceeded for 203.0.113.7.\nfatal: the remote end hung up unexpectedly", CodeUnreachable},
 		// Git colours a sideband line's opening "error" when color.remote or
 		// color.ui is always, and passes a server's own colour through; both
@@ -1081,6 +1081,49 @@ func TestFailureClassifiesOnlyGitsAuthWording(t *testing.T) {
 		}
 		if stop := strings.Contains(err.Error(), "do not retry"); stop != (tc.code == CodeForgeRefused) {
 			t.Errorf("%q: error says not to retry %v: %v", tc.stderr, stop, err)
+		}
+	}
+}
+
+// Over ssh a forge's reason has no 403 to excuse it, so it counts only on the
+// server's line just before git's "fatal: Could not read from remote
+// repository.", past gitlab-shell's blank and ruled lines (sshReasons).
+func TestFailureReadsSSHRefusals(t *testing.T) {
+	l := &Lock{}
+	const gitsLine = "fatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists."
+	for _, tc := range []struct {
+		stderr, code string
+		named        bool
+	}{
+		{"ERROR: This repository was archived so it is read-only.\n" + gitsLine, CodeForgeRefused, true},
+		{"remote: \nremote: ====\nremote: \nremote: You can't push code to an archived project.\nremote: \nremote: ====\nremote: \n" + gitsLine, CodeForgeRefused, true},
+		{"remote: \nremote: The repository is temporarily read-only. Please try again later.\nremote: \n" + gitsLine, CodeUnreachable, true},
+		// At LogLevel VERBOSE ssh writes its own lines as it exits.
+		{"ERROR: This repository was archived so it is read-only.\ndebug1: client_input_channel_req: channel 0 rtype exit-status reply 0\ndebug1: channel 0: free: client-session, nchannels 1\nTransferred: sent 2164, received 2328 bytes, in 0.2 seconds\nBytes per second: sent 10391.6, received 11179.2\ndebug1: fd 0 clearing O_NONBLOCK\ndebug1: Exit status 1\n" + gitsLine, CodeForgeRefused, true},
+		// A banner holding the wording: ssh's own line comes before git's.
+		{"ERROR: This repository was archived so it is read-only.\nConnection closed by 203.0.113.1 port 22\n" + gitsLine, CodeUnreachable, false},
+		{"ERROR: This repository was archived so it is read-only.\ndebug1: Exit status 255\nConnection closed by 203.0.113.1 port 22\n" + gitsLine, CodeUnreachable, false},
+		// A debug line from before the session (here after a banner) is not
+		// skipped.
+		{"ERROR: This repository was archived so it is read-only.\ndebug1: Authentications that can continue: publickey\n" + gitsLine, CodeUnreachable, false},
+		// A bare line that is not one of GitHub's lasting reasons from its
+		// start (a ProxyCommand's own notice, with ssh at LogLevel QUIET) is
+		// not the forge's; on a remote: line the wording counts anywhere.
+		{"bastion: the repository owner has an IP allow list enabled\n" + gitsLine, CodeUnreachable, false},
+		{"API rate limit exceeded for 203.0.113.7.\n" + gitsLine, CodeUnreachable, false},
+		{"ERROR: The repository owner has an IP allow list enabled, and 203.0.113.7 is not permitted to access this repository.\n" + gitsLine, CodeForgeRefused, true},
+		{"remote: GitLab: You can't push code to an archived project.\n" + gitsLine, CodeForgeRefused, true},
+		// No git line after it, or another of git's lines (not ssh's hang-up).
+		{"ERROR: This repository was archived so it is read-only.", CodeUnreachable, false},
+		{"remote: API rate limit exceeded for 203.0.113.7.\nfatal: the remote end hung up unexpectedly", CodeUnreachable, false},
+		{"remote: This repository was archived so it is read-only.\nerror: RPC failed; HTTP 500 curl 22 The requested URL returned error: 500", CodeUnreachable, false},
+		// An ERR packet's text is the server's, but git writes nothing after it.
+		{"fatal: remote error: This repository was archived so it is read-only.", CodeUnreachable, false},
+	} {
+		err := l.failure(Output{Stderr: tc.stderr}, errors.New("exit status 128"))
+		var e *Error
+		if named := errors.As(err, &e) && e.forgeReason; CodeOf(err) != tc.code || named != tc.named {
+			t.Errorf("%q: code %q named %v, want %q named %v: %v", tc.stderr, CodeOf(err), named, tc.code, tc.named, err)
 		}
 	}
 }
@@ -1195,7 +1238,7 @@ func TestFailureClassifiesRealGitForgeRefusals(t *testing.T) {
 				t.Errorf("error names a refusal %v, want %v: %v", says, named, err)
 			}
 			d := l.Doctor(ctx)
-			if len(d.Checks) < 2 || d.Checks[1].ID != "fetch" || strings.Contains(d.Checks[1].Next, "remote: lines of detail") != named {
+			if len(d.Checks) < 2 || d.Checks[1].ID != "fetch" || strings.Contains(d.Checks[1].Next, "forge's lines of detail") != named {
 				t.Fatalf("doctor's fetch next does not follow the refusal (%v): %+v", named, d.Checks)
 			}
 			// A fetch is never refused for an archived or read-only repository,
@@ -1249,6 +1292,82 @@ func TestFailureClassifiesRealGitSSHServerLines(t *testing.T) {
 			}
 			if tc.packet != "" && !strings.Contains(err.Error(), "fatal: remote error: "+strings.TrimPrefix(tc.packet, "ERR ")) {
 				t.Errorf("git did not show the packet as a remote error: %v", err)
+			}
+		})
+	}
+}
+
+// Real git over an ssh command that serves fetches from a real repository and
+// answers a push as a forge refusing it before git starts, or that drops every
+// connection after a banner. GitHub writes its reason bare ("ERROR: This
+// repository was archived so it is read-only.", as its users report it), and
+// gitlab-shell between "remote:" lines and rules (internal/console). Git adds
+// "fatal: Could not read from remote repository." after the server's lines;
+// after a banner ssh writes its own line first, so a banner never names the
+// reason.
+func TestFailureClassifiesRealGitSSHForgeRefusals(t *testing.T) {
+	const (
+		rule   = "remote: ========================================================================\n"
+		closed = "Connection closed by 203.0.113.1 port 22\n"
+	)
+	gitlab := func(msg string) string {
+		return "remote: \n" + rule + "remote: \nremote: " + msg + "\nremote: \n" + rule + "remote: \n"
+	}
+	for _, tc := range []struct {
+		name, stderr string
+		pushOnly     bool // the server serves fetches and refuses pushes
+		code         string
+		named        bool
+	}{
+		{"github archived", "ERROR: This repository was archived so it is read-only.\n", true, CodeForgeRefused, true},
+		{"github disabled", "ERROR: Access to this repository has been disabled by GitHub staff.\n", false, CodeForgeRefused, true},
+		{"gitlab archived", gitlab("You can't push code to an archived project."), true, CodeForgeRefused, true},
+		{"gitlab read-only", gitlab("The repository is temporarily read-only. Please try again later."), true, CodeUnreachable, true},
+		{"banner, then the refusal", "Welcome to h.\nERROR: This repository was archived so it is read-only.\n", true, CodeForgeRefused, true},
+		{"banner holding the wording, then a dropped connection", "ERROR: This repository was archived so it is read-only.\n" + closed, false, CodeUnreachable, false},
+		{"prefixed banner holding the wording, then a dropped connection", gitlab("You can't push code to an archived project.") + closed, false, CodeUnreachable, false},
+		{"banner holding the wording, then another answer", "This repository was archived so it is read-only.\nERROR: Repository not found.\n", true, CodeUnreachable, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := bare(t)
+			a := client(t, r, "A")
+			dir := t.TempDir()
+			text := filepath.Join(dir, "stderr.txt")
+			if err := os.WriteFile(text, []byte(tc.stderr), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			refuse := "*"
+			if tc.pushOnly {
+				refuse = "*git-receive-pack*"
+			}
+			script := filepath.Join(dir, "fake-ssh")
+			body := "#!/bin/sh\ncase \"$*\" in\n" + refuse + ") cat '" + text + "' >&2; exit 1;;\nesac\nexec git upload-pack '" + r + "'\n"
+			if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GIT_SSH_COMMAND", script)
+			sh(t, a.dir, "remote", "set-url", "origin", "git@h:o/r.git")
+
+			res, err := a.lock.Acquire(ctx, "x-1")
+			if CodeOf(err) != tc.code {
+				t.Fatalf("%+v, code %q, want %q: %v", res, CodeOf(err), tc.code, err)
+			}
+			var e *Error
+			if named := errors.As(err, &e) && e.forgeReason; named != tc.named {
+				t.Errorf("named a forge's reason %v, want %v: %v", named, tc.named, err)
+			}
+			if stop := strings.Contains(err.Error(), "do not retry"); stop != (tc.code == CodeForgeRefused) {
+				t.Errorf("error says not to retry %v: %v", stop, err)
+			}
+			// doctor's fetch meets a refusal of every request; else its push
+			// dry run does.
+			check := "fetch"
+			if tc.pushOnly {
+				check = "push"
+			}
+			c := checkOf(t, a.lock.Doctor(ctx), check)
+			if c.Code != tc.code || strings.Contains(c.Next, "forge's lines of detail") != tc.named {
+				t.Errorf("doctor's %s check: %+v", check, c)
 			}
 		})
 	}
