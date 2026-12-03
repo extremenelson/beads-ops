@@ -122,6 +122,8 @@ func emitHook(m *manifest.Manifest, cmd, event string, result any, err error, st
 
 // printKV flattens a result one level: scalars as key=value, slices as
 // key=comma-list (ids when elements are objects with an id), objects skipped.
+// List items pass through cleanText, and a warning's lines are joined with
+// one space first, so multi-line command output stays on its key's line.
 // An id that is not a valid bead id prints as lock.ShowID shows it, so the
 // list, which has the --only shape, never offers it to paste. Reap's
 // would_release and gc's would_delete list each entry's only (reap's pins
@@ -165,7 +167,11 @@ func printKV(w *os.File, v any) {
 						continue
 					}
 				}
-				parts = append(parts, cleanText(fmt.Sprint(e)))
+				text := fmt.Sprint(e)
+				if k == "warnings" { // free text, often git or bd stderr: its lines become one
+					text = flattenLines(text)
+				}
+				parts = append(parts, cleanText(text))
 			}
 			fmt.Fprintf(w, "%s=%s\n", k, strings.Join(parts, ","))
 		case map[string]any:
@@ -879,6 +885,21 @@ func gcDetails(w io.Writer, out *intent.GCOut) {
 			fmt.Fprintln(w, line)
 		}
 	}
+}
+
+// flattenLines joins s's lines, each trimmed of the white space around it,
+// with one space, leaving the white space within a line (such as a quoted
+// argument in a command to paste) as it is.
+func flattenLines(s string) string {
+	var lines []string
+	for _, l := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == '\n' || r == '\r' || r == '\v' || r == '\f' || r == '\u0085' || r == '\u2028' || r == '\u2029'
+	}) {
+		if l = strings.TrimSpace(l); l != "" {
+			lines = append(lines, l)
+		}
+	}
+	return strings.Join(lines, " ")
 }
 
 // cleanText replaces control characters: ledger and ref text can hold

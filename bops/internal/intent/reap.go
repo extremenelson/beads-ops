@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -911,59 +912,130 @@ type workBranch struct{ name, where string }
 
 // workBranches lists branch names on the lock remote and on origin, this
 // clone's local branches, and for each worktree of this clone its branch and
-// its directory name (a detached worktree has only the latter).
+// its directory name (a detached worktree has only the latter). It stops at
+// the first listing that fails: reap, gc and status must not take a partial
+// list as complete.
 func (e *Env) workBranches(ctx context.Context) ([]workBranch, error) {
-	remotes := []string{e.Lock.RemoteName()}
-	if remotes[0] != "origin" {
-		res, err := e.Lock.Git.Run(ctx, lock.Cmd{Args: []string{"remote"}})
-		if err != nil {
-			return nil, fmt.Errorf("git remote: %w", err)
-		}
-		if slices.Contains(strings.Fields(res.Stdout), "origin") {
-			remotes = append(remotes, "origin")
-		}
-	}
-	var out []workBranch
-	for _, r := range remotes {
-		res, err := e.Lock.Git.Run(ctx, lock.Cmd{Args: []string{"ls-remote", "--heads", r}})
-		if err != nil {
-			return nil, fmt.Errorf("git ls-remote --heads %s: %w", r, err)
-		}
-		for _, line := range strings.Split(res.Stdout, "\n") {
-			if f := strings.Fields(line); len(f) == 2 {
-				out = append(out, workBranch{strings.TrimPrefix(f[1], "refs/heads/"), "remote " + r})
-			}
-		}
-	}
-	res, err := e.Lock.Git.Run(ctx, lock.Cmd{Args: []string{"for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"}})
-	if err != nil {
-		return nil, fmt.Errorf("git for-each-ref: %w", err)
-	}
-	for _, ref := range strings.Fields(res.Stdout) {
-		if name, ok := strings.CutPrefix(ref, "refs/heads/"); ok {
-			out = append(out, workBranch{name, "local"})
-		} else if rest, ok := strings.CutPrefix(ref, "refs/remotes/"); ok {
-			// Other remotes, such as a fork, as of their last fetch.
-			if r, name, ok := strings.Cut(rest, "/"); ok && name != "HEAD" {
-				out = append(out, workBranch{name, "remote " + r + " (last fetch)"})
-			}
-		}
-	}
-	res, err = e.Lock.Git.Run(ctx, lock.Cmd{Args: []string{"worktree", "list", "--porcelain"}})
-	if err != nil {
-		return nil, fmt.Errorf("git worktree list: %w", err)
-	}
-	path := ""
-	for _, line := range strings.Split(res.Stdout, "\n") {
-		switch {
-		case strings.HasPrefix(line, "worktree "):
-			path = strings.TrimPrefix(line, "worktree ")
-			out = append(out, workBranch{filepath.Base(path), "worktree directory " + path})
-		case strings.HasPrefix(line, "branch "):
-			out = append(out, workBranch{strings.TrimPrefix(line, "branch refs/heads/"), "worktree " + path})
-		}
+	out, errs := e.listWorkBranches(ctx, false)
+	if len(errs) > 0 {
+		return nil, errs[0]
 	}
 	return out, nil
+}
+
+// someWorkBranches is workBranches for a reader that can use a partial list:
+// a listing that fails does not stop the others, and it returns what they
+// found with an error for each one that failed. The local listings run
+// first, so a remote that hangs until ctx's deadline cannot cut them.
+func (e *Env) someWorkBranches(ctx context.Context) ([]workBranch, []error) {
+	return e.listWorkBranches(ctx, true)
+}
+
+// listWorkBranches runs the remote listings, then the local ones, stopping at
+// the first that fails; with partial, it runs the local ones first, asks the
+// remotes at once and does not stop. Remote names come first in its list
+// either way.
+func (e *Env) listWorkBranches(ctx context.Context, partial bool) ([]workBranch, []error) {
+	var remote, local []workBranch
+	var errs []error
+	listRemotes := func() bool {
+		remotes := []string{e.Lock.RemoteName()}
+		if remotes[0] != "origin" {
+			res, err := e.Lock.Git.Run(ctx, lock.Cmd{Args: []string{"remote"}})
+			if err != nil {
+				errs = append(errs, fmt.Errorf("git remote: %w", err))
+				if !partial {
+					return false
+				}
+			} else if slices.Contains(strings.Fields(res.Stdout), "origin") {
+				remotes = append(remotes, "origin")
+			}
+		}
+		type answer struct {
+			res lock.Output
+			err error
+		}
+		answers := make([]answer, len(remotes))
+		ask := func(k int) {
+			res, err := e.Lock.Git.Run(ctx, lock.Cmd{Args: []string{"ls-remote", "--heads", remotes[k]}})
+			answers[k] = answer{res, err}
+		}
+		if partial {
+			// Each remote is asked at once, so one that hangs until ctx's
+			// deadline does not keep the other from answering.
+			var wg sync.WaitGroup
+			for k := range remotes {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					ask(k)
+				}()
+			}
+			wg.Wait()
+		}
+		for k, r := range remotes {
+			if !partial {
+				ask(k) // in turn, so the first failure stops the rest
+			}
+			res, err := answers[k].res, answers[k].err
+			if err != nil {
+				errs = append(errs, fmt.Errorf("git ls-remote --heads %s: %w", r, err))
+				if !partial {
+					return false
+				}
+				continue
+			}
+			for _, line := range strings.Split(res.Stdout, "\n") {
+				if f := strings.Fields(line); len(f) == 2 {
+					remote = append(remote, workBranch{strings.TrimPrefix(f[1], "refs/heads/"), "remote " + r})
+				}
+			}
+		}
+		return true
+	}
+	listLocal := func() bool {
+		res, err := e.Lock.Git.Run(ctx, lock.Cmd{Args: []string{"for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"}})
+		if err != nil {
+			errs = append(errs, fmt.Errorf("git for-each-ref: %w", err))
+			if !partial {
+				return false
+			}
+		} else {
+			for _, ref := range strings.Fields(res.Stdout) {
+				if name, ok := strings.CutPrefix(ref, "refs/heads/"); ok {
+					local = append(local, workBranch{name, "local"})
+				} else if rest, ok := strings.CutPrefix(ref, "refs/remotes/"); ok {
+					// Other remotes, such as a fork, as of their last fetch.
+					if r, name, ok := strings.Cut(rest, "/"); ok && name != "HEAD" {
+						local = append(local, workBranch{name, "remote " + r + " (last fetch)"})
+					}
+				}
+			}
+		}
+		res, err = e.Lock.Git.Run(ctx, lock.Cmd{Args: []string{"worktree", "list", "--porcelain"}})
+		if err != nil {
+			errs = append(errs, fmt.Errorf("git worktree list: %w", err))
+			return false
+		}
+		path := ""
+		for _, line := range strings.Split(res.Stdout, "\n") {
+			switch {
+			case strings.HasPrefix(line, "worktree "):
+				path = strings.TrimPrefix(line, "worktree ")
+				local = append(local, workBranch{filepath.Base(path), "worktree directory " + path})
+			case strings.HasPrefix(line, "branch "):
+				local = append(local, workBranch{strings.TrimPrefix(line, "branch refs/heads/"), "worktree " + path})
+			}
+		}
+		return true
+	}
+	if partial {
+		listLocal()
+		listRemotes()
+	} else if listRemotes() {
+		listLocal()
+	}
+	return append(remote, local...), errs
 }
 
 // workEvidence lists what suggests id's work exists: a work label, a merge

@@ -1,11 +1,15 @@
 package intent
 
 import (
+	"context"
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/ledger"
+	"github.com/extremenelson/beads-ops/bops/internal/lock"
 )
 
 // Only a name carrying the whole id counts, a remote first; this checkout's
@@ -107,5 +111,90 @@ func TestNewestMRSkipsLandingsWithNoMergeRequest(t *testing.T) {
 		if got := newestMR(c.landed, c.notes, nil); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
+	}
+}
+
+// hangingRemotes answers the local listings at once and blocks every
+// ls-remote until its context ends, as an unreachable remote that drops
+// packets does, but for live, whose heads it answers. refs is
+// for-each-ref's answer and head this checkout's branch.
+type hangingRemotes struct{ refs, head, live, heads string }
+
+func (g hangingRemotes) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
+	switch c.Args[0] {
+	case "remote":
+		return lock.Output{Stdout: "locks\norigin\n"}, nil
+	case "ls-remote":
+		if c.Args[len(c.Args)-1] == g.live {
+			return lock.Output{Stdout: g.heads}, nil
+		}
+		<-ctx.Done()
+		return lock.Output{}, ctx.Err()
+	case "for-each-ref":
+		return lock.Output{Stdout: g.refs}, nil
+	case "worktree":
+		return lock.Output{Stdout: "worktree /w/main\nbranch refs/heads/main\n"}, nil
+	case "symbolic-ref":
+		if ctx.Err() != nil {
+			return lock.Output{}, ctx.Err()
+		}
+		return lock.Output{Stdout: g.head + "\n"}, nil
+	}
+	return lock.Output{}, errors.New("unexpected git " + strings.Join(c.Args, " "))
+}
+
+// A remote that hangs until the deadline does not cut the local listings: the
+// partial list still holds them, with the remote's error. workBranches still
+// fails as a whole.
+func TestSomeWorkBranchesListsLocalBeforeAHangingRemote(t *testing.T) {
+	e := &Env{Lock: &lock.Lock{Git: hangingRemotes{refs: "refs/heads/work/x-1\nrefs/remotes/fork/old/x-1\n"}}}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	got, errs := e.someWorkBranches(ctx)
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "ls-remote --heads origin") {
+		t.Errorf("errs = %v", errs)
+	}
+	if b := pickBranch(got, "x-1", ""); b != "old/x-1" {
+		t.Errorf("branch = %q from %v", b, got)
+	}
+	if !slices.Contains(got, workBranch{"work/x-1", "local"}) || !slices.Contains(got, workBranch{"main", "worktree /w/main"}) {
+		t.Errorf("branches = %v", got)
+	}
+	cctx, ccancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer ccancel()
+	if got, err := e.workBranches(cctx); err == nil || got != nil {
+		t.Errorf("workBranches = %v, %v", got, err)
+	}
+}
+
+// With a remote that hangs until the deadline, this checkout's branch is
+// still read, so the taker's own branch is not given as the old holder's;
+// the warning says some branches were read.
+func TestPreviousBranchSkipsOwnBranchWhenARemoteHangs(t *testing.T) {
+	e := &Env{Lock: &lock.Lock{Git: hangingRemotes{refs: "refs/heads/work/x-1\n", head: "work/x-1"}}}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	b, w := e.previousBranch(ctx, "x-1")
+	if b != "" { // work/x-1 is HEAD, so only a remote copy of it would count
+		t.Errorf("branch = %q", b)
+	}
+	if !strings.HasPrefix(w, "previous attempt: some branches not read: git ls-remote --heads origin: ") {
+		t.Errorf("warning = %q", w)
+	}
+}
+
+// A lock remote that hangs until the deadline does not keep origin from being
+// asked: the remotes are listed at once.
+func TestSomeWorkBranchesAsksOriginWhileTheLockRemoteHangs(t *testing.T) {
+	g := hangingRemotes{live: "origin", heads: "abc\trefs/heads/work/x-1\n"}
+	e := &Env{Lock: &lock.Lock{Git: g, Remote: "locks"}}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	got, errs := e.someWorkBranches(ctx)
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "ls-remote --heads locks") {
+		t.Errorf("errs = %v", errs)
+	}
+	if !slices.Contains(got, workBranch{"work/x-1", "remote origin"}) {
+		t.Errorf("branches = %v", got)
 	}
 }

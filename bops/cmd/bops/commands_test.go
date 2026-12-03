@@ -1019,6 +1019,23 @@ func TestPrintKVCleansListItems(t *testing.T) {
 	}
 }
 
+// A warning carrying multi-line git or bd stderr prints on its key's line,
+// its lines joined with a space and control runes cleaned; white space
+// within a line, as in a quoted argument, is kept.
+func TestPrintKVFlattensWarnings(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := "previous attempt: branches not read: git ls-remote --heads origin: exit status 128\nfatal: unable to access\r\n\tremote\x1b[31m\u2028ok=true"
+	printKV(f, &intent.ClaimOut{Outcome: intent.OutcomeClaimed, Warnings: []string{w, "clear it with `bd label add x-1 'a  b'`"}})
+	b, _ := os.ReadFile(f.Name())
+	want := "warnings=previous attempt: branches not read: git ls-remote --heads origin: exit status 128 fatal: unable to access remote?[31m ok=true,clear it with `bd label add x-1 'a  b'`\n"
+	if got := string(b); !strings.Contains(got, want) {
+		t.Errorf("printKV printed:\n%q\nwant a line %q", got, want)
+	}
+}
+
 // The id lists reap, gc, stale and sweep print have the --only shape: one that is
 // not a valid bead id never prints as a bare or shell-quoted token, and
 // reap's would_release and gc's would_delete list each entry's only, leaving
