@@ -908,8 +908,8 @@ func TestAFailedCommitIsReportedAndNothingIsPushed(t *testing.T) {
 	if err == nil || out.Pushed || !strings.Contains(err.Error(), "commit") || !strings.Contains(err.Error(), "failed to open database") {
 		t.Errorf("a failed commit must be reported: %+v, %v", out, err)
 	}
-	if bd.count("dolt push") != 0 || bd.count("dolt commit") != 5 {
-		t.Errorf("pushes=%d commits=%d, want 0 and 5", bd.count("dolt push"), bd.count("dolt commit"))
+	if bd.count("dolt push") != 0 || bd.count("dolt commit") != 5 || bd.count("dolt pull") != 1 {
+		t.Errorf("pushes=%d commits=%d pulls=%d, want 0, 5 and 1 (sync's own)", bd.count("dolt push"), bd.count("dolt commit"), bd.count("dolt pull"))
 	}
 
 	// One failed commit costs one try; the next try commits and pushes.
@@ -930,23 +930,39 @@ func TestAFailedCommitIsReportedAndNothingIsPushed(t *testing.T) {
 	}
 	committedBeforeEachPush(t, bd)
 
-	// A commit failure stays in the error even when the later tries fail at
-	// their pull, as a pull over the same dirty working set would.
+	// A failed commit pushed nothing, so the retry commits again without a
+	// pull, which a dirty working set could refuse.
 	bd.calls = nil
+	failed = false
 	bd.fail = func(args []string) error {
 		switch strings.Join(args, " ") {
 		case "dolt commit":
-			return errors.New("bd dolt commit: exit status 1: commit refused")
+			if !failed {
+				failed = true
+				return errors.New("bd dolt commit: exit status 1: commit refused")
+			}
 		case "dolt pull":
-			if bd.count("dolt commit") > 0 {
+			if failed {
 				return errors.New("bd dolt pull: exit status 1: uncommitted changes")
 			}
 		}
 		return nil
 	}
-	_, err = intent.Sync(bg, a.env, false)
-	if err == nil || !strings.Contains(err.Error(), "commit refused") || !strings.Contains(err.Error(), "uncommitted changes") {
-		t.Errorf("want both the pull's and the commit's error: %v", err)
+	if out, err := intent.Sync(bg, a.env, false); err != nil || !out.Pushed {
+		t.Errorf("the commit must be retried without a pull: %+v, %v", out, err)
+	}
+	if bd.count("dolt pull") != 1 || bd.count("dolt commit") != 2 || bd.count("dolt push") != 1 {
+		t.Errorf("pulls=%d commits=%d pushes=%d, want 1 (sync's own), 2 and 1", bd.count("dolt pull"), bd.count("dolt commit"), bd.count("dolt push"))
+	}
+
+	// A rejected push still pulls before the next try's commit.
+	bd.calls = nil
+	rejectPushes(bd, 1)
+	if out, err := intent.Sync(bg, a.env, false); err != nil || !out.Pushed {
+		t.Errorf("%+v, %v", out, err)
+	}
+	if bd.count("dolt pull") != 2 || bd.count("dolt push") != 2 {
+		t.Errorf("pulls=%d pushes=%d, want 2 each", bd.count("dolt pull"), bd.count("dolt push"))
 	}
 
 	// A commit that failed once and then went through is not blamed for a
