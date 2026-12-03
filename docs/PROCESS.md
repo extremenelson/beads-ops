@@ -115,7 +115,7 @@ bops land <id> --forge none --ref <commit-sha> --verify       # a pushed commit,
 bops land <id> --forge none --ref note:<text> --sha "$(git rev-parse HEAD)"   # nothing to point at; <text> is letters, digits and ._:/#-, no spaces or //
 ```
 
-`--verify` on a note checks nothing, and says so. `sweep` never closes such a bead: it lists it under `pending` with a warning. A lead reads the verification and closes it with `bd close <id> --reason "<verified by …>" --force`. `--force` is needed because bd refuses to close a bead whose assignee is not the closing actor (`cannot close: assignee is X, actor is Y`), and a landing can still name its holder. Once the landing ref is `stale_minutes` old, `bops gc` deletes it (preview, then `--dry-run=false --only <id>`), since `bd close` leaves it on the remote.
+`--verify` on a note checks nothing, and says so. `sweep` never closes such a bead: it lists it under `pending` with a warning. A lead reads the verification and closes it with `bd close <id> --reason "<verified by …>"`. `release --reason done` clears the assignee, so this normally works as is. Add `--force` only if bd refuses because the bead still names another assignee (`cannot close: assignee is X, actor is Y`), since `--force` also skips bd's other checks. Once the landing ref is `stale_minutes` old, `bops gc` deletes it (preview, then `--dry-run=false --only <id>`), since `bd close` leaves it on the remote.
 
 **On a ledger without `bops`:** `bd close <id> --reason "<what was done, how verified, PR/commit ref>"`.
 
@@ -543,7 +543,7 @@ bops release <id> --reason scope
 
 **A pending release** (`pending_releases` from `session-start`). A worktree released a bead (a `reap`, a `release` whose ledger push or claim-ref delete failed, or a `release --reason done` that stopped after its claim ref went landing) and was removed before it finished. It is not a claim, so do not release it again or `claim --force` it: `session-start` changes nothing of another run's, and `bops sync` from any worktree of the clone pushes the release and deletes its ref (a done release's landing ref stays for `sweep`).
 
-**A landing with no PR.** A bead landed with `--forge none` and a commit or `note:` ref (§2.5) has nothing to merge, so `sweep` lists it under `pending` with a warning and never closes it. A lead reads the verification on the bead, closes it with `bd close <id> --reason "…" --force` (`--force` because bd refuses to close a bead whose assignee is not the closing actor, and a landing can still name its holder), and lets `bops gc` delete its landing ref once that ref is `stale_minutes` old.
+**A landing with no PR.** A bead landed with `--forge none` and a commit or `note:` ref (§2.5) has nothing to merge, so `sweep` lists it under `pending` with a warning and never closes it. A lead reads the verification on the bead, closes it with `bd close <id> --reason "…"` (adding `--force` only if bd refuses because the bead still names another assignee), and lets `bops gc` delete its landing ref once that ref is `stale_minutes` old.
 
 **An abandoned landing.** The bead was released `done`, its PR was closed unmerged, and its holder is not coming back. `claim --force` refuses a landing ref and `sweep` leaves it pending. A lead reads the actor from the ref (above), then acts as that actor, from any machine:
 

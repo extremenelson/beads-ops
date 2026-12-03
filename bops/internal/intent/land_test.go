@@ -374,7 +374,7 @@ func TestLandWithNoMergeRequestIsClosedByALeadAndCollectedByGC(t *testing.T) {
 			for _, dry := range []bool{true, false} {
 				sw, err := intent.Sweep(bg, a.env, mergedForge{}, dry)
 				if err != nil || len(sw.WouldClose)+len(sw.Closed) != 0 || strings.Join(sw.Pending, ",") != "x-1" ||
-					!strings.Contains(strings.Join(sw.Warnings, ";"), "a lead closes it with bd close --force") {
+					!strings.Contains(strings.Join(sw.Warnings, ";"), "a lead closes it with bd close, then bops gc") {
 					t.Fatalf("sweep (dry %v) must leave it for a lead: %+v, %v", dry, sw, err)
 				}
 			}

@@ -784,7 +784,7 @@ func TestSweepNeverAsksTheForgeAboutALandingWithNoMergeRequest(t *testing.T) {
 	if f.calls != 1 {
 		t.Errorf("forge calls = %d, want 1 (x-odd only)", f.calls)
 	}
-	if w := strings.Join(out.Warnings, ";"); strings.Count(w, "a lead closes it with bd close --force") != 2 {
+	if w := strings.Join(out.Warnings, ";"); strings.Count(w, "a lead closes it with bd close, then bops gc") != 2 {
 		t.Errorf("warnings = %v", out.Warnings)
 	}
 }
