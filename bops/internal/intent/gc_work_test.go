@@ -3,6 +3,7 @@ package intent_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -92,6 +93,23 @@ func TestGCKeepsOrphansWhenTheForgeDoesNotAnswer(t *testing.T) {
 	// The closed beads' refs predate their close: no evidence is read.
 	if got := gcIDs(out.Deleted); got != "x-closed,x-landed" {
 		t.Errorf("deleted = %q", got)
+	}
+}
+
+// A forge that refuses to search this repository warns about the remote's
+// URL, not the CLI's login.
+func TestGCSaysWhenTheForgeCannotSearchTheRepository(t *testing.T) {
+	_, _, g, _ := gcWorld(t)
+	f := &searchForge{err: fmt.Errorf("%w: no repository", forge.ErrCannotSearch)}
+	out, err := intent.GC(bg, g.env, intent.GCOpts{Forge: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := gcKeptDetail(out, "x-orphan"); !strings.Contains(d, "forge cannot search") {
+		t.Errorf("kept detail = %q", d)
+	}
+	if !slices.Contains(out.Warnings, intent.GCForgeCannotSearch) || slices.Contains(out.Warnings, intent.GCForgeUnanswered) {
+		t.Errorf("warnings = %v", out.Warnings)
 	}
 }
 

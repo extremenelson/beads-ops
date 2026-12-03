@@ -3,6 +3,7 @@ package intent_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -183,8 +184,16 @@ func TestReapForgeTitleMatching(t *testing.T) {
 		{"BOPS-260: reap", "bops-260", true},
 		{"bops-2601 something", "bops-260", false},
 		{"issue 260 fixed", "bops-260", false}, // a bare suffix is not enough in prose
-		{"epic work (bops-260)", "bops-260.2", true},
 		{"abops-260", "bops-260", false},
+		// Only the bead's own id: an epic's or sibling's merge request is
+		// that bead's work; a child's id carries the bead's.
+		{"epic work (bops-260)", "bops-260.2", false},
+		{"bops-260.1: sibling", "bops-260.2", false},
+		{"bops-260.2.1: grandchild", "bops-260.2", true},
+		{"bops-260.21", "bops-260.2", false},
+		{"child work (bops-260.2)", "bops-260.2", true},
+		{"fix bops-260.2.", "bops-260.2", true},
+		{"bops-260.2/bops-260.3", "bops-260.2", true},
 	} {
 		f := &searchForge{mrs: map[string][]forge.MR{tc.id: {{URL: "https://github.com/o/r/pull/1", Title: tc.title, State: "open"}}}}
 		_, b, _ := reapWorld(t, tc.id)
@@ -294,5 +303,43 @@ func TestReapPreviewTimeGateOnlyGuardsSearches(t *testing.T) {
 	out, err = intent.Reap(ctx, b.env, intent.ReapOpts{DryRun: true, Forge: &searchForge{}})
 	if err != nil || len(out.Kept) != 1 || out.Kept[0].ID != "x-1" || reapIDs(out.Skipped) != "x-2" {
 		t.Fatalf("forge: err = %v, %+v", err, out)
+	}
+}
+
+// The merge request's author is shown in the evidence when the forge gives
+// one: anyone can name a bead in a merge request's title.
+func TestReapShowsTheMRAuthor(t *testing.T) {
+	_, b, _ := reapWorld(t, "x-1", "x-2")
+	f := &searchForge{mrs: map[string][]forge.MR{
+		"x-1": {{URL: forkPR, Title: "x-1: work", State: "open", Author: "someone"}},
+		"x-2": {{URL: "https://github.com/o/r/pull/4", Title: "x-2", State: "merged"}},
+	}}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := keptEvidence(out)
+	if ev["x-1"] != "mr "+forkPR+" (open, found on the forge, author someone)" ||
+		ev["x-2"] != "mr https://github.com/o/r/pull/4 (merged, found on the forge)" {
+		t.Fatalf("evidence = %q", ev)
+	}
+}
+
+// A forge that refuses to search this repository (no owner/repo for gh) keeps
+// the claim with a warning naming the remote's URL, not the CLI's login.
+func TestReapSaysWhenTheForgeCannotSearchTheRepository(t *testing.T) {
+	_, b, _ := reapWorld(t, "x-1", "x-2")
+	f := &searchForge{err: fmt.Errorf("%w: the lock remote's URL path o/r/x on github.com is not owner/repo, which gh needs", forge.ErrCannotSearch)}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := keptEvidence(out)
+	if len(out.Kept) != 2 || !strings.HasPrefix(ev["x-1"], "forge cannot search, so kept: ") || !strings.Contains(ev["x-1"], "not owner/repo") ||
+		!strings.HasPrefix(ev["x-2"], "forge cannot search, so kept: an earlier search was refused") {
+		t.Fatalf("%+v", out)
+	}
+	if !slices.Contains(out.Warnings, intent.ReapForgeCannotSearch) || slices.Contains(out.Warnings, intent.ReapForgeUnanswered) {
+		t.Errorf("warnings = %v", out.Warnings)
 	}
 }

@@ -36,6 +36,11 @@ type GCOpts struct {
 // asked about with no other evidence of work is then kept.
 const GCForgeUnanswered = "the forge search did not answer, so refs whose beads show no other work were kept; fix the forge CLI (gh or glab) or its login, or pass --forge none to delete without searching"
 
+// GCForgeCannotSearch is warned, instead of GCForgeUnanswered, when the forge
+// refused to search because the lock remote's URL names no repository it can
+// search (none, or for gh a path that is not owner/repo): no CLI was run.
+const GCForgeCannotSearch = "the forge cannot search this repository's merge requests (see the evidence of a kept ref), so refs whose beads show no other work were kept; fix the lock remote's URL, or pass --forge none to delete without searching"
+
 // Why gc would delete a ref.
 const (
 	GCClosed = "closed" // the bead is closed
@@ -203,7 +208,7 @@ func GC(ctx context.Context, env *Env, o GCOpts) (*GCOut, error) {
 			out.Warnings = append(out.Warnings, ReapNoForge)
 		}
 		if w.fs.unanswered != nil {
-			out.Warnings = append(out.Warnings, GCForgeUnanswered)
+			out.Warnings = append(out.Warnings, w.fs.warning(GCForgeUnanswered, GCForgeCannotSearch))
 		}
 	}()
 	orphans := map[string]bool{} // gcVerdict keeps a parked one, saying why
