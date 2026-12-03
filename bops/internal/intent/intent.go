@@ -313,7 +313,10 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string) (bo
 		if !read {
 			var err error
 			if ref, err = e.Lock.Read(ctx, id); err != nil {
-				// Only an unreachable remote: an auth or config error keeps
+				// Only an unreachable remote, which includes any forge refusal
+				// lock reads as passing (a rate limit, a repository read-only
+				// for a while), and only while this clone still has the hold's
+				// sha as landing: an auth, forge_refused or config error keeps
 				// its code and fails the command.
 				if lock.CodeOf(err) == lock.CodeUnreachable && e.Lock.LocalState(ctx, h.SHA) == lock.StateLanding {
 					err = fmt.Errorf("the release --reason done of %s is not finished: %w: %w: %w", id, errRefUnread, errDoneUnfinished, err)
