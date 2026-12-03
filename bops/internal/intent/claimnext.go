@@ -2,7 +2,9 @@ package intent
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"hash/fnv"
 	"slices"
 	"strings"
 	"time"
@@ -25,6 +27,9 @@ const nextBeadWait = 2 * time.Second
 // one cut short leaves ledger_pending behind.
 const nextClaimReserve = 30 * time.Second
 
+// allCandidates asks next for every candidate.
+const allCandidates = 1 << 20
+
 // ClaimSkip is one candidate claim --next tried and did not get.
 type ClaimSkip struct {
 	ID      string  `json:"id"`
@@ -36,16 +41,20 @@ type ClaimSkip struct {
 	RefPending bool `json:"ref_pending,omitempty"`
 }
 
-// ClaimNext claims the first workable bead in next's order. A candidate lost
-// or refused, busy in another bops process here (ref_contention), or gone
-// from the ledger is listed in skipped and the next one is tried, up to
-// maxNextClaims and while nextClaimReserve of the budget is left (checked
-// before every try, the first included). An
-// unreachable remote, refused credentials or any other failure stops the
-// walk, since the next candidate would meet it too. A run that already
-// holds a bead is refused before anything is tried.
+// ClaimNext claims a workable bead from next's list. Priority order is kept,
+// but each run of candidates next ranks alike (spread) is rotated by a
+// per-run seed, so runs racing for beads start at different ones rather than all
+// at next's first. A candidate lost or refused, busy in another bops process
+// here (ref_contention), or gone from the ledger is listed in skipped and the
+// next one is tried, up to maxNextClaims and while nextClaimReserve of the
+// budget is left (checked before every try, the first included). A lost race
+// means the list is stale, so next is run again (a fresh fetch of the claim
+// refs) before the next try, while twice nextClaimReserve is left. An unreachable remote, refused credentials or
+// any other failure stops the walk, since the next candidate would meet it
+// too. A run that already holds a bead is refused before anything is tried.
 //
 //	next --> claim c1 --skip--> claim c2 ... --> claimed | held
+//	  |          |   \--lost--> next again --> claim c2'
 //	  |          |                          \--> refused (tries or budget spent; next_candidate)
 //	refused    error (stops)
 //	(none workable)
@@ -64,16 +73,23 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 		return &ClaimOut{Run: env.Run.ID, Outcome: OutcomeRefused, Warnings: []string{},
 			Reason: "this run already holds " + strings.Join(held, ", ") + ": work or release it, or claim by id"}, nil
 	}
-	n, err := Next(ctx, env, NextOpts{N: 1 << 20})
+	n, err := Next(ctx, env, NextOpts{N: allCandidates})
 	if err != nil {
 		return nil, err
 	}
-	var ids []string
-	for _, c := range n.Candidates {
-		if c.Workable {
-			ids = append(ids, c.ID)
+	seed := env.claimSeed()
+	seen := map[string]bool{}  // every workable bead next has listed
+	tried := map[string]bool{} // every candidate tried
+	var queue []string         // the candidates left to try, in order
+	load := func(n *NextOut) {
+		for _, c := range n.Candidates {
+			if c.Workable {
+				seen[c.ID] = true
+			}
 		}
+		queue = spread(n.Candidates, tried, seed)
 	}
+	load(n)
 	if env.BeadWait > nextBeadWait {
 		saved := env.BeadWait
 		env.BeadWait = nextBeadWait
@@ -86,6 +102,43 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 				warnings = append(warnings, w)
 			}
 		}
+	}
+	// refresh re-runs next after a lost race: the claim refs have moved
+	// since the list was made, and walking it would lose again to every
+	// bead taken meanwhile. It needs twice the reserve left and runs under a
+	// deadline that keeps the reserve back, so a slow or hanging remote
+	// cannot spend what a claim from the old list still needs (that claim
+	// then meets the remote and says unreachable). The old list is kept when
+	// next cannot answer, runs out of time, or could not read the claim refs
+	// (its list would then screen out no claimed bead).
+	refresh := func() {
+		dl, ok := ctx.Deadline()
+		if ok && time.Until(dl) < 2*nextClaimReserve {
+			return
+		}
+		rctx := ctx
+		if ok {
+			var cancel context.CancelFunc
+			rctx, cancel = context.WithDeadline(ctx, dl.Add(-nextClaimReserve))
+			defer cancel()
+		}
+		n, err := Next(rctx, env, NextOpts{N: allCandidates})
+		if err == nil && rctx.Err() != nil {
+			err = rctx.Err()
+		}
+		if err == nil {
+			for _, w := range n.Warnings {
+				if strings.HasPrefix(w, warnClaimsUnread) {
+					err = errors.New(w)
+				}
+			}
+		}
+		if err != nil {
+			addWarnings([]string{"candidates not refreshed after a lost race: " + err.Error()})
+			return
+		}
+		addWarnings(n.Warnings)
+		load(n)
 	}
 	skipped := []ClaimSkip{}
 	finish := func(out *ClaimOut) *ClaimOut {
@@ -101,9 +154,10 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 	bdFailing := func() bool {
 		return lastErr != nil && !slices.ContainsFunc(skipped, func(s ClaimSkip) bool { return s.Outcome != OutcomeError || s.Code == lock.CodeContention })
 	}
-	for k, id := range ids {
+	for len(queue) > 0 {
+		id := queue[0]
 		stop := ""
-		if k == maxNextClaims {
+		if len(tried) == maxNextClaims {
 			stop = fmt.Sprintf("stopped after %d tries", maxNextClaims)
 		} else if dl, ok := ctx.Deadline(); ok && time.Until(dl) < nextClaimReserve {
 			stop = "stopped: too little of the command's budget left for a claim"
@@ -112,8 +166,10 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 			if bdFailing() {
 				return nil, lastErr
 			}
-			return finish(&ClaimOut{Run: env.Run.ID, Outcome: OutcomeRefused, Reason: stop, NextCandidate: id}), nil
+			return finish(&ClaimOut{Run: env.Run.ID, Outcome: OutcomeRefused, Reason: stop + seenCount(len(seen)), NextCandidate: id}), nil
 		}
+		queue = queue[1:]
+		tried[id] = true
 		out, err := claimOne(ctx, env, id, false)
 		code := lock.CodeOf(err)
 		switch {
@@ -134,17 +190,76 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 			return finish(out), err
 		}
 		skipped = append(skipped, ClaimSkip{ID: id, Outcome: out.Outcome, Holder: out.Holder, Reason: out.Reason, RefPending: out.RefPending})
+		if out.Outcome == OutcomeLost && len(tried) < maxNextClaims {
+			refresh() // none after the last try: the walk stops there
+		}
 	}
 	if bdFailing() {
 		return nil, lastErr
 	}
 	out := &ClaimOut{Run: env.Run.ID, Outcome: OutcomeRefused}
-	if len(ids) == 0 {
+	switch {
+	case len(seen) == 0:
 		out.Reason = "no workable bead: next lists none"
-	} else {
-		out.Reason = fmt.Sprintf("no free bead: all %d workable candidates were skipped", len(ids))
+	case len(tried) == len(seen):
+		out.Reason = fmt.Sprintf("no free bead: all %d workable candidates were skipped", len(seen))
+	default:
+		out.Reason = fmt.Sprintf("no free bead: skipped %d of the %d workable beads seen; next no longer lists the rest as workable", len(tried), len(seen))
 	}
 	return finish(out), nil
+}
+
+// seenCount ends a refusal that stopped early with how many workable beads
+// next listed across the walk, so a caller can tell a crowded queue from an
+// empty one.
+func seenCount(n int) string {
+	if n == 1 {
+		return " (1 workable bead seen)"
+	}
+	return fmt.Sprintf(" (%d workable beads seen)", n)
+}
+
+// claimSeed is ClaimSeed's, or one derived from the run id: fixed for a
+// run, different between runs.
+func (e *Env) claimSeed() uint64 {
+	if e.ClaimSeed != nil {
+		return e.ClaimSeed()
+	}
+	h := fnv.New64a()
+	h.Write([]byte(e.Run.ID))
+	return h.Sum64()
+}
+
+// spread is claim --next's order for next's workable candidates not in skip.
+// A tier is a run of candidates with the same priority and the same answer to
+// whether their parent has work in progress, next's first two sort keys.
+// Tiers keep next's order between them, and each tier is rotated to start at
+// seed modulo its size, so runs with different seeds start at different beads
+// while no lower-priority bead, nor one outside a started epic, comes first.
+// Within a tier, next's oldest-first order is what the rotation gives up.
+func spread(cs []Candidate, skip map[string]bool, seed uint64) []string {
+	var ws []Candidate
+	for _, c := range cs {
+		if c.Workable && !skip[c.ID] {
+			ws = append(ws, c)
+		}
+	}
+	out := make([]string, 0, len(ws))
+	for i := 0; i < len(ws); {
+		j := i + 1
+		for j < len(ws) && ws[j].Priority == ws[i].Priority && ws[j].active == ws[i].active {
+			j++
+		}
+		k := i + int(seed%uint64(j-i))
+		for _, c := range ws[k:j] {
+			out = append(out, c.ID)
+		}
+		for _, c := range ws[i:k] {
+			out = append(out, c.ID)
+		}
+		i = j
+	}
+	return out
 }
 
 // nextCandidate is the first workable bead next offers that is not in skip,

@@ -57,6 +57,12 @@ type Env struct {
 	BlockingLabels []string
 	// Command is the bops command this Env serves, for what it records.
 	Command string
+	// ClaimSeed gives the seed that rotates claim --next's candidates next
+	// ranks alike (same priority and started-epic standing), so runs racing
+	// for beads start at different ones. Nil
+	// means a seed derived from the run id; tests set it to fix the order (a
+	// seed of 0 keeps next's order).
+	ClaimSeed func() uint64
 	// ledgerConflict is set once a pull in this command stopped on a merge
 	// conflict that needs a person: later pulls and pushes return it.
 	ledgerConflict error
@@ -677,6 +683,10 @@ type Candidate struct {
 	Parent         string   `json:"parent,omitempty"`
 	// Touches is the paths the bead declares with touches: labels.
 	Touches []string `json:"touches,omitempty"`
+	// active: the bead's parent has work in progress, which next orders
+	// first within a priority; claim --next rotates only among beads that
+	// agree on it and on priority.
+	active bool
 }
 
 // NextOut is the `next` output.
@@ -698,6 +708,10 @@ type NextOpts struct {
 	// live claim's (advisory; a bead that declares none never conflicts).
 	AvoidConflicts bool
 }
+
+// warnClaimsUnread opens next's warning that it could not read the claim
+// refs, so W14 screened nothing.
+const warnClaimsUnread = "could not read local claims: "
 
 // Next implements SPEC.md §5: filter `bd ready` through Lint and the claim
 // refs (W14), then order.
@@ -759,7 +773,7 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 		}
 		seen, err := env.Lock.Seen(ctx)
 		if err != nil {
-			out.Warnings = append(out.Warnings, "could not read local claims: "+err.Error())
+			out.Warnings = append(out.Warnings, warnClaimsUnread+err.Error())
 		}
 		for _, r := range seen {
 			claims[r.ID] = r
@@ -788,7 +802,8 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 		}
 		lr := Lint(&i, lenv)
 		c := Candidate{ID: i.ID, Title: i.Title, Priority: i.Priority, Type: i.IssueType, Workable: lr.Workable,
-			Why: lr.Passes, WhyNot: []string{}, BlockedByGates: []string{}, Parent: i.Parent, Touches: touches(&i)}
+			Why: lr.Passes, WhyNot: []string{}, BlockedByGates: []string{}, Parent: i.Parent, Touches: touches(&i),
+			active: activeParents[i.Parent]}
 		if i.IssueType == "epic" {
 			c.Workable = false
 			c.WhyNot = append(c.WhyNot, "epic: agents work leaves, not epics")
@@ -822,6 +837,8 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 		}
 		all = append(all, scored{c, i})
 	}
+	// claim --next's spread reads tiers from this order: keep workable,
+	// priority and the started-epic key first, and in that order.
 	sort.SliceStable(all, func(a, b int) bool {
 		x, y := all[a], all[b]
 		if x.c.Workable != y.c.Workable {
