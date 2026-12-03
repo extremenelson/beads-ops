@@ -1846,6 +1846,37 @@ func TestAPendingReleaseTakenOverIsDroppedNotPushed(t *testing.T) {
 	}
 }
 
+// The command that finds such a release lost logs the ref_check as its
+// own, not as the release's.
+func TestAPendingReleaseTakenOverIsLoggedLostByTheCommandThatFoundIt(t *testing.T) {
+	a, b, bdB := reapWorld(t, "x-1")
+	down := true
+	var refAtPush []string
+	pushFails(t, bdB, a, "x-1", &down, &refAtPush)
+	if out, err := intent.Reap(bg, b.env, intent.ReapOpts{}); err != nil || len(out.Released) != 1 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	takeOver(t, a, "x-1")
+	down = false
+	if _, err := intent.Note(bg, b.env, "x-1", "late\n\nNEXT: none"); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, ev := range eventsAt(t, "ref_check") {
+		if ev.Outcome == intent.OutcomeLost {
+			got = append(got, ev.Command)
+		}
+	}
+	if !slices.Contains(got, "note") || slices.Contains(got, "release") {
+		t.Errorf("ref_check lost logged by %q; want note", got)
+	}
+	for _, ev := range eventsAt(t, "ref_check") {
+		if ev.Command == "note" && ev.Outcome == intent.OutcomeLost && ev.SHA != liveSHA(t, a, "x-1") {
+			t.Errorf("lost line sha = %q; want the live ref's", ev.SHA)
+		}
+	}
+}
+
 // One failed push in a sync is not retried for every other pending release.
 func TestSyncTriesOnePendingReleasePushPerRun(t *testing.T) {
 	a, b, bdB := reapWorld(t, "x-1", "x-2")

@@ -4430,6 +4430,21 @@ func landingStays(t *testing.T, a *rig, id string) {
 	}
 }
 
+// landingFoundBy checks the unmarked landing was logged (step ref_check,
+// outcome landing) under cmd, the command that found it, and under no other.
+func landingFoundBy(t *testing.T, cmd string) {
+	t.Helper()
+	var got []string
+	for _, ev := range eventsAt(t, "ref_check") {
+		if ev.Outcome == "landing" {
+			got = append(got, ev.Command)
+		}
+	}
+	if len(got) == 0 || slices.ContainsFunc(got, func(c string) bool { return c != cmd }) {
+		t.Errorf("ref_check landing logged by %q; want %q", got, cmd)
+	}
+}
+
 // note on such a hold finishes the done release rather than refresh the ref,
 // which would turn the landing back into a held claim.
 func TestNoteFinishesADoneReleaseThatStoppedBeforeMarkingItsHold(t *testing.T) {
@@ -4441,6 +4456,7 @@ func TestNoteFinishesADoneReleaseThatStoppedBeforeMarkingItsHold(t *testing.T) {
 	if err != nil || out.Outcome != intent.OutcomeRefused {
 		t.Fatalf("%+v, %v; want refused, as the run holds it no longer", out, err)
 	}
+	landingFoundBy(t, "note")
 	landingStays(t, a, "x-1")
 	doneReleased(t, bd.beads["x-1"], "A")
 	if _, ok := a.store.Entry("x-1"); ok {
@@ -4536,10 +4552,58 @@ func TestClaimFinishesADoneReleaseThatStoppedBeforeMarkingItsHold(t *testing.T) 
 	if out, err := intent.Claim(bg, a.env, "x-1", false); err == nil && out.Outcome == intent.OutcomeClaimed {
 		t.Fatalf("%+v; want the landing bead not claimed", out)
 	}
+	landingFoundBy(t, "claim")
 	landingStays(t, a, "x-1")
 	doneReleased(t, bd.beads["x-1"], "A")
 	if _, ok := a.store.Entry("x-1"); ok {
 		t.Error("hold kept")
+	}
+}
+
+// land does the same, and logs the landing as its own; so does claim
+// --resume, which then takes the bead back.
+func TestLandFinishesADoneReleaseThatStoppedBeforeMarkingItsHold(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	stopBeforeMarking(t, a, bd, "x-1")
+	if out, err := intent.Land(bg, a.env, "x-1", intent.LandOpts{Ref: "https://github.com/o/r/pull/2", SHA: "def5678"}); err == nil && out.Outcome == intent.OutcomeLanded {
+		t.Fatalf("%+v; want a released bead not landed again", out)
+	}
+	landingFoundBy(t, "land")
+	doneReleased(t, bd.beads["x-1"], "A")
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
+
+func TestClaimResumeLogsTheUnmarkedLandingItFinishes(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	stopBeforeMarking(t, a, bd, "x-1")
+	// The display is written locally first, so the resume takes the bead back.
+	if out, err := intent.ClaimResume(bg, a.env, "x-1"); err != nil || out.Outcome != intent.OutcomeClaimed {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	landingFoundBy(t, "claim")
+	if !strings.Contains(strings.Join(bd.beads["x-1"].Comments, "\n"), "bops:released run=A reason=done") {
+		t.Errorf("comments = %q; want the release's display written before the resume", bd.beads["x-1"].Comments)
+	}
+}
+
+// session-start marks it owed as sync does, and logs the landing as its own.
+func TestSessionStartLogsTheUnmarkedLandingItFinds(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	stopBeforeMarking(t, a, bd, "x-1")
+	if _, err := intent.SessionStart(bg, a.env); err != nil {
+		t.Fatal(err)
+	}
+	landingFoundBy(t, "session-start")
+	if e, ok := a.store.Entry("x-1"); ok && !e.Given() {
+		t.Errorf("hold = %+v; want it marked owed", e)
 	}
 }
 
@@ -4611,6 +4675,7 @@ func TestRenewFinishesADoneReleaseThatStoppedBeforeMarkingItsHold(t *testing.T) 
 	if err != nil || out.Beads[0].Outcome == intent.OutcomeRenewed {
 		t.Fatalf("%+v, %v; want not renewed", out, err)
 	}
+	landingFoundBy(t, "renew")
 	landingStays(t, a, "x-1")
 	doneReleased(t, bd.beads["x-1"], "A")
 	if _, ok := a.store.Entry("x-1"); ok {
@@ -4631,6 +4696,7 @@ func TestSweepFinishesADoneReleaseThatStoppedBeforeMarkingItsHold(t *testing.T) 
 	if err != nil || strings.Join(out.Closed, ",") != "x-1" {
 		t.Fatalf("%+v, %v", out, err)
 	}
+	landingFoundBy(t, "sweep")
 	b := bd.beads["x-1"]
 	if b.Status != "closed" || b.Assignee != "" || slices.Contains(b.Labels, "run:A") ||
 		!strings.Contains(strings.Join(b.Comments, "\n"), "bops:released run=A reason=done") {
@@ -4655,6 +4721,7 @@ func TestReleaseDoneRepeatAfterStoppingBeforeMarkingItsHoldIsReplayed(t *testing
 	if err != nil || out.Outcome != intent.OutcomeReleased || !out.Replayed {
 		t.Fatalf("%+v, %v", out, err)
 	}
+	landingFoundBy(t, "release")
 	doneReleased(t, bd.beads["x-1"], "A")
 	if !strings.Contains(strings.Join(bd.beads["x-1"].Comments, "\n"), "shipped") {
 		t.Errorf("comments = %q; want the release text", bd.beads["x-1"].Comments)
@@ -5155,6 +5222,15 @@ func TestReapPendingReleaseWhoseBeadClosedIsNotALostClaim(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(bdB.beads["x-1"].Comments, "\n"), "reason=done") {
 		t.Errorf("comments = %q", bdB.beads["x-1"].Comments)
+	}
+	var by []string
+	for _, ev := range eventsAt(t, "ref_check") {
+		if ev.Outcome == "closed" {
+			by = append(by, ev.Command)
+		}
+	}
+	if !slices.Equal(by, []string{"sync"}) {
+		t.Errorf("ref_check closed logged by %q; want sync, the command that found it", by)
 	}
 }
 
