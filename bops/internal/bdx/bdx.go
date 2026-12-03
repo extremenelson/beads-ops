@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/ledger"
+	"github.com/extremenelson/beads-ops/bops/internal/lock"
 )
 
 // Runner executes one bd invocation and returns stdout.
@@ -64,7 +65,9 @@ func (e Exec) Run(ctx context.Context, args ...string) ([]byte, error) {
 				msg += " (" + e.Hint + ")"
 			}
 		}
-		return body, fmt.Errorf("bd %s: %w: %s", strings.Join(args, " "), err, msg)
+		// bd's stderr can hold a git server's remote: lines, so its control
+		// sequences go here, before bops adds text after them.
+		return body, fmt.Errorf("bd %s: %w: %s", strings.Join(args, " "), err, lock.Scrub(msg))
 	}
 	return body, nil
 }

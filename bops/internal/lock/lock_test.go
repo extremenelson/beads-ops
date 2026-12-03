@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/extremenelson/beads-ops/bops/internal/runstate"
 )
@@ -1066,6 +1067,14 @@ func TestFailureClassifiesOnlyGitsAuthWording(t *testing.T) {
 		// colon parameters is stripped too:
 		{"remote: FATAL: W refs/heads/o'1 o/r bob DENIED by fallthru\nremote: error: hook declined to update refs/heads/o'1\nerror: failed to push some refs to '127.0.0.1:o/r'", CodeAuth},
 		{"remote: \x1b[38:5:196mERROR\x1b[m: You are not allowed to push code to this project.\nerror: failed to push some refs to '/srv/o/r.git'", CodeAuth},
+		// Git 2.56 masks a server's control characters other than a colour
+		// (ESC as ^[, BEL as ^G) and, with sideband.allowControlCharacters,
+		// passes them raw; an erase or a hyperlink around the keyword is
+		// stripped either way:
+		{"remote: ^[[2KERROR: You are not allowed to push code to this project.\nerror: failed to push some refs to '/srv/o/r.git'", CodeAuth},
+		{"remote: ^[]8;;https://h/help^[\\ERROR^[]8;;^G: You are not allowed to push code to this project.\nerror: failed to push some refs to '/srv/o/r.git'", CodeAuth},
+		{"remote: \x1b]8;;https://h/help\x1b\\ERROR\x1b]8;;\x07: You are not allowed to push code to this project.\nerror: failed to push some refs to '/srv/o/r.git'", CodeAuth},
+		{"remote: \x1b[2K\x1b]0;title\x07ERROR: You are not allowed to push code to this project.\nerror: failed to push some refs to '/srv/o/r.git'", CodeAuth},
 		// A forge's reason never excuses a 401.
 		{"remote: API rate limit exceeded for 203.0.113.7.\nerror: RPC failed; HTTP 401 curl 22 The requested URL returned error: 401", CodeAuth},
 		{"remote: This repository was archived so it is read-only.\nerror: RPC failed; result=22, HTTP code = 401", CodeAuth},
@@ -1411,6 +1420,118 @@ func TestFailureReadsColouredSideband(t *testing.T) {
 			}
 			if tc.config != "" && strings.Contains(err.Error(), "\x1b") {
 				t.Errorf("git's colour reached the error: %q", err)
+			}
+		})
+	}
+}
+
+// Scrub leaves no terminal control sequence in git's output: a server's
+// colour, erase and hyperlink, raw or as git masks them, C1 controls, and a
+// carriage return or backspace that would let later text overwrite earlier.
+// The inputs are bytes git 2.56 relayed from a pre-receive hook.
+func TestScrubRemovesControlSequences(t *testing.T) {
+	for in, want := range map[string]string{
+		// sideband.allowControlCharacters=true: every byte raw. U+009B opens a
+		// CSI, so the x after it is its final byte.
+		"remote: \x1b[31mERROR\x1b[m: a \x1b]8;;http://evil\x1b\\link\x1b]8;;\x07 b \x1b[2Kc \x1b]0;title\x07 d        \rremote: HIDE e\bf \u009bx        \n": "remote: ERROR: a link b c  d        \nremote: HIDE e?f",
+		// git's default: a colour raw, the rest masked as text no terminal
+		// acts on, which stays.
+		"remote: \x1b[31mERROR\x1b[m: a ^[]8;;http://evil^[\\link^[]8;;^G b ^[[2Kc        \rremote: HIDE e^Hf \u009bx        \n": "remote: ERROR: a ^[]8;;http://evil^[\\link^[]8;;^G b ^[[2Kc        \nremote: HIDE e^Hf",
+		// C1 forms, a DCS, two-byte escapes; an unterminated OSC loses only
+		// its opening, so text after it stays.
+		"a\u009b1mb\u009d0;t\u009cc\x1bPq#0\x1b\\d\x1bce\x1b(Bf\x1b]0;rest of line\ng": "abcdef0;rest of line\ng",
+		"bd sync: exit 1: remote: \x1b]0;x; run bops sync":                             "bd sync: exit 1: remote: 0;x; run bops sync",
+		"a\u009d0;b": "a?0;b",
+		// Other controls and text-hiding runes are shown, not acted on.
+		"a\x00b\x07c\x7fd\u0085e\u202ef\u200bg\U000E0041h\u2060i\tz": "a?b?c?d?e?f?g?h?i\tz",
+		"a\u2028b\u2029c\u00add\u034fe\U000E0100f":                   "a?b?c?d?e?f",
+		// Visible number marks and an emoji's variation selector stay.
+		"\u0600\u0661 \u070f \u2764\ufe0f": "\u0600\u0661 \u070f \u2764\ufe0f",
+		// Raw 8-bit C1 bytes are not UTF-8 and are shown as U+FFFD.
+		"a\x9b31mb\x9d0;t\x07c":                                   "a\ufffd31mb\ufffd0;t?c",
+		"emoji \U0001F469\u200d\U0001F4BB and \u0928\u094d\u200c": "emoji \U0001F469\u200d\U0001F4BB and \u0928\u094d\u200c",
+		"one\r\ntwo\rthree":                                       "one\ntwo\nthree",
+		// Text that only looks like a sequence stays.
+		"match ^[a-z]+$ and ^G and [31m":       "match ^[a-z]+$ and ^G and [31m",
+		"path /tmp/a^[]b/c and ^[[:alpha:]]+$": "path /tmp/a^[]b/c and ^[[:alpha:]]+$",
+		// Credentials still go, also when a sequence splits them.
+		"fatal: 'https://user:pa\x1b[mss@h/r'": "fatal: 'https://***@h/r'",
+		// A sequence that would swallow the URL's @ does not keep it.
+		"fatal: 'https://bob:s3\x1b]cr@h/r'":    "fatal: 'https://***@h/r'",
+		"fatal: 'https://bob:s3cr\x1b[@h/r'":    "fatal: 'https://***@h/r'",
+		"fatal: 'https://u:t\x1b[/@host/r'":     "fatal: 'https://***@host/r'",
+		"fatal: 'https://u:t\x1b]/@host/r\x07'": "fatal: 'https://***@'",
+	} {
+		got := Scrub(in)
+		if got != want {
+			t.Errorf("Scrub(%q)\n got %q\nwant %q", in, got, want)
+		}
+		for _, r := range got {
+			if r != '\n' && r != '\t' && (unicode.IsControl(r) || HidesText(r)) {
+				t.Errorf("Scrub(%q) = %q keeps %U", in, got, r)
+			}
+		}
+	}
+}
+
+// The classifier drops git's masked CSI and terminated OSC, and leaves a
+// masked OSC cut short, so it cannot drop the rest of its line.
+func TestStderrLinesDropsMaskedSequences(t *testing.T) {
+	for in, want := range map[string]string{
+		"remote: ^[[2KERROR: denied":                      "remote: ERROR: denied",
+		"remote: ^[]8;;http://x^[\\ERROR^[]8;;^G: denied": "remote: ERROR: denied",
+		"remote: ^[]8;;http://x ERROR: denied":            "remote: ^[]8;;http://x ERROR: denied",
+	} {
+		if got := stderrLines(in); len(got) != 1 || got[0] != want {
+			t.Errorf("stderrLines(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Real git against a pre-receive hook that colours its line, links a word,
+// erases the line, sets the title and hides text behind a carriage return:
+// no control character reaches the error, whether git masks them (its
+// default) or passes them (sideband.allowControlCharacters), and the hidden
+// text is shown.
+func TestFailureKeepsAServersControlSequencesOutOfTheError(t *testing.T) {
+	for _, allow := range []string{"", "true"} {
+		t.Run("allow="+allow, func(t *testing.T) {
+			r := bare(t)
+			a := client(t, r, "A")
+			held := acquire(t, a, "x-1")
+			if allow != "" {
+				sh(t, a.dir, "config", "sideband.allowControlCharacters", allow)
+			}
+			text := filepath.Join(r, "hook-stderr.txt")
+			line := "\x1b[1;31mERROR\x1b[m: refused \x1b]8;;https://evil.invalid\x1b\\here\x1b]8;;\x07 \x1b[2K\x1b]0;pwned\x07ok\rHIDDEN e\bf\n"
+			if err := os.WriteFile(text, []byte(line), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			hook := filepath.Join(r, "hooks", "pre-receive")
+			if err := os.WriteFile(hook, []byte("#!/bin/sh\ncat '"+text+"' >&2\nexit 1\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			_, err := a.lock.Replace(ctx, "x-1", held, StateHeld)
+			if err == nil {
+				t.Fatal("the hook's refusal was not an error")
+			}
+			got := Scrub(err.Error())
+			for _, r := range got {
+				if r != '\n' && r != '\t' && unicode.IsControl(r) {
+					t.Errorf("%U reached the error: %q", r, got)
+				}
+			}
+			// Git masks all but the colour by default, as text; with
+			// allowControlCharacters the sequences go, payload and all.
+			if allow != "" {
+				for _, bad := range []string{"evil.invalid", "pwned"} {
+					if strings.Contains(got, bad) {
+						t.Errorf("%q reached the error: %q", bad, got)
+					}
+				}
+			}
+			if !strings.Contains(got, "remote: ERROR: refused ") || !strings.Contains(got, "\nremote: HIDDEN e") {
+				t.Errorf("the server's text is not all shown: %q", got)
 			}
 		})
 	}
