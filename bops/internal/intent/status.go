@@ -330,9 +330,10 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 	return out, nil
 }
 
-// claimedBy is the machine and time of run's newest bops:claimed comment.
+// claimedBy is the machine and time of run's newest bops:claimed comment;
+// none for no run (see noRun).
 func claimedBy(comments []bdComment, run string) (machine string, at time.Time) {
-	if run == "" {
+	if noRun(run) {
 		return "", time.Time{}
 	}
 	prefix := "bops:claimed run=" + run + " "
@@ -354,11 +355,11 @@ func claimedBy(comments []bdComment, run string) (machine string, at time.Time) 
 }
 
 // lastNoteAt is when the newest bops note by run was written, or by any run
-// when run is empty.
+// when run names none (see noRun).
 func lastNoteAt(comments []bdComment, run string) time.Time {
 	var at time.Time
 	for _, c := range comments {
-		if strings.HasPrefix(c.Text, notePrefix) && (run == "" || noteRun(c.Text) == run) && c.CreatedAt.After(at) {
+		if strings.HasPrefix(c.Text, notePrefix) && (noRun(run) || noteRun(c.Text) == run) && c.CreatedAt.After(at) {
 			at = c.CreatedAt
 		}
 	}

@@ -291,3 +291,73 @@ func TestStaleJudgesSameMachineFromAnyRunLabelInEitherOrder(t *testing.T) {
 		}
 	}
 }
+
+// A claim whose run is "-" (which bops never writes) names no run, by its ref
+// or by its only run: label, just as an empty one does: a bops:claimed
+// comment for run=- naming this machine makes it neither stale's nor
+// status's same_machine, and gives status no machine or age; its last note
+// is the newest by any run.
+func TestStaleAndStatusNeverMatchADashRunToAComment(t *testing.T) {
+	for _, tc := range []struct {
+		name, ref string
+		labels    []string
+		run       string
+	}{
+		{"ref run -", "run=-\n", nil, "-"},
+		{"label run:-", "", []string{"run:-"}, "-"},
+		{"empty label", "", []string{"run:"}, ""},
+	} {
+		a, bd, now := staleWorld(t)
+		old := now.Add(-3 * time.Hour)
+		n := bd.add("x-dash")
+		n.Status, n.Assignee, n.Labels, n.Updated = "in_progress", "someone", tc.labels, old
+		n.Comments = []string{"bops:claimed run=" + tc.run + " actor=someone machine=box", "bops:note run=OTHER\nNEXT: x"}
+		n.CommentTimes = []time.Time{old, old}
+		if tc.ref != "" {
+			pushRefMessage(t, a, "x-dash", tc.ref+"actor=someone\nstate=held\nat="+old.Format(time.RFC3339))
+		}
+
+		out, err := intent.Stale(bg, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(staleIDs(out.Stale), "x-dash") {
+			t.Errorf("%s: listed as this machine's: %+v", tc.name, out.Stale)
+		}
+		all, err := intent.Stale(bg, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour, AllMachines: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, c := range all.Stale {
+			if c.ID == "x-dash" {
+				found = true
+				if c.SameMachine || c.Run != tc.run {
+					t.Errorf("%s: stale %+v, want same_machine=false run=%q", tc.name, c, tc.run)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("%s: not stale: %+v", tc.name, all)
+		}
+
+		st, err := intent.Status(bg, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, ok := statusByID(st)["x-dash"]
+		if !ok || c.SameMachine || c.Machine != "" || c.AgeMinutes != nil || c.Run != tc.run {
+			t.Errorf("%s: status %+v, want same_machine=false, no machine or age, run=%q", tc.name, c, tc.run)
+		}
+		if c.LastNoteMinutes == nil { // no run: the newest note by any run, as for an empty one
+			t.Errorf("%s: status gives no last note", tc.name)
+		}
+		mine, err := intent.Status(bg, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour, Mine: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := statusByID(mine)["x-dash"]; ok {
+			t.Errorf("%s: status --mine lists it", tc.name)
+		}
+	}
+}

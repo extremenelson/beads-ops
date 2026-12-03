@@ -409,7 +409,7 @@ func (c StaleClaim) heldBy(run string) bool {
 // unnamed always has a pin.
 func (c StaleClaim) outsideBops() bool {
 	if c.Source != "ledger" || c.issue == nil {
-		return c.Run == "" || c.Run == "-"
+		return noRun(c.Run)
 	}
 	return c.labelPin() == ""
 }
@@ -429,7 +429,7 @@ func (c StaleClaim) labelPin() string {
 // bd lists them in.
 func (c StaleClaim) unpinnable() bool {
 	if c.Source != "ledger" || c.issue == nil {
-		return c.Run != "" && c.Run != "-" && !validRun(c.Run)
+		return !noRun(c.Run) && !validRun(c.Run)
 	}
 	_, _, bad := c.runLabels()
 	return bad
@@ -495,7 +495,7 @@ func parsePinned(entries []string, p onlyPin) (ids []string, pins map[string]str
 // offers a pin that a shell would expand, a terminal would alter, or that
 // would not parse back as the same single entry.
 func validRun(s string) bool {
-	return s != "" && s != "-" && len(s) <= 128 && !strings.ContainsFunc(s, notRunRune)
+	return !noRun(s) && len(s) <= 128 && !strings.ContainsFunc(s, notRunRune)
 }
 
 func notRunRune(r rune) bool {
@@ -510,7 +510,7 @@ func notRunRune(r rune) bool {
 // label that already starts invalid- is escaped too (its colon), so no label
 // can pass for the escaped form of another.
 func ShowRun(run string) string {
-	ok := (run == "" || run == "-" || validRun(run)) && !strings.HasPrefix(run, "invalid-")
+	ok := (noRun(run) || validRun(run)) && !strings.HasPrefix(run, "invalid-")
 	return lock.ShowText("invalid-run", run, ok, func(r rune) bool { return r != ':' && !notRunRune(r) })
 }
 
