@@ -21,7 +21,7 @@ A claim is a git ref on `origin`, safe across machines; raw `bd update --claim` 
    cd .worktrees/<id>
    bops claim <id>
    ```
-   If `bd worktree create` refuses, use `git worktree add .worktrees/<id> -b work/<id>`. If the outcome is `lost` or `refused`, run `git worktree remove .worktrees/<id>` and choose again: `next_candidate` names one. `held`: this run already has it; carry on. Never `--force` a claim: a takeover (only after `stale_minutes` idle, `.bops.json`, default 120) is a person's call.
+   If `bd worktree create` refuses, use `git worktree add .worktrees/<id> -b work/<id>`. On `lost` or `refused`, run `git worktree remove .worktrees/<id>` and choose again: `next_candidate` names one. `held`: this run already has it; carry on. Never `--force` a claim: a takeover (only after `stale_minutes` idle, `.bops.json`, default 120) is a person's call.
 4. **Work.** Run `bops` commands from inside the worktree until step 7. Put the bead id in commit titles.
 5. **Note your progress.** Run `bops note` at each milestone, **at least once an hour during long turns**, and before you stop. After `stale_minutes` with no note, other machines count the claim abandoned. `note` refreshes the claim and works offline:
    ```bash
@@ -81,7 +81,7 @@ Exit codes: **0** done, or a read's verdict; **1** could not run: remote or ledg
 | Command | Kind | Intent |
 |---|---|---|
 | `bops next [--avoid-conflicts] [--caps] [--include-unworkable] [--n] [--pool]` | read | What should I work on? |
-| `bops claim [<id>] [--next] [--resume]` | write | Take this bead for this run |
+| `bops claim [<id>] [--avoid-conflicts] [--next] [--resume]` | write | Take this bead for this run |
 | `bops note <id> [--op-id] [--file <path>]` | write | Record where I am, keep the claim |
 | `bops renew <id>` | write | Heartbeat my claims, no comment |
 | `bops release <id> [--op-id] --reason <reason> [--file <path>\|-]` | write | Give the claim back |

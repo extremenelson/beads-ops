@@ -54,7 +54,7 @@ func TestCCSkillReferencesTheSkillCommands(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"| `bops claim [<id>] [--next] [--resume]` | write |",
+		"| `bops claim [<id>] [--avoid-conflicts] [--next] [--resume]` | write |",
 		"| `bops note <id> [--op-id] [--file <path>]` | write |",
 		"| `bops release <id> [--op-id] --reason <reason> [--file <path>\\|-]` | write |",
 		"| `bops land <id> [--forge] [--op-id] --ref <ref> [--sha] [--verify]` | write |",
@@ -84,7 +84,7 @@ func TestSkillListsReapGCAndSweepAsPreviewOnly(t *testing.T) {
 				"| `bops gc [--forge] [--only]` | preview |",
 				"| `bops sweep [--forge] [--only]` | preview |",
 				"a person runs `bops sweep --dry-run=false --only <would_close_only>`.",
-				"| `bops claim [<id>] [--next] [--resume]` | write |",
+				"| `bops claim [<id>] [--avoid-conflicts] [--next] [--resume]` | write |",
 				"Never `--force` a claim: a takeover",
 				"Only a person acts (`--dry-run=false --only`, each entry's `only`)",
 			} {
