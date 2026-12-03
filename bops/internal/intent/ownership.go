@@ -1640,7 +1640,11 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 		}
 	} else if err := env.releaseDisplay(ctx, id, reason, text, op, publish); err != nil {
 		out.LedgerPending = true
-		out.Warnings = append(out.Warnings, "ledger display pending: "+err.Error())
+		w := "ledger display pending: "
+		if errors.Is(err, errClosedCleanup) {
+			w = "ledger cleanup pending: the display is published, but bops:landing may be left on a bead another clone closed meanwhile; check the bead: "
+		}
+		out.Warnings = append(out.Warnings, w+lock.Scrub(err.Error()))
 		env.event("release", id, "ledger", "pending", sha, err)
 	}
 	out.Outcome = OutcomeReleased
@@ -1763,7 +1767,11 @@ func (e *Env) releaseDone(ctx context.Context, out *ReleaseOut, sha, text string
 		// Nothing would finish it: write it as before, and say so if it fails.
 		if err := e.releaseDisplay(ctx, id, out.Reason, text, out.OpID, true); err != nil {
 			out.LedgerPending = true
-			out.Warnings = append(out.Warnings, "ledger display pending, and not recorded for bops sync to finish: "+lock.Scrub(err.Error()))
+			w := "ledger display pending, and not recorded for bops sync to finish: "
+			if errors.Is(err, errClosedCleanup) {
+				w = "ledger cleanup pending: the display is published, but bops:landing may be left on a bead another clone closed meanwhile; check the bead: "
+			}
+			out.Warnings = append(out.Warnings, w+lock.Scrub(err.Error()))
 			e.event("release", id, "ledger", "pending", sha, err)
 		}
 		return nil
@@ -1789,6 +1797,17 @@ func (e *Env) releaseDone(ctx context.Context, out *ReleaseOut, sha, text string
 		out.Warnings = append(out.Warnings, w+lock.Scrub(err.Error()))
 		e.event("release", id, "ledger", "pending", sha, err)
 		return out
+	}
+	if h, ok := e.Lock.Journal.Entry(id); ok {
+		// The bead was read in progress before the push; a close another
+		// clone pushed, merged in by its retry pull or by another process
+		// on this ledger, would leave bops:landing on it.
+		if err := e.closedSincePush(ctx, id, h, e.Run.ID); err != nil {
+			out.LedgerPending = true
+			out.Warnings = append(out.Warnings, "ledger cleanup pending: the display is published, but whether another clone closed the bead meanwhile is not settled; bops sync from this checkout checks again and takes bops:landing off a closed bead: "+lock.Scrub(err.Error()))
+			e.event("release", id, "ledger", "pending", sha, err)
+			return out
+		}
 	}
 	return nil
 }
@@ -1966,6 +1985,14 @@ func (e *Env) releaseDisplayAs(ctx context.Context, id, run, reason, text, op st
 	if label := map[string]string{"human": LabelNeedsHuman, "scope": "bops:hold", "abandoned": "bops:hold", "done": "bops:landing"}[reason]; label != "" {
 		labels.add = []string{label}
 	}
+	if reason == "done" && cur.Status == "closed" {
+		// Closed since the caller's closed check (a close this read is the
+		// first to see): bops:landing on a closed bead is never taken off.
+		labels.add = nil
+		if cur.HasLabel("bops:landing") {
+			labels.remove = append(labels.remove, "bops:landing")
+		}
+	}
 	for _, r := range cur.LabelsWithPrefix("run:") {
 		labels.remove = append(labels.remove, "run:"+r)
 	}
@@ -1982,7 +2009,17 @@ func (e *Env) releaseDisplayAs(ctx context.Context, id, run, reason, text, op st
 	if !publish {
 		return nil
 	}
-	return e.pushLedger(ctx)
+	if err := e.pushLedger(ctx); err != nil || reason != "done" {
+		return err
+	}
+	// A done release that publishes here keeps no hold to finish it (the
+	// lock is off, or the hold was never marked), so a close another clone
+	// pushed, merged in under the display, is checked for now.
+	var h runstate.Entry
+	if e.Lock != nil && e.Lock.Journal != nil {
+		h, _ = e.Lock.Journal.Entry(id)
+	}
+	return e.closedSincePush(ctx, id, h, run)
 }
 
 // addReleasedComment writes the release event. The fixed-vocabulary line
