@@ -29,7 +29,8 @@ func TestNoteOnABeadClosedByHandIsRefused(t *testing.T) {
 		if err != nil || out.Outcome != intent.OutcomeRefused || !strings.Contains(out.Reason, "closed") || out.SavedTo == "" {
 			t.Fatalf("landed=%v: %+v, %v", landed, out, err)
 		}
-		if !strings.Contains(out.Next, "the bead was closed") || strings.Contains(out.Next, "refuses") == landed {
+		// A release of a closed bead needs no land record, so next is the same.
+		if !strings.Contains(out.Next, "the bead was closed") || !strings.Contains(out.Next, "release x-1 --reason done") || !strings.Contains(out.Next, "leaves it closed") {
 			t.Errorf("landed=%v: next = %q", landed, out.Next)
 		}
 		if liveSHA(t, a, "x-1") != sha {

@@ -545,6 +545,8 @@ bops release <id> --reason scope
 
 **A landing with no PR.** A bead landed with `--forge none` and a commit or `note:` ref (§2.5) has nothing to merge, so `sweep` lists it under `pending` with a warning and never closes it. A lead reads the verification on the bead, closes it with `bd close <id> --reason "…"` (adding `--force` only if bd refuses because the bead still names another assignee), and lets `bops gc` delete its landing ref once that ref is `stale_minutes` old.
 
+**A held bead a person closed or parked.** The holder releases it as usual. On a bead closed with `bd close`, any `bops release` reason works, with or without a land record: the claim comes off (assignee and `run:` label) with the `bops:released` comment, the bead stays closed (no status change, no `bops:landing` or `bops:hold`), its claim ref is deleted and the answer is `released` with a warning naming the close. On a bead set `blocked`, `deferred` or `open`, `release --reason done` (once landed) is given back the same way, with no `bops:landing`, since `sweep` reads in-progress beads only and would never take it off: sweep will not close it either, so a person closes it once its merge request merges.
+
 **An abandoned landing.** The bead was released `done`, its PR was closed unmerged, and its holder is not coming back. `claim --force` refuses a landing ref and `sweep` leaves it pending. A lead reads the actor from the ref (above), then acts as that actor, from any machine:
 
 ```bash

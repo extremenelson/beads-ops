@@ -184,11 +184,11 @@ Give the claim back
 | `--reason` | enum: done \| blocked \| scope \| abandoned \| human |  |  |
 | `--file <path>` \| `--file -` | stdin\|file? |  | Optional. Read only when asked: --file <path>, or --file - for stdin. Never on the command line. Recorded below the event line of the release's bops:released comment; a lost or refused release writes none of it. |
 
-Preconditions: this run holds the bead and its ref still matches; done: the bead has a landed record (bops land first); else refused, before the ref or the ledger changes; no other bops process on this machine is working on the bead (waits up to 10 seconds, then ref_contention).
+Preconditions: this run holds the bead and its ref still matches; done: the bead has a landed record (bops land first); else refused, before the ref or the ledger changes; a bead closed on the ledger: any reason skips the land check; the claim comes off with the released comment, no status change and no reason label; the ref is deleted, with a warning; done on a bead neither in progress nor closed: the same, after the land check (no bops:landing); refused while this claim's own ledger display is pending (bops sync first); no other bops process on this machine is working on the bead (waits up to 10 seconds, then ref_contention).
 
 Effects by reason: `abandoned` → +bops:hold; `blocked` → status→blocked; `done` → none; await land/sweep; `human` → +needs-human; `scope` → +bops:hold.
 
-Wraps: `bd comments <id> --json (op id check, when not held)`, `git fetch refs/bops/claims/<id>`, `bd show <id> --json (done: the landed record)`, `git push (lease): state=landing on done, delete otherwise`, `bd update <id> --assignee '' [--status open|blocked] --remove-label run:* --add-label <bops:landing|bops:hold|needs-human> (one write)`, `bd comments add <id> <event> (no text), or bd comments add <id> -f <file> (event line, then the --file text)`, `bd dolt commit, then bd dolt push (up to 5 tries, each after the first preceded by bd dolt pull)`.
+Wraps: `bd comments <id> --json (op id check, when not held)`, `git fetch refs/bops/claims/<id>`, `bd show <id> --json (status; done: the landed record)`, `git push (lease): state=landing on done, delete otherwise`, `bd update <id> --assignee '' [--status open|blocked] --remove-label run:* --add-label <bops:landing|bops:hold|needs-human> (one write)`, `bd comments add <id> <event> (no text), or bd comments add <id> -f <file> (event line, then the --file text)`, `bd dolt commit, then bd dolt push (up to 5 tries, each after the first preceded by bd dolt pull)`.
 
 Output:
 
