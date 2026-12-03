@@ -431,6 +431,9 @@ func cmdLand(ctx context.Context, m *manifest.Manifest, args []string, asJSON bo
 		}
 	}
 	out, err := intent.Land(ctx, env, fs.Arg(0), opts)
+	if err == nil {
+		intent.WarnBranch(ctx, env, fs.Arg(0), out) // a branch reap cannot see: warn, never refuse
+	}
 	return emit(m, "land", asJSON, out, err, stdout, stderr)
 }
 
