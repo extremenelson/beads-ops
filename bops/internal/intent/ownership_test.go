@@ -4354,6 +4354,177 @@ func TestReleaseDoneRepeatAfterStoppingBeforeMarkingOnAClosedBeadWritesNoDisplay
 	landingStays(t, a, "x-1")
 }
 
+// A first done release by the holder of a bead closed by hand reaches its
+// display directly, not through finishDone, and gets what finishDone gives
+// one: no display, nothing pushed, the hold dropped. Its claim ref is not
+// made landing: one written after the close would look to gc like a reopened
+// bead's claim and be kept for good; the held ref is gc's to delete. It
+// answers released, with its text saved to a file.
+func TestReleaseDoneOnABeadClosedByHandWritesNoDisplay(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	markLanded(bd.beads["x-1"])
+	bd.beads["x-1"].Status = "closed"
+	before := len(bd.calls)
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "done", "shipped")
+	if err != nil || out.Outcome != intent.OutcomeReleased || out.LedgerPending || out.SavedTo == "" || !strings.Contains(out.Detail, "closed") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if b, err := os.ReadFile(out.SavedTo); err != nil || string(b) != "shipped" {
+		t.Errorf("saved text = %q, %v", b, err)
+	}
+	for _, c := range bd.calls[before:] {
+		if (c[0] == "update" || c[0] == "comments" || c[0] == "label") && slices.Contains(c, "x-1") {
+			t.Errorf("release wrote the display of a closed bead: bd %v", c)
+		}
+	}
+	if n := bd.beads["x-1"]; slices.Contains(n.Labels, "bops:landing") || strings.Contains(strings.Join(n.Comments, "\n"), "bops:released") {
+		t.Errorf("ledger = %+v", n)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	claimLeftForGC(t, a, bd, "x-1", true)
+}
+
+// claimLeftForGC checks a done release that ended on a closed bead left its
+// claim ref held, as claimed before the close, and, with gc set, that gc
+// would delete it as a closed bead's ref.
+func claimLeftForGC(t *testing.T, a *rig, bd *fakeBD, id string, gc bool) {
+	t.Helper()
+	if ref, err := a.env.Lock.Read(bg, id); err != nil || ref == nil || ref.State != lock.StateHeld {
+		t.Fatalf("ref = %+v, %v; want the claim ref still held", ref, err)
+	}
+	if !gc {
+		return
+	}
+	now := time.Now().UTC()
+	bd.beads[id].Updated = now // the close, after the claim
+	a.env.Now = func() time.Time { return now.Add(3 * time.Hour) }
+	g, err := intent.GC(bg, a.env, intent.GCOpts{DryRun: true})
+	if err != nil || gcIDs(g.WouldDelete) != id || g.WouldDelete[0].Why != intent.GCClosed {
+		t.Errorf("gc = %+v, %v; want the closed bead's claim ref listed", g, err)
+	}
+}
+
+// closedNoDisplay checks a done release of a closed bead answered released
+// and left no display and no hold.
+func closedNoDisplay(t *testing.T, out *intent.ReleaseOut, err error, bd *fakeBD, store *runstate.Store, id string) {
+	t.Helper()
+	if err != nil || out.Outcome != intent.OutcomeReleased || out.LedgerPending || !strings.Contains(out.Detail, "closed") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if n := bd.beads[id]; slices.Contains(n.Labels, "bops:landing") || strings.Contains(strings.Join(n.Comments, "\n"), "bops:released") {
+		t.Errorf("ledger = %+v", n)
+	}
+	if _, ok := store.Entry(id); ok {
+		t.Error("hold kept")
+	}
+}
+
+// The same holds with no state store to mark the hold in, and with no
+// ledger remote to publish to.
+func TestReleaseDoneOnABeadClosedByHandWithoutAStoreOrARemoteWritesNoDisplay(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(a *rig, bd *fakeBD)
+	}{
+		{"no store", func(a *rig, _ *fakeBD) { a.env.Store = nil }},
+		{"no ledger remote", func(_ *rig, bd *fakeBD) { bd.remotes = "[]" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			mustClaim(t, a, "x-1")
+			markLanded(bd.beads["x-1"])
+			bd.beads["x-1"].Status = "closed"
+			tc.setup(a, bd)
+			out, err := intent.Release(bg, a.env, "x-1", "done")
+			closedNoDisplay(t, out, err, bd, a.store, "x-1")
+			claimLeftForGC(t, a, bd, "x-1", a.env.Store != nil)
+		})
+	}
+}
+
+// On a bead still in progress the same releases write the display as
+// before: the closed check passes them through.
+func TestReleaseDoneWithoutAStoreOrARemoteStillWritesTheDisplay(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(a *rig, bd *fakeBD)
+	}{
+		{"no store", func(a *rig, _ *fakeBD) { a.env.Store = nil }},
+		{"no ledger remote", func(_ *rig, bd *fakeBD) { bd.remotes = "[]" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			mustClaim(t, a, "x-1")
+			markLanded(bd.beads["x-1"])
+			tc.setup(a, bd)
+			out, err := intent.Release(bg, a.env, "x-1", "done")
+			if err != nil || out.Outcome != intent.OutcomeReleased || strings.Contains(out.Detail, "closed") {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			doneReleased(t, bd.beads["x-1"], "A")
+			if _, ok := a.store.Entry("x-1"); ok {
+				t.Error("hold kept")
+			}
+			landingStays(t, a, "x-1")
+		})
+	}
+}
+
+// pushesFail fails every git push while down is set, as an unreachable
+// remote would.
+type pushesFail struct {
+	lock.Git
+	down *bool
+}
+
+func (p *pushesFail) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
+	if *p.down && c.Args[0] == "push" {
+		return lock.Output{Stderr: "fatal: unable to access remote"}, errors.New("exit status 128")
+	}
+	return p.Git.Run(ctx, c)
+}
+
+// A repeat by the releasing run whose hold was never marked (its first
+// attempt stopped at the ref write) also reaches the display directly, and
+// on a bead closed by hand meanwhile writes none either.
+func TestReleaseDoneRepeatWhoseHoldWasNeverMarkedOnAClosedBeadWritesNoDisplay(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	markLanded(bd.beads["x-1"])
+	down := true
+	a.env.Lock.Git = &pushesFail{Git: a.env.Lock.Git, down: &down}
+	if out, err := intent.Release(bg, a.env, "x-1", "done"); err == nil || out.Outcome == intent.OutcomeReleased {
+		t.Fatalf("%+v, %v; want the ref write to fail", out, err)
+	}
+	if e, ok := a.store.Entry("x-1"); !ok || e.Given() {
+		t.Fatalf("hold = %+v, %v; want one not marked", e, ok)
+	}
+	down = false
+	bd.beads["x-1"].Status = "closed"
+	out, err := intent.Release(bg, a.env, "x-1", "done")
+	if err != nil || out.Outcome != intent.OutcomeReleased || out.LedgerPending {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if n := bd.beads["x-1"]; slices.Contains(n.Labels, "bops:landing") || strings.Contains(strings.Join(n.Comments, "\n"), "bops:released") {
+		t.Errorf("ledger = %+v", n)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	claimLeftForGC(t, a, bd, "x-1", true)
+}
+
 // countingGit counts git commands by name.
 type countingGit struct {
 	lock.Git
