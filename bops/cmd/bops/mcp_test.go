@@ -94,8 +94,8 @@ func TestMCPArgv(t *testing.T) {
 		}
 	}
 	// The command handed to a person names what the preview would close.
-	if _, _, err := mcpArgv(cmd("sweep"), map[string]any{"dry-run": false}); err == nil || !strings.Contains(err.Error(), "bops sweep --dry-run=false --only <id>,... (the would_close ids)") {
-		t.Errorf("sweep dry-run false: err %v, want one naming --only and would_close", err)
+	if _, _, err := mcpArgv(cmd("sweep"), map[string]any{"dry-run": false}); err == nil || !strings.Contains(err.Error(), "bops sweep --dry-run=false --only <only>,... (the would_close_only entries: <id>@<sha>, pinning the landing shown)") {
+		t.Errorf("sweep dry-run false: err %v, want one naming --only and would_close_only", err)
 	}
 }
 

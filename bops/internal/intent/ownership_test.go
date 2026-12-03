@@ -4718,3 +4718,41 @@ func TestReapPendingReleaseWhoseBeadClosedIsNotALostClaim(t *testing.T) {
 		t.Error("hold kept")
 	}
 }
+
+// The race --only <id>@<sha> closes: a preview judged one landing; before the
+// real run another machine resumed the bead and landed another commit, which
+// merged. The real run, handed the preview's would_close_only entries, leaves
+// the bead pending (negative) with its ref; the bare id closes it through the
+// new landing.
+func TestSweepOnlyPinSkipsALandingThePreviewDidNotShow(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	landAndFinish(t, a, "x-1")
+	dry, err := intent.Sweep(bg, a.env, mergedForge{}, true)
+	if err != nil || !slices.Equal(dry.WouldCloseOnly, []string{"x-1@" + prSHA}) {
+		t.Fatalf("preview: %+v, %v", dry, err)
+	}
+	b := client(t, remote, "B", bd)
+	if out, err := intent.ClaimResume(bg, b.env, "x-1"); err != nil || out.Outcome != intent.OutcomeClaimed {
+		t.Fatalf("resume: %+v, %v", out, err)
+	}
+	if out, err := intent.Land(bg, b.env, "x-1", intent.LandOpts{Ref: prRef, SHA: "def5678"}); err != nil || out.Outcome != intent.OutcomeLanded {
+		t.Fatalf("land: %+v, %v", out, err)
+	}
+	if out, err := intent.Release(bg, b.env, "x-1", "done"); err != nil || out.Outcome != intent.OutcomeReleased {
+		t.Fatalf("release: %+v, %v", out, err)
+	}
+	out, err := intent.SweepOnly(bg, a.env, mergedForge{}, false, dry.WouldCloseOnly)
+	if err != nil || len(out.Closed) != 0 || !slices.Equal(out.Pending, []string{"x-1"}) || !out.Negative() {
+		t.Fatalf("pinned: %+v, %v", out, err)
+	}
+	if liveSHA(t, a, "x-1") == "" || bd.beads["x-1"].Status == "closed" {
+		t.Fatal("a pinned run closed the bead through a landing the preview did not show")
+	}
+	out, err = intent.SweepOnly(bg, a.env, mergedForge{}, false, []string{"x-1"})
+	if err != nil || !slices.Equal(out.Closed, []string{"x-1"}) {
+		t.Errorf("bare id: %+v, %v", out, err)
+	}
+}

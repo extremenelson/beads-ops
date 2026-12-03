@@ -3,6 +3,7 @@ package intent_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -614,5 +615,152 @@ func TestSweepOnlySeenFailureLeavesNamedUnknown(t *testing.T) {
 	}
 	if bd.beads["x-1"].Status == "closed" {
 		t.Error("closed on a failed ref read")
+	}
+}
+
+// A preview lists, beside each would_close id, the --only entry that pins the
+// landing it judged: <id>@<latest landed sha>, or the bare id when that sha is
+// not a lowercase hex commit id (ledger text, never offered to a shell).
+func TestSweepPreviewPinsTheLandingItShowed(t *testing.T) {
+	b, f := sweepOnlyFixture()
+	list := strings.TrimSuffix(string(b.Responses["list --status in_progress --limit 0 --json"]), "]")
+	odd := strings.Replace(landedBead("x-odd", `["bops:landing"]`, refMerged), `"sha":"`+sha+`"`, `"sha":"$(id)"`, 1)
+	b.Responses["list --status in_progress --limit 0 --json"] = []byte(list + "," + odd + "]")
+	out, err := intent.SweepOnly(context.Background(), sweepEnv(t, b), f, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(out.WouldClose, []string{"x-merged", "x-merged2", "x-odd"}) ||
+		!slices.Equal(out.WouldCloseOnly, []string{"x-merged@" + sha, "x-merged2@" + sha, "x-odd"}) {
+		t.Errorf("would_close %v, would_close_only %v", out.WouldClose, out.WouldCloseOnly)
+	}
+	if want := "x-odd: its latest landed sha is not a hex commit id, so its would_close_only entry is the bare id and does not pin the landing"; !slices.Contains(out.Warnings, want) {
+		t.Errorf("warnings %q, want %q", out.Warnings, want)
+	}
+	j, _ := json.Marshal(&intent.SweepOut{})
+	if !strings.Contains(string(j), `"would_close_only":null`) {
+		t.Fatalf("json = %s", j)
+	}
+	real, err := intent.SweepOnly(context.Background(), sweepEnv(t, b), f, false, []string{"x-merged2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j, _ := json.Marshal(real); !strings.Contains(string(j), `"would_close_only":[]`) {
+		t.Errorf("a real run's would_close_only is not an empty list: %s", j)
+	}
+}
+
+// --only <id>@<sha> closes the bead while sha is still its latest landed sha,
+// in a preview and a real run alike.
+func TestSweepOnlyPinnedLandingCloses(t *testing.T) {
+	for _, dry := range []bool{true, false} {
+		b, f := sweepOnlyFixture()
+		out, err := intent.SweepOnly(context.Background(), sweepEnv(t, b), f, dry, []string{"x-merged@" + sha, "x-merged@" + sha})
+		if err != nil {
+			t.Fatalf("dry=%v: %v", dry, err)
+		}
+		done := out.Closed
+		if dry {
+			done = out.WouldClose
+		}
+		if !slices.Equal(done, []string{"x-merged"}) || len(out.Pending)+len(out.Unknown)+len(out.Warnings) != 0 || out.Negative() {
+			t.Errorf("dry=%v: %+v", dry, out)
+		}
+	}
+}
+
+// A bead landed again since the preview pinned it is listed under pending
+// with a warning, not closed, even with its new landing merged, and a real
+// run is negative; the forge is not asked about it. The bare id still closes
+// it, as before.
+func TestSweepOnlyPinnedBeadLandedAgainIsPending(t *testing.T) {
+	const newSHA = "def5678"
+	for _, dry := range []bool{true, false} {
+		b, f := sweepOnlyFixture()
+		again := strings.Replace(landedBead("x-merged", `["bops:landing"]`, refMerged), `"sha":"`+sha+`"`, `"sha":"`+newSHA+`"`, 1)
+		list := strings.Replace(string(b.Responses["list --status in_progress --limit 0 --json"]), landedBead("x-merged", `["bops:landing"]`, refMerged), again, 1)
+		b.Responses["list --status in_progress --limit 0 --json"] = []byte(list)
+		out, err := intent.SweepOnly(context.Background(), sweepEnv(t, b), f, dry, []string{"x-merged@" + sha, "x-merged2@" + sha})
+		if err != nil {
+			t.Fatalf("dry=%v: %v", dry, err)
+		}
+		done := out.Closed
+		if dry {
+			done = out.WouldClose
+		}
+		if !slices.Equal(done, []string{"x-merged2"}) || !slices.Equal(out.Pending, []string{"x-merged"}) || out.Negative() == dry {
+			t.Errorf("dry=%v: %+v (negative %v)", dry, out, out.Negative())
+		}
+		if got := closeCalls(b); !dry && !slices.Equal(got, []string{"x-merged2"}) {
+			t.Errorf("closed %v", got)
+		}
+		if f.calls != 1 {
+			t.Errorf("dry=%v: forge asked %d times, want once (x-merged2 only)", dry, f.calls)
+		}
+		want := "x-merged: latest landed sha " + newSHA + " is not " + sha + " that --only named, so sweep does not close it; run sweep --dry-run again"
+		if !slices.Contains(out.Warnings, want) {
+			t.Errorf("dry=%v: warnings %q, want %q", dry, out.Warnings, want)
+		}
+	}
+	b, f := sweepOnlyFixture()
+	b.Responses["show x-merged --json"] = []byte(strings.Replace(landedBead("x-merged", `["bops:landing"]`, refMerged), `"sha":"`+sha+`"`, `"sha":"`+newSHA+`"`, 1))
+	b.Responses["list --status in_progress --limit 0 --json"] = []byte("[" + string(b.Responses["show x-merged --json"]) + "]")
+	b.Responses["close x-merged --reason merged via "+refMerged+" ("+newSHA+")"] = []byte(``)
+	out, err := intent.SweepOnly(context.Background(), sweepEnv(t, b), f, false, []string{"x-merged"})
+	if err != nil || !slices.Equal(out.Closed, []string{"x-merged"}) {
+		t.Errorf("bare id: %+v, %v", out, err)
+	}
+}
+
+// A malformed pin, or one id named with two different pins (or with a pin
+// and bare), is refused before bd or the forge is asked anything.
+func TestSweepOnlyRefusesABadPin(t *testing.T) {
+	for _, c := range []struct {
+		only         []string
+		precondition bool // else bad_id
+	}{
+		{[]string{"x-merged@"}, false}, {[]string{"x-merged@ABC1234"}, false}, {[]string{"x-merged@abc"}, false}, {[]string{"x-merged@$(id)"}, false}, {[]string{"@" + sha}, false},
+		{[]string{"x-merged@" + sha, "x-merged@def5678"}, true}, {[]string{"x-merged@" + sha, "x-merged"}, true},
+	} {
+		only := c.only
+		b, f := sweepOnlyFixture()
+		out, err := intent.SweepOnly(context.Background(), sweepEnv(t, b), f, false, only)
+		if c.precondition && !errors.Is(err, intent.ErrPrecondition) || !c.precondition && lock.CodeOf(err) != lock.CodeBadID {
+			t.Errorf("only %q: err %v (code %q), want precondition %v: %+v", only, err, lock.CodeOf(err), c.precondition, out)
+		}
+		if len(b.Calls) != 0 || f.calls != 0 {
+			t.Errorf("only %q: bd calls %v, forge calls %d", only, b.Calls, f.calls)
+		}
+	}
+}
+
+// A pinned bead landed again with a sha that is not a hex commit id (ledger
+// text) is pending, and its warning never shows that text.
+func TestSweepOnlyPinMismatchHidesANonHexSHA(t *testing.T) {
+	b, f := sweepOnlyFixture()
+	odd := strings.Replace(landedBead("x-merged", `["bops:landing"]`, refMerged), `"sha":"`+sha+`"`, `"sha":"$(id)"`, 1)
+	list := strings.Replace(string(b.Responses["list --status in_progress --limit 0 --json"]), landedBead("x-merged", `["bops:landing"]`, refMerged), odd, 1)
+	b.Responses["list --status in_progress --limit 0 --json"] = []byte(list)
+	out, err := intent.SweepOnly(context.Background(), sweepEnv(t, b), f, true, []string{"x-merged@" + sha})
+	if err != nil || !slices.Equal(out.Pending, []string{"x-merged"}) || len(out.WouldClose) != 0 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	w := strings.Join(out.Warnings, "\n")
+	if strings.Contains(w, "$(id)") || !strings.Contains(w, "x-merged: latest landed sha (not a hex commit id) is not "+sha) {
+		t.Errorf("warnings = %q", out.Warnings)
+	}
+}
+
+// A pinned bead closed already is a warning only, which says the pin was not
+// checked: another sweep may have closed it through another landing.
+func TestSweepOnlyPinnedClosedAlreadySaysThePinWasNotChecked(t *testing.T) {
+	b, f := sweepOnlyFixture()
+	b.Responses["show x-done --json"] = []byte(`{"id":"x-done","status":"closed","created_at":"2026-10-01T00:00:00Z","updated_at":"2026-10-01T00:00:00Z"}`)
+	out, err := intent.SweepOnly(context.Background(), sweepEnv(t, b), f, false, []string{"x-done@" + sha})
+	if err != nil || out.Negative() {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if want := "x-done: closed already, so nothing to close (if an earlier sweep's push failed, bops sync pushes it); whether it closed through landed sha " + sha + " was not checked"; !slices.Contains(out.Warnings, want) {
+		t.Errorf("warnings %q, want %q", out.Warnings, want)
 	}
 }
