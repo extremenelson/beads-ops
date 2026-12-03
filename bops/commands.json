@@ -93,7 +93,7 @@
       "kind": "write",
       "args": {
         "id": { "type": "string" },
-        "ref": { "type": "string", "doc": "The merge request's http(s) URL. With --forge none, for work with no merge request, also a commit sha, recorded as the full id it names in this clone, or note:<text> (letters, digits and ._:/#-, no //), which sweep never closes: a lead closes it with bd close." },
+        "ref": { "type": "string", "doc": "The merge request's http(s) URL. With --forge none, for work with no merge request, also a commit sha, recorded as the full id it names in this clone, or note:<text> (letters, digits and ._:/#-, no //), which sweep never closes: a lead closes it with bd close --force (bd refuses another assignee's bead without it), and bops gc removes the landing ref." },
         "sha": { "type": "string?", "doc": "The commit the work landed as. Required, except for a commit ref, whose commit it defaults to and must name." },
         "verify": { "type": "bool", "default": false, "doc": "Check the ref first: the merge request is at sha on the forge; a commit ref is on a branch of the lock remote, after a pruning fetch made before the bead lock; a note checks nothing, with a warning." },
         "forge": { "type": "enum", "values": ["auto", "github", "gitlab", "none"], "default": "auto", "doc": "The forge --verify asks; none, given here, also takes a commit or note: ref." },

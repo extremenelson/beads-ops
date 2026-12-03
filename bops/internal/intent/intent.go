@@ -1610,7 +1610,7 @@ func SweepOnly(ctx context.Context, env *Env, f forge.Forge, dryRun bool, only [
 		if k := landRefKind(last.Ref); k == refCommit || k == refNote {
 			// No merge request will ever merge: a lead closes it.
 			out.Pending = append(out.Pending, i.ID)
-			out.Warnings = append(out.Warnings, i.ID+" landed with no merge request ("+lock.Scrub(last.Ref)+"): sweep never closes it; a lead closes it with bd close, then bops gc deletes its ref")
+			out.Warnings = append(out.Warnings, i.ID+" landed with no merge request ("+lock.Scrub(last.Ref)+"): sweep never closes it; a lead closes it with bd close --force, then bops gc deletes its ref")
 			continue
 		}
 		switch f.IsMerged(ctx, last.Ref) {

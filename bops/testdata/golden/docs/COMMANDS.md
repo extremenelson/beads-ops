@@ -216,7 +216,7 @@ Record that work reached its destination
 | `--forge` | enum: auto \| github \| gitlab \| none | `auto` | The forge --verify asks; none, given here, also takes a commit or note: ref. |
 | `<id>` (positional) | string |  |  |
 | `--op-id` | string? |  | As for note. A repeat of the newest landing's ref and sha adds no record (an older one is appended again, so the newest landing decides); the op id also answers one retried after the release. A replay pushes the ledger again. |
-| `--ref` | string |  | The merge request's http(s) URL. With --forge none, for work with no merge request, also a commit sha, recorded as the full id it names in this clone, or note:<text> (letters, digits and ._:/#-, no //), which sweep never closes: a lead closes it with bd close. |
+| `--ref` | string |  | The merge request's http(s) URL. With --forge none, for work with no merge request, also a commit sha, recorded as the full id it names in this clone, or note:<text> (letters, digits and ._:/#-, no //), which sweep never closes: a lead closes it with bd close --force (bd refuses another assignee's bead without it), and bops gc removes the landing ref. |
 | `--sha` | string? |  | The commit the work landed as. Required, except for a commit ref, whose commit it defaults to and must name. |
 | `--verify` | bool | `false` | Check the ref first: the merge request is at sha on the forge; a commit ref is on a branch of the lock remote, after a pruning fetch made before the bead lock; a note checks nothing, with a warning. |
 
