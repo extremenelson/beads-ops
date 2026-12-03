@@ -208,7 +208,7 @@ func TestNoteWritesViaFileAndHeartbeatsAfter(t *testing.T) {
 	if want := "bops:note run=RUN1 op=" + out.OpID + "\n" + text; r.body != want || !strings.HasPrefix(out.OpID, "d-") {
 		t.Errorf("comment body = %q, want %q", r.body, want)
 	}
-	if got := strings.Join(callNames(r.Calls), ","); got != "comments,comments,heartbeat" { // the op check, the note
+	if got := strings.Join(callNames(r.Calls), ","); got != "comments,show,comments,heartbeat" { // the op check, the closed check, the note
 		t.Errorf("call order = %s", got)
 	}
 	for _, call := range r.Calls {

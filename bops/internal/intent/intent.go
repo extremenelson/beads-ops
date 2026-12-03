@@ -319,7 +319,7 @@ func (e *Env) settleReleaseAs(ctx context.Context, id, op, text string) (bool, *
 				// which a release that was not a done one has taken off.
 				// Another run's claim shown (the bead reopened and claimed
 				// since) is never overwritten.
-				return e.finishDone(ctx, id, h, op, text)
+				return e.finishDone(ctx, id, h, cur, op, text)
 			}
 			// Nothing owed (sweep closed it after the display landed), or
 			// another run's claim since: the hold is only dropped.
@@ -341,7 +341,7 @@ func (e *Env) settleReleaseAs(ctx context.Context, id, op, text string) (bool, *
 			return true, holder, nil
 		}
 		if ref.State == lock.StateLanding {
-			return e.finishDone(ctx, id, h, op, text)
+			return e.finishDone(ctx, id, h, nil, op, text)
 		}
 		if err := e.pushLedger(ctx); err != nil {
 			return false, nil, fmt.Errorf("a release of %s is on this machine's ledger but not on the remote yet, so its claim ref stays until a ledger push lands: %w: %w", id, errReleasePush, err)
@@ -475,11 +475,11 @@ func landingReleaser(id string, h runstate.Entry, ref *lock.Ref) (run, op string
 // text. A display still owed on a bead this clone's ledger shows closed
 // meanwhile is written by doneOnClosed, without bops:landing (one a
 // half-written display left is taken off). A display already written is
-// pushed as before.
-func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, op, text string) (bool, *Holder, error) {
+// pushed as before. cur is the bead as the caller read it, or nil.
+func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, cur *ledger.Issue, op, text string) (bool, *Holder, error) {
 	if h.LedgerPending {
 		run, dop, dtext := e.owedDoneAs(id, h, "", op, text)
-		closed, err := e.doneOnClosed(ctx, id, h, run, dop, dtext)
+		closed, err := e.doneOnClosed(ctx, id, h, cur, run, dop, dtext)
 		if err != nil {
 			return false, nil, err
 		}
@@ -512,10 +512,15 @@ func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, op, t
 // ledger_pending and pushes nothing, nor drops the hold: the caller does
 // both. It reports whether the bead was closed, and so written here. A
 // failed ledger read or write is an error, and the hold stays for a retry.
-func (e *Env) doneOnClosed(ctx context.Context, id string, h runstate.Entry, run, op, text string) (bool, error) {
-	cur, err := e.show(ctx, id)
-	if err != nil {
-		return false, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", id, errDoneUnfinished, err)
+// cur is the bead as the caller read it under the bead's lock (the land
+// check's read), or nil to read it here: one read decides both, so a second
+// read that fails cannot let a closed bead get the display.
+func (e *Env) doneOnClosed(ctx context.Context, id string, h runstate.Entry, cur *ledger.Issue, run, op, text string) (bool, error) {
+	if cur == nil {
+		var err error
+		if cur, err = e.show(ctx, id); err != nil {
+			return false, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", id, errDoneUnfinished, err)
+		}
 	}
 	if cur.Status != "closed" {
 		return false, nil
@@ -866,6 +871,9 @@ type NoteOut struct {
 	SavedTo   string   `json:"saved_to,omitempty"` // where a refused note's text went
 	OpID      string   `json:"op_id,omitempty"`
 	Replayed  bool     `json:"replayed,omitempty"` // op_id was already recorded; nothing written
+	// Next says what to do instead, on a note refused because the ledger
+	// shows the bead closed.
+	Next string `json:"next,omitempty"`
 }
 
 // Negative reports a run that worked and an answer of no.
@@ -932,6 +940,21 @@ func NoteOp(ctx context.Context, env *Env, id, text, op string) (*NoteOut, error
 	} else if !held {
 		return out.refuse(OutcomeRefused, id+" is not held by this run", nil, text), nil
 	}
+	// A bead closed by hand is not kept: a claim ref refreshed after the
+	// close is newer than the bead's last ledger change, which gc reads as
+	// a reopened bead's claim. A failed read is a warning, as a note must
+	// still work when it can.
+	if cur, err := env.show(ctx, id); err != nil {
+		out.Warnings = append(out.Warnings, "ledger status not checked: "+lock.Scrub(err.Error()))
+	} else if cur.Status == "closed" {
+		out.Next = closedNext(cur)
+		env.event("note", id, "ledger_check", "closed", "", nil)
+		if out.Replayed {
+			out.Outcome, out.Reason = OutcomeRefused, closedReason(id)
+			return out, nil
+		}
+		return out.refuse(OutcomeRefused, closedReason(id), nil, text), nil
+	}
 	// A network failure is only a warning, because a note must work offline.
 	// A replay still keeps the claim alive, as a note does; it writes no comment.
 	switch r := env.refreshRef(ctx, "note", id, OutcomeNoted, &out.Warnings); r.outcome {
@@ -972,6 +995,22 @@ func NoteOp(ctx context.Context, env *Env, id, text, op string) (*NoteOut, error
 		out.Warnings = append(out.Warnings, "heartbeat failed: "+err.Error())
 	}
 	return out, nil
+}
+
+// closedReason is why note and renew refuse a bead the ledger shows closed.
+func closedReason(id string) string {
+	return id + " is closed on the ledger (bd close), so its claim is not refreshed"
+}
+
+// closedNext is what a run holding a bead the ledger shows closed does next:
+// a done release on a closed bead deletes its claim ref (releasedOnClosed),
+// once the bead has a land record.
+func closedNext(cur *ledger.Issue) string {
+	id := cur.ID
+	if landed, err := cur.Landed(); err == nil && len(landed) > 0 {
+		return "the bead was closed: stop work on it and run bops release " + id + " --reason done, which gives it back and deletes its claim ref"
+	}
+	return "the bead was closed: stop work on it; it has no land record, so bops release " + id + " --reason done refuses until bops land records one, and a release with another reason would reopen it"
 }
 
 // refuse records why a note was not applied and keeps its text, so the work
