@@ -134,7 +134,7 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 			}
 		}
 		if err != nil {
-			addWarnings([]string{"candidates not refreshed after a lost race: " + err.Error()})
+			addWarnings([]string{"candidates not refreshed after a lost race: " + lock.Scrub(err.Error())})
 			return
 		}
 		addWarnings(n.Warnings)
@@ -175,7 +175,7 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 		switch {
 		case out == nil && !lock.RemoteDown(code):
 			// The candidate itself failed (gone from the ledger, a bad id).
-			skipped = append(skipped, ClaimSkip{ID: id, Outcome: OutcomeError, Reason: err.Error(), Code: code})
+			skipped = append(skipped, ClaimSkip{ID: id, Outcome: OutcomeError, Reason: lock.Scrub(err.Error()), Code: code})
 			lastErr = err
 			continue
 		case out == nil:
@@ -183,7 +183,7 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 		}
 		addWarnings(out.Warnings)
 		if code == lock.CodeContention {
-			skipped = append(skipped, ClaimSkip{ID: id, Outcome: out.Outcome, Reason: err.Error(), Code: code})
+			skipped = append(skipped, ClaimSkip{ID: id, Outcome: out.Outcome, Reason: lock.Scrub(err.Error()), Code: code})
 			continue
 		}
 		if err != nil || !out.Negative() {
@@ -282,7 +282,7 @@ func (e *Env) claimNextOpts(n int) NextOpts {
 func (e *Env) nextCandidate(ctx context.Context, skip map[string]bool, warnings *[]string) string {
 	n, err := Next(ctx, e, e.claimNextOpts(len(skip)+1))
 	if err != nil {
-		*warnings = append(*warnings, "next candidate not found: "+err.Error())
+		*warnings = append(*warnings, "next candidate not found: "+lock.Scrub(err.Error()))
 		return ""
 	}
 	for _, w := range n.Warnings {

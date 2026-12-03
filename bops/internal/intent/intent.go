@@ -852,9 +852,9 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 	lenv := LintEnv{Pool: env.Run.Pool, Caps: env.caps(), Now: env.now(), StaleAfter: env.staleAfter(), HoldFor: env.HoldFor, BlockingLabels: env.BlockingLabels}
 	out := &NextOut{Candidates: []Candidate{}}
 	if listErr != nil { // next still answers: without the list it loses the ordering step and most of the conflict screen
-		out.Warnings = append(out.Warnings, "ordering ignores work in progress: "+listErr.Error())
+		out.Warnings = append(out.Warnings, "ordering ignores work in progress: "+lock.Scrub(listErr.Error()))
 		if o.AvoidConflicts {
-			out.Warnings = append(out.Warnings, "conflict screening sees only claimed beads bd ready still lists: "+listErr.Error())
+			out.Warnings = append(out.Warnings, "conflict screening sees only claimed beads bd ready still lists: "+lock.Scrub(listErr.Error()))
 		}
 	}
 	// bd ready never returns a bead behind an open gate, so W05 can only
@@ -865,7 +865,7 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 	if o.IncludeUnworkable {
 		beads, gates, err := gatedBeads(ctx, env)
 		if err != nil {
-			out.Warnings = append(out.Warnings, "gated beads not listed: "+err.Error())
+			out.Warnings = append(out.Warnings, "gated beads not listed: "+lock.Scrub(err.Error()))
 		}
 		lenv.OpenGates = gates
 		for _, b := range beads {
@@ -883,12 +883,12 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 		// fetch brings every claim ref, with its holder, so W14 skips it.
 		if !o.Local {
 			if err := env.Lock.Fetch(ctx); err != nil {
-				out.Warnings = append(out.Warnings, "claim refs not refreshed, W14 uses the last sync's copy: "+err.Error())
+				out.Warnings = append(out.Warnings, "claim refs not refreshed, W14 uses the last sync's copy: "+lock.Scrub(err.Error()))
 			}
 		}
 		seen, err := env.Lock.Seen(ctx)
 		if err != nil {
-			out.Warnings = append(out.Warnings, warnClaimsUnread+err.Error())
+			out.Warnings = append(out.Warnings, warnClaimsUnread+lock.Scrub(err.Error()))
 			refsRead = false
 		}
 		for _, r := range seen {
@@ -1090,7 +1090,7 @@ func NoteOp(ctx context.Context, env *Env, id, text, op string) (*NoteOut, error
 	// it still holds it, so the note waits; its text is kept at saved_to.
 	unlock, err := env.holdBead(ctx, "note", id, &out.Warnings)
 	if err != nil {
-		return out.refuse(OutcomeError, err.Error(), nil, text), err
+		return out.refuse(OutcomeError, lock.Scrub(err.Error()), nil, text), err
 	}
 	defer unlock()
 	// A repeat finds its comment before the hold check: the hold may have
@@ -1101,7 +1101,7 @@ func NoteOp(ctx context.Context, env *Env, id, text, op string) (*NoteOut, error
 		out.Warnings = append(out.Warnings, "earlier notes not checked for op "+op+": "+lock.Scrub(err.Error()))
 	}
 	if _, err := env.finishReleaseOrWarn(ctx, "note", id, &out.Warnings, false); err != nil {
-		return out.refuse(OutcomeError, err.Error(), nil, text), err
+		return out.refuse(OutcomeError, lock.Scrub(err.Error()), nil, text), err
 	}
 	held := env.holdsHere(id)
 	if rec != nil {
@@ -1140,11 +1140,11 @@ func NoteOp(ctx context.Context, env *Env, id, text, op string) (*NoteOut, error
 		out.refuse(OutcomeLost, id+" is no longer held by this run", r.holder, text)
 		return out, nil
 	case refreshFailed:
-		out.Warnings = append(out.Warnings, "claim not refreshed: "+r.err.Error())
+		out.Warnings = append(out.Warnings, "claim not refreshed: "+lock.Scrub(r.err.Error()))
 	}
 	if out.Replayed {
 		if _, err := env.BD.Run(ctx, "heartbeat", id); err != nil {
-			out.Warnings = append(out.Warnings, "heartbeat failed: "+err.Error())
+			out.Warnings = append(out.Warnings, "heartbeat failed: "+lock.Scrub(err.Error()))
 		}
 		return out, nil
 	}
@@ -1159,14 +1159,14 @@ func NoteOp(ctx context.Context, env *Env, id, text, op string) (*NoteOut, error
 	}
 	out.Outcome = OutcomeNoted
 	if out.CommentID, err = ledger.DecodeCommentID(added); err != nil {
-		out.Warnings = append(out.Warnings, "note saved, but its comment id is unknown: "+err.Error())
+		out.Warnings = append(out.Warnings, "note saved, but its comment id is unknown: "+lock.Scrub(err.Error()))
 	}
 	if !endsWithHandoff(text) {
 		out.Warnings = append(out.Warnings, "W09: last paragraph should start with "+strings.Join(noteEndings, " "))
 	}
 	// The comment is already saved, so a lost lease is reported, not fatal.
 	if _, err := env.BD.Run(ctx, "heartbeat", id); err != nil {
-		out.Warnings = append(out.Warnings, "heartbeat failed: "+err.Error())
+		out.Warnings = append(out.Warnings, "heartbeat failed: "+lock.Scrub(err.Error()))
 	}
 	return out, nil
 }
@@ -1201,12 +1201,12 @@ func (o *NoteOut) refuse(outcome, why string, holder *Holder, text string) *Note
 func saveText(what, text string, warnings *[]string) string {
 	f, err := os.CreateTemp("", "bops-"+what+"-*") // created mode 0600
 	if err != nil {
-		*warnings = append(*warnings, what+" text could not be saved: "+err.Error())
+		*warnings = append(*warnings, what+" text could not be saved: "+lock.Scrub(err.Error()))
 		return ""
 	}
 	defer f.Close()
 	if _, err := f.WriteString(text); err != nil {
-		*warnings = append(*warnings, what+" text could not be saved: "+err.Error())
+		*warnings = append(*warnings, what+" text could not be saved: "+lock.Scrub(err.Error()))
 		return ""
 	}
 	return f.Name()
@@ -1269,7 +1269,7 @@ func (e *Env) refreshRef(ctx context.Context, cmd, id, done string, warnings *[]
 	if !owned {
 		holder, err := e.dropLost(ctx, id)
 		if err != nil {
-			*warnings = append(*warnings, err.Error())
+			*warnings = append(*warnings, lock.Scrub(err.Error()))
 		}
 		return lost(holder)
 	}
@@ -1291,7 +1291,7 @@ func (e *Env) refreshRef(ctx context.Context, cmd, id, done string, warnings *[]
 	*warnings = append(*warnings, prefixed(id, res.Warnings)...)
 	if res.Outcome == lock.Lost {
 		if err := e.Lock.Journal.Drop(id); err != nil {
-			*warnings = append(*warnings, err.Error())
+			*warnings = append(*warnings, lock.Scrub(err.Error()))
 		}
 		return lost(e.holder(res.Holder))
 	}
@@ -1924,7 +1924,7 @@ func (e *Env) sweepOne(ctx context.Context, c sweepCandidate, refs map[string]lo
 	if err != nil {
 		out.Unknown = append(out.Unknown, id)
 		if lock.CodeOf(err) == lock.CodeContention {
-			out.Warnings = append(out.Warnings, id+": "+err.Error())
+			out.Warnings = append(out.Warnings, id+": "+lock.Scrub(err.Error()))
 			e.event("sweep", id, "bead_lock", eventDeferred, "", nil)
 			return nil
 		}

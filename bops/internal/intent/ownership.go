@@ -734,9 +734,9 @@ func claimLocked(ctx context.Context, env *Env, id string, force bool, from *str
 	if pullErr := env.claimPull(ctx, "claim", id, true); isLedgerConflict(pullErr) {
 		return env.giveBackStuck(ctx, id, res.SHA, pullErr, out)
 	} else if pullErr != nil {
-		out.Warnings = append(out.Warnings, "ledger not pulled: "+pullErr.Error())
+		out.Warnings = append(out.Warnings, "ledger not pulled: "+lock.Scrub(pullErr.Error()))
 	} else if fresh, showErr := env.showWithComments(ctx, id); showErr != nil {
-		out.Warnings = append(out.Warnings, "ledger not re-read after the pull: "+showErr.Error())
+		out.Warnings = append(out.Warnings, "ledger not re-read after the pull: "+lock.Scrub(showErr.Error()))
 	} else {
 		if why := env.notClaimable(fresh); why != "" {
 			return env.giveBack(ctx, id, res.SHA, why, out)
@@ -747,7 +747,7 @@ func claimLocked(ctx context.Context, env *Env, id string, force bool, from *str
 	out.Outcome, out.ClaimedAt, out.Generation = OutcomeClaimed, env.now(), res.Gen
 	if err := env.publishClaim(ctx, cur, "", out); err != nil {
 		out.LedgerPending = true
-		out.Warnings = append(out.Warnings, "ledger display pending: "+err.Error())
+		out.Warnings = append(out.Warnings, "ledger display pending: "+lock.Scrub(err.Error()))
 		env.setLedgerPending(id, true)
 		env.event("claim", id, "ledger", "pending", res.SHA, err)
 		return out, nil
@@ -822,7 +822,7 @@ func (e *Env) pullUnlessUnpublished(ctx context.Context, cmd string, out *ClaimO
 	if isLedgerConflict(err) {
 		return true, err
 	} else if err != nil {
-		out.Warnings = append(out.Warnings, "ledger not pulled: "+err.Error())
+		out.Warnings = append(out.Warnings, "ledger not pulled: "+lock.Scrub(err.Error()))
 	}
 	return true, nil
 }
@@ -838,7 +838,7 @@ func (e *Env) takeLedger(ctx context.Context, cur, after *ledger.Issue, labels l
 	if err := e.Lock.Journal.Confirm(id, ""); err != nil { // no sha: a hold with no ref
 		undo := append([]string{"update", id, "--assignee", "", "--status", "open"}, labels.inverse().args()...)
 		if _, undoErr := e.BD.Run(ctx, undo...); undoErr != nil {
-			out.Warnings = append(out.Warnings, "the ledger still shows this claim; clear it with `bd "+shellWords(undo)+"`: "+undoErr.Error())
+			out.Warnings = append(out.Warnings, "the ledger still shows this claim; clear it with `bd "+shellWords(undo)+"`: "+lock.Scrub(undoErr.Error()))
 		}
 		return out.fail(&lock.Error{Code: lock.CodeHoldNotRecorded, Err: err})
 	}
@@ -860,13 +860,13 @@ func (e *Env) takeLedger(ctx context.Context, cur, after *ledger.Issue, labels l
 		out.ReadbackOK = got.Assignee != "" && got.HasLabel("run:"+e.Run.ID)
 	}
 	if err != nil {
-		out.Warnings = append(out.Warnings, "ledger display incomplete: "+err.Error())
+		out.Warnings = append(out.Warnings, "ledger display incomplete: "+lock.Scrub(err.Error()))
 	}
 	if !publish {
 		return out, nil
 	}
 	if err := e.pushLedger(ctx); err != nil {
-		out.Warnings = append(out.Warnings, "ledger not pushed: "+err.Error())
+		out.Warnings = append(out.Warnings, "ledger not pushed: "+lock.Scrub(err.Error()))
 	}
 	return out, nil
 }
@@ -934,7 +934,7 @@ func (e *Env) giveBack(ctx context.Context, id, sha, why string, out *ClaimOut) 
 	out.Outcome, out.Reason = OutcomeRefused, why
 	if _, err := e.Lock.Delete(ctx, id, sha); err != nil {
 		out.RefPending = true
-		out.Warnings = append(out.Warnings, "ref not removed yet, sync will retry: "+err.Error())
+		out.Warnings = append(out.Warnings, "ref not removed yet, sync will retry: "+lock.Scrub(err.Error()))
 	}
 	e.event("claim", id, "pull_check", OutcomeRefused, sha, nil)
 	return out, nil
@@ -986,7 +986,7 @@ func (e *Env) giveBackStuck(ctx context.Context, id, sha string, pullErr error, 
 	if _, err := e.Lock.Delete(dctx, id, sha); err != nil {
 		out.RefPending = true
 		e.event("claim", id, "ref_delete", "pending", sha, err)
-		out.Warnings = append(out.Warnings, "claim ref not removed: it holds the bead until the next claim or release of it from this checkout, or bops sync, deletes it (a ref delete needs no ledger pull): "+err.Error())
+		out.Warnings = append(out.Warnings, "claim ref not removed: it holds the bead until the next claim or release of it from this checkout, or bops sync, deletes it (a ref delete needs no ledger pull): "+lock.Scrub(err.Error()))
 	}
 	e.event("claim", id, "pull_check", OutcomeError, sha, pullErr)
 	return out.fail(pullErr)
@@ -1027,11 +1027,11 @@ func (e *Env) restoreStuck(ctx context.Context, id string, prevRef *lock.Ref, re
 		if e.Store != nil {
 			if err := e.Store.SetResumeHeld(id, prevRef.Run); err != nil {
 				e.setLedgerPending(id, true) // the display is owed still, only without resumed=
-				out.Warnings = append(out.Warnings, "hold not marked as a resume: bops status will not list it under resume_holds, and the display sync writes lacks resumed=: "+err.Error())
+				out.Warnings = append(out.Warnings, "hold not marked as a resume: bops status will not list it under resume_holds, and the display sync writes lacks resumed=: "+lock.Scrub(err.Error()))
 			}
 		}
 		e.event("claim", id, "ref_restore", "pending", sha, err)
-		out.Warnings = append(out.Warnings, "claim ref not put back as it was: this run holds the bead, its ledger display not written; once the conflict is resolved, bops sync writes it (or, if the put-back did land after all, reports the hold lost), then carry on with the rework, or land or release the bead again: "+err.Error())
+		out.Warnings = append(out.Warnings, "claim ref not put back as it was: this run holds the bead, its ledger display not written; once the conflict is resolved, bops sync writes it (or, if the put-back did land after all, reports the hold lost), then carry on with the rework, or land or release the bead again: "+lock.Scrub(err.Error()))
 	case res.Outcome == lock.Lost:
 		out.Holder = e.holder(res.Holder)
 		e.event("claim", id, "ref_restore", OutcomeLost, sha, nil)
@@ -1343,13 +1343,13 @@ func ClaimResume(ctx context.Context, env *Env, id string) (*ClaimOut, error) {
 	if err := env.claimPull(ctx, "claim --resume", id, true); isLedgerConflict(err) {
 		return env.restoreStuck(ctx, id, ref, res, err, out)
 	} else if err != nil {
-		out.Warnings = append(out.Warnings, "ledger not pulled: "+err.Error())
+		out.Warnings = append(out.Warnings, "ledger not pulled: "+lock.Scrub(err.Error()))
 	}
 	out.Outcome, out.ClaimedAt, out.Generation = OutcomeClaimed, env.now(), res.Gen
 	cur, err := env.show(ctx, id)
 	if err != nil {
 		out.LedgerPending = true
-		out.Warnings = append(out.Warnings, "ledger display pending: "+err.Error())
+		out.Warnings = append(out.Warnings, "ledger display pending: "+lock.Scrub(err.Error()))
 		env.setLedgerPending(id, true)
 		return out, nil
 	}
@@ -1388,7 +1388,7 @@ func resumeRefusal(ref *lock.Ref, actor, machine string) string {
 func (e *Env) finishTakeover(ctx context.Context, cur *ledger.Issue, sha, extra string, out *ClaimOut) {
 	if err := e.publishClaim(ctx, cur, extra, out); err != nil {
 		out.LedgerPending = true
-		out.Warnings = append(out.Warnings, "ledger display pending: "+err.Error())
+		out.Warnings = append(out.Warnings, "ledger display pending: "+lock.Scrub(err.Error()))
 		e.setLedgerPending(cur.ID, true)
 		e.event("claim", cur.ID, "ledger", "pending", sha, err)
 		return
@@ -1656,7 +1656,7 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 	res, err := env.Lock.Delete(ctx, id, sha)
 	if err != nil {
 		out.RefPending = true
-		out.Warnings = append(out.Warnings, "ref not removed yet, sync will retry: "+err.Error())
+		out.Warnings = append(out.Warnings, "ref not removed yet, sync will retry: "+lock.Scrub(err.Error()))
 		env.event("release", id, "ref_delete", "pending", sha, err)
 		return out, nil
 	}
@@ -1784,7 +1784,7 @@ func (e *Env) releaseDone(ctx context.Context, out *ReleaseOut, sha, text string
 	out.committed = true // the text is in the local ledger; the push carries it
 	if err := e.Store.SetLedgerPending(id, false); err != nil {
 		// sync writes the display again: a second bops:released comment.
-		out.Warnings = append(out.Warnings, "state not updated: "+err.Error())
+		out.Warnings = append(out.Warnings, "state not updated: "+lock.Scrub(err.Error()))
 	}
 	if err := e.pushLedger(ctx); err != nil {
 		out.LedgerPending = true
@@ -2312,7 +2312,7 @@ func (e *Env) syncHeld(ctx context.Context, name string, h cloneHold, refs map[s
 		return
 	}
 	if err != nil {
-		out.Warnings = append(out.Warnings, h.id+": "+err.Error())
+		out.Warnings = append(out.Warnings, h.id+": "+lock.Scrub(err.Error()))
 		return
 	}
 	defer unlock()
@@ -2433,7 +2433,7 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 				return false // kept, so that sync retries the display
 			}
 			if err := e.Lock.Journal.Drop(h.id); err != nil {
-				out.Warnings = append(out.Warnings, h.id+": "+err.Error())
+				out.Warnings = append(out.Warnings, h.id+": "+lock.Scrub(err.Error()))
 			}
 			return false
 		}
@@ -2454,7 +2454,7 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 		// lock with its push landed. Settle against the ref as it is now.
 		now, err := e.Lock.Read(ctx, h.id)
 		if err != nil {
-			out.Warnings = append(out.Warnings, h.id+": "+err.Error())
+			out.Warnings = append(out.Warnings, h.id+": "+lock.Scrub(err.Error()))
 			return false
 		}
 		ref, found, live = lock.Ref{}, now != nil, ""
@@ -2463,7 +2463,7 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 		}
 		state, err := e.Lock.Settle(h.id, live)
 		if err != nil {
-			out.Warnings = append(out.Warnings, h.id+": "+err.Error())
+			out.Warnings = append(out.Warnings, h.id+": "+lock.Scrub(err.Error()))
 			return false
 		}
 		if state == lock.Discarded {
@@ -2475,7 +2475,7 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 			// drop the hold, and sweep closes the landing. With a store, the
 			// block below marks the display owed and finishes it instead.
 			if err := e.Lock.Journal.Drop(h.id); err != nil {
-				out.Warnings = append(out.Warnings, h.id+": "+err.Error())
+				out.Warnings = append(out.Warnings, h.id+": "+lock.Scrub(err.Error()))
 			}
 			e.event(name, h.id, "ref_check", "landing", live, nil)
 			return false
@@ -2488,7 +2488,7 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 		// marked it. Re-displaying the claim would undo the landing.
 		run, op := landingReleaser(h.id, h.entry, &ref)
 		if err := e.Store.SetReleaseOwed(h.id, run, op); err != nil {
-			out.Warnings = append(out.Warnings, h.id+": "+err.Error())
+			out.Warnings = append(out.Warnings, h.id+": "+lock.Scrub(err.Error()))
 			return false
 		}
 		h.entry, _ = e.Lock.Journal.Entry(h.id)
@@ -2519,7 +2519,7 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 	}
 	if h.entry.DeletePending {
 		if _, err := e.Lock.Delete(ctx, h.id, h.entry.SHA); err != nil {
-			out.Warnings = append(out.Warnings, h.id+": ref still not removed: "+err.Error())
+			out.Warnings = append(out.Warnings, h.id+": ref still not removed: "+lock.Scrub(err.Error()))
 		}
 		return false
 	}
@@ -2534,11 +2534,11 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 		out.LostClaims = append(out.LostClaims, h.id)
 		e.event(name, h.id, "ref_check", OutcomeLost, live, nil)
 		if err := e.Lock.Journal.Drop(h.id); err != nil {
-			out.Warnings = append(out.Warnings, h.id+": "+err.Error())
+			out.Warnings = append(out.Warnings, h.id+": "+lock.Scrub(err.Error()))
 		}
 		if !found {
 			if err := e.clearOwnDisplay(ctx, name, h); err != nil {
-				out.Warnings = append(out.Warnings, h.id+": claim display not cleared: "+err.Error())
+				out.Warnings = append(out.Warnings, h.id+": claim display not cleared: "+lock.Scrub(err.Error()))
 			}
 		}
 		return false
@@ -2555,7 +2555,7 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 		_, err = e.display(ctx, cur, ref.Actor, ref.Run, h.entry.LedgerPending, true, resumedExtra(h.entry))
 	}
 	if err != nil {
-		out.Warnings = append(out.Warnings, h.id+": ledger display pending: "+err.Error())
+		out.Warnings = append(out.Warnings, h.id+": ledger display pending: "+lock.Scrub(err.Error()))
 		e.setLedgerPending(h.id, true)
 		return true
 	}

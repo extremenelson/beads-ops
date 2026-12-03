@@ -16,6 +16,7 @@ import (
 	bops "github.com/extremenelson/beads-ops/bops"
 	"github.com/extremenelson/beads-ops/bops/internal/bdx"
 	"github.com/extremenelson/beads-ops/bops/internal/gen"
+	"github.com/extremenelson/beads-ops/bops/internal/lock"
 	"github.com/extremenelson/beads-ops/bops/internal/manifest"
 )
 
@@ -204,7 +205,7 @@ func cmdVersion(ctx context.Context, m *manifest.Manifest, asJSON bool, stdout, 
 	case errors.Is(err, bdx.ErrNotFound):
 		out.Bd, out.Warning = "", "bd not found on PATH"
 	case err != nil:
-		out.Bd, out.Warning = "", err.Error()
+		out.Bd, out.Warning = "", lock.Scrub(err.Error())
 	default:
 		out.Bd, out.Backend = v.Version, v.Backend
 		if !strings.HasPrefix(strings.TrimPrefix(v.Version, "v"), "1.") {

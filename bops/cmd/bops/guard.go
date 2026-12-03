@@ -173,7 +173,7 @@ func guardCheck(cmd, dir string) *GuardOut {
 		if errors.As(err, &le) {
 			err = le.Err
 		}
-		out.Warnings = append(out.Warnings, "config not loaded, so the command is allowed: "+strings.SplitN(err.Error(), "\n", 2)[0])
+		out.Warnings = append(out.Warnings, "config not loaded, so the command is allowed: "+strings.SplitN(lock.Scrub(err.Error()), "\n", 2)[0])
 		return out
 	}
 	if cfg.LockOff() {

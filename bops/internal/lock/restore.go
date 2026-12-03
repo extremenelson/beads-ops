@@ -46,11 +46,11 @@ func (l *Lock) Restore(ctx context.Context, id, prev, expected string) (*Result,
 			// displaced by the next command that reads it.
 			res := &Result{Outcome: Lost}
 			if err := l.Journal.Drop(id); err != nil {
-				res.Warnings = append(res.Warnings, "the hold was not dropped from this clone's journal; the next sync reports it lost: "+err.Error())
+				res.Warnings = append(res.Warnings, "the hold was not dropped from this clone's journal; the next sync reports it lost: "+Scrub(err.Error()))
 			}
 			if found {
 				if ref, err := l.Read(ctx, id); err != nil {
-					res.Warnings = append(res.Warnings, "could not read the holder: "+err.Error())
+					res.Warnings = append(res.Warnings, "could not read the holder: "+Scrub(err.Error()))
 				} else {
 					res.Holder = ref
 				}
@@ -63,10 +63,10 @@ func (l *Lock) Restore(ctx context.Context, id, prev, expected string) (*Result,
 	if err := l.Journal.Drop(id); err != nil {
 		// The ref is back; a hold left in the journal is settled as
 		// displaced by the next command that reads it.
-		res.Warnings = append(res.Warnings, "the hold was not dropped from this clone's journal; the next sync reports it lost: "+err.Error())
+		res.Warnings = append(res.Warnings, "the hold was not dropped from this clone's journal; the next sync reports it lost: "+Scrub(err.Error()))
 	}
 	if _, err := l.Git.Run(ctx, Cmd{Args: []string{"update-ref", seenRoot + id, prev}}); err != nil {
-		res.Warnings = append(res.Warnings, "local seen copy not updated: "+err.Error())
+		res.Warnings = append(res.Warnings, "local seen copy not updated: "+Scrub(err.Error()))
 	}
 	return res, nil
 }

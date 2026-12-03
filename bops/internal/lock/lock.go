@@ -306,7 +306,7 @@ func (l *Lock) won(ctx context.Context, id, sha, expected string, gen int, genOK
 		res.Warnings = append(res.Warnings, "claim generation not recorded: the replaced claim's commit could not be read here as a claim, or is at the largest generation")
 	}
 	if _, err := l.Git.Run(ctx, Cmd{Args: []string{"update-ref", seenRoot + id, sha}}); err != nil {
-		res.Warnings = append(res.Warnings, "local seen copy not updated: "+err.Error())
+		res.Warnings = append(res.Warnings, "local seen copy not updated: "+Scrub(err.Error()))
 	}
 	return res, nil
 }
@@ -318,7 +318,7 @@ func (l *Lock) lost(ctx context.Context, id string) (*Result, error) {
 	res := &Result{Outcome: Lost}
 	ref, err := l.Read(ctx, id)
 	if err != nil {
-		res.Warnings = append(res.Warnings, "could not read the holder: "+err.Error())
+		res.Warnings = append(res.Warnings, "could not read the holder: "+Scrub(err.Error()))
 		return res, nil
 	}
 	res.Holder = ref
@@ -354,7 +354,7 @@ func (l *Lock) Delete(ctx context.Context, id, expected string) (*Result, error)
 	}
 	res := &Result{Outcome: Gone}
 	if _, err := l.Git.Run(ctx, Cmd{Args: []string{"update-ref", "-d", seenRoot + id}}); err != nil {
-		res.Warnings = append(res.Warnings, "local seen copy not removed: "+err.Error())
+		res.Warnings = append(res.Warnings, "local seen copy not removed: "+Scrub(err.Error()))
 	}
 	return res, nil
 }
@@ -1093,7 +1093,13 @@ func normalizeRemote(u string) string {
 // SameRemote reports whether two URLs name one repository.
 func SameRemote(a, b string) bool { return normalizeRemote(a) == normalizeRemote(b) }
 
-var urlCredentials = regexp.MustCompile(`://[^/@\s]+@`)
+// urlCredentials is a URL's userinfo, up to its last @ before the path, query
+// or fragment, so a password holding a raw @ or quote goes whole.
+var urlCredentials = regexp.MustCompile(`://[^/?#\s]+@`)
+
+// queryToken is the value of a URL query parameter that carries a credential
+// (?access_token=..., &X-Amz-Signature=...).
+var queryToken = regexp.MustCompile(`(?i)([?&](?:access_token|refresh_token|id_token|private_token|job_token|oauth_token|token|password|api_?key|client_secret|signature|x-amz-signature|x-amz-credential|x-amz-security-token)=)[^&\s'"#]+`)
 
 // traceCut is where a line of git's tracing starts, as git 2.56 writes it:
 // the time and source of every trace (GIT_TRACE_CURL, GIT_CURL_VERBOSE,
@@ -1134,7 +1140,8 @@ var secretHeader = regexp.MustCompile(func() string {
 }())
 
 // Scrub makes git's output, or an error holding it, safe to print and to log:
-// it removes credentials embedded in remote URLs, drops terminal control
+// it removes credentials embedded in remote URLs (userinfo, and a query
+// parameter queryToken names, written as ***), drops terminal control
 // sequences (controlSeq), which a server can send, turns a carriage return
 // into a line break, so later text cannot overwrite earlier, drops git's
 // tracing (traceCut, traceBare), writes the value of an Authorization,
@@ -1169,6 +1176,7 @@ func Scrub(s string) string {
 		}
 		return r
 	}, s)
+	s = queryToken.ReplaceAllString(s, "${1}***")
 	return strings.TrimSpace(urlCredentials.ReplaceAllString(s, "://***@"))
 }
 

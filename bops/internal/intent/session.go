@@ -61,7 +61,7 @@ func (e *Env) pullReserve() time.Duration {
 func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 	out := &SessionStartOut{Mine: []string{}, LostClaims: []string{}, StrandedHolds: []string{}, PendingReleases: []string{}, Deferred: []string{}, Warnings: []string{}}
 	warn := func(what string, err error) {
-		out.Warnings = append(out.Warnings, what+": "+firstLine(err.Error()))
+		out.Warnings = append(out.Warnings, what+": "+firstLine(lock.Scrub(err.Error())))
 	}
 
 	if env.LockOff { // said here too, because a failed sync drops its warnings
@@ -69,7 +69,7 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 	}
 	var syncErr error
 	if s, err := syncAs(ctx, env, syncOpts{noPush: true, name: "session-start", ownOnly: true, pullReserve: env.pullReserve()}); err != nil {
-		syncErr = errors.New("sync failed; the facts below are from this machine's last copy: " + firstLine(err.Error()))
+		syncErr = errors.New("sync failed; the facts below are from this machine's last copy: " + firstLine(lock.Scrub(err.Error())))
 		if code := lock.CodeOf(err); code != "" { // e.g. remote_mismatch with no Dolt remote
 			syncErr = &lock.Error{Code: code, Err: syncErr}
 		}
