@@ -455,20 +455,13 @@ func landingReleaser(id string, h runstate.Entry, ref *lock.Ref) (run, op string
 // anyone else writes it without text (the first run saved that to a file),
 // under the op the release recorded, or else the op id of a release without
 // text. A display still owed on a bead this clone's ledger shows closed
-// meanwhile (bd close by hand, its landing ref still there) is not written:
-// it would add bops:landing to a closed bead, which sweep, reading
-// in-progress beads only, never takes off. Its hold is dropped with nothing
-// written or pushed, and gc deletes the ref, as it does any closed bead's. A
-// display already written is pushed as before.
+// meanwhile is left to doneOnClosed. A display already written is pushed as
+// before.
 func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, op, text string) (bool, *Holder, error) {
-	if h.LedgerPending && e.closed(ctx, id) {
-		if err := e.Lock.Journal.Drop(id); err != nil {
-			return false, nil, err
-		}
-		e.event("release", id, "done", "closed", h.SHA, nil)
-		return true, nil, nil
-	}
 	if h.LedgerPending {
+		if closed, err := e.doneOnClosed(ctx, id, h); closed || err != nil {
+			return closed, nil, err
+		}
 		if err := e.writeOwedDone(ctx, id, h, op, text); err != nil {
 			return false, nil, err
 		}
@@ -481,6 +474,27 @@ func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, op, t
 	}
 	e.event("release", id, "done", "finished", h.SHA, nil)
 	return true, nil, nil
+}
+
+// doneOnClosed is the one place that decides what a release --reason done
+// whose display is still owed gets on a bead this clone's ledger shows
+// closed (bd close by hand, its landing ref still there), whether finishDone
+// finishes it or the release reaches its display directly (releaseLocked,
+// with the lock on or off). The display is not written: it would add
+// bops:landing to a closed bead, which sweep, reading in-progress beads
+// only, never takes off. Its hold h is dropped with nothing written or
+// pushed, and gc deletes a landing ref, as it does any closed bead's. It
+// reports whether the bead was closed, and so settled here; a failed ledger
+// read is not closed.
+func (e *Env) doneOnClosed(ctx context.Context, id string, h runstate.Entry) (bool, error) {
+	if !e.closed(ctx, id) {
+		return false, nil
+	}
+	if err := e.Lock.Journal.Drop(id); err != nil {
+		return false, err
+	}
+	e.event("release", id, "done", "closed", h.SHA, nil)
+	return true, nil
 }
 
 // writeOwedDone is finishDone's display write: it writes the display a

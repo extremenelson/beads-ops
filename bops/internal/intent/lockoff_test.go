@@ -859,3 +859,61 @@ func TestLockOffSyncKeepsAnOwedReleaseWhoseShowFails(t *testing.T) {
 		t.Errorf("wrote the ledger: %v", r.bd.calls)
 	}
 }
+
+// A done release of a bead closed by hand writes no display with the lock
+// off either, nor for a hold with no ref (claimed with the lock off) once
+// the lock is on: bops:landing on a closed bead is never taken off.
+func TestDoneReleaseOfABeadClosedByHandWritesNoDisplayWithoutARef(t *testing.T) {
+	for _, lockOn := range []bool{false, true} {
+		t.Run(map[bool]string{false: "lock off", true: "legacy hold"}[lockOn], func(t *testing.T) {
+			bd := newBD()
+			bd.add("x-1")
+			r := lockOffRig(t, "A", bd)
+			if out, err := intent.Claim(bg, r.env, "x-1", false); err != nil || out.Outcome != intent.OutcomeClaimed {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			markLanded(bd.beads["x-1"])
+			bd.beads["x-1"].Status = "closed"
+			r.env.LockOff = !lockOn
+			if lockOn { // a lock remote is read for warnings; there is none here
+				r.env.Lock.Git = quietNoGit{}
+			}
+			out, err := intent.ReleaseWithText(bg, r.env, "x-1", "done", "shipped")
+			closedNoDisplay(t, out, err, bd, r.store, "x-1")
+			if out.SavedTo == "" || !slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.Contains(w, "saved to a file") }) {
+				t.Errorf("saved_to %q, warnings %v; want the text saved and a warning", out.SavedTo, out.Warnings)
+			}
+		})
+	}
+}
+
+// quietNoGit fails every git command, as a repository with no remote does.
+type quietNoGit struct{}
+
+func (quietNoGit) Run(context.Context, lock.Cmd) (lock.Output, error) {
+	return lock.Output{Stderr: "fatal: 'origin' does not appear to be a git repository"}, errors.New("exit status 128")
+}
+
+// A legacy hold's done release on a bead still in progress writes the
+// display as before.
+func TestLegacyHoldDoneReleaseOfAnOpenBeadWritesTheDisplay(t *testing.T) {
+	bd := newBD()
+	bd.add("x-1")
+	r := lockOffRig(t, "A", bd)
+	if out, err := intent.Claim(bg, r.env, "x-1", false); err != nil || out.Outcome != intent.OutcomeClaimed {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	markLanded(bd.beads["x-1"])
+	r.env.LockOff = false
+	r.env.Lock.Git = quietNoGit{}
+	out, err := intent.Release(bg, r.env, "x-1", "done")
+	if err != nil || out.Outcome != intent.OutcomeReleased || strings.Contains(out.Detail, "closed") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if n := bd.beads["x-1"]; !slices.Contains(n.Labels, "bops:landing") || !strings.Contains(strings.Join(n.Comments, "\n"), "bops:released run=A reason=done") {
+		t.Errorf("ledger = %+v", n)
+	}
+	if _, ok := r.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
