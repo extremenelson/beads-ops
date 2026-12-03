@@ -724,15 +724,26 @@ func noBeadWarning(t *testing.T, warnings []string) {
 	}
 }
 
-// A ledger that does not show the hold's claim owes nothing: a closed bead,
-// a display already written, another run's claim taken with the lock off (or
+// A ledger that does not show the hold's claim owes nothing: a display
+// already written (on a bead in progress or closed), another run's claim taken with the lock off (or
 // beside this one), or a release that was not a done one and kept the
 // ledger_pending of its claim. Neither does a hold whose ref delete was
 // pending, nor a bead bd says does not exist. The hold is dropped with
 // nothing written.
 func TestLockOffSyncWritesNoDisplayTheLedgerNoLongerOwes(t *testing.T) {
 	for name, set := range map[string]func(r *offRig){
-		"closed": func(r *offRig) { r.bd.beads["x-1"].Status = "closed" },
+		"closed, another run": func(r *offRig) {
+			b := r.bd.beads["x-1"]
+			b.Status, b.Labels = "closed", []string{"run:B"}
+		},
+		"closed, written": func(r *offRig) {
+			if err := r.store.SetReleaseOwed("x-1", "A", "op-1"); err != nil {
+				t.Fatal(err)
+			}
+			b := r.bd.beads["x-1"]
+			b.Status, b.Assignee, b.Labels = "closed", "", nil
+			b.Comments = []string{"bops:released run=A reason=done op=op-1"}
+		},
 		"written": func(r *offRig) {
 			if err := r.store.SetReleaseOwed("x-1", "A", "op-1"); err != nil {
 				t.Fatal(err)
@@ -777,6 +788,76 @@ func TestLockOffSyncWritesNoDisplayTheLedgerNoLongerOwes(t *testing.T) {
 				t.Error("hold not dropped")
 			}
 		})
+	}
+}
+
+// A bead closed by hand that still shows the hold's claim, or a display half
+// written (bops:landing, no comment), gets the display without bops:landing
+// with the lock off too, as with it on: no assignee, no run label, the
+// bops:released comment, and a half-written bops:landing taken off.
+func TestLockOffSyncCleansUpAnOwedReleaseOnAClosedBead(t *testing.T) {
+	for name, set := range map[string]func(b *bead){
+		"claim shown":  func(b *bead) {},
+		"half written": func(b *bead) { b.Assignee, b.Labels = "", []string{"bops:landing"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := owedDoneOff(t)
+			b := r.bd.beads["x-1"]
+			set(b)
+			b.Status = "closed"
+			before := len(r.bd.calls)
+			out, err := intent.Sync(bg, r.env, false)
+			if err != nil {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			noBeadWarning(t, out.Warnings)
+			noLandingAdded(t, r.bd, before, "x-1")
+			closedReleased(t, b, "A")
+			if _, ok := r.store.Entry("x-1"); ok {
+				t.Error("hold not dropped")
+			}
+		})
+	}
+}
+
+// A display on a closed bead whose write fails with the lock off keeps the
+// hold, its display still owed, and the next sync writes it once, without
+// bops:landing.
+func TestLockOffSyncKeepsAnOwedReleaseOnAClosedBeadWhoseWriteFails(t *testing.T) {
+	for _, op := range []string{"op-1", ""} { // recorded by the release, or by an older bops without one
+		t.Run("op "+op, func(t *testing.T) { lockOffClosedWriteFails(t, op) })
+	}
+}
+
+func lockOffClosedWriteFails(t *testing.T, op string) {
+	r := owedDoneOff(t)
+	if err := r.store.SetReleaseOwed("x-1", "A", op); err != nil {
+		t.Fatal(err)
+	}
+	b := r.bd.beads["x-1"]
+	b.Status = "closed"
+	failing := true
+	r.bd.fail = func(args []string) error {
+		if failing && args[0] == "comments" && args[1] == "add" {
+			return errors.New("bd: database is locked")
+		}
+		return nil
+	}
+	before := len(r.bd.calls)
+	if out, err := intent.Sync(bg, r.env, false); err != nil {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if e, ok := r.store.Entry("x-1"); !ok || !e.LedgerPending {
+		t.Fatalf("hold = %+v, %v; want it kept, display owed", e, ok)
+	}
+	failing = false
+	if out, err := intent.Sync(bg, r.env, false); err != nil {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	noLandingAdded(t, r.bd, before, "x-1")
+	closedReleased(t, b, "A")
+	if _, ok := r.store.Entry("x-1"); ok {
+		t.Error("hold not dropped")
 	}
 }
 
@@ -860,10 +941,11 @@ func TestLockOffSyncKeepsAnOwedReleaseWhoseShowFails(t *testing.T) {
 	}
 }
 
-// A done release of a bead closed by hand writes no display with the lock
-// off either, nor for a hold with no ref (claimed with the lock off) once
-// the lock is on: bops:landing on a closed bead is never taken off.
-func TestDoneReleaseOfABeadClosedByHandWritesNoDisplayWithoutARef(t *testing.T) {
+// A done release of a bead closed by hand writes its display without
+// bops:landing with the lock off too, and for a hold with no ref (claimed
+// with the lock off) once the lock is on: bops:landing on a closed bead is
+// never taken off.
+func TestDoneReleaseOfABeadClosedByHandIsCleanedUpWithoutARef(t *testing.T) {
 	for _, lockOn := range []bool{false, true} {
 		t.Run(map[bool]string{false: "lock off", true: "legacy hold"}[lockOn], func(t *testing.T) {
 			bd := newBD()
@@ -879,9 +961,9 @@ func TestDoneReleaseOfABeadClosedByHandWritesNoDisplayWithoutARef(t *testing.T) 
 				r.env.Lock.Git = quietNoGit{}
 			}
 			out, err := intent.ReleaseWithText(bg, r.env, "x-1", "done", "shipped")
-			closedNoDisplay(t, out, err, bd, r.store, "x-1")
-			if out.SavedTo == "" || !slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.Contains(w, "saved to a file") }) {
-				t.Errorf("saved_to %q, warnings %v; want the text saved and a warning", out.SavedTo, out.Warnings)
+			closedCleanedUp(t, out, err, bd, r.store, "x-1", "A")
+			if c := bd.beads["x-1"].Comments; out.SavedTo != "" || !strings.HasSuffix(c[len(c)-1], "\nshipped") {
+				t.Errorf("saved_to %q, comments %q; want the text on the ledger", out.SavedTo, c)
 			}
 		})
 	}
