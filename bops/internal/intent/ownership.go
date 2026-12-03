@@ -225,7 +225,8 @@ func (e *Env) notClaimable(cur *ledger.Issue) string {
 		return fmt.Sprintf("assigned to %q; if that claim is abandoned, use claim --force after it goes stale", cur.Assignee)
 	}
 	if runs := cur.LabelsWithPrefix("run:"); len(runs) > 0 {
-		return fmt.Sprintf("carries run:%s; if that claim is abandoned, use claim --force after it goes stale", runs[0])
+		// The run stale and reap report it by, the same in any label order.
+		return fmt.Sprintf("carries run:%s; if that claim is abandoned, use claim --force after it goes stale", ShowRun(ledgerRun(cur)))
 	}
 	if cur.Status != "open" && cur.Status != "ready" {
 		return "status is " + cur.Status
@@ -1199,9 +1200,7 @@ func claimForce(ctx context.Context, env *Env, id string, from *string) (*ClaimO
 			out.Outcome, out.Reason, out.moved = OutcomeRefused, "nothing to take over; use a plain claim", true
 			return out, nil
 		}
-		if len(runs) > 0 {
-			previous = runs[0]
-		}
+		previous = ledgerRun(cur) // as stale and reap report it, in any label order
 		age := now.Sub(cur.UpdatedAt)
 		prev.Actor, prev.Run, prev.AgeMinutes = cur.Assignee, previous, max(0, int(age.Minutes()))
 		if cur.UpdatedAt.IsZero() || cur.UpdatedAt.After(now) || age <= window {
@@ -1215,8 +1214,13 @@ func claimForce(ctx context.Context, env *Env, id string, from *string) (*ClaimO
 	// the run judged need only be one of them.
 	if from != nil && previous != *from && (ref != nil || *from == "" || !cur.HasLabel("run:"+*from)) {
 		out.moved = true
-		return env.refuseStale(out, fmt.Sprintf("held now by run %s, not run %s that was judged stale", orDash(previous), orDash(*from)),
+		return env.refuseStale(out, fmt.Sprintf("held now by run %s, not run %s that was judged stale", orDash(ShowRun(previous)), orDash(ShowRun(*from))),
 			time.Duration(prev.AgeMinutes)*time.Minute)
+	}
+	if from != nil {
+		// The takeover is of the run judged, which the check above found
+		// holds the claim, so its note and handoff name that run.
+		previous, prev.Run = *from, *from
 	}
 	if env.LockOff {
 		// The forced write is the takeover. Unlike a lease, it does not stop
@@ -1227,7 +1231,7 @@ func claimForce(ctx context.Context, env *Env, id string, from *string) (*ClaimO
 			env.event("claim", id, "ledger_takeover", OutcomeError, "", err)
 			return out.fail(err)
 		}
-		out, err := env.takeLedger(ctx, cur, after, labels, " takeover="+previous, publish, out)
+		out, err := env.takeLedger(ctx, cur, after, labels, " takeover="+ShowRun(previous), publish, out)
 		if err == nil && out.Outcome == OutcomeClaimed {
 			out.handoff = &handoffSrc{cur, prev}
 		}
@@ -1246,7 +1250,7 @@ func claimForce(ctx context.Context, env *Env, id string, from *string) (*ClaimO
 	}
 	env.event("claim", id, "ref_replace", OutcomeClaimed, res.SHA, nil)
 	out.Outcome, out.ClaimedAt, out.Generation = OutcomeClaimed, now, res.Gen
-	env.finishTakeover(ctx, cur, res.SHA, " takeover="+previous, out)
+	env.finishTakeover(ctx, cur, res.SHA, " takeover="+ShowRun(previous), out)
 	out.handoff = &handoffSrc{cur, prev}
 	return out, nil
 }

@@ -1976,6 +1976,82 @@ func TestForceOnALedgerClaimWithNoRef(t *testing.T) {
 	}
 }
 
+// A plain claim --force of a ledger-only claim with several run: labels
+// records the run stale and reap report it by (its newest bops run, else
+// the largest shell-safe label) as takeover=, in either label order.
+func TestForceOnALedgerClaimNamesItsReportedRunInEitherOrder(t *testing.T) {
+	const ulid = "01M8G1K10KYXH1EB0J8MTVJ295"
+	for _, tc := range []struct {
+		labels []string
+		run    string
+	}{
+		{[]string{"run:zzz", "run:" + ulid}, ulid},
+		{[]string{"run:" + ulid, "run:zzz"}, ulid},
+		{[]string{"run:", "run:" + ulid}, ulid},
+		{[]string{"run:abc", "run:zzz"}, "zzz"},
+		{[]string{"run:zzz", "run:abc"}, "zzz"},
+		{[]string{"run:01M8A00000000000000000000Z", "run:" + ulid}, ulid},
+		{[]string{"run:" + ulid, "run:01M8A00000000000000000000Z"}, ulid},
+	} {
+		_, b, _, bd := pair(t, "x-1")
+		n := bd.beads["x-1"]
+		n.Assignee, n.Status, n.Labels = "raw-user", "in_progress", slices.Clone(tc.labels)
+		n.Updated = time.Now().UTC().Add(-3 * time.Hour)
+		if p := mustForce(t, b, "x-1").Previous; p == nil || p.Run != tc.run {
+			t.Errorf("%q: previous = %+v, want run %s", tc.labels, p, tc.run)
+		}
+		if all := strings.Join(n.Comments, "\n"); !strings.Contains(all, "takeover="+tc.run+"\n") && !strings.HasSuffix(all, "takeover="+tc.run) {
+			t.Errorf("%q: takeover does not name run %s: %v", tc.labels, tc.run, n.Comments)
+		}
+	}
+}
+
+// A run: label that is not shell-safe is written escaped in takeover=, so
+// it cannot add a field such as machine= to the takeover's bops:claimed line.
+func TestForceWritesAnUnsafeTakeoverRunEscaped(t *testing.T) {
+	_, b, _, bd := pair(t, "x-1")
+	n := bd.beads["x-1"]
+	n.Assignee, n.Status, n.Labels = "raw-user", "in_progress", []string{"run:x machine=far"}
+	n.Updated = time.Now().UTC().Add(-3 * time.Hour)
+	mustForce(t, b, "x-1")
+	for _, c := range n.Comments {
+		first := strings.SplitN(c, "\n", 2)[0]
+		if !strings.HasPrefix(first, "bops:claimed ") {
+			continue
+		}
+		if strings.Count(first, "machine=") != 1 || !strings.Contains(first, "takeover=invalid-run:") {
+			t.Errorf("claimed line = %q", first)
+		}
+		return
+	}
+	t.Errorf("no bops:claimed comment: %v", n.Comments)
+}
+
+// A plain claim refused for a ledger-only claim names the run stale and
+// reap report it by, in either label order, escaped when it is not
+// shell-safe.
+func TestClaimRefusalNamesTheReportedRunInEitherOrder(t *testing.T) {
+	const ulid = "01M8G1K10KYXH1EB0J8MTVJ295"
+	for _, tc := range []struct {
+		labels []string
+		run    string
+	}{
+		{[]string{"run:zzz", "run:" + ulid}, ulid},
+		{[]string{"run:" + ulid, "run:zzz"}, ulid},
+		{[]string{"run:abc", "run:zzz"}, "zzz"},
+		{[]string{"run:zzz", "run:abc"}, "zzz"},
+		{[]string{"run:x machine=far"}, "invalid-run:"},
+	} {
+		_, b, _, bd := pair(t, "x-1")
+		n := bd.beads["x-1"]
+		n.Status, n.Labels = "in_progress", slices.Clone(tc.labels)
+		out, err := intent.Claim(bg, b.env, "x-1", false)
+		if err != nil || out.Outcome != intent.OutcomeRefused || !strings.Contains(out.Reason, "carries run:"+tc.run) || strings.Contains(out.Reason, " machine=") {
+			t.Errorf("%q: %v, %+v", tc.labels, err, out)
+		}
+	}
+}
+
 func TestForceFailsClosedWhenThePullFails(t *testing.T) {
 	a, b, _, bd := pair(t, "x-1")
 	mustClaim(t, a, "x-1")

@@ -1268,3 +1268,30 @@ func TestSetReleaseIntentSurvivesConfirm(t *testing.T) {
 		t.Fatalf("entry = %+v; want the owed release kept", e)
 	}
 }
+
+// IsID accepts every id NewID writes and nothing else of another shape.
+func TestIsIDAcceptsExactlyNewIDsShape(t *testing.T) {
+	for range 100 {
+		if id := NewID(); !IsID(id) {
+			t.Fatalf("IsID(%q) = false for a NewID", id)
+		}
+	}
+	for _, s := range []string{
+		"",
+		"zzz",
+		"01M8G1K10KYXH1EB0J8MTVJ29",   // 25
+		"01M8G1K10KYXH1EB0J8MTVJ2955", // 27
+		"01m8g1k10kyxh1eb0j8mtvj295",  // lowercase
+		"81M8G1K10KYXH1EB0J8MTVJ295",  // top bits set
+		"01M8G1K10KYXH1EB0J8MTVJ29U",  // U is not in the alphabet
+		"01M8G1K10KYXH1EB0J8MTVJ29I",
+		"01M8G1K10KYXH1EB0J8MTVJ29-",
+	} {
+		if IsID(s) {
+			t.Errorf("IsID(%q) = true", s)
+		}
+	}
+	if !IsID("7ZZZZZZZZZZZZZZZZZZZZZZZZZ") || !IsID("00000000000000000000000000") {
+		t.Error("IsID refuses the bounds of the id range")
+	}
+}

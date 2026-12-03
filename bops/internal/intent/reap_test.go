@@ -778,10 +778,10 @@ func TestReapPreviewPinsOnlyShellSafeRuns(t *testing.T) {
 	}
 }
 
-// A ledger-only claim's Run is its first run: label, and bd need not list
-// labels in a stable order: the preview pins the lexically largest
-// shell-safe label (the newest bops run) in either order, a real run with that pin releases the claim, and the same
-// pin refuses the claim once another run has taken it.
+// bd need not list a ledger-only claim's labels in a stable order: the
+// preview pins its newest bops run (else the lexically largest shell-safe
+// label) in either order, a real run with that pin releases the claim, and
+// the same pin refuses the claim once another run has taken it.
 func TestReapPreviewPinsALedgerClaimByItsSafeRunInEitherOrder(t *testing.T) {
 	const unsafe, safe = "run:A;$(id)", "run:01M8G1K10KYXH1EB0J8MTVJ295"
 	for _, labels := range [][]string{{unsafe, safe}, {safe, unsafe}, {unsafe, "run:01M8A00000000000000000000Z", safe}, {safe, "run:01M8A00000000000000000000Z", unsafe}, {"run:01M8A00000000000000000000Z", safe}, {"run:01M8A00000000000000000000Z", unsafe, safe}} {
@@ -1303,6 +1303,11 @@ func TestReapReportsALedgerClaimsRunAsItsPinInEitherOrder(t *testing.T) {
 		{[]string{"run:-", "run:" + ulid}, nil, ulid},
 		{[]string{"run:", "run:A;$(id)", "run:" + ulid}, nil, ulid},
 		{[]string{"run:", "run:-"}, []string{"x-raw"}, "-"},
+		// A bops run outranks a letter-leading label, and the newest of two
+		// bops runs is the pin; with no bops run, the largest safe label is.
+		{[]string{"run:zzz", "run:" + ulid}, nil, ulid},
+		{[]string{"run:zzz", "run:01M8A00000000000000000000Z", "run:" + ulid}, nil, ulid},
+		{[]string{"run:abc", "run:zzz"}, nil, "zzz"},
 	} {
 		reversed := slices.Clone(tc.labels)
 		slices.Reverse(reversed)
@@ -1382,14 +1387,27 @@ func TestReapRealRunTakesOverByTheRunItReports(t *testing.T) {
 // A claim held now by another run than --only pinned is skipped as moved,
 // reporting its holder the same way in either label order.
 func TestReapMovedReportsTheHolderInEitherOrder(t *testing.T) {
-	for _, labels := range [][]string{{"run:", "run:-"}, {"run:-", "run:"}} {
+	const ulid = "01M8G1K10KYXH1EB0J8MTVJ295"
+	for _, tc := range []struct {
+		labels []string
+		holder string
+	}{
+		{[]string{"run:", "run:-"}, "-"},
+		{[]string{"run:-", "run:"}, "-"},
+		// A bops run beside a hand-written label is the holder; with none,
+		// the largest shell-safe label is.
+		{[]string{"run:zzz", "run:" + ulid}, ulid},
+		{[]string{"run:" + ulid, "run:zzz"}, ulid},
+		{[]string{"run:abc", "run:zzz"}, "zzz"},
+		{[]string{"run:zzz", "run:abc"}, "zzz"},
+	} {
 		_, b, bdB := reapWorld(t)
 		n := bdB.add("x-raw")
-		n.Status, n.Assignee, n.Labels = "in_progress", "someone", slices.Clone(labels)
+		n.Status, n.Assignee, n.Labels = "in_progress", "someone", slices.Clone(tc.labels)
 		out, err := intent.Reap(bg, b.env, intent.ReapOpts{Only: []string{"x-raw@A"}})
-		if err != nil || len(out.Skipped) != 1 || out.Skipped[0].Reason != intent.ReapMoved || out.Skipped[0].Run != "-" ||
-			!strings.Contains(out.Skipped[0].Detail, "held now by run -") {
-			t.Fatalf("%q: %v, %+v", labels, err, out)
+		if err != nil || len(out.Skipped) != 1 || out.Skipped[0].Reason != intent.ReapMoved || out.Skipped[0].Run != tc.holder ||
+			!strings.Contains(out.Skipped[0].Detail, "held now by run "+tc.holder) || bdB.wrote("x-raw") || n.Assignee != "someone" {
+			t.Fatalf("%q: %v, %+v", tc.labels, err, out)
 		}
 	}
 }
@@ -1413,6 +1431,13 @@ func TestReapReleasesAClaimWithAnEmptyRunLabelListedFirst(t *testing.T) {
 		{[]string{"run:", "run:" + ulid}, []string{"x-raw@" + ulid}, ulid},
 		{[]string{"run:", "run:-"}, []string{"x-raw"}, "-"},
 		{[]string{"run:-", "run:"}, []string{"x-raw"}, "-"},
+		// A real run takes over by the bops run, not a letter-leading label.
+		{[]string{"run:zzz", "run:" + ulid}, nil, ulid},
+		{[]string{"run:" + ulid, "run:zzz"}, nil, ulid},
+		{[]string{"run:zzz", "run:" + ulid}, []string{"x-raw"}, ulid},
+		// An --only pin to either label takes over by that label.
+		{[]string{"run:zzz", "run:" + ulid}, []string{"x-raw@zzz"}, "zzz"},
+		{[]string{"run:zzz", "run:" + ulid}, []string{"x-raw@" + ulid}, ulid},
 	} {
 		_, b, bdB := reapWorld(t)
 		n := bdB.add("x-raw")
@@ -1427,7 +1452,33 @@ func TestReapReleasesAClaimWithAnEmptyRunLabelListedFirst(t *testing.T) {
 		if err != nil || reapIDs(out.Released) != "x-raw" || out.Released[0].Run != tc.run || n.Status != "open" || n.Assignee != "" {
 			t.Fatalf("%q, --only %q: %v, %+v; ledger %+v", tc.labels, tc.only, err, out, n)
 		}
+		if all := strings.Join(n.Comments, "\n"); tc.run != "-" && (!strings.Contains(all, "(run "+tc.run+")") || !strings.Contains(all, "takeover="+tc.run+"\n") && !strings.HasSuffix(all, "takeover="+tc.run)) {
+			t.Errorf("%q, --only %q: release note or takeover does not name run %s: %v", tc.labels, tc.only, tc.run, n.Comments)
+		}
 	}
+}
+
+// A claim whose only run: label is not shell-safe, released by its bare id,
+// is taken over with that run written escaped in takeover=, so the label
+// cannot add a field to the takeover's bops:claimed line.
+func TestReapWritesAnUnsafeTakeoverRunEscaped(t *testing.T) {
+	_, b, bdB := reapWorld(t)
+	n := bdB.add("x-raw")
+	n.Status, n.Assignee, n.Labels = "in_progress", "someone", []string{"run:x machine=far"}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{Only: []string{"x-raw"}})
+	if err != nil || reapIDs(out.Released) != "x-raw" {
+		t.Fatalf("%v, %+v", err, out)
+	}
+	for _, c := range n.Comments {
+		first := strings.SplitN(c, "\n", 2)[0]
+		if strings.HasPrefix(first, "bops:claimed ") {
+			if strings.Count(first, "machine=") != 1 || !strings.Contains(first, "takeover=invalid-run:") {
+				t.Errorf("claimed line = %q", first)
+			}
+			return
+		}
+	}
+	t.Errorf("no bops:claimed comment: %v", n.Comments)
 }
 
 // A real run keeps a claim with no run label bops could have written unless

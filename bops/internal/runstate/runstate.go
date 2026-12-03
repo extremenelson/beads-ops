@@ -973,10 +973,29 @@ func hostname() string {
 	return h
 }
 
+// IsID reports whether s is an identifier as NewID writes it: 26 characters
+// of its uppercase Crockford-base32 alphabet, the first at most 7 (the top
+// two of its 130 bits are zero). Such ids sort lexically in time order.
+func IsID(s string) bool {
+	if len(s) != 26 || s[0] < '0' || s[0] > '7' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !strings.ContainsRune(idAlphabet, rune(s[i])) {
+			return false
+		}
+	}
+	return true
+}
+
+// idAlphabet is the Crockford base32 alphabet NewID writes, in ascending
+// byte order.
+const idAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
 // NewID returns a 26-char, time-ordered, Crockford-base32 identifier
 // (ULID layout: 48-bit ms timestamp + 80 random bits) with no dependency.
 func NewID() string {
-	const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+	const alphabet = idAlphabet
 	var b [16]byte
 	ms := uint64(time.Now().UnixMilli())
 	for i := 5; i >= 0; i-- {
