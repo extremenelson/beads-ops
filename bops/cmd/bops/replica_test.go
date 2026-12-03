@@ -798,3 +798,33 @@ func TestReplicaSweep(t *testing.T) {
 		t.Errorf("%+v", v)
 	}
 }
+
+// land warns, and never refuses, when the checked-out branch holding the
+// landed commit does not carry the bead id as reap reads it; on a branch that
+// does, or from a checkout whose HEAD is another commit, it says nothing.
+func TestReplicaLandWarnsOfABranchReapCannotSee(t *testing.T) {
+	a, b := replicas(t, "actor-a", "actor-b")
+	id := beads(t, a, b, 1)[0]
+	if x := a.bops("claim", id); x.outcome() != "claimed" {
+		t.Fatal(x.Raw, x.Err)
+	}
+	a.must("git", "checkout", "-q", "-b", "feat/login")
+	head := a.must("git", "rev-parse", "HEAD")
+	x := a.bops("land", id, "--ref", "https://github.com/o/r/pull/1", "--sha", head)
+	if x.outcome() != "landed" || x.Exit != 0 || !strings.Contains(x.str("next"), "keep the bead id "+id+" verbatim in the branch name") {
+		t.Fatalf("%d %s", x.Exit, x.Raw)
+	}
+	if !slices.ContainsFunc(x.list("warnings"), func(w string) bool { return strings.HasPrefix(w, "branch feat/login does not carry "+id) }) {
+		t.Errorf("no branch warning: %s", x.Raw)
+	}
+	// Another commit than HEAD: this checkout is not the work's, so no check.
+	x = a.bops("land", id, "--ref", "https://github.com/o/r/pull/2", "--sha", "abc1234")
+	if x.outcome() != "landed" || x.str("next") != "" || strings.Contains(x.Raw, "does not carry") {
+		t.Errorf("judged a checkout that does not hold the landed commit: %s", x.Raw)
+	}
+	a.must("git", "checkout", "-q", "-b", "work/"+id)
+	x = a.bops("land", id, "--ref", "https://github.com/o/r/pull/3", "--sha", head)
+	if x.outcome() != "landed" || x.str("next") != "" || strings.Contains(x.Raw, "does not carry") {
+		t.Errorf("warned on a branch that carries the id: %s", x.Raw)
+	}
+}

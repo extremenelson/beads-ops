@@ -9,21 +9,21 @@ description: Work a beads issue through the bops loop (next, claim, note, land, 
 
 An agent whose orchestrator claimed for it (`/bead-loop`) follows the orchestrator, not this skill. A repo protocol file (`docs/agent-protocol.md`) wins on branch, worktree, landing and sync.
 
-A claim is held by a git ref on `origin`, safe across machines; raw `bd update --claim` bypasses it. `claim`, `release` and `land` need the network.
+A claim is a git ref on `origin`, safe across machines; raw `bd update --claim` bypasses it. `claim`, `release` and `land` need the network.
 
 ## The loop
 
 1. **Orient.** Run `bd list --status in_progress --json`. Work the bead the person named; otherwise unfinished work comes first. A bead assigned to your name may be another session's (agents share names): read `bd comments <id>`; ask if unsure. `bops:landing` means waiting on its PR.
-2. **Choose.** Run `bops next`. Take the first unless you have a reason not to; it never claims. `bd show <id>` gives its acceptance criteria.
-3. **Make a worktree, then claim inside it.** Your run identity belongs to the worktree:
+2. **Choose.** Run `bops next`. Take the first unless you have reason not to; it never claims. `bd show <id>` gives its acceptance criteria.
+3. **Make a worktree, then claim inside it.** Your run identity belongs to the worktree. `<id>` is the bead id verbatim, never shortened or slugged: `bops reap` finds work by it.
    ```bash
    bd worktree create .worktrees/<id> --branch work/<id>
    cd .worktrees/<id>
    bops claim <id>
    ```
    If `bd worktree create` refuses, use `git worktree add .worktrees/<id> -b work/<id>`. If the outcome is `lost` or `refused`, run `git worktree remove .worktrees/<id>` and choose again: `next_candidate` names one. `held`: this run already has it; carry on. Never `--force` a claim: a takeover (only after `stale_minutes` idle, `.bops.json`, default 120) is a person's call.
-4. **Work.** Run `bops` commands from inside the worktree until you remove it in step 7. Put the bead id in commit titles.
-5. **Note your progress.** Run `bops note` at each milestone, **at least once an hour during long turns**, and before you stop. After `stale_minutes` with no note, a claim counts as abandoned on other machines. `note` refreshes the claim, and works offline:
+4. **Work.** Run `bops` commands from inside the worktree until step 7. Put the bead id in commit titles.
+5. **Note your progress.** Run `bops note` at each milestone, **at least once an hour during long turns**, and before you stop. After `stale_minutes` with no note, other machines count the claim abandoned. `note` refreshes the claim and works offline:
    ```bash
    bops note <id> <<'EOF'
    Finished the parser. Tests pass.
@@ -31,13 +31,13 @@ A claim is held by a git ref on `origin`, safe across machines; raw `bd update -
    NEXT: wire it into cmd/bops and add the failing-input case.
    EOF
    ```
-   Write for a reader with no context. End with a paragraph starting `NEXT:`, `BLOCKER:`, `KEY DECISION:` or `REF:`. Text goes through stdin or `--file`, never as an argument.
+   Write for a reader with no context. End with a paragraph starting `NEXT:`, `BLOCKER:`, `KEY DECISION:` or `REF:`. Text goes via stdin or `--file`, never an argument.
 6. **Open the PR, then record it.** Push your branch, open the PR against the base the person named, else the default branch, then:
    ```bash
    bops land <id> --ref <pr-url> --sha "$(git rev-parse HEAD)" --verify
    ```
    `land` records evidence; it never merges or closes. `--verify` checks the PR is at that commit. Add `--forge github|gitlab` only if `--verify` says no forge is configured. No PR (operator task, ledger-only change)? Use `--forge none --ref <commit-sha>`, or `--ref note:<text> --sha <sha>`; a lead closes it.
-7. **Let go.** Run `bops release <id> --reason done`, then remove the worktree with `git worktree remove .worktrees/<id>` from the main checkout.
+7. **Let go.** Run `bops release <id> --reason done`, then `git worktree remove .worktrees/<id>` from the main checkout.
 8. **Before you stop,** run `bops sync`, from the main checkout if the worktree is gone.
 
 ## Giving a bead back
@@ -47,9 +47,9 @@ Run `bops note` saying why, then `bops release <id> --reason <reason>`.
 | Reason | When | What happens |
 |---|---|---|
 | `done` | Work is landed | Stays in progress until its PR merges |
-| `blocked` | A dependency stops you | Status becomes blocked |
-| `scope` | The bead is wrong or too big | Back to the pool after a cooling-off period |
-| `abandoned` | You are abandoning it | Same as `scope` |
+| `blocked` | A dependency stops you | Becomes blocked |
+| `scope` | The bead is wrong or too big | Back to the pool after a cooldown |
+| `abandoned` | You give up | Same as `scope` |
 | `human` | A person must decide | Out of the pool until a person removes `needs-human` |
 
 ## Closing
@@ -58,7 +58,7 @@ Do not close beads yourself. `bops sweep` previews landed beads with merged PRs;
 
 ## When something goes wrong
 
-- **`refused`, `not held by this run`:** you are in the wrong directory, or another run owns the bead. Check `pwd` first.
+- **`refused`, `not held by this run`:** wrong directory (check `pwd` first), or another run owns the bead.
 - **`release --reason done` is `refused` with `no land record`:** rerun `bops land` (no PR: step 6), then release again; you still hold the bead.
 - **`lost`:** another run holds it now; `holder` says who. Stop and tell the person. A refused note's text is at `saved_to`.
 - **`sync` lists `lost_claims`:** taken over; stop work on them.

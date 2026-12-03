@@ -1197,6 +1197,9 @@ type LandOut struct {
 	Warnings []string      `json:"warnings,omitempty"`
 	OpID     string        `json:"op_id,omitempty"`
 	Replayed bool          `json:"replayed,omitempty"` // this landing was already recorded; nothing written
+	// Next, set by WarnBranch, says to keep the bead id verbatim in the
+	// branch name.
+	Next string `json:"next,omitempty"`
 }
 
 // Negative reports a run that worked and an answer of no.

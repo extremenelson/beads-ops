@@ -224,7 +224,7 @@ Preconditions: this run holds the bead and its ref still matches; a ref that is 
 
 Never: merge, push a branch, close.
 
-Wraps: `a commit ref, before the bead lock: git fetch --prune <lock.remote> (with --verify), git rev-parse --verify <ref>^{commit}, git for-each-ref --contains <sha> refs/remotes/<lock.remote>/ (with --verify)`, `bd comments <id> --json (op id check, when not held or a repeat)`, `bd update <id> --metadata @<file> (merge bops.landed)`, `bd comments add <id>`, `bd dolt commit, then bd dolt push (up to 5 tries, each after the first preceded by bd dolt pull)`.
+Wraps: `a commit ref, before the bead lock: git fetch --prune <lock.remote> (with --verify), git rev-parse --verify <ref>^{commit}, git for-each-ref --contains <sha> refs/remotes/<lock.remote>/ (with --verify)`, `bd comments <id> --json (op id check, when not held or a repeat)`, `bd update <id> --metadata @<file> (merge bops.landed)`, `bd comments add <id>`, `bd dolt commit, then bd dolt push (up to 5 tries, each after the first preceded by bd dolt pull)`, `after a new landing that ran to completion: git symbolic-ref --quiet HEAD, then git rev-parse --verify --quiet HEAD and git symbolic-ref --quiet --short refs/remotes/<lock.remote>/HEAD (the branch check, only when HEAD is the landed sha and the branch is not main, master or the remote default; never refuses)`.
 
 Output:
 
@@ -242,7 +242,8 @@ Output:
   "reason": "string?",
   "warnings": "string[]?",
   "op_id": "string?",
-  "replayed": "bool?"
+  "replayed": "bool?",
+  "next": "string? (after a new landing from a checked-out branch whose HEAD is the landed sha and whose name does not carry the bead id as bops reap reads it: keep the bead id verbatim in the branch name; a warning too, never a refusal; a replay, another checkout, the default branch, a detached HEAD or a failed git checks nothing)"
 }
 ```
 
