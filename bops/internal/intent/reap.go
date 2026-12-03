@@ -163,6 +163,12 @@ const ReapNoForge = "no forge to search (forge none, or not inferred from the lo
 // with no other evidence is then kept.
 const ReapForgeUnanswered = "the forge search did not answer, so claims with no other evidence were kept; fix the forge CLI (gh or glab) or its login, or pass --forge none to release without searching"
 
+// ReapForgeCannotSearch is warned, instead of ReapForgeUnanswered, when the
+// forge refused to search because the lock remote's URL names no repository
+// it can search (none, or for gh a path that is not owner/repo): no CLI was
+// run.
+const ReapForgeCannotSearch = "the forge cannot search this repository's merge requests (see the evidence of a kept claim), so claims with no other evidence were kept; fix the lock remote's URL, or pass --forge none to release without searching"
+
 // workLabels say a bead's work exists somewhere reap may not see: needs-land
 // is how a loop marks work left in a worktree for a person to land, and that
 // worktree may be on another machine.
@@ -275,7 +281,7 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 	}
 	defer func() {
 		if fs.unanswered != nil {
-			out.Warnings = append(out.Warnings, ReapForgeUnanswered)
+			out.Warnings = append(out.Warnings, fs.warning(ReapForgeUnanswered, ReapForgeCannotSearch))
 		}
 	}()
 	branches, err := env.workBranches(ctx)
@@ -615,6 +621,15 @@ type forgeSearch struct {
 	unanswered error
 }
 
+// warning is unanswered's warning: cannot when the forge refused to search
+// this repository, else failed.
+func (f *forgeSearch) warning(failed, cannot string) string {
+	if errors.Is(f.unanswered, forge.ErrCannotSearch) {
+		return cannot
+	}
+	return failed
+}
+
 func (f *forgeSearch) clockOr() time.Duration {
 	if f.clock <= 0 || f.clock > forgeClock { // the takeover reserve counts forgeClock
 		return forgeClock
@@ -648,7 +663,11 @@ func (f *forgeSearch) evidence(ctx context.Context, id string) (ev []string, cut
 		return nil, false
 	}
 	if f.unanswered != nil {
-		return []string{"forge unanswered, so kept: an earlier search failed: " + lock.Scrub(f.unanswered.Error())}, false
+		earlier := "an earlier search failed: "
+		if errors.Is(f.unanswered, forge.ErrCannotSearch) {
+			earlier = "an earlier search was refused: "
+		}
+		return []string{unansweredAs(f.unanswered) + earlier + lock.Scrub(f.unanswered.Error())}, false
 	}
 	fctx, cancel := context.WithTimeout(ctx, f.clockOr())
 	defer cancel()
@@ -666,7 +685,13 @@ func (f *forgeSearch) evidence(ctx context.Context, id string) (ev []string, cut
 		if u == "" {
 			u = "(no usable URL)"
 		}
-		ev = append(ev, "mr "+u+" ("+m.State+", found on the forge)")
+		// The author is the forge's: anyone who can open a merge request
+		// can name a bead in its title.
+		by := ""
+		if m.Author != "" {
+			by = ", author " + lock.Scrub(m.Author)
+		}
+		ev = append(ev, "mr "+u+" ("+m.State+", found on the forge"+by+")")
 	}
 	if len(ev) == 0 && err != nil {
 		if ctx.Err() != nil {
@@ -675,37 +700,40 @@ func (f *forgeSearch) evidence(ctx context.Context, id string) (ev []string, cut
 		if !errors.Is(err, forge.ErrIncomplete) { // a full page is an answer, just not a complete one
 			f.unanswered = err
 		}
-		return []string{"forge unanswered, so kept: " + lock.Scrub(err.Error())}, false
+		return []string{unansweredAs(err) + lock.Scrub(err.Error())}, false
 	}
 	slices.Sort(ev)
 	return slices.Compact(ev), false
 }
 
-// titleNamesBead reports whether a merge request title carries id, or the id
-// of one of its parents, whole and bounded by the ends or by a character that
-// is not a letter or digit. Unlike a branch, a title's bare suffix ("260") is
-// not enough: prose is full of numbers.
-func titleNamesBead(title, id string) bool {
-	t := strings.ToLower(title)
-	for i := strings.ToLower(id); i != ""; {
-		for from := 0; ; {
-			k := strings.Index(t[from:], i)
-			if k < 0 {
-				break
-			}
-			k += from
-			if !alnumAt(t, k-1) && !alnumAt(t, k+len(i)) {
-				return true
-			}
-			from = k + 1
-		}
-		dot := strings.LastIndex(i, ".")
-		if dot <= strings.LastIndex(i, "-") {
-			break
-		}
-		i = i[:dot] // the parent
+// unansweredAs is the start of the evidence a search that found nothing
+// because of err leaves.
+func unansweredAs(err error) string {
+	if errors.Is(err, forge.ErrCannotSearch) {
+		return "forge cannot search, so kept: "
 	}
-	return false
+	return "forge unanswered, so kept: "
+}
+
+// titleNamesBead reports whether a merge request title carries id itself,
+// whole and bounded by the ends or by a character that is not a letter or
+// digit, so a child's id (x-7.2.1) carries it too. Unlike a branch, a title
+// does not name a bead by its epic's or a sibling's id (x-7, x-7.1 for
+// x-7.2): that is the other bead's merge request. A bare suffix ("260") is
+// not enough either: prose is full of numbers.
+func titleNamesBead(title, id string) bool {
+	t, i := strings.ToLower(title), strings.ToLower(id)
+	for from := 0; ; {
+		k := strings.Index(t[from:], i)
+		if k < 0 {
+			return false
+		}
+		k += from
+		if !alnumAt(t, k-1) && !alnumAt(t, k+len(i)) {
+			return true
+		}
+		from = k + 1
+	}
 }
 
 // alnumAt reports whether s has an ASCII letter or digit at k.

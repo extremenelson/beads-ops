@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Merged is the answer to is_merged.
@@ -37,9 +38,15 @@ type Forge interface {
 }
 
 // MR is a merge request a search found. State is open, merged or closed.
+// Author is its author's login, "" when the forge did not give one.
 type MR struct {
-	URL, Title, Branch, State string
+	URL, Title, Branch, State, Author string
 }
+
+// ErrCannotSearch is wrapped by a search refused because the lock remote's
+// URL names no repository this forge can search: no CLI was run, so the
+// failure is not the CLI's or its login's.
+var ErrCannotSearch = errors.New("cannot search this repository's merge requests")
 
 // ErrIncomplete is returned, with the merge requests found, when a search
 // hit its result limit, so a merge request it did not return may exist.
@@ -61,9 +68,16 @@ type Runner func(ctx context.Context, name string, args ...string) ([]byte, erro
 // Exec runs a real command.
 func Exec(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	// A child the command left holding its output (an ssh Match exec, say)
+	// must not keep Run waiting past ctx.
+	cmd.WaitDelay = time.Second
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
-	if err := cmd.Run(); err != nil {
+	err := cmd.Run()
+	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
+		err = nil // it exited 0 and its output is complete; only the child lingered
+	}
+	if err != nil {
 		return out.Bytes(), fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
 	}
 	return out.Bytes(), nil
@@ -74,7 +88,10 @@ func Exec(ctx context.Context, name string, args ...string) ([]byte, error) {
 // none when that remote is missing or has no recognisable host. The lock
 // remote is used even under lock.mode none: it is the remote the repository
 // is configured to share through. A named github or gitlab forge also takes
-// its API host from that remote.
+// its API host from that remote. The host is compared ignoring case, and,
+// unless the forge is none, an ssh remote's host alias is first resolved to
+// the host ssh connects to (sshHost); auto picks the forge from that host,
+// else from the alias, and the API host is the resolved one.
 func Select(ctx context.Context, name, remote string, run Runner) (Forge, error) {
 	if name != "" && name != "auto" && name != "github" && name != "gitlab" && name != "none" {
 		return nil, fmt.Errorf("unknown forge %q (have: auto, github, gitlab, none)", name)
@@ -82,18 +99,21 @@ func Select(ctx context.Context, name, remote string, run Runner) (Forge, error)
 	if remote == "" {
 		remote = "origin"
 	}
-	host, repo := "", ""
+	host, alias, repo := "", "", ""
 	if out, err := run(ctx, "git", "remote", "get-url", remote); err == nil {
-		host, repo = remoteRepo(strings.TrimSpace(string(out)))
+		u := strings.TrimSpace(string(out))
+		host, repo = remoteRepo(u)
+		host = strings.ToLower(host)
+		alias = host
+		if name != "none" && sshRemote(u) {
+			host = sshHost(ctx, host, run)
+		}
 	}
 	if name == "" || name == "auto" {
-		switch {
-		case strings.Contains(host, "github"):
-			name = "github"
-		case strings.Contains(host, "gitlab"):
-			name = "gitlab"
-		default:
-			name = "none"
+		// The host decides; the alias only when the host it resolves to
+		// names neither forge (gitlab-corp for git.corp.example).
+		if name = forgeIn(host); name == "none" {
+			name = forgeIn(alias)
 		}
 	}
 	switch name {
@@ -104,6 +124,63 @@ func Select(ctx context.Context, name, remote string, run Runner) (Forge, error)
 	}
 	return none{}, nil
 }
+
+// forgeIn is the forge a host name names, else none.
+func forgeIn(host string) string {
+	switch {
+	case strings.Contains(host, "github"):
+		return "github"
+	case strings.Contains(host, "gitlab"):
+		return "gitlab"
+	}
+	return "none"
+}
+
+// sshRemote reports whether remote is reached over ssh: ssh:// (or
+// git+ssh://, ssh+git://) or scp-style.
+func sshRemote(remote string) bool {
+	if i := strings.Index(remote, "://"); i >= 0 {
+		return strings.Contains(remote[:i], "ssh")
+	}
+	return strings.Contains(remote, "@")
+}
+
+// sshHost resolves an ssh host alias (git@github-work:o/r.git) to the host
+// ssh connects to, from the hostname line of ssh -G, so the forge and its
+// API host are the real ones. github.com and gitlab.com are kept as they are,
+// and their ssh-over-443 hosts (ssh.github.com, altssh.gitlab.com) map back
+// to them: neither serves the API. When ssh -G fails, takes over
+// sshClock, or answers nothing usable, host is kept.
+func sshHost(ctx context.Context, host string, run Runner) string {
+	if host == "" || host == "github.com" || host == "gitlab.com" || !safeHost.MatchString(host) {
+		return host
+	}
+	ctx, cancel := context.WithTimeout(ctx, sshClock)
+	defer cancel()
+	out, err := run(ctx, "ssh", "-G", host)
+	if err != nil {
+		return host
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(line), " "); ok && strings.EqualFold(k, "hostname") {
+			v = strings.ToLower(strings.TrimSpace(v))
+			switch {
+			case v == "ssh.github.com":
+				return "github.com"
+			case v == "altssh.gitlab.com":
+				return "gitlab.com"
+			case safeHost.MatchString(v):
+				return v
+			}
+			return host
+		}
+	}
+	return host
+}
+
+// sshClock bounds ssh -G, which reads ssh config and may run its Match exec
+// commands.
+const sshClock = 5 * time.Second
 
 func orDefault(s, def string) string {
 	if s == "" {
@@ -147,10 +224,14 @@ func remoteRepo(remote string) (host, repo string) {
 
 // noRepo is the search error when the remote names no repository.
 func noRepo(host string) error {
-	return fmt.Errorf("the lock remote's URL names no repository on %s, so its merge requests cannot be searched", host)
+	return fmt.Errorf("%w: the lock remote's URL names no repository on %s", ErrCannotSearch, host)
 }
 
 var (
+	// safeHost is a host name ssh may be asked about, or answer with: not an
+	// option, not empty.
+	safeHost    = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
+	safeLogin   = regexp.MustCompile(`^[A-Za-z0-9_.\[\]/-]{1,100}$`)
 	safeSegment = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 	number      = regexp.MustCompile(`^[0-9]+$`)
 )
@@ -166,7 +247,7 @@ func segments(ref, host string) ([]string, error) {
 	if u.Scheme != "https" && u.Scheme != "http" {
 		return nil, fmt.Errorf("ref %q is not an http(s) URL", ref)
 	}
-	if u.Hostname() != host {
+	if !strings.EqualFold(u.Hostname(), host) {
 		return nil, fmt.Errorf("ref %q is not on %s", ref, host)
 	}
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
@@ -238,6 +319,18 @@ type githubSearchHit struct {
 	Title       string `json:"title"`
 	HeadRefName string `json:"headRefName"`
 	State       string `json:"state"` // OPEN, CLOSED or MERGED
+	Author      struct {
+		Login string `json:"login"`
+	} `json:"author"`
+}
+
+// login is a forge's author login as evidence may show it, "" when it is
+// missing or not a plain login.
+func login(s string) string {
+	if !safeLogin.MatchString(s) {
+		return ""
+	}
+	return s
 }
 
 // SearchMRs runs gh pr list --search, the forge's search of titles and
@@ -246,9 +339,12 @@ func (g *github) SearchMRs(ctx context.Context, text string) ([]MR, error) {
 	if g.repo == "" {
 		return nil, noRepo(g.host)
 	}
+	if strings.Count(g.repo, "/") != 1 {
+		return nil, fmt.Errorf("%w: the lock remote's URL path %s on %s is not owner/repo, which gh needs", ErrCannotSearch, g.repo, g.host)
+	}
 	out, err := g.run(ctx, "gh", "pr", "list", "--repo", g.host+"/"+g.repo, "--state", "all",
 		"--search", `"`+strings.ReplaceAll(text, `"`, "")+`" in:title,body`, "--limit", strconv.Itoa(SearchLimit),
-		"--json", "url,title,headRefName,state")
+		"--json", "url,title,headRefName,state,author")
 	if err != nil {
 		return nil, err
 	}
@@ -258,7 +354,7 @@ func (g *github) SearchMRs(ctx context.Context, text string) ([]MR, error) {
 	}
 	mrs := make([]MR, 0, len(hits))
 	for _, h := range hits {
-		mrs = append(mrs, MR{URL: h.URL, Title: h.Title, Branch: h.HeadRefName, State: strings.ToLower(h.State)})
+		mrs = append(mrs, MR{URL: h.URL, Title: h.Title, Branch: h.HeadRefName, State: strings.ToLower(h.State), Author: login(h.Author.Login)})
 	}
 	if len(hits) >= SearchLimit {
 		return mrs, ErrIncomplete
@@ -327,6 +423,9 @@ type gitlabSearchHit struct {
 	Title        string `json:"title"`
 	SourceBranch string `json:"source_branch"`
 	State        string `json:"state"` // opened, closed, locked or merged
+	Author       struct {
+		Username string `json:"username"`
+	} `json:"author"`
 }
 
 // SearchMRs asks the merge requests API to search titles and descriptions
@@ -351,7 +450,7 @@ func (g *gitlab) SearchMRs(ctx context.Context, text string) ([]MR, error) {
 		if state == "opened" || state == "locked" {
 			state = "open"
 		}
-		mrs = append(mrs, MR{URL: h.WebURL, Title: h.Title, Branch: h.SourceBranch, State: state})
+		mrs = append(mrs, MR{URL: h.WebURL, Title: h.Title, Branch: h.SourceBranch, State: state, Author: login(h.Author.Username)})
 	}
 	if len(hits) >= SearchLimit {
 		return mrs, ErrIncomplete
