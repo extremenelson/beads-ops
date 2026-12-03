@@ -100,7 +100,7 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 	}
 	sort.Strings(out.Mine)
 
-	if st, err := Stale(ctx, env, StaleOpts{AllMachines: true}); err != nil {
+	if st, err := Stale(ctx, env, StaleOpts{AllMachines: true, claimsOnly: true}); err != nil { // a count: no bead reads, so next keeps its budget
 		warn("stale", err)
 	} else {
 		out.Stale = len(st.Stale) + len(st.Orphans)

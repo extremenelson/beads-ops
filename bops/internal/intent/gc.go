@@ -206,8 +206,11 @@ func GC(ctx context.Context, env *Env, o GCOpts) (*GCOut, error) {
 			out.Warnings = append(out.Warnings, GCForgeUnanswered)
 		}
 	}()
-	orphans := map[string]bool{}
+	orphans := map[string]bool{} // gcVerdict keeps a parked one, saying why
 	for _, r := range st.Orphans {
+		orphans[r.ID] = true
+	}
+	for _, r := range st.Parked {
 		orphans[r.ID] = true
 	}
 	var cands []gcCandidate
@@ -219,7 +222,11 @@ func GC(ctx context.Context, env *Env, o GCOpts) (*GCOut, error) {
 			out.Failed = append(out.Failed, env.gcRef(nil, r, gcNoTime))
 			continue
 		}
-		c, keep := env.gcJudge(ctx, r, orphans[r.ID])
+		var read *ledger.Issue
+		if b, ok := st.beads[r.ID]; ok && b.sha == r.SHA { // the ref stale judged, not one written since
+			read = b.issue
+		}
+		c, keep := env.gcJudge(ctx, r, orphans[r.ID], read)
 		if c != nil && c.work && keep == "" {
 			var unread string
 			// A real run searches the forge only under the bead lock, where
@@ -366,15 +373,19 @@ func (e *Env) gcCheckWork(ctx context.Context, c *gcCandidate, w *gcWork, forge 
 // gcJudge decides what gc does with ref r. It returns a candidate to delete,
 // or a reason to keep r that a person should see, or neither for a ref that
 // is simply in use (a claim, or a landing waiting on sweep). orphan says
-// stale listed r as an orphan.
-func (e *Env) gcJudge(ctx context.Context, r lock.Ref, orphan bool) (*gcCandidate, string) {
+// stale listed r as an orphan or as parked; read is the bead stale read to
+// tell which, or nil, so it is not read twice.
+func (e *Env) gcJudge(ctx context.Context, r lock.Ref, orphan bool, read *ledger.Issue) (*gcCandidate, string) {
 	// Stale judged the ref it read; the one read here may be newer. Only an
 	// old held ref can be an orphan, so a fresh claim is never taken for one.
 	orphan = orphan && e.oldHeld(r)
 	if why := e.heldHere(r.ID); why != "" {
 		return nil, why
 	}
-	cur, err := e.show(ctx, r.ID)
+	cur, err := read, error(nil)
+	if cur == nil {
+		cur, err = e.show(ctx, r.ID)
+	}
 	switch {
 	case err != nil && orphan && beadMissing(err):
 		return &gcCandidate{ref: r, why: GCOrphan, note: "bead not on the ledger", work: true}, ""
@@ -449,13 +460,11 @@ func (e *Env) gcVerdict(cur *ledger.Issue, r lock.Ref, orphan bool) (*gcCandidat
 	if !orphan {
 		return nil, ""
 	}
-	if cur.HasLabel("run:"+r.Run) || (cur.Assignee != "" && cur.Assignee == r.Actor) {
-		if cur.Status == "in_progress" {
-			return nil, "" // claimed since stale read the ledger
-		}
-		// A person parked a held bead (blocked, deferred): it is still held,
-		// though stale, which reads in-progress beads only, lists its ref.
+	switch {
+	case parkedClaim(cur, r):
 		return nil, "the bead is " + cur.Status + " but still carries this ref's claim (its run label or assignee): a parked claim, released by its holder"
+	case holdsClaim(cur, r):
+		return nil, "" // claimed since stale read the ledger
 	}
 	return &gcCandidate{ref: r, why: GCOrphan, work: true, cur: cur}, ""
 }
@@ -483,6 +492,21 @@ func (e *Env) gcDoneShown(ctx context.Context, r lock.Ref) (string, error) {
 		}
 	}
 	return "the bead is not in progress and has no bops:landing, but shows no release --reason done by the ref's run since the ref was written: a landing whose ledger write may be pending; check it by hand (PROCESS.md, an orphan ref)", nil
+}
+
+// holdsClaim reports whether cur carries ref r's claim: r's run: label, or
+// r's actor as its assignee.
+func holdsClaim(cur *ledger.Issue, r lock.Ref) bool {
+	return cur.HasLabel("run:"+r.Run) || (cur.Assignee != "" && cur.Assignee == r.Actor)
+}
+
+// parkedClaim reports whether cur, neither in progress nor closed, still
+// carries ref r's claim: a held bead a person parked (blocked, deferred). It
+// is still held, released by its holder, though it is outside the
+// in-progress list stale and status read claims from. gc keeps its ref, and
+// stale and status list it as parked, not as an orphan, by this one rule.
+func parkedClaim(cur *ledger.Issue, r lock.Ref) bool {
+	return cur.Status != "in_progress" && cur.Status != "closed" && holdsClaim(cur, r)
 }
 
 // bdNoIssue is bd's --json error for an id with no bead (bd 1.3.x and the

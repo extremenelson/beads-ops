@@ -696,7 +696,7 @@ func cmdStatus(ctx context.Context, m *manifest.Manifest, args []string, asJSON 
 	fs := newFlagSet("status", stderr)
 	older := fs.Duration("older-than", 0, "idle longer than this is stale (default stale_minutes)")
 	mineOnly := fs.Bool("mine", false, "only claims made on this machine")
-	staleOnly := fs.Bool("stale", false, "only stale, orphan and unknown claims")
+	staleOnly := fs.Bool("stale", false, "only stale, orphan, parked and unknown claims")
 	fs.Bool("json", false, "")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *older < 0 {
 		fmt.Fprintln(stderr, "usage: bops status [--mine] [--stale] [--older-than 2h]")

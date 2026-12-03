@@ -1,6 +1,8 @@
 package intent_test
 
 import (
+	"context"
+	"errors"
 	"os"
 	"slices"
 	"strings"
@@ -135,8 +137,157 @@ func TestStaleListsIdleClaimsWithTheirMachine(t *testing.T) {
 		t.Errorf("warnings: %v", out.Warnings)
 	}
 	for _, c := range bd.calls {
-		if c[0] != "list" && !(c[0] == "comments" && c[1] != "add") {
+		// show only for the orphan, to see whether its bead is a parked claim.
+		if c[0] != "list" && !(c[0] == "comments" && c[1] != "add") && strings.Join(c, " ") != "show x-orphan --json" {
 			t.Errorf("stale must only read the ledger, ran bd %v", c)
+		}
+	}
+}
+
+// A held bead a person parked as blocked or deferred keeps its claim (run:
+// label or assignee) and its ref, so its old ref is listed under parked, not
+// under orphans, matching gc, which keeps it. A bead outside the in-progress
+// list without the ref's claim (x-orphan as staleWorld leaves it) or with
+// another run's claim, or a closed one, is still an orphan.
+func TestStaleListsAParkedClaimAsParkedNotAnOrphan(t *testing.T) {
+	for _, tc := range []struct {
+		status, assignee string
+		labels           []string
+		parked           bool
+	}{
+		{"blocked", "tester", []string{"run:C"}, true},
+		{"deferred", "tester", []string{"run:C"}, true},
+		{"blocked", "", []string{"run:C"}, true},         // by its run label alone
+		{"deferred", "tester", nil, true},                // by its assignee alone
+		{"blocked", "someone", []string{"run:Z"}, false}, // another claim's display
+		{"closed", "tester", []string{"run:C"}, false},   // gc deletes a closed bead's ref
+		{"open", "", nil, false},
+	} {
+		a, bd, _ := staleWorld(t)
+		n := bd.beads["x-orphan"]
+		n.Status, n.Assignee, n.Labels = tc.status, tc.assignee, tc.labels
+		out, err := intent.Stale(bg, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour, AllMachines: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		orphan := slices.ContainsFunc(out.Orphans, func(o intent.Orphan) bool { return o.ID == "x-orphan" })
+		parked := slices.ContainsFunc(out.Parked, func(p intent.Parked) bool { return p.ID == "x-orphan" })
+		if parked != tc.parked || orphan == tc.parked {
+			t.Errorf("%+v: orphans %+v, parked %+v", tc, out.Orphans, out.Parked)
+		}
+		if tc.parked && (out.Parked[0].Status != tc.status || out.Parked[0].Run != "C" || out.Parked[0].AgeMinutes < 179) {
+			t.Errorf("%+v: parked %+v", tc, out.Parked[0])
+		}
+		if len(out.Warnings) != 0 {
+			t.Errorf("%+v: warnings %v", tc, out.Warnings)
+		}
+		if got := staleIDs(out.Stale); !slices.Equal(got, []string{"x-away", "x-here", "x-raw"}) {
+			t.Errorf("%+v: stale = %v, want it unchanged", tc, got)
+		}
+	}
+}
+
+// A parked claim from another machine is hidden with --all-machines=false,
+// as an orphan is, and its bead is not read.
+func TestStaleThisMachineOnlyHidesAnotherMachinesParkedClaim(t *testing.T) {
+	a, bd, _ := staleWorld(t)
+	n := bd.beads["x-orphan"]
+	n.Status, n.Assignee, n.Labels = "blocked", "tester", []string{"run:C"}
+	bd.calls = nil
+	out, err := intent.Stale(bg, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Parked) != 0 || len(out.Orphans) != 0 || bd.count("show") != 0 {
+		t.Errorf("parked %+v, orphans %+v, show calls %d", out.Parked, out.Orphans, bd.count("show"))
+	}
+}
+
+// Many unread beads warn once, with a count, as status's comment reads do,
+// in id order; once the command's deadline has passed no more beads are
+// read, and the refs left are orphans under one warning that says so.
+func TestStaleUnreadBeadsWarnOnceAndADeadlineFails(t *testing.T) {
+	a, bd, _ := staleWorld(t)
+	here := bd.beads["x-here"]
+	here.Status, here.Assignee, here.Labels = "open", "", nil // x-here's old ref is an orphan too
+	bd.fail = func(args []string) error {
+		if args[0] == "show" {
+			return errors.New("bd down")
+		}
+		return nil
+	}
+	out, err := intent.Stale(bg, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour, AllMachines: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Orphans) != 2 || len(out.Warnings) != 2 || !strings.HasPrefix(out.Warnings[0], "x-here: bead not read") ||
+		!strings.HasPrefix(out.Warnings[1], "beads not read for 1 more orphans") {
+		t.Errorf("orphans %+v, warnings %q", out.Orphans, out.Warnings)
+	}
+
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	bd.fail = func(args []string) error {
+		if args[0] == "show" {
+			cancel()
+			return context.Canceled
+		}
+		return nil
+	}
+	bd.calls = nil
+	out, err = intent.Stale(ctx, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour, AllMachines: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Orphans) != 2 || len(out.Warnings) != 1 || !strings.Contains(out.Warnings[0], "time ran out before 2 orphans' beads were read") ||
+		bd.count("show") != 1 {
+		t.Errorf("orphans %+v, warnings %q, show calls %d", out.Orphans, out.Warnings, bd.count("show"))
+	}
+}
+
+// A held ref whose bead is in progress, claimed by another run, is an
+// orphan stale need not read: an in-progress bead is never parked.
+func TestStaleDoesNotReadAnInProgressBead(t *testing.T) {
+	a, bd, _ := staleWorld(t)
+	n := bd.beads["x-orphan"]
+	n.Status, n.Assignee, n.Labels = "in_progress", "someone", []string{"run:Z"}
+	bd.calls = nil
+	out, err := intent.Stale(bg, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour, AllMachines: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Orphans) != 1 || out.Orphans[0].ID != "x-orphan" || bd.count("show") != 0 {
+		t.Errorf("orphans %+v, show calls %d", out.Orphans, bd.count("show"))
+	}
+}
+
+// A bead stale cannot read stays an orphan, with a warning that it may be a
+// parked claim; one bd says does not exist is an orphan with no warning.
+func TestStaleKeepsAnUnreadBeadAnOrphanAndSaysSo(t *testing.T) {
+	for _, tc := range []struct {
+		err  string
+		warn bool
+	}{
+		{"bd down", true},
+		{"bd show x-orphan --json: exit status 1: no issues found matching the provided IDs", false},
+	} {
+		a, bd, _ := staleWorld(t)
+		bd.fail = func(args []string) error {
+			if args[0] == "show" && args[1] == "x-orphan" {
+				return errors.New(tc.err)
+			}
+			return nil
+		}
+		out, err := intent.Stale(bg, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour, AllMachines: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Orphans) != 1 || out.Orphans[0].ID != "x-orphan" || len(out.Parked) != 0 {
+			t.Errorf("%s: orphans %+v, parked %+v", tc.err, out.Orphans, out.Parked)
+		}
+		warned := len(out.Warnings) == 1 && strings.Contains(out.Warnings[0], "x-orphan: bead not read, so this orphan may be a parked")
+		if warned != tc.warn {
+			t.Errorf("%s: warnings %q", tc.err, out.Warnings)
 		}
 	}
 }

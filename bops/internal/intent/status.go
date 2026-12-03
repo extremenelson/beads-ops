@@ -17,6 +17,7 @@ const (
 	StatusStale   = "stale"   // held and idle longer than OlderThan (what stale lists)
 	StatusLanding = "landing" // done, waiting on its merge request
 	StatusOrphan  = "orphan"  // a held ref older than OlderThan with no claim on the ledger
+	StatusParked  = "parked"  // a held ref older than OlderThan whose blocked or deferred bead still carries its claim
 	StatusUnknown = "unknown" // staleness could not be judged: an unreadable ref, or unread comments
 )
 
@@ -24,7 +25,7 @@ const (
 type StatusOpts struct {
 	OlderThan time.Duration // idle longer than this is stale; zero means env.StaleAfter
 	Mine      bool          // only claims made on this machine
-	Stale     bool          // only stale, orphan and unknown claims
+	Stale     bool          // only stale, orphan, parked and unknown claims
 }
 
 // StatusClaim is one claim on the board.
@@ -130,7 +131,9 @@ func (e *Env) resumeHolds(refs map[string]lock.Ref, warnings *[]string) []Resume
 // landing with bops:landing, else aged from the ledger as stale ages it, and
 // unknown when that age is past OlderThan but its comments could not be read.
 // A ref's bead outside the in-progress list (closed, blocked, deferred) is
-// judged from the ref alone. Unlike stale, a mismatched stale ref is one
+// judged from the ref alone, except that a held ref that would be an orphan
+// is read with bd show, and is parked when its bead still carries the ref's
+// claim, as stale lists it (see parkedRef). Unlike stale, a mismatched stale ref is one
 // orphan row, not also a stale one, and same_machine also counts the ref's
 // machine. Branch and MR are inferred as claim --force's previous infers
 // them; the forge is not asked, and branches are not listed when the claim
@@ -205,6 +208,7 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 	sort.Strings(sorted) // warnings name beads in a stable order
 
 	commentsFailed := 0
+	reads := &parkedReads{}
 	for _, id := range sorted {
 		i := byID[id]
 		r, refPresent := refs[id]
@@ -222,6 +226,13 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 		}
 		if hasRef {
 			c.Run, c.Actor, c.Machine = r.Run, r.Actor, r.Machine
+		}
+
+		// A held ref with no in-progress bead is parked rather than an
+		// orphan when its bead still carries the claim, as stale judges it.
+		parked := false
+		if i == nil && hasRef && r.State == lock.StateHeld && !r.At.IsZero() && !r.Anomalous(now) && !r.At.After(cutoff) {
+			parked = env.parkedRef(ctx, r, reads) != ""
 		}
 
 		// The state, judged as stale judges it. A ref, when there is one,
@@ -244,7 +255,10 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 				lastEvent = r.At
 				stale := !r.At.After(cutoff)
 				if i == nil || !(i.HasLabel("run:"+r.Run) || i.Assignee == r.Actor) {
-					if stale {
+					switch {
+					case parked:
+						return StatusParked
+					case stale:
 						return StatusOrphan
 					}
 					return StatusLive // probably a claim whose ledger write is pending
@@ -308,7 +322,7 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 		if o.Mine && !c.SameMachine {
 			continue
 		}
-		if o.Stale && c.State != StatusStale && c.State != StatusOrphan && c.State != StatusUnknown {
+		if o.Stale && c.State != StatusStale && c.State != StatusOrphan && c.State != StatusParked && c.State != StatusUnknown {
 			continue
 		}
 		var landed []ledger.Landed
@@ -323,6 +337,7 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 		c.Branch = pickBranch(branches, id, "")
 		out.Claims = append(out.Claims, c)
 	}
+	reads.warn(&out.Warnings)
 	if commentsFailed > 1 {
 		out.Warnings = append(out.Warnings, "comments not read for "+strconv.Itoa(commentsFailed-1)+" more beads: their age, last note and machine may be missing")
 	}

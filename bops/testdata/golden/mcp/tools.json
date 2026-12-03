@@ -91,7 +91,7 @@
         "properties": {
           "all-machines": {
             "default": true,
-            "description": "false hides claims and orphans from other machines.",
+            "description": "false hides claims, orphans and parked refs from other machines.",
             "type": "boolean"
           },
           "cursor": {
@@ -134,7 +134,7 @@
           },
           "stale": {
             "default": false,
-            "description": "Only stale, orphan and unknown claims (unknown: staleness could not be judged, so it may be stale). A held ref that is stale and does not match its ledger claim is one orphan row, where stale lists it under both.",
+            "description": "Only stale, orphan, parked and unknown claims (unknown: staleness could not be judged, so it may be stale). A held ref that is stale and does not match its ledger claim is one orphan row, where stale lists it under both.",
             "type": "boolean"
           }
         },
