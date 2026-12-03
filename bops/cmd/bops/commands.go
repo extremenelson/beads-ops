@@ -873,24 +873,11 @@ func gcDetails(w io.Writer, out *intent.GCOut) {
 // terminal control sequences.
 func cleanText(s string) string {
 	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || hidesText(r) {
+		if unicode.IsControl(r) || lock.HidesText(r) {
 			return '?'
 		}
 		return r
 	}, s)
-}
-
-// hidesText reports a rune that reorders or hides the text around it: the
-// bidi controls, zero-width space, the line and paragraph separators. Joiners
-// (U+200C, U+200D), which scripts and emoji need, are left alone.
-func hidesText(r rune) bool {
-	switch {
-	case r == 0x061C, r == 0x200B, r == 0x200E, r == 0x200F, r == 0x2028, r == 0x2029, r == 0xFEFF:
-		return true
-	case r >= 0x202A && r <= 0x202E, r >= 0x2066 && r <= 0x2069:
-		return true
-	}
-	return false
 }
 
 func orDashText(s string) string {

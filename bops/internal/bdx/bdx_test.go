@@ -129,3 +129,17 @@ printf '{"data":[{"text":"a note"}],"schema_version":1}\n'
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// bd's stderr can carry a git server's remote: lines: its control sequences
+// and URL credentials stay out of the error bops wraps around it.
+func TestExecScrubsBDsStderr(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "bd")
+	script := "#!/bin/sh\nprintf 'remote: \\033[31mERROR\\033[m \\033]0;t\\007x https://u:tok@h/r\\n' >&2\nexit 1\n"
+	if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Exec{Bin: p}.Run(context.Background(), "sync")
+	if err == nil || !strings.HasSuffix(err.Error(), ": remote: ERROR x https://***@h/r") {
+		t.Fatalf("err = %q", err)
+	}
+}

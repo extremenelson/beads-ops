@@ -679,12 +679,30 @@ func gitsOwn(line string) bool {
 	return strings.HasPrefix(line, "fatal:") || strings.HasPrefix(line, "error:")
 }
 
-// csi is an ANSI control sequence, such as a colour. Git colours a remote:
-// line's opening "error" with one when color.remote (or color.ui) is always,
-// which Exec turns off, and passes a colour a server sent through the sideband
-// unmasked (sideband.allowControlCharacters), so
-// "remote: \x1b[1;31mERROR\x1b[m: ...".
-var csi = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+// controlSeq is a terminal control sequence, which a server can put in the
+// lines git relays. Git colours a remote: line's opening "error" when
+// color.remote (or color.ui) is always, which Exec turns off, and passes a
+// colour a server sent through the sideband unmasked, so
+// "remote: \x1b[1;31mERROR\x1b[m: ..."; with sideband.allowControlCharacters
+// it passes every sequence unmasked. In order:
+//   - CSI: ESC [ or U+009B, parameters, intermediates, a final byte;
+//   - a string sequence (OSC, DCS, SOS, PM, APC): ESC ] P X ^ _ or its C1
+//     rune, up to BEL or ST (ESC \, U+009C) on its line; one with neither
+//     loses only its opening (as another ESC sequence, or a C1 rune Scrub
+//     writes as ?), so it cannot drop text bops wrote after it;
+//   - any other ESC sequence, such as ESC c (reset) or ESC ( B.
+var controlSeq = regexp.MustCompile(`(?:\x1b\[|\x{9b})[0-?]*[ -/]*[@-~]` +
+	`|(?:\x1b[\]PX^_]|[\x{90}\x{98}\x{9d}\x{9e}\x{9f}])[^\x07\x1b\x{9c}\r\n]*(?:\x07|\x1b\\|\x{9c})` +
+	`|\x1b[ -/]*[0-~]`)
+
+// maskedSeq is a CSI or OSC as git writes a server's control characters by
+// default, ESC as ^[ and BEL as ^G: "^[[2K", "^[]8;;url^[\" (an OSC only
+// with its terminator, so one cut short cannot drop the rest of a line). It is
+// text a terminal does not act on, so Scrub leaves it; the classifier drops it
+// so the words around it match. A literal "^[[" or "^[]" in git's own text may
+// lose a few characters there, which only matching sees.
+var maskedSeq = regexp.MustCompile(`\^\[\[[0-?]*[ -/]*[@-~]` +
+	`|\^\[\][0-9]+;(?:[^^\r\n]|\^[^G\[\r\n])*(?:\^G|\^\[\\)`)
 
 // remoteError opens git's line for an ERR packet, "fatal: remote error: <text>",
 // whose text the server wrote.
@@ -699,7 +717,7 @@ var bareURL = []string{
 
 // stderrLines splits stderr into trimmed lines, without control sequences.
 func stderrLines(stderr string) []string {
-	lines := strings.FieldsFunc(csi.ReplaceAllString(stderr, ""), func(r rune) bool { return r == '\n' || r == '\r' })
+	lines := strings.FieldsFunc(maskedSeq.ReplaceAllString(controlSeq.ReplaceAllString(stderr, ""), ""), func(r rune) bool { return r == '\n' || r == '\r' })
 	for i := range lines {
 		lines[i] = strings.TrimSpace(lines[i])
 	}
@@ -976,7 +994,47 @@ func SameRemote(a, b string) bool { return normalizeRemote(a) == normalizeRemote
 
 var urlCredentials = regexp.MustCompile(`://[^/@\s]+@`)
 
-// Scrub removes credentials embedded in remote URLs from git's output.
+// Scrub makes git's output, or an error holding it, safe to print: it removes
+// credentials embedded in remote URLs, drops terminal control sequences
+// (controlSeq), which a server can send, turns a carriage return into a line
+// break, so later text cannot overwrite earlier, and writes every other
+// control rune, and every rune that hides or reorders text (HidesText), as ?,
+// keeping line breaks and tabs. Credentials are removed before the sequences
+// and again after, as removing one can join a URL split by it; a sequence
+// leaves any @ it held, so it cannot take a URL's @ with it.
 func Scrub(s string) string {
+	s = urlCredentials.ReplaceAllString(s, "://***@")
+	s = controlSeq.ReplaceAllStringFunc(s, func(seq string) string {
+		return strings.Repeat("@", strings.Count(seq, "@")) // a URL's @ the sequence held, for the second pass
+	})
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case r == '\r':
+			return '\n'
+		case r == '\n', r == '\t':
+			return r
+		case unicode.IsControl(r), HidesText(r):
+			return '?'
+		}
+		return r
+	}, s)
 	return strings.TrimSpace(urlCredentials.ReplaceAllString(s, "://***@"))
+}
+
+// HidesText reports a rune that hides or reorders the text around it: a
+// format character (bidi controls, zero-width space, word joiner, byte order
+// mark, tag characters), the line and paragraph separators, the combining
+// grapheme joiner and the supplementary variation selectors. Joiners (U+200C,
+// U+200D), which scripts and emoji need, and the visible marks that open an
+// Arabic, Syriac or Kaithi number (U+0600-0605, U+06DD, U+070F, U+08E2,
+// U+110BD, U+110CD) are left alone, as are U+FE00-FE0F, which emoji need.
+func HidesText(r rune) bool {
+	switch {
+	case r == 0x200C, r == 0x200D, r >= 0x0600 && r <= 0x0605, r == 0x06DD, r == 0x070F, r == 0x08E2, r == 0x110BD, r == 0x110CD:
+		return false
+	case r == 0x2028, r == 0x2029, r == 0x034F, r >= 0xE0100 && r <= 0xE01EF:
+		return true
+	}
+	return unicode.Is(unicode.Cf, r)
 }

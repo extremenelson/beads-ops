@@ -91,6 +91,15 @@ func TestEmitScrubsCredentials(t *testing.T) {
 	}
 }
 
+// A server's terminal control sequences in git's stderr stay out of the
+// error a person or agent prints.
+func TestEmitScrubsControlSequences(t *testing.T) {
+	_, got := emitted(t, (*intent.ClaimOut)(nil), errors.New("exit status 1: remote: \x1b[1;31mERROR\x1b[m \x1b]8;;https://evil.invalid\x07x\x1b]8;;\x07 ok\rremote: HIDDEN"))
+	if e := got["error"].(string); e != "exit status 1: remote: ERROR x ok\nremote: HIDDEN" {
+		t.Errorf("error = %q", e)
+	}
+}
+
 func TestBudgets(t *testing.T) {
 	for name, min := range map[string]time.Duration{"claim": time.Minute, "release": time.Minute, "note": time.Minute, "session-start": time.Minute, "sync": 2 * time.Minute, "sweep": 5 * time.Minute, "doctor": time.Minute} {
 		if budget(name) < min {
