@@ -372,24 +372,31 @@ func (e *Env) comments(ctx context.Context, id string) ([]bdComment, error) {
 }
 
 // clonesRuns is every run id in this clone's state, including runs of
-// worktrees that are gone but still hold something.
+// worktrees that are gone but still hold something. It never holds no run
+// (see noRun), so a ref or label naming none is never this clone's.
 func (e *Env) clonesRuns() map[string]bool {
 	m := map[string]bool{}
+	add := func(r string) {
+		if !noRun(r) {
+			m[r] = true
+		}
+	}
 	if e.Run != nil {
-		m[e.Run.ID] = true
+		add(e.Run.ID)
 	}
 	if e.Store != nil {
 		for _, h := range e.Store.Holds() {
-			m[h.Run] = true
+			add(h.Run)
 		}
 	}
 	return m
 }
 
 // claimedHere reports whether run's bops:claimed comment names this
-// machine. It covers runs whose worktree, and so whose state, is gone.
+// machine; never for no run (see noRun). It covers runs whose worktree, and
+// so whose state, is gone.
 func claimedHere(comments []bdComment, run, machine string) bool {
-	if machine == "" {
+	if machine == "" || noRun(run) {
 		return false
 	}
 	prefix := "bops:claimed run=" + run + " "

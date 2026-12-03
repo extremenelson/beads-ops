@@ -56,15 +56,15 @@ func ledgerRun(i *ledger.Issue) string {
 // clonesRuns).
 func anyRunMine(runs []string, mine map[string]bool) bool {
 	for _, r := range runs {
-		if r != "" && mine[r] { // no run is anyone's
+		if !noRun(r) && mine[r] { // no run is anyone's
 			return true
 		}
 	}
 	return false
 }
 
-// anyClaimedHere reports whether the bops:claimed comment of any non-empty
-// run in runs names machine, as claimedHere does for one run. It reads each
+// anyClaimedHere reports whether the bops:claimed comment of any run in runs
+// (see noRun) names machine, as claimedHere does for one run. It reads each
 // comment once, looking a prefix of it up as a run only at the lengths the
 // runs have, where a space follows it, so each comment costs at most the
 // bytes of the distinct runs, never runs times comments or a label's square.
@@ -75,7 +75,7 @@ func anyClaimedHere(comments []bdComment, runs []string, machine string) bool {
 	set, seen := make(map[string]bool, len(runs)), map[int]bool{}
 	var lens []int // the distinct lengths of the runs
 	for _, r := range runs {
-		if r != "" {
+		if !noRun(r) {
 			set[r] = true
 			if !seen[len(r)] {
 				seen[len(r)] = true
@@ -108,13 +108,21 @@ func anyClaimedHere(comments []bdComment, runs []string, machine string) bool {
 	return false
 }
 
-// hasRun reports whether runs holds a non-empty run, the only kind a
+// hasRun reports whether runs holds a run (see noRun), the only kind a
 // bops:claimed comment can name.
 func hasRun(runs []string) bool {
 	for _, r := range runs {
-		if r != "" {
+		if !noRun(r) {
 			return true
 		}
 	}
 	return false
+}
+
+// noRun reports whether r names no run: it is empty, or "-", which bops
+// never writes and prints for an unknown run. Such a run is nobody's: it is
+// never this clone's, and a bops:claimed comment naming it (run=- , run= )
+// never makes a claim this machine's or gives it a machine or an age.
+func noRun(r string) bool {
+	return r == "" || r == "-"
 }
