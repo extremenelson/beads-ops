@@ -231,7 +231,9 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 		// A held ref with no in-progress bead is parked rather than an
 		// orphan when its bead still carries the claim, as stale judges it.
 		parked := false
-		if i == nil && hasRef && r.State == lock.StateHeld && !r.At.IsZero() && !r.Anomalous(now) && !r.At.After(cutoff) {
+		// --mine drops another machine's ref unread: its ref names its machine.
+		otherMachine := o.Mine && r.Machine != "" && r.Machine != machine && !mine[r.Run]
+		if i == nil && hasRef && !otherMachine && r.State == lock.StateHeld && !r.At.IsZero() && !r.Anomalous(now) && !r.At.After(cutoff) {
 			parked = env.parkedRef(ctx, r, reads) != ""
 		}
 

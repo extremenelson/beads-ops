@@ -432,3 +432,26 @@ func TestStatusRefRowKeepsTheTitleAndUnreadableAtIsUnknown(t *testing.T) {
 		t.Errorf("x-bare: %+v", c)
 	}
 }
+
+// --mine reads no bead for another machine's ref, whose row it drops; the
+// full board reads it and shows it parked.
+func TestStatusMineReadsNoBeadOfAnotherMachinesRef(t *testing.T) {
+	a, bd, _ := staleWorld(t)
+	n := bd.beads["x-away"] // held by B, on machine "far"
+	n.Status = "blocked"    // keeps B's claim
+	for _, mineOnly := range []bool{true, false} {
+		bd.calls = nil
+		out, err := intent.Status(bg, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour, Mine: mineOnly})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reads := bd.count("show x-away")
+		c, listed := statusByID(out)["x-away"]
+		if mineOnly && (reads != 0 || listed) {
+			t.Errorf("--mine: x-away read %d times, listed %v", reads, listed)
+		}
+		if !mineOnly && (reads != 1 || c.State != intent.StatusParked) {
+			t.Errorf("x-away read %d times, %+v", reads, c)
+		}
+	}
+}

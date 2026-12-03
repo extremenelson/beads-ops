@@ -185,7 +185,7 @@ func GC(ctx context.Context, env *Env, o GCOpts) (*GCOut, error) {
 			return out, fmt.Errorf("gc: claim refs could not be fetched, so nothing was deleted: %w", err)
 		}
 	}
-	st, err := Stale(ctx, env, StaleOpts{AllMachines: true})
+	st, err := Stale(ctx, env, StaleOpts{AllMachines: true, only: only}) // reads only the beads gc will judge
 	if err != nil {
 		return out, err
 	}

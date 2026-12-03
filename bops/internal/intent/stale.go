@@ -22,6 +22,9 @@ type StaleOpts struct {
 	// which counts and must leave its budget to next): those refs are all
 	// listed under orphans, none under parked.
 	claimsOnly bool
+	// only, when not empty, limits those reads to these ids (gc --only):
+	// the other refs are listed under orphans unread.
+	only []string
 }
 
 // StaleClaim is a claim nobody has touched for longer than OlderThan.
@@ -286,7 +289,7 @@ func Stale(ctx context.Context, env *Env, o StaleOpts) (*StaleOut, error) {
 		if !orphan.SameMachine && !o.AllMachines {
 			continue
 		}
-		if !o.claimsOnly && !inProgress[r.ID] {
+		if !o.claimsOnly && !inProgress[r.ID] && (len(o.only) == 0 || slices.Contains(o.only, r.ID)) {
 			if status := env.parkedRef(ctx, r, reads); status != "" {
 				out.Parked = append(out.Parked, Parked{ID: r.ID, Status: status, Run: r.Run, Actor: r.Actor, At: r.At,
 					AgeMinutes: orphan.AgeMinutes, SameMachine: orphan.SameMachine})

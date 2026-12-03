@@ -697,3 +697,15 @@ func TestGCAReadCutOffByTheBudgetIsFailed(t *testing.T) {
 		t.Fatalf("%+v", out)
 	}
 }
+
+// gc --only reads the beads of the refs it names, not every orphan's.
+func TestGCOnlyReadsOnlyTheNamedBeads(t *testing.T) {
+	_, _, g, bd := gcWorld(t)
+	bd.calls = nil
+	if _, err := intent.GC(bg, g.env, intent.GCOpts{DryRun: true, Only: []string{"x-closed"}}); err != nil {
+		t.Fatal(err)
+	}
+	if n := bd.count("show x-orphan"); n != 0 {
+		t.Errorf("x-orphan read %d times by gc --only x-closed", n)
+	}
+}
