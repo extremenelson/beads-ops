@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/intent"
 )
@@ -120,6 +121,114 @@ func TestNextAvoidConflictsWithNoDeclaredClaims(t *testing.T) {
 	}
 	if got := workable(out); !slices.Equal(got, []string{"x-1", "x-2"}) {
 		t.Fatalf("workable = %v", got)
+	}
+}
+
+// A claim whose touches: covers the whole repo screens out every candidate
+// that declares a path, and next says so once in its warnings.
+func TestNextAvoidConflictsWarnsOnAWholeRepoClaim(t *testing.T) {
+	remote := bareRemote(t)
+	bd := newBD()
+	bd.add("x-busy").Labels = []string{"touches:docs/", "touches:./*"}
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-busy")
+	b := client(t, remote, "B", bd)
+	bd.ready = touchRows([]string{"x-1", "bops/"}, []string{"x-2"}, []string{"x-3", "web/x.ts"})
+	out, err := intent.Next(bg, b.env, intent.NextOpts{N: 10, IncludeUnworkable: true, AvoidConflicts: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := workable(out); !slices.Equal(got, []string{"x-2"}) {
+		t.Fatalf("workable = %v, want [x-2]", got)
+	}
+	const warn = "touches:./* of claimed x-busy covers the whole repo, so --avoid-conflicts leaves out every candidate that declares touches:"
+	if n := slices.Index(out.Warnings, warn); n < 0 || slices.Index(out.Warnings[n+1:], warn) >= 0 {
+		t.Errorf("warnings = %q, want %q once", out.Warnings, warn)
+	}
+	// Without the flag there is no screen, so no warning.
+	out, err = intent.Next(bg, b.env, intent.NextOpts{N: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(out.Warnings, ";"), "whole repo") {
+		t.Errorf("warnings without --avoid-conflicts = %q", out.Warnings)
+	}
+}
+
+// claim --next --avoid-conflicts passes the whole-repo warning on.
+func TestClaimNextAvoidConflictsWarnsOnAWholeRepoClaim(t *testing.T) {
+	remote := bareRemote(t)
+	bdA, bdB := newBD(), newBD()
+	bdA.add("x-busy").Labels = []string{"touches:*"}
+	a, b := client(t, remote, "A", bdA), client(t, remote, "B", bdB)
+	mustClaim(t, a, "x-busy")
+	claimRows(bdB, []string{"x-busy", "*"}, []string{"x-1", "bops/x.go"}, []string{"x-2"})
+	b.env.AvoidConflicts = true
+	out, err := intent.ClaimNext(bg, b.env)
+	if err != nil || out.Outcome != intent.OutcomeClaimed || out.ID != "x-2" {
+		t.Fatalf("%+v, %v, want x-2", out, err)
+	}
+	if !slices.Contains(out.Warnings, "touches:* of claimed x-busy covers the whole repo, so --avoid-conflicts leaves out every candidate that declares touches:") {
+		t.Errorf("warnings = %q", out.Warnings)
+	}
+}
+
+// A stale claim still screens, and why_not says it is stale; a fresh one's
+// why_not does not.
+func TestNextAvoidConflictsSaysWhenTheClaimIsStale(t *testing.T) {
+	remote := bareRemote(t)
+	bd := newBD()
+	bd.add("x-busy").Labels = []string{"touches:docs/"}
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-busy")
+	b := client(t, remote, "B", bd)
+	bd.ready = touchRows([]string{"x-1", "docs/a.md"}, []string{"x-2", "bops/"})
+	const fresh = "touches: docs/a.md overlaps docs/ of claimed x-busy"
+	for _, tc := range []struct {
+		later time.Duration
+		want  string
+	}{{0, fresh}, {3 * time.Hour, fresh + " (stale, still counted; see bops stale)"}} {
+		at := time.Now().UTC().Add(tc.later)
+		b.env.Now = func() time.Time { return at }
+		out, err := intent.Next(bg, b.env, intent.NextOpts{N: 10, IncludeUnworkable: true, AvoidConflicts: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := workable(out); !slices.Equal(got, []string{"x-2"}) {
+			t.Fatalf("+%v: workable = %v, want [x-2]", tc.later, got)
+		}
+		if c := candidate(out, "x-1"); c == nil || !slices.Contains(c.WhyNot, tc.want) {
+			t.Errorf("+%v: x-1 = %+v, want why_not %q", tc.later, c, tc.want)
+		}
+	}
+}
+
+// With the lock off there are no refs: a claim is judged stale on the ledger.
+func TestNextAvoidConflictsSaysWhenALedgerClaimIsStale(t *testing.T) {
+	remote := bareRemote(t)
+	bd := newBD()
+	bd.add("x-busy").Labels = []string{"touches:docs/"}
+	a := client(t, remote, "A", bd)
+	a.env.LockOff = true
+	mustClaim(t, a, "x-busy")
+	b := client(t, remote, "B", bd)
+	b.env.LockOff = true
+	bd.ready = touchRows([]string{"x-1", "docs/a.md"})
+	updated := bd.beads["x-busy"].Updated
+	const fresh = "touches: docs/a.md overlaps docs/ of claimed x-busy"
+	for _, tc := range []struct {
+		later time.Duration
+		want  string
+	}{{10 * time.Minute, fresh}, {3 * time.Hour, fresh + " (stale, still counted; see bops stale)"}} {
+		at := updated.Add(tc.later)
+		b.env.Now = func() time.Time { return at }
+		out, err := intent.Next(bg, b.env, intent.NextOpts{N: 10, IncludeUnworkable: true, AvoidConflicts: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c := candidate(out, "x-1"); c == nil || c.Workable || !slices.Contains(c.WhyNot, tc.want) {
+			t.Errorf("+%v: x-1 = %+v, want why_not %q", tc.later, c, tc.want)
+		}
 	}
 }
 

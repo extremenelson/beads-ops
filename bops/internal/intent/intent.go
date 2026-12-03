@@ -769,6 +769,7 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 		ready = append(ready, beads...)
 	}
 	claims := map[string]lock.Ref{}
+	refsRead := true // false when the claim refs could not be read: no claim is called stale
 	if env.LockOff {
 		out.Warnings = append(out.Warnings, lock.OffWarning)
 	} else if env.Lock != nil {
@@ -783,6 +784,7 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 		seen, err := env.Lock.Seen(ctx)
 		if err != nil {
 			out.Warnings = append(out.Warnings, warnClaimsUnread+err.Error())
+			refsRead = false
 		}
 		for _, r := range seen {
 			claims[r.ID] = r
@@ -790,12 +792,15 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 	}
 	var live map[string][]string
 	var liveOrder []string
+	var liveStale map[string]bool
 	if o.AvoidConflicts {
 		live = liveTouches(inProgress, ready, claims)
 		for id := range live {
 			liveOrder = append(liveOrder, id)
 		}
 		sort.Strings(liveOrder)
+		liveStale = staleLive(live, inProgress, claims, refsRead, lenv)
+		out.Warnings = append(out.Warnings, wholeRepoWarnings(live, liveOrder)...)
 	}
 	type scored struct {
 		c Candidate
@@ -831,7 +836,7 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 			c.WhyNot = append(c.WhyNot, fmt.Sprintf("W14: claimed by %s", r.Actor))
 		}
 		if o.AvoidConflicts && len(c.Touches) > 0 {
-			if why := conflict(i.ID, c.Touches, live, liveOrder, "claimed"); why != "" {
+			if why := conflict(i.ID, c.Touches, live, liveOrder, "claimed", liveStale); why != "" {
 				c.Workable = false
 				c.WhyNot = append(c.WhyNot, why)
 			}
@@ -882,7 +887,7 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 			if shown == o.N {
 				break
 			}
-			if why := conflict(c.ID, c.Touches, earlier, earlierOrder, "candidate"); why != "" {
+			if why := conflict(c.ID, c.Touches, earlier, earlierOrder, "candidate", nil); why != "" {
 				c.Workable = false
 				c.WhyNot = append(c.WhyNot, why)
 				out.ExcludedCount++

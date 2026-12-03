@@ -2,7 +2,9 @@ package intent
 
 import (
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/ledger"
 	"github.com/extremenelson/beads-ops/bops/internal/lock"
@@ -58,13 +60,13 @@ func TestTouchesOverlap(t *testing.T) {
 func TestConflictSkipsTheBeadItselfAndIsStable(t *testing.T) {
 	live := map[string][]string{"x-1": {"docs/"}, "x-2": {"docs/a.md"}, "x-3": {"bops/"}}
 	order := []string{"x-1", "x-2", "x-3"}
-	if got := conflict("x-1", []string{"docs/"}, live, order, "claimed"); got != "touches: docs/ overlaps docs/a.md of claimed x-2" {
+	if got := conflict("x-1", []string{"docs/"}, live, order, "claimed", nil); got != "touches: docs/ overlaps docs/a.md of claimed x-2" {
 		t.Errorf("conflict = %q", got)
 	}
-	if got := conflict("x-9", []string{"cmd/"}, live, order, "claimed"); got != "" {
+	if got := conflict("x-9", []string{"cmd/"}, live, order, "claimed", nil); got != "" {
 		t.Errorf("conflict = %q, want none", got)
 	}
-	if got := conflict("x-9", nil, live, order, "claimed"); got != "" {
+	if got := conflict("x-9", nil, live, order, "claimed", nil); got != "" {
 		t.Errorf("a bead with no touches conflicts: %q", got)
 	}
 }
@@ -110,5 +112,81 @@ func TestTouchesDropsEmptyLabels(t *testing.T) {
 	i := ledger.Issue{Labels: []string{"touches:", "touches:  ", "touches: docs/ ", "needs:gpu"}}
 	if got := touches(&i); !slices.Equal(got, []string{"docs/"}) {
 		t.Errorf("touches = %v, want [docs/]", got)
+	}
+}
+
+// A claim is stale by its held ref's age when it has one, a landing ref or a
+// ref-less bops:landing claim never, a ledger claim with no ref by W06s's
+// rule, and none when the refs could not be read; a stale claim's overlap says
+// so and a fresh one's does not.
+func TestStaleLive(t *testing.T) {
+	now := time.Date(2026, 11, 4, 12, 0, 0, 0, time.UTC)
+	old, recent := now.Add(-3*time.Hour), now.Add(-10*time.Minute)
+	lenv := LintEnv{Now: now, StaleAfter: 2 * time.Hour}
+	inProgress := []ledger.Issue{
+		{ID: "x-oldref", Assignee: "a", UpdatedAt: recent},
+		{ID: "x-newref", Assignee: "a", UpdatedAt: old}, // the ref's age wins
+		{ID: "x-ledgerold", Assignee: "a", UpdatedAt: old},
+		{ID: "x-ledgernew", Assignee: "a", UpdatedAt: recent},
+		{ID: "x-landlabel", Labels: []string{"bops:landing"}, UpdatedAt: old},
+		{ID: "x-landheld", Labels: []string{"bops:landing"}, UpdatedAt: recent}, // a held ref is judged by its age, as bops stale does
+	}
+	refs := map[string]lock.Ref{
+		"x-oldref":   {ID: "x-oldref", Message: lock.Message{State: lock.StateHeld, At: old}},
+		"x-newref":   {ID: "x-newref", Message: lock.Message{State: lock.StateHeld, At: recent}},
+		"x-landref":  {ID: "x-landref", Message: lock.Message{State: lock.StateLanding, At: old}},
+		"x-future":   {ID: "x-future", Message: lock.Message{State: lock.StateHeld, At: now.Add(time.Hour)}},
+		"x-landheld": {ID: "x-landheld", Message: lock.Message{State: lock.StateHeld, At: old}},
+	}
+	live := map[string][]string{}
+	for _, id := range []string{"x-oldref", "x-newref", "x-ledgerold", "x-ledgernew", "x-landlabel", "x-landref", "x-future", "x-landheld"} {
+		live[id] = []string{"docs/"}
+	}
+	if unread := staleLive(live, inProgress, nil, false, lenv); len(unread) != 0 {
+		t.Errorf("claim refs unread, yet stale = %v", unread)
+	}
+	got := staleLive(live, inProgress, refs, true, lenv)
+	for id, want := range map[string]bool{"x-oldref": true, "x-newref": false, "x-ledgerold": true, "x-ledgernew": false, "x-landlabel": false, "x-landref": false, "x-future": false, "x-landheld": true} {
+		if got[id] != want {
+			t.Errorf("%s stale = %v, want %v", id, got[id], want)
+		}
+	}
+
+	order := []string{"x-ledgerold", "x-newref"}
+	if w := conflict("x-9", []string{"docs/a.md"}, live, order, "claimed", got); w != "touches: docs/a.md overlaps docs/ of claimed x-ledgerold (stale, still counted; see bops stale)" {
+		t.Errorf("stale conflict = %q", w)
+	}
+	if w := conflict("x-9", []string{"docs/a.md"}, live, order[1:], "claimed", got); w != "touches: docs/a.md overlaps docs/ of claimed x-newref" {
+		t.Errorf("fresh conflict = %q", w)
+	}
+}
+
+// Every spelling that widens to the whole repo warns, once per claim, and a
+// narrower path does not.
+func TestWholeRepoWarnings(t *testing.T) {
+	live := map[string][]string{
+		"x-star":   {"docs/", "*"},
+		"x-slash":  {"/"},
+		"x-escape": {"../other/x", ".."},
+		"x-brace":  {"{bops,docs}/x.go"},
+		"x-glob1":  {"[a-z]*/x"},
+		"x-narrow": {"bops/*.go", "docs/"},
+	}
+	order := []string{"x-brace", "x-escape", "x-glob1", "x-narrow", "x-slash", "x-star"}
+	got := wholeRepoWarnings(live, order)
+	want := []string{
+		"touches:{bops,docs}/x.go of claimed x-brace covers the whole repo",
+		"touches:../other/x of claimed x-escape covers the whole repo",
+		"touches:[a-z]*/x of claimed x-glob1 covers the whole repo",
+		"touches:/ of claimed x-slash covers the whole repo",
+		"touches:* of claimed x-star covers the whole repo",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("warnings = %q", got)
+	}
+	for k := range want {
+		if !strings.HasPrefix(got[k], want[k]) || !strings.HasSuffix(got[k], "leaves out every candidate that declares touches:") {
+			t.Errorf("warning %d = %q, want %q...", k, got[k], want[k])
+		}
 	}
 }
