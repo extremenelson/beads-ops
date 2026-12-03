@@ -1,6 +1,6 @@
 // Package forge answers questions about merge requests: has one merged, and
 // what commit is it at (SPEC.md §7), and, for github and gitlab, which ones a
-// text search finds (Searcher). Nothing else in bops knows what a pull
+// text search finds and which are the newest (Searcher). Nothing else in bops knows what a pull
 // request is. Forge CLIs are the only way in, so no token handling
 // lives here.
 package forge
@@ -72,6 +72,13 @@ type Searcher interface {
 	// SearchMRs returns the merge requests of this repository, in any
 	// state, that the forge's text search finds for text (a bead id).
 	SearchMRs(ctx context.Context, text string) ([]MR, error)
+	// RecentMRs returns up to SearchLimit merge requests of this
+	// repository, in any state, newest first (github: by creation; gitlab:
+	// by last update). It is a plain listing, not the search index, so a
+	// caller matching it locally finds one that names a bead only in its
+	// source branch, which a search of titles and descriptions misses. A
+	// full page is not an error: older ones are simply not listed.
+	RecentMRs(ctx context.Context) ([]MR, error)
 }
 
 // Runner executes an external command and returns stdout.
@@ -349,28 +356,41 @@ func login(s string) string {
 // SearchMRs runs gh pr list --search, the forge's search of titles and
 // bodies (not comments), for text as a phrase.
 func (g *github) SearchMRs(ctx context.Context, text string) ([]MR, error) {
+	mrs, err := g.list(ctx, "--search", `"`+strings.ReplaceAll(text, `"`, "")+`" in:title,body`)
+	if err == nil && len(mrs) >= SearchLimit {
+		return mrs, ErrIncomplete
+	}
+	return mrs, err
+}
+
+// RecentMRs runs gh pr list without a search: the newest pull requests by
+// creation, read from the API's listing rather than the search index (and
+// not counted against its rate limit).
+func (g *github) RecentMRs(ctx context.Context) ([]MR, error) {
+	return g.list(ctx)
+}
+
+// list runs gh pr list over every state, with extra arguments.
+func (g *github) list(ctx context.Context, extra ...string) ([]MR, error) {
 	if g.repo == "" {
 		return nil, noRepo(g.host)
 	}
 	if strings.Count(g.repo, "/") != 1 {
 		return nil, fmt.Errorf("%w: the lock remote's URL path %s on %s is not owner/repo, which gh needs", ErrCannotSearch, g.repo, g.host)
 	}
-	out, err := g.run(ctx, "gh", "pr", "list", "--repo", g.host+"/"+g.repo, "--state", "all",
-		"--search", `"`+strings.ReplaceAll(text, `"`, "")+`" in:title,body`, "--limit", strconv.Itoa(SearchLimit),
-		"--json", "url,title,headRefName,state,author,mergedAt")
+	args := append([]string{"pr", "list", "--repo", g.host + "/" + g.repo, "--state", "all"}, extra...)
+	out, err := g.run(ctx, "gh", append(args, "--limit", strconv.Itoa(SearchLimit),
+		"--json", "url,title,headRefName,state,author,mergedAt")...)
 	if err != nil {
 		return nil, err
 	}
 	var hits []githubSearchHit
 	if err := json.Unmarshal(out, &hits); err != nil {
-		return nil, fmt.Errorf("decode pull request search: %w", err)
+		return nil, fmt.Errorf("decode pull request list: %w", err)
 	}
 	mrs := make([]MR, 0, len(hits))
 	for _, h := range hits {
 		mrs = append(mrs, MR{URL: h.URL, Title: h.Title, Branch: h.HeadRefName, State: strings.ToLower(h.State), Author: login(h.Author.Login), MergedAt: mergedAt(h.MergedAt)})
-	}
-	if len(hits) >= SearchLimit {
-		return mrs, ErrIncomplete
 	}
 	return mrs, nil
 }
@@ -445,10 +465,26 @@ type gitlabSearchHit struct {
 // SearchMRs asks the merge requests API to search titles and descriptions
 // for text, in every state.
 func (g *gitlab) SearchMRs(ctx context.Context, text string) ([]MR, error) {
+	mrs, err := g.list(ctx, url.Values{"search": {text}})
+	if err == nil && len(mrs) >= SearchLimit {
+		return mrs, ErrIncomplete
+	}
+	return mrs, err
+}
+
+// RecentMRs asks the merge requests API, without a search, for the most
+// recently updated ones in every state.
+func (g *gitlab) RecentMRs(ctx context.Context) ([]MR, error) {
+	return g.list(ctx, url.Values{"order_by": {"updated_at"}})
+}
+
+// list asks the merge requests API for one page of q, in every state.
+func (g *gitlab) list(ctx context.Context, q url.Values) ([]MR, error) {
 	if g.repo == "" {
 		return nil, noRepo(g.host)
 	}
-	q := url.Values{"state": {"all"}, "search": {text}, "per_page": {strconv.Itoa(SearchLimit)}}
+	q.Set("state", "all")
+	q.Set("per_page", strconv.Itoa(SearchLimit))
 	out, err := g.run(ctx, "glab", "api", "--hostname", g.host,
 		fmt.Sprintf("projects/%s/merge_requests?%s", url.PathEscape(g.repo), q.Encode()))
 	if err != nil {
@@ -456,7 +492,7 @@ func (g *gitlab) SearchMRs(ctx context.Context, text string) ([]MR, error) {
 	}
 	var hits []gitlabSearchHit
 	if err := json.Unmarshal(out, &hits); err != nil {
-		return nil, fmt.Errorf("decode merge request search: %w", err)
+		return nil, fmt.Errorf("decode merge request list: %w", err)
 	}
 	mrs := make([]MR, 0, len(hits))
 	for _, h := range hits {
@@ -465,9 +501,6 @@ func (g *gitlab) SearchMRs(ctx context.Context, text string) ([]MR, error) {
 			state = "open"
 		}
 		mrs = append(mrs, MR{URL: h.WebURL, Title: h.Title, Branch: h.SourceBranch, State: state, Author: login(h.Author.Username), MergedAt: mergedAt(h.MergedAt)})
-	}
-	if len(hits) >= SearchLimit {
-		return mrs, ErrIncomplete
 	}
 	return mrs, nil
 }

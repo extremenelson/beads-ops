@@ -26,9 +26,11 @@ type GCOpts struct {
 	// or merged merge requests naming the bead of each orphan, or of each
 	// closed bead whose ref is newer than its last ledger change, that shows
 	// no other work. Nil, or a forge that cannot search, skips that with a
-	// warning.
+	// warning. A preview lists the forge's newest merge requests once; a real
+	// run lists them again with each ref's search under its lock.
 	Forge forge.Forge
-	// ForgeClock bounds one forge search; zero means 20 s.
+	// ForgeClock bounds one forge search, and the listing beside it; zero
+	// means 20 s.
 	ForgeClock time.Duration
 }
 
@@ -579,9 +581,10 @@ func (e *Env) gcOne(ctx context.Context, c gcCandidate, g *GCRef, warnings *[]st
 		}
 	}
 	if again.work {
-		// The branches are listed afresh: one pushed since the first read
-		// keeps the ref.
+		// The branches, and the forge's newest merge requests, are listed
+		// afresh: one pushed or opened since the first read keeps the ref.
 		w.listed = false
+		w.fs.fresh()
 		keep, unread := e.gcCheckWork(ctx, again, w, true)
 		switch {
 		case unread != "":
