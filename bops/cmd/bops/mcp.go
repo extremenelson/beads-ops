@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/gen"
+	"github.com/extremenelson/beads-ops/bops/internal/lock"
 	"github.com/extremenelson/beads-ops/bops/internal/manifest"
 	"github.com/extremenelson/beads-ops/bops/internal/mcp"
 )
@@ -60,7 +61,7 @@ func cmdServeMCP(m *manifest.Manifest, rest []string, stdin io.Reader, stdout, s
 			c, _ := m.Lookup(name)
 			argv, in, err := mcpArgv(c, args)
 			if err != nil {
-				return err.Error(), true
+				return lock.Scrub(err.Error()), true
 			}
 			return runSelf(ctx, self, argv, in)
 		},
@@ -223,17 +224,21 @@ func runSelf(ctx context.Context, self string, argv []string, in *string) (strin
 	if err != nil {
 		var ee *exec.ExitError
 		if !errors.As(err, &ee) {
-			return "bops " + strings.Join(argv, " ") + ": " + err.Error(), true
+			return "bops " + strings.Join(argv, " ") + ": " + lock.Scrub(err.Error()), true
 		}
 		code = ee.ExitCode()
 	}
 	text := strings.TrimSpace(out.String())
 	var compact bytes.Buffer
 	if json.Compact(&compact, []byte(text)) == nil {
-		text = compact.String()
+		// The child scrubbed the errors and warnings in its document, and
+		// scrubbing JSON as text could cut it at a bead title.
+		return compact.String(), code != exitVerdict && code != exitNegative
 	}
 	if text == "" {
 		text = strings.TrimSpace(errb.String())
 	}
-	return text, code != exitVerdict && code != exitNegative
+	// Text that is not the child's JSON (a usage error, a panic on stderr) is
+	// scrubbed here, as nothing upstream did.
+	return lock.Scrub(text), code != exitVerdict && code != exitNegative
 }

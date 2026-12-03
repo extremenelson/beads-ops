@@ -1861,3 +1861,28 @@ func TestShowText(t *testing.T) {
 		t.Errorf("a safe rune split at the cut: %s", cut)
 	}
 }
+
+// A URL's credentials go whole: userinfo up to the last @ before the path, and
+// a query parameter that carries a token.
+func TestScrubURLCredentials(t *testing.T) {
+	for in, want := range map[string]string{
+		"fatal: 'https://u:p@ss@h/r' not found":                                  "fatal: 'https://***@h/r' not found",
+		"fatal: unable to access 'https://u:it's@h/r/': 403":                     "fatal: unable to access 'https://***@h/r/': 403",
+		"bd dolt push: git+https://ci:tok@h/r.git and ssh://git@h2/r":            "bd dolt push: git+https://***@h/r.git and ssh://***@h2/r",
+		"GET https://h/r.git/info/refs?access_token=SECRET&x=1":                  "GET https://h/r.git/info/refs?access_token=***&x=1",
+		"fatal: 'https://h/r?private_token=SECRET' failed":                       "fatal: 'https://h/r?private_token=***' failed",
+		"https://h/api?TOKEN=SECRET#frag":                                        "https://h/api?TOKEN=***#frag",
+		"https://h/o?refresh_token=SECRET&api_key=SECRET&X-Amz-Signature=SECRET": "https://h/o?refresh_token=***&api_key=***&X-Amz-Signature=***",
+		// Not credentials: an @ in a path or query, a query without a secret, plain prose.
+		"fetch https://h/r@v1?service=git-upload-pack": "fetch https://h/r@v1?service=git-upload-pack",
+		"see http://h?q=a@b and http://h#x@y":          "see http://h?q=a@b and http://h#x@y",
+		"mail me@example.com about it":                 "mail me@example.com about it",
+	} {
+		if got := Scrub(in); got != want {
+			t.Errorf("Scrub(%q) = %q, want %q", in, got, want)
+		}
+		if got := Scrub(Scrub(in)); got != want {
+			t.Errorf("Scrub twice (%q) = %q, want %q", in, got, want)
+		}
+	}
+}

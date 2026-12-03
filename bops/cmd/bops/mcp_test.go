@@ -237,3 +237,28 @@ func must(b []byte, err error) []byte {
 	}
 	return b
 }
+
+// A tool's JSON comes back whole, even with text Scrub would cut (a header
+// name and colon in a bead title); anything else it printed is scrubbed.
+func TestRunSelfScrubsOnlyNonJSON(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	dir := t.TempDir()
+	script := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	doc := `{"ok":true,"title":"Fix authorization: handle 401","url":"https://h/r?token=x"}`
+	got, isErr := runSelf(t.Context(), script("json", "printf '%s\\n' '"+doc+"'"), nil, nil)
+	if isErr || got != doc {
+		t.Errorf("JSON = %q, error %v; want it unchanged, as a result", got, isErr)
+	}
+	got, isErr = runSelf(t.Context(), script("stderr", "echo 'fatal: https://ci:s3cret@h/r failed' >&2; exit 1"), nil, nil)
+	if !isErr || strings.Contains(got, "s3cret") || !strings.Contains(got, "https://***@h/r") {
+		t.Errorf("stderr = %q, error %v; want it scrubbed, as an error", got, isErr)
+	}
+}
