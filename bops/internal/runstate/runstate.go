@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -212,6 +213,12 @@ type Store struct {
 	run      *Run
 	locked   bool
 	token    string // proves the lock file on disk is this Store's
+	// pruneStuck is set whenever a busy LockBead could not take the prune
+	// gate shared: its wait ran out (a stopped prune), or the gate cannot be
+	// used at all (no gate on Windows, one that cannot be opened). While it
+	// is set, later ones in this process try the gate without waiting; it is
+	// cleared once one takes the gate.
+	pruneStuck atomic.Bool
 }
 
 // locate finds the clone and worktree containing dir. Outside a git
@@ -720,6 +727,10 @@ func (s *Store) Matches(run, id string, expect Entry) bool {
 // ErrBeadBusy is LockBead's answer when another process holds the bead.
 var ErrBeadBusy = errors.New("another bops process on this machine is working on this bead")
 
+// errLockFileReplaced is lockFile's busy answer when the path kept naming a
+// new file each time it locked one: something else keeps removing it.
+var errLockFileReplaced = fmt.Errorf("%w: its lock file keeps being replaced", ErrBeadBusy)
+
 // ErrBeadLockUnsupported is LockBead's answer when the state directory's file
 // system has no file locks (some network and FUSE mounts).
 var ErrBeadLockUnsupported = errors.New("the state directory's file system does not support file locks")
@@ -727,9 +738,14 @@ var ErrBeadLockUnsupported = errors.New("the state directory's file system does 
 // LockBead takes this clone's lock on bead id for as long as the caller works
 // on it, network calls included, so two bops processes sharing the clone
 // (two worktrees, or two sessions in one checkout, which share its run) never
-// write one bead's claim at once (bops-yph). It never waits: a held lock is
-// ErrBeadBusy. The operating system releases it when the process exits, so a
-// crash leaves nothing to clean up. Call the returned function to release it.
+// write one bead's claim at once (bops-yph). A held lock is ErrBeadBusy:
+// when the lock is busy it waits only for any prune holding the prune gate,
+// up to pruneGateWait, and tries once more, so a prune that has the file
+// locked for a moment is not taken for a holder; once a wait runs out (a
+// stopped prune), later calls in this process do not wait until the gate
+// is free. The operating system releases
+// it when the process exits, so a crash leaves nothing to clean up. Call the
+// returned function to release it.
 //
 // The file is named by a digest of the id, so every name is short and plain:
 // no id is a device name on Windows (nul, con), too long for the file
@@ -742,8 +758,33 @@ func (s *Store) LockBead(id string) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
+	release, err := lockFile(path)
+	if !errors.Is(err, ErrBeadBusy) || errors.Is(err, errLockFileReplaced) {
+		return release, err
+	}
+	// A prune locks each file it may remove for a moment, which is not
+	// another bops process working on the bead, yet gc, sweep and sync try a
+	// bead once and would defer it. Wait for any prune to finish and look
+	// again: with the gate held shared no prune holds a bead's file, so busy
+	// now is a real holder.
+	wait := pruneGateWait
+	if s.pruneStuck.Load() {
+		wait = 0
+	}
+	done, ok := shareAfterPrune(s.dir, wait)
+	s.pruneStuck.Store(!ok)
+	if !ok {
+		return nil, err
+	}
+	defer done()
 	return lockFile(path)
 }
+
+// pruneGateWait bounds how long a busy LockBead waits for a prune to finish.
+// A prune locks only files, and briefly, so this is ample unless the pruning
+// process is stopped; LockBead then answers busy, as it did before the gate.
+// Tests shorten it.
+var pruneGateWait = 500 * time.Millisecond
 
 // beadLockPath is the lock file for bead id in the state directory dir.
 func beadLockPath(dir, id string) string {
@@ -757,7 +798,8 @@ var beadLockName = regexp.MustCompile(`^[0-9a-f]{32}\.lock$`)
 
 // PruneBeadLocks removes the lock files of beads no run in this clone holds,
 // which would otherwise pile up, one per bead ever touched (bops-exb). It
-// never waits: a file another process has locked is left for a later prune.
+// never waits: a file another process has locked is left for a later prune,
+// and so is a file it meets while a busy LockBead is looking again.
 // It removes a file only while holding its lock, and LockBead re-checks after
 // locking that its path still names the file it locked, so no two processes
 // of this version hold one bead's lock on two files. An older bops does not
@@ -792,13 +834,23 @@ func (s *Store) PruneBeadLocks() (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	// The gate tells a busy LockBead that its bead may be held only by this
+	// prune, so it waits rather than defer the bead. It is held around each
+	// file, so that wait is one file's work. A busy gate is a LockBead
+	// looking again, or another prune: leave that file to a later prune.
+	gate := openPruneGate(s.dir)
+	defer gate.close()
 	n := 0
 	var first error
 	for _, e := range entries {
 		if keep[e.Name()] || !beadLockName.MatchString(e.Name()) {
 			continue
 		}
+		if !gate.hold() {
+			continue
+		}
 		removed, err := pruneLockFile(filepath.Join(dir, e.Name()))
+		gate.release()
 		if removed {
 			n++
 		}

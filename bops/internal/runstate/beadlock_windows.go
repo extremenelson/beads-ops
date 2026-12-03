@@ -5,6 +5,7 @@ package runstate
 import (
 	"errors"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -71,3 +72,17 @@ func lockError(err error) error {
 // bead unlockable for as long as some process holds it; the files are empty
 // (bops-exb).
 func pruneLockFile(string) (bool, error) { return false, nil }
+
+// The prune gate has nothing to guard on Windows, where a prune locks no
+// file: a prune holds nothing, and a busy LockBead does not look again.
+type pruneGate struct{}
+
+func openPruneGate(string) *pruneGate { return nil }
+
+func (*pruneGate) hold() bool { return true }
+
+func (*pruneGate) release() {}
+
+func (*pruneGate) close() {}
+
+func shareAfterPrune(string, time.Duration) (func(), bool) { return nil, false }
