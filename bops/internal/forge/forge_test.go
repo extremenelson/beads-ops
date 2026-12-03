@@ -425,3 +425,28 @@ func TestExecDoesNotWaitOnAChildHoldingOutput(t *testing.T) {
 		t.Errorf("Exec waited %v on a lingering child", d)
 	}
 }
+
+// RecentMRs is a plain listing, not a search: gh pr list with no --search,
+// the GitLab API ordered by update. A full page is not ErrIncomplete.
+func TestRecentMRs(t *testing.T) {
+	ctx := context.Background()
+	gh := `gh pr list --repo github.com/o/r --state all --limit 100 --json url,title,headRefName,state,author,mergedAt`
+	page := "[" + strings.TrimSuffix(strings.Repeat(`{"url":"u","headRefName":"work/x-1","state":"OPEN"},`, SearchLimit), ",") + "]"
+	got, err := searcher(t, "github", "https://github.com/o/r", &stub{out: map[string]string{gh: page}}).RecentMRs(ctx)
+	if err != nil || len(got) != SearchLimit || got[0] != (MR{URL: "u", Branch: "work/x-1", State: "open"}) {
+		t.Errorf("github: %d results, %v", len(got), err)
+	}
+	gl := "glab api --hostname gitlab.com projects/g%2Fp/merge_requests?order_by=updated_at&per_page=100&state=all"
+	got, err = searcher(t, "gitlab", "https://gitlab.com/g/p", &stub{out: map[string]string{gl: `[{"web_url":"w","source_branch":"fix/x-1","state":"opened"}]`}}).RecentMRs(ctx)
+	if err != nil || !reflect.DeepEqual(got, []MR{{URL: "w", Branch: "fix/x-1", State: "open"}}) {
+		t.Errorf("gitlab: %+v, %v", got, err)
+	}
+	// The same refusals as a search: no CLI is run.
+	s := &stub{out: map[string]string{}}
+	if _, err := searcher(t, "github", "https://github.com/o/r/x", s).RecentMRs(ctx); !errors.Is(err, ErrCannotSearch) || len(s.calls) != 1 {
+		t.Errorf("github without owner/repo: %v, calls %v", err, s.calls)
+	}
+	if _, err := searcher(t, "gitlab", "https://gitlab.com/g/p", &stub{out: map[string]string{gl: "<html>"}}).RecentMRs(ctx); err == nil {
+		t.Error("gitlab: bad JSON returned no error")
+	}
+}

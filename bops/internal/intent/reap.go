@@ -32,9 +32,14 @@ type ReapOpts struct {
 	// Forge, when it is a forge.Searcher, is asked for open or merged merge
 	// requests naming each claim that has no other evidence, and again after
 	// its takeover. Nil, or a forge that cannot search (none), skips that and
-	// says so in a warning.
+	// says so in a warning. A run makes one listing of the forge's newest
+	// merge requests (RecentMRs), when the first claim reaches the forge,
+	// and one search (SearchMRs) for each such claim; a real run lists and
+	// searches once more after each takeover; after the first call that
+	// fails, none.
 	Forge forge.Forge
-	// ForgeClock bounds one forge search; zero means 20 s.
+	// ForgeClock bounds one forge search, and the listing beside it; zero
+	// means 20 s.
 	ForgeClock time.Duration
 }
 
@@ -150,8 +155,8 @@ const ReapNotSeen = "worktrees on other machines, and other clones on this one, 
 const (
 	takeoverClock = 90 * time.Second
 	recheckClock  = 30 * time.Second // the evidence read between the two
-	// forgeClock bounds one forge search. One that does not answer in time
-	// keeps the claim.
+	// forgeClock bounds one forge search, and the listing run beside it. One
+	// that does not answer in time keeps the claim.
 	forgeClock   = 20 * time.Second
 	releaseClock = 60 * time.Second
 	reapReserve  = takeoverClock + recheckClock + forgeClock + releaseClock
@@ -199,7 +204,8 @@ var mrRef = regexp.MustCompile(`(` + mrURL.String() +
 // hold of a live worktree of this clone, a branch whose name carries the
 // bead's id: on the lock remote or origin, local, or checked out (or named by
 // the path of a detached worktree) in this clone, or an open or merged merge
-// request on the forge whose title or branch carries the id. A forge search
+// request on the forge whose title or branch carries the id, found by a
+// search or by the run's listing of the newest ones. A forge search
 // that fails, times out or may have missed some is evidence too. A claim with
 // any evidence is kept and listed with what was found, for a person to decide.
 //
@@ -626,9 +632,15 @@ func timeFor(ctx context.Context) bool {
 type forgeSearch struct {
 	s     forge.Searcher
 	clock time.Duration // zero means forgeClock; never more
-	// unanswered is the first search that failed or timed out; later ones
-	// are not made, so a dead forge costs one clock, not one per claim.
+	// unanswered is the first search or listing that failed or timed out;
+	// later ones are not made, so a dead forge costs one clock, not one per claim.
 	unanswered error
+	// recent is the forge's listing of its newest merge requests, read once
+	// (listed) and matched locally for every claim, so one that names a
+	// bead only in its source branch is found; fresh drops it, so the
+	// search after a takeover reads it anew.
+	recent []forge.MR
+	listed bool
 	// mergedOnly reports whether the last search's evidence was merged merge
 	// requests only: no open one, none in a state this code does not know,
 	// and no unanswered search. Only then may --forge none release the claim
@@ -666,15 +678,46 @@ func (f *forgeSearch) timeFor(ctx context.Context) bool {
 	return !ok || time.Until(dl) >= f.clockOr()
 }
 
-// evidence asks the forge for merge requests naming id and lists the ones
-// not closed unmerged whose title or source branch carries it. With claimed
+// fresh makes the next evidence read the forge's listing again.
+func (f *forgeSearch) fresh() { f.recent, f.listed = nil, false }
+
+// listing starts the forge's listing, unless one since fresh is at hand,
+// beside the caller's search on the same clock, so neither waits on the
+// other; wait returns it. A failed listing is not kept: the caller's
+// unanswered stops the run's later calls.
+func (f *forgeSearch) listing(ctx context.Context) (wait func() ([]forge.MR, error)) {
+	if f.listed {
+		return func() ([]forge.MR, error) { return f.recent, nil }
+	}
+	done := make(chan struct{})
+	var recent []forge.MR
+	var err error
+	go func() {
+		defer close(done)
+		recent, err = f.s.RecentMRs(ctx)
+	}()
+	return func() ([]forge.MR, error) {
+		<-done
+		if err != nil {
+			return nil, fmt.Errorf("forge listing: %w", err)
+		}
+		f.recent, f.listed = recent, true
+		return recent, nil
+	}
+}
+
+// evidence asks the forge for merge requests naming id, by a search and by
+// the run's one listing of its newest merge requests (listing), and lists
+// the ones not closed unmerged whose title or source branch carries it. With claimed
 // set, a merged one counts only if it merged after the claim was made
 // (claimed's answer, less claimSkew): one merged before is an earlier
 // claim's work, as on a reopened bead or an epic whose child merged, and
 // would keep the claim for good. Either time unknown counts it. The forge's
 // search matches titles and descriptions, so one that names id only in its
-// branch is not found. A search that fails, times out, or hit its result
-// limit without such a match is evidence too: an unanswered forge keeps the
+// branch is found only by the listing: if it is among the newest
+// forge.SearchLimit. Both calls run at once on one clock. A search or listing that
+// fails or times out, or a search that hit its result limit, without such a
+// match is evidence too: an unanswered forge keeps the
 // claim. With no forge it finds nothing. cut is a search that failed because
 // ctx itself ended: no answer, and no reason to doubt the forge.
 func (f *forgeSearch) evidence(ctx context.Context, id string, claimed func() time.Time) (ev []string, cut bool) {
@@ -691,7 +734,19 @@ func (f *forgeSearch) evidence(ctx context.Context, id string, claimed func() ti
 	}
 	fctx, cancel := context.WithTimeout(ctx, f.clockOr())
 	defer cancel()
+	wait := f.listing(fctx)
 	mrs, err := f.s.SearchMRs(fctx, id)
+	recent, lerr := wait()
+	if err == nil || errors.Is(err, forge.ErrIncomplete) {
+		mrs = append(slices.Clip(mrs), recent...)
+		if lerr != nil {
+			err = lerr
+		}
+	}
+	if err != nil && !errors.Is(err, forge.ErrIncomplete) && ctx.Err() == nil {
+		// Even beside a match: later claims would ask a dead forge again.
+		f.unanswered = err
+	}
 	merged := 0
 	for _, m := range mrs {
 		// Closed unmerged is the one state that is not work; one this code
@@ -726,12 +781,13 @@ func (f *forgeSearch) evidence(ctx context.Context, id string, claimed func() ti
 		if ctx.Err() != nil {
 			return nil, true
 		}
-		if !errors.Is(err, forge.ErrIncomplete) { // a full page is an answer, just not a complete one
-			f.unanswered = err
-		}
 		return []string{unansweredAs(err) + lock.Scrub(err.Error())}, false
 	}
 	f.mergedOnly = len(ev) > 0 && merged == len(ev) && err == nil
+	if err != nil && !errors.Is(err, forge.ErrIncomplete) {
+		// A listing that failed beside a match: say why no override is offered.
+		ev = append(ev, unansweredAs(err)+lock.Scrub(err.Error()))
+	}
 	slices.Sort(ev)
 	return slices.Compact(ev), false
 }
@@ -975,7 +1031,9 @@ func (e *Env) reapOne(ctx context.Context, c StaleClaim, d *ReapDone, warnings *
 		// Under the bead lock, on its own clock: a merge request opened
 		// since the first search keeps the claim too.
 		// The claim judged is c's, not this run's takeover of it: claimed
-		// is the time the first search judged by.
+		// is the time the first search judged by. The listing is read
+		// again too: it may be minutes old.
+		fs.fresh()
 		ev, _ = fs.evidence(context.WithoutCancel(ctx), c.ID, claimed)
 	}
 	if len(ev) > 0 {

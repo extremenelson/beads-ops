@@ -26,6 +26,13 @@ type searchForge struct {
 	laterErr error
 	// onSearch, when set, runs at the start of each search.
 	onSearch func()
+	// recent answers RecentMRs, the listing, or recentErr fails it; listed
+	// counts the listings. recentLater, when set, answers every listing
+	// after the first. The listing runs beside a search, so it touches only
+	// these fields.
+	recent, recentLater []forge.MR
+	recentErr           error
+	listed              int
 }
 
 func (f *searchForge) Name() string                                   { return "fake" }
@@ -47,6 +54,14 @@ func (f *searchForge) SearchMRs(ctx context.Context, text string) ([]forge.MR, e
 		return f.later[text], f.err
 	}
 	return f.mrs[text], f.err
+}
+
+func (f *searchForge) RecentMRs(context.Context) ([]forge.MR, error) {
+	f.listed++
+	if f.recentLater != nil && f.listed > 1 {
+		return f.recentLater, f.recentErr
+	}
+	return f.recent, f.recentErr
 }
 
 const forkPR = "https://github.com/someone/fork/pull/9"
@@ -617,5 +632,146 @@ func TestReapTimesConservatively(t *testing.T) {
 	}
 	if len(out.WouldRelease) != 0 || keptEvidence(out)["x-raw"] == "" || keptEvidence(out)["x-bare"] == "" {
 		t.Fatalf("want both kept on the merge: %+v", out)
+	}
+}
+
+// A merge request that names the bead only in its source branch (from a fork,
+// or merged with its branch deleted) is not found by the forge's search of
+// titles and descriptions, but by the run's listing of its newest merge
+// requests, matched here: it keeps the claim.
+func TestReapKeepsAClaimNamedOnlyInAnMRsBranch(t *testing.T) {
+	_, b, bdB := reapWorld(t, "x-fork", "x-gone", "x-closed", "x-idle")
+	claim := time.Now().UTC().Add(-3 * time.Hour)
+	claimedAt(bdB, "x-gone", claim)
+	f := &searchForge{recent: []forge.MR{
+		{URL: forkPR, Title: "Some work", Branch: "work/x-fork", State: "open"},
+		{URL: "https://github.com/o/r/pull/3", Title: "fix the thing", Branch: "fix/x-gone", State: "merged", MergedAt: claim.Add(time.Hour)},
+		{URL: "https://github.com/o/r/pull/4", Title: "an attempt", Branch: "work/x-closed", State: "closed"},
+		{URL: "https://github.com/o/r/pull/5", Title: "unrelated", Branch: "main", State: "open"},
+	}}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept := keptEvidence(out)
+	if kept["x-fork"] != "mr "+forkPR+" (open, found on the forge)" {
+		t.Errorf("x-fork evidence = %q", kept["x-fork"])
+	}
+	if kept["x-gone"] != "mr https://github.com/o/r/pull/3 (merged, found on the forge)"+override("x-gone") {
+		t.Errorf("x-gone evidence = %q", kept["x-gone"])
+	}
+	if got := reapIDs(out.WouldRelease); got != "x-closed,x-idle" {
+		t.Errorf("would_release = %q, want x-closed,x-idle", got)
+	}
+
+	// The real run keeps it too.
+	out, err = intent.Reap(bg, b.env, intent.ReapOpts{Forge: f, Only: []string{"x-fork"}})
+	if err != nil || !out.Negative() || keptEvidence(out)["x-fork"] == "" || len(out.Released) != 0 || bdB.wrote("x-fork") {
+		t.Fatalf("real run: err = %v, %+v", err, out)
+	}
+}
+
+// The forge calls a run makes: one listing, read on the first claim that
+// reaches the forge and matched for every later one, plus a search per such
+// claim; after each takeover one more of each. A claim other evidence keeps,
+// or a run with none to search, asks nothing.
+func TestReapForgeCallsPerRun(t *testing.T) {
+	a, b, _ := reapWorld(t, "x-1", "x-2", "x-3", "x-branch")
+	pushBranch(t, a, "work/x-branch")
+	f := &searchForge{}
+	if _, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: f}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.asked) != 3 || f.listed != 1 {
+		t.Errorf("preview: %d searches %v, %d listings; want 3 and 1", len(f.asked), f.asked, f.listed)
+	}
+
+	f = &searchForge{}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{Forge: f, Only: []string{"x-1", "x-2"}})
+	if err != nil || reapIDs(out.Released) != "x-1,x-2" {
+		t.Fatalf("err = %v, %+v", err, out)
+	}
+	// 2 searches and 1 listing before, then 1 of each after each takeover.
+	if len(f.asked) != 4 || f.listed != 3 {
+		t.Errorf("real run: %d searches %v, %d listings; want 4 and 3", len(f.asked), f.asked, f.listed)
+	}
+
+	f = &searchForge{}
+	if _, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: f, Only: []string{"x-branch"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.asked) != 0 || f.listed != 0 {
+		t.Errorf("a claim a branch keeps: %d searches, %d listings", len(f.asked), f.listed)
+	}
+}
+
+// A listing that fails keeps the claim, as a failed search does, and the run
+// asks the forge no more.
+func TestReapKeepsTheClaimWhenTheListingFails(t *testing.T) {
+	_, b, bdB := reapWorld(t, "x-1", "x-2")
+	f := &searchForge{recentErr: errors.New("gh: HTTP 502")}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{Forge: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := keptEvidence(out)
+	if len(out.Released) != 0 || ev["x-1"] != "forge unanswered, so kept: forge listing: gh: HTTP 502" ||
+		!strings.Contains(ev["x-2"], "an earlier search failed: forge listing: gh: HTTP 502") || !slices.Contains(out.Warnings, intent.ReapForgeUnanswered) {
+		t.Fatalf("%+v", out)
+	}
+	if len(f.asked) != 1 || f.listed != 1 || bdB.wrote("x-1") {
+		t.Errorf("asked %v, listed %d", f.asked, f.listed)
+	}
+}
+
+// A listing that fails beside a match the search found still stops the
+// run's later forge calls, and offers no override: the claim may have more.
+func TestReapStopsAskingAfterAFailedListingBesideAMatch(t *testing.T) {
+	_, b, _ := reapWorld(t, "x-1", "x-2")
+	f := &searchForge{recentErr: errors.New("gh: HTTP 502"), mrs: map[string][]forge.MR{
+		"x-1": {{URL: "https://github.com/o/r/pull/3", Title: "x-1", State: "merged"}}}}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := keptEvidence(out)
+	if ev["x-1"] != "forge unanswered, so kept: forge listing: gh: HTTP 502;mr https://github.com/o/r/pull/3 (merged, found on the forge)" || !strings.Contains(ev["x-2"], "an earlier search failed") {
+		t.Fatalf("%+v", out)
+	}
+	if len(f.asked) != 1 || f.listed != 1 {
+		t.Errorf("asked %v, listed %d", f.asked, f.listed)
+	}
+}
+
+// A merge request opened from a fork between the first listing and the
+// takeover, named only in its branch, keeps the claim: the listing is read
+// again under the bead lock.
+func TestReapListsAgainAfterTheTakeover(t *testing.T) {
+	_, b, bdB := reapWorld(t, "x-1")
+	f := &searchForge{recentLater: []forge.MR{{URL: forkPR, Title: "work", Branch: "x-1-fix", State: "open"}}}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{Forge: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Failed) != 1 || out.Failed[0].Outcome != intent.OutcomeHeld || !strings.Contains(out.Failed[0].Detail, "taken over, then found work: mr "+forkPR) {
+		t.Fatalf("want the claim held after the takeover: %+v", out)
+	}
+	if bdB.beads["x-1"].Status != "in_progress" {
+		t.Errorf("ledger = %+v", bdB.beads["x-1"])
+	}
+}
+
+// The listing holds other beads' merge requests too: one whose branch or
+// title names a neighbouring id (x-10 for x-1, the sibling x-5.3 for x-5.2)
+// is not this claim's work.
+func TestReapIgnoresAnotherBeadsMRInTheListing(t *testing.T) {
+	_, b, _ := reapWorld(t, "x-1", "x-5.2")
+	f := &searchForge{recent: []forge.MR{
+		{URL: "https://github.com/o/r/pull/7", Title: "x-10 work", Branch: "work/x-10", State: "open"},
+		{URL: "https://github.com/o/r/pull/8", Title: "x-5.3: sibling", Branch: "feature-x", State: "open"},
+	}}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: f})
+	if err != nil || reapIDs(out.WouldRelease) != "x-1,x-5.2" {
+		t.Fatalf("err = %v, %+v", err, out)
 	}
 }

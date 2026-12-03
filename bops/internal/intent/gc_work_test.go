@@ -318,3 +318,46 @@ func TestGCOnlyListsAFailedRefOnce(t *testing.T) {
 		t.Fatalf("%+v", out)
 	}
 }
+
+// gc reads reap's forge evidence, the listing included: a merge request that
+// names the bead only in its branch keeps the ref. A preview lists once; a
+// real run lists again under each ref's lock, so one opened since counts.
+func TestGCKeepsARefNamedOnlyInAnMRsBranch(t *testing.T) {
+	a, _, g, _ := gcWorld(t)
+	gone := forge.MR{URL: forkPR, Title: "some work", Branch: "work/x-gone", State: "open"}
+	f := &searchForge{recent: []forge.MR{gone}}
+	out, err := intent.GC(bg, g.env, intent.GCOpts{DryRun: true, Forge: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := gcKeptDetail(out, "x-gone"); !strings.Contains(d, "mr "+forkPR) || f.listed != 1 {
+		t.Fatalf("x-gone kept detail = %q, %d listings: %+v", d, f.listed, out)
+	}
+	f = &searchForge{recent: []forge.MR{gone}}
+	out, err = intent.GC(bg, g.env, intent.GCOpts{Forge: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := gcKeptDetail(out, "x-gone"); !strings.Contains(d, "mr "+forkPR) || liveSHA(t, a, "x-gone") == "" {
+		t.Fatalf("x-gone kept detail = %q: %+v", d, out)
+	}
+	if f.listed != len(f.asked) {
+		t.Errorf("a real run lists with each search: %d listings, searches %v", f.listed, f.asked)
+	}
+}
+
+// A listing that fails keeps the ref, as a failed search does.
+func TestGCKeepsRefsWhenTheListingFails(t *testing.T) {
+	a, _, g, _ := gcWorld(t)
+	f := &searchForge{recentErr: errors.New("gh: HTTP 502")}
+	out, err := intent.GC(bg, g.env, intent.GCOpts{Forge: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := gcKeptDetail(out, "x-orphan") + gcKeptDetail(out, "x-gone"); !strings.Contains(d, "forge unanswered") || !strings.Contains(d, "forge listing: gh: HTTP 502") {
+		t.Errorf("kept details = %q", d)
+	}
+	if liveSHA(t, a, "x-orphan") == "" || liveSHA(t, a, "x-gone") == "" || !slices.Contains(out.Warnings, intent.GCForgeUnanswered) {
+		t.Errorf("refs or warning: %+v", out)
+	}
+}
