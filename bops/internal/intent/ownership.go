@@ -644,7 +644,9 @@ func (o *ClaimOut) fail(err error) (*ClaimOut, error) {
 // (giveBackStuck).
 //
 // Every path, --force included, starts by taking the bead's lock (bops-yph).
-// A lost or refused claim names the bead `next` would offer instead.
+// A lost or refused claim names the bead `next` would offer instead. With
+// AvoidConflicts, a claim that succeeds warns on each live claim whose
+// touches: paths overlap the bead's (claimOverlaps); it is never refused.
 func Claim(ctx context.Context, env *Env, id string, force bool) (*ClaimOut, error) {
 	out, err := claimOne(ctx, env, id, force)
 	if err == nil && out != nil && out.Negative() {
@@ -658,6 +660,10 @@ func Claim(ctx context.Context, env *Env, id string, force bool) (*ClaimOut, err
 		env.fillPrevious(hctx, out.handoff.cur, out.handoff.prev, &out.Warnings)
 		cancel()
 		out.Previous, out.handoff = out.handoff.prev, nil
+	}
+	// held: a rerun after a lost answer, which checks again.
+	if err == nil && out != nil && (out.Outcome == OutcomeClaimed || out.Outcome == OutcomeHeld) && env.AvoidConflicts {
+		out.Warnings = append(out.Warnings, env.claimOverlaps(ctx, id)...)
 	}
 	return out, err
 }

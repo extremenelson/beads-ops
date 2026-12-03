@@ -187,6 +187,11 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 			continue
 		}
 		if err != nil || !out.Negative() {
+			if err == nil && (out.Outcome == OutcomeClaimed || out.Outcome == OutcomeHeld) && env.AvoidConflicts {
+				// The list was screened when next ran; a run racing this
+				// one may have won an overlapping bead since.
+				addWarnings(env.claimOverlaps(ctx, id))
+			}
 			return finish(out), err
 		}
 		skipped = append(skipped, ClaimSkip{ID: id, Outcome: out.Outcome, Holder: out.Holder, Reason: out.Reason, RefPending: out.RefPending})

@@ -27,7 +27,7 @@
 (def ^:private specs
   "Per command: whether it takes the bead id, how it takes text (:required
    on stdin, :optional on stdin with --file -), and each option's kind."
-  {"next" {:id? false :text nil :opts {:avoid-conflicts :bool, :caps :list, :include-unworkable :bool, :n :value, :pool :value} :required #{}}
+  {"next" {:id? false :text nil :opts {:avoid-conflicts :bool, :caps :list, :include-unworkable :bool, :n :value, :pending :list, :pool :value} :required #{}}
    "claim" {:id? :optional :text nil :opts {:avoid-conflicts :bool, :force :bool, :next :bool, :resume :bool} :required #{}}
    "note" {:id? true :text :required :opts {:op-id :value} :required #{}}
    "renew" {:id? true :text nil :opts {} :required #{}}
@@ -137,7 +137,7 @@
   (m/explain (output command) doc))
 
 (defn next
-  "What should I work on?. Runs `bops next`; returns {:exit :doc :err}.\n   opts: :avoid-conflicts (bool); :caps (string[]?); :include-unworkable (bool); :n (int); :pool (string?)."
+  "What should I work on?. Runs `bops next`; returns {:exit :doc :err}.\n   opts: :avoid-conflicts (bool); :caps (string[]?); :include-unworkable (bool); :n (int); :pending (string[]?); :pool (string?)."
   ([cfg] (next cfg {}))
   ([cfg opts] (call cfg "next" nil opts)))
 

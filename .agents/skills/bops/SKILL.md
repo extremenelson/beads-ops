@@ -50,7 +50,7 @@ Run `bops note` saying why, then `bops release <id> --reason <reason>`.
 | `blocked` | A dependency stops you | Becomes blocked |
 | `scope` | The bead is wrong or too big | Back to the pool after a cooldown |
 | `abandoned` | You give up | Same as `scope` |
-| `human` | A person must decide | Out of the pool until a person removes `needs-human` |
+| `human` | A person must decide | Out of the pool until a person clears `needs-human` |
 
 ## Closing
 
@@ -63,7 +63,7 @@ Do not close beads yourself. `bops sweep` previews landed beads with merged PRs;
 - **`lost`:** another run holds it now; `holder` says who. Stop and tell the person. A refused note's text is at `saved_to`.
 - **`sync` lists `lost_claims`:** taken over; stop work on them.
 - **`unreachable`, `git_auth`:** follow `retry` (`retry_after`: seconds to wait), or run the credential command in `error`. **`forge_refused`:** stop; report the forge's reason.
-- **`could not save run state`, `state lock`:** another `bops` process is busy; retry once, shortly.
+- **`could not save run state`, `state lock`:** another `bops` process is busy; retry once.
 - **`ref_contention`:** another `bops` process here has the bead briefly. Rerun after a few seconds, at most 3 times; a refused note's text is at `saved_to`.
 - **A write failed or lost its answer:** rerun it unchanged; if it landed, it answers `replayed: true`.
 - **`ledger_pending: true`:** you still own the bead. Run `bops sync`; report it if that does not clear it.
@@ -80,7 +80,7 @@ Exit codes: **0** done, or a read's verdict; **1** could not run: remote or ledg
 
 | Command | Kind | Intent |
 |---|---|---|
-| `bops next [--avoid-conflicts] [--caps] [--include-unworkable] [--n] [--pool]` | read | What should I work on? |
+| `bops next [--avoid-conflicts] [--caps] [--include-unworkable] [--n] [--pending] [--pool]` | read | What should I work on? |
 | `bops claim [<id>] [--avoid-conflicts] [--next] [--resume]` | write | Take this bead for this run |
 | `bops note <id> [--op-id] [--file <path>]` | write | Record where I am, keep the claim |
 | `bops renew <id>` | write | Heartbeat my claims, no comment |

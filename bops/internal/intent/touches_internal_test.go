@@ -173,7 +173,7 @@ func TestWholeRepoWarnings(t *testing.T) {
 		"x-narrow": {"bops/*.go", "docs/"},
 	}
 	order := []string{"x-brace", "x-escape", "x-glob1", "x-narrow", "x-slash", "x-star"}
-	got := wholeRepoWarnings(live, order)
+	got := wholeRepoWarnings(live, order, "claimed")
 	want := []string{
 		"touches:{bops,docs}/x.go of claimed x-brace covers the whole repo",
 		"touches:../other/x of claimed x-escape covers the whole repo",

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"regexp"
@@ -60,7 +61,8 @@ type Env struct {
 	// AvoidConflicts makes claim and claim --next pass next's
 	// --avoid-conflicts screen: claim --next's candidates and every
 	// next_candidate hint leave out beads whose touches: paths overlap a live
-	// claim's.
+	// claim's, and a claim that succeeds (by id or --next) re-reads the claim
+	// refs and warns on any overlap, never refusing.
 	AvoidConflicts bool
 	// ClaimSeed gives the seed that rotates claim --next's candidates next
 	// ranks alike (same priority and started-epic standing), so runs racing
@@ -903,6 +905,11 @@ type NextOpts struct {
 	// live claim's, or an earlier workable candidate's in this answer
 	// (advisory; a bead that declares none never conflicts).
 	AvoidConflicts bool
+	// Pending names beads an orchestrator has dispatched but whose claims
+	// have not landed: with AvoidConflicts their touches: paths screen
+	// candidates as a live claim's do ("pending" in why_not), and they are
+	// not offered themselves.
+	Pending []string
 	// claimsOnly limits AvoidConflicts to live claims, for claim's callers:
 	// they take one bead, so candidates do not screen each other.
 	claimsOnly bool
@@ -990,7 +997,15 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 		}
 		sort.Strings(liveOrder)
 		liveStale = staleLive(live, inProgress, claims, refsRead, lenv)
-		out.Warnings = append(out.Warnings, wholeRepoWarnings(live, liveOrder)...)
+		out.Warnings = append(out.Warnings, wholeRepoWarnings(live, liveOrder, "claimed")...)
+	}
+	var pending map[string][]string
+	var pendingOrder []string
+	var pendingNamed map[string]bool
+	if o.AvoidConflicts && len(o.Pending) > 0 {
+		pending, pendingNamed = env.pendingTouches(ctx, o.Pending, live, inProgress, ready, &out.Warnings)
+		pendingOrder = slices.Sorted(maps.Keys(pending))
+		out.Warnings = append(out.Warnings, wholeRepoWarnings(pending, pendingOrder, "pending")...)
 	}
 	type scored struct {
 		c Candidate
@@ -1025,8 +1040,15 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 			c.Workable = false
 			c.WhyNot = append(c.WhyNot, fmt.Sprintf("W14: claimed by %s", r.Actor))
 		}
+		if pendingNamed[i.ID] {
+			c.Workable = false
+			c.WhyNot = append(c.WhyNot, "pending: named in --pending")
+		}
 		if o.AvoidConflicts && len(c.Touches) > 0 {
 			if why := conflict(i.ID, c.Touches, live, liveOrder, "claimed", liveStale); why != "" {
+				c.Workable = false
+				c.WhyNot = append(c.WhyNot, why)
+			} else if why := conflict(i.ID, c.Touches, pending, pendingOrder, "pending", nil); why != "" {
 				c.Workable = false
 				c.WhyNot = append(c.WhyNot, why)
 			}

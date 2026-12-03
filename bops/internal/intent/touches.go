@@ -1,9 +1,15 @@
 package intent
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"path"
+	"slices"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/ledger"
 	"github.com/extremenelson/beads-ops/bops/internal/lock"
@@ -117,17 +123,18 @@ func staleLive(live map[string][]string, inProgress []ledger.Issue, refs map[str
 	return out
 }
 
-// wholeRepoWarnings warns, for each claim in live (in order) with a path
+// wholeRepoWarnings warns, for each bead in live (in order) with a path
 // that covers the whole repo, that it screens out every candidate declaring
-// touches:, which otherwise reads only as one why_not per candidate. The
-// text does not say whether the claim is stale (each why_not does), so it
-// stays the same across the repeated next runs of one claim --next.
-func wholeRepoWarnings(live map[string][]string, order []string) []string {
+// touches:, which otherwise reads only as one why_not per candidate. whose is
+// "claimed" or "pending", as in conflict. The text does not say whether the
+// claim is stale (each why_not does), so it stays the same across the
+// repeated next runs of one claim --next.
+func wholeRepoWarnings(live map[string][]string, order []string, whose string) []string {
 	var out []string
 	for _, id := range order {
 		for _, p := range live[id] {
 			if touchRoot(p) == "." {
-				out = append(out, fmt.Sprintf("touches:%s of claimed %s covers the whole repo, so --avoid-conflicts leaves out every candidate that declares touches:", p, id))
+				out = append(out, fmt.Sprintf("touches:%s of %s %s covers the whole repo, so --avoid-conflicts leaves out every candidate that declares touches:", p, whose, id))
 				break
 			}
 		}
@@ -145,8 +152,9 @@ func staleNote(stale bool) string {
 
 // conflict names the first bead in order, other than id itself, whose paths
 // in live overlap mine, as a why_not "touches: <mine> overlaps <its> of
-// <whose> <id>", whose being "claimed" for a live claim or "candidate" for an
-// earlier bead in the same next answer, followed by staleNote when stale
+// <whose> <id>", whose being "claimed" for a live claim, "pending" for a
+// bead next --pending names, or "candidate" for an earlier bead in the same
+// next answer, followed by staleNote when stale
 // names it; "" when none does. Callers pass a fixed order so the answer is
 // stable.
 func conflict(id string, mine []string, live map[string][]string, order []string, whose string, stale map[string]bool) string {
@@ -163,4 +171,194 @@ func conflict(id string, mine []string, live map[string][]string, order []string
 		}
 	}
 	return ""
+}
+
+// pendingTouches is the declared paths of the beads next --pending names: an
+// orchestrator has dispatched them from an earlier answer, but their claims
+// have not landed yet, so they screen candidates as live claims do. named is
+// every pending bead by its full id, for next to leave out. A bead already
+// in live (claimed since) is left to it. Each is read from the ready or
+// in-progress list next already holds, else with bd show, one per bead so a
+// short id (bd resolves one without its prefix) maps to the bead bd names;
+// a bead bd cannot show, or an id that is not a valid bead id, is named in a
+// warning and screens nothing, and a closed one screens nothing. A bd that
+// fails for another reason stops the reads: the rest are named unread.
+func (e *Env) pendingTouches(ctx context.Context, pending []string, live map[string][]string, inProgress, ready []ledger.Issue, warnings *[]string) (out map[string][]string, named map[string]bool) {
+	byID := map[string]*ledger.Issue{}
+	for _, l := range [][]ledger.Issue{ready, inProgress} {
+		for k := range l {
+			byID[l[k].ID] = &l[k]
+		}
+	}
+	out, named = map[string][]string{}, map[string]bool{}
+	add := func(i *ledger.Issue) {
+		named[i.ID] = true
+		if _, ok := live[i.ID]; ok || i.Status == "closed" {
+			return
+		}
+		if t := touches(i); len(t) > 0 {
+			out[i.ID] = t
+		}
+	}
+	var bad, unread []string
+	var failed error
+	for _, id := range pending {
+		switch {
+		case lock.ValidateID(id) != nil: // bd would read a leading '-' as a flag
+			if !slices.Contains(bad, lock.ShowID(id)) {
+				bad = append(bad, lock.ShowID(id))
+			}
+		case byID[id] != nil:
+			add(byID[id])
+		case named[id] || slices.Contains(unread, id):
+		case failed != nil:
+			unread = append(unread, id)
+		default:
+			if _, ok := live[id]; ok {
+				named[id] = true
+				continue
+			}
+			cur, err := e.show(ctx, id)
+			if err != nil {
+				if !beadMissing(err) {
+					failed = err
+				}
+				unread = append(unread, id)
+				continue
+			}
+			add(cur)
+		}
+	}
+	if len(bad) > 0 {
+		*warnings = append(*warnings, fmt.Sprintf("pending %s not screened: not a valid bead id", strings.Join(bad, ", ")))
+	}
+	if len(unread) > 0 {
+		why := "bd show found none"
+		if failed != nil {
+			why = lock.Scrub(failed.Error())
+		}
+		*warnings = append(*warnings, fmt.Sprintf("pending %s not screened: %s", strings.Join(unread, ", "), why))
+	}
+	return out, named
+}
+
+// claimOverlaps is run after this run claims id with --avoid-conflicts: it
+// re-reads the claim refs (one fetch) and warns once for each other live
+// claim whose touches: paths overlap id's. It never gives the claim back:
+// touches: is advisory. The screen before a claim sees only the claims made
+// when it ran, so this catches a claim made meanwhile (a race between runs
+// that each won a different bead) and a bead claimed by id, which no screen
+// saw. A bead that declares no path reads nothing more. A claim pushed after
+// this fetch is not seen: the later of two racing claims warns, the earlier
+// may not. The reads are advisory and come after the claim is won, so they
+// run under overlapClock: a slow remote cuts the check short (a warning says
+// so) rather than holding the claim's answer.
+func (e *Env) claimOverlaps(ctx context.Context, id string) []string {
+	const prefix = "touches overlap check after the claim: "
+	octx, cancel := context.WithTimeout(ctx, overlapClock)
+	defer cancel()
+	ws := e.overlapReads(octx, id, prefix)
+	if ctx.Err() == nil && errors.Is(octx.Err(), context.DeadlineExceeded) {
+		ws = append(ws, prefix+"cut short after "+overlapClock.String()+", so it may have missed an overlap")
+	}
+	return ws
+}
+
+// showEach is showMany, falling back to one bd show per id when the batch
+// fails, as it does on any one id bd cannot find: a bead that no longer
+// exists is left out, and the first other failure stops the reads and is
+// returned with what was read.
+func (e *Env) showEach(ctx context.Context, ids []string) ([]ledger.Issue, error) {
+	issues, err := e.showMany(ctx, ids)
+	switch {
+	case err == nil:
+		return issues, nil
+	case beadMissing(err) && len(ids) == 1:
+		return nil, nil
+	case len(ids) == 1 || ctx.Err() != nil:
+		return issues, err
+	}
+	var out []ledger.Issue
+	for _, id := range ids {
+		cur, err := e.show(ctx, id)
+		if err != nil {
+			if beadMissing(err) {
+				continue
+			}
+			return out, err // bd itself is failing: the rest would too
+		}
+		out = append(out, *cur)
+	}
+	return out, nil
+}
+
+// overlapClock bounds claimOverlaps' reads.
+const overlapClock = 10 * time.Second
+
+// overlapReads is claimOverlaps under its clock.
+func (e *Env) overlapReads(ctx context.Context, id, prefix string) []string {
+	cur, err := e.show(ctx, id)
+	if err != nil {
+		return []string{prefix + "not run: " + lock.Scrub(err.Error())}
+	}
+	mine := touches(cur)
+	if len(mine) == 0 {
+		return nil
+	}
+	id = cur.ID // a short id names the bead by its full one in refs and lists
+	var ws []string
+	claims := map[string]lock.Ref{}
+	refsRead := false
+	if !e.LockOff && e.Lock != nil {
+		if err := e.Lock.Fetch(ctx); err != nil {
+			ws = append(ws, prefix+"claim refs not refreshed, using the last sync's copy: "+lock.Scrub(err.Error()))
+		}
+		seen, err := e.Lock.Seen(ctx)
+		if err != nil {
+			ws = append(ws, prefix+"claim refs not read, so only the ledger's claims are seen: "+lock.Scrub(err.Error()))
+		} else {
+			refsRead = true
+		}
+		for _, r := range seen {
+			claims[r.ID] = r
+		}
+	}
+	inProgress, err := listInProgress(ctx, e)
+	if err != nil {
+		ws = append(ws, prefix+"in-progress list not read, so only claim refs are seen: "+lock.Scrub(err.Error()))
+	}
+	// A ref whose bead the ledger has not caught up with is not in progress
+	// here: read its labels with one bd show.
+	have := map[string]bool{}
+	for k := range inProgress {
+		have[inProgress[k].ID] = true
+	}
+	var rest []string
+	for rid, r := range claims {
+		// A ref name comes from the remote: one that is not a valid bead id
+		// would reach bd as a flag, and one id bd rejects fails the batch.
+		if rid != id && !have[rid] && (r.State == lock.StateHeld || r.State == lock.StateLanding) && lock.ValidateID(rid) == nil {
+			rest = append(rest, rid)
+		}
+	}
+	var others []ledger.Issue
+	if len(rest) > 0 {
+		sort.Strings(rest)
+		if others, err = e.showEach(ctx, rest); err != nil {
+			ws = append(ws, prefix+"claimed beads "+strings.Join(rest, ", ")+" not all read: "+lock.Scrub(err.Error()))
+		}
+		// A bead closed while its ref lingers (closed by hand, or waiting on
+		// gc) is no live claim, as next sees it.
+		others = slices.DeleteFunc(others, func(i ledger.Issue) bool { return i.Status == "closed" })
+	}
+	live := liveTouches(inProgress, others, claims)
+	delete(live, id)
+	order := slices.Sorted(maps.Keys(live))
+	stale := staleLive(live, inProgress, claims, refsRead, LintEnv{Now: e.now(), StaleAfter: e.staleAfter()})
+	for _, other := range order {
+		if why := conflict(id, mine, live, []string{other}, "claimed", stale); why != "" {
+			ws = append(ws, fmt.Sprintf("claimed %s, but %s (--avoid-conflicts warns, never refuses)", id, why))
+		}
+	}
+	return ws
 }
