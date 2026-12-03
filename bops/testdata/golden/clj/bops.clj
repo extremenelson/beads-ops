@@ -28,7 +28,7 @@
   "Per command: whether it takes the bead id, how it takes text (:required
    on stdin, :optional on stdin with --file -), and each option's kind."
   {"next" {:id? false :text nil :opts {:avoid-conflicts :bool, :caps :list, :include-unworkable :bool, :n :value, :pool :value} :required #{}}
-   "claim" {:id? :optional :text nil :opts {:force :bool, :next :bool, :resume :bool} :required #{}}
+   "claim" {:id? :optional :text nil :opts {:avoid-conflicts :bool, :force :bool, :next :bool, :resume :bool} :required #{}}
    "note" {:id? true :text :required :opts {:op-id :value} :required #{}}
    "renew" {:id? true :text nil :opts {} :required #{}}
    "release" {:id? true :text :optional :opts {:op-id :value, :reason :value} :required #{:reason}}
@@ -142,7 +142,7 @@
   ([cfg opts] (call cfg "next" nil opts)))
 
 (defn claim
-  "Take this bead for this run. Runs `bops claim`; returns {:exit :doc :err}. id may be nil.\n   opts: :force (bool); :next (bool); :resume (bool)."
+  "Take this bead for this run. Runs `bops claim`; returns {:exit :doc :err}. id may be nil.\n   opts: :avoid-conflicts (bool); :force (bool); :next (bool); :resume (bool)."
   ([cfg id] (claim cfg id {}))
   ([cfg id opts] (call cfg "claim" id opts)))
 

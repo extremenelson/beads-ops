@@ -11,7 +11,8 @@ import (
 
 // TouchesPrefix is the label a bead uses to declare a path it expects to
 // change: touches:<repo-relative path>. It is optional and advisory: only
-// `next --avoid-conflicts` acts on it, and a bead without one never conflicts.
+// --avoid-conflicts (next, claim) acts on it, and a bead without one never
+// conflicts.
 const TouchesPrefix = "touches:"
 
 // touches is the paths a bead declares, as written, without empty ones.
@@ -88,10 +89,12 @@ func liveTouches(inProgress, ready []ledger.Issue, refs map[string]lock.Ref) map
 	return out
 }
 
-// conflict names the first live claim, other than id itself, whose paths
-// overlap mine, as a why_not; "" when none does. Claims are tried in id order
-// so the answer is stable.
-func conflict(id string, mine []string, live map[string][]string, order []string) string {
+// conflict names the first bead in order, other than id itself, whose paths
+// in live overlap mine, as a why_not "touches: <mine> overlaps <its> of
+// <whose> <id>", whose being "claimed" for a live claim or "candidate" for an
+// earlier bead in the same next answer; "" when none does. Callers pass a
+// fixed order so the answer is stable.
+func conflict(id string, mine []string, live map[string][]string, order []string, whose string) string {
 	for _, other := range order {
 		if other == id {
 			continue
@@ -99,7 +102,7 @@ func conflict(id string, mine []string, live map[string][]string, order []string
 		for _, a := range mine {
 			for _, b := range live[other] {
 				if touchesOverlap(a, b) {
-					return fmt.Sprintf("touches: %s overlaps %s of claimed %s", a, b, other)
+					return fmt.Sprintf("touches: %s overlaps %s of %s %s", a, b, whose, other)
 				}
 			}
 		}

@@ -58,13 +58,13 @@ func TestTouchesOverlap(t *testing.T) {
 func TestConflictSkipsTheBeadItselfAndIsStable(t *testing.T) {
 	live := map[string][]string{"x-1": {"docs/"}, "x-2": {"docs/a.md"}, "x-3": {"bops/"}}
 	order := []string{"x-1", "x-2", "x-3"}
-	if got := conflict("x-1", []string{"docs/"}, live, order); got != "touches: docs/ overlaps docs/a.md of claimed x-2" {
+	if got := conflict("x-1", []string{"docs/"}, live, order, "claimed"); got != "touches: docs/ overlaps docs/a.md of claimed x-2" {
 		t.Errorf("conflict = %q", got)
 	}
-	if got := conflict("x-9", []string{"cmd/"}, live, order); got != "" {
+	if got := conflict("x-9", []string{"cmd/"}, live, order, "claimed"); got != "" {
 		t.Errorf("conflict = %q, want none", got)
 	}
-	if got := conflict("x-9", nil, live, order); got != "" {
+	if got := conflict("x-9", nil, live, order, "claimed"); got != "" {
 		t.Errorf("a bead with no touches conflicts: %q", got)
 	}
 }

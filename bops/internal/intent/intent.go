@@ -57,6 +57,11 @@ type Env struct {
 	BlockingLabels []string
 	// Command is the bops command this Env serves, for what it records.
 	Command string
+	// AvoidConflicts makes claim and claim --next pass next's
+	// --avoid-conflicts screen: claim --next's candidates and every
+	// next_candidate hint leave out beads whose touches: paths overlap a live
+	// claim's.
+	AvoidConflicts bool
 	// ClaimSeed gives the seed that rotates claim --next's candidates next
 	// ranks alike (same priority and started-epic standing), so runs racing
 	// for beads start at different ones. Nil
@@ -705,8 +710,12 @@ type NextOpts struct {
 	// that has just fetched them (session-start, after its sync).
 	Local bool
 	// AvoidConflicts excludes a candidate whose touches: paths overlap a
-	// live claim's (advisory; a bead that declares none never conflicts).
+	// live claim's, or an earlier workable candidate's in this answer
+	// (advisory; a bead that declares none never conflicts).
 	AvoidConflicts bool
+	// claimsOnly limits AvoidConflicts to live claims, for claim's callers:
+	// they take one bead, so candidates do not screen each other.
+	claimsOnly bool
 }
 
 // warnClaimsUnread opens next's warning that it could not read the claim
@@ -822,7 +831,7 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 			c.WhyNot = append(c.WhyNot, fmt.Sprintf("W14: claimed by %s", r.Actor))
 		}
 		if o.AvoidConflicts && len(c.Touches) > 0 {
-			if why := conflict(i.ID, c.Touches, live, liveOrder); why != "" {
+			if why := conflict(i.ID, c.Touches, live, liveOrder, "claimed"); why != "" {
 				c.Workable = false
 				c.WhyNot = append(c.WhyNot, why)
 			}
@@ -839,7 +848,7 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 	}
 	// claim --next's spread reads tiers from this order: keep workable,
 	// priority and the started-epic key first, and in that order.
-	sort.SliceStable(all, func(a, b int) bool {
+	order := func(a, b int) bool {
 		x, y := all[a], all[b]
 		if x.c.Workable != y.c.Workable {
 			return x.c.Workable
@@ -855,7 +864,45 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 			return x.i.CreatedAt.Before(y.i.CreatedAt)
 		}
 		return x.i.ID < y.i.ID
-	})
+	}
+	sort.SliceStable(all, order)
+	// Candidates in one answer screen each other: an orchestrator may fill
+	// several slots from it. Walking in order, a workable candidate whose
+	// paths overlap an earlier one still workable is not, until the answer
+	// holds N workable ones; beads after those are not in it.
+	if o.AvoidConflicts && !o.claimsOnly {
+		earlier := map[string][]string{}
+		var earlierOrder []string
+		shown, dropped := 0, false
+		for k := range all {
+			c := &all[k].c
+			if !c.Workable {
+				break // workable ones sort first
+			}
+			if shown == o.N {
+				break
+			}
+			if why := conflict(c.ID, c.Touches, earlier, earlierOrder, "candidate"); why != "" {
+				c.Workable = false
+				c.WhyNot = append(c.WhyNot, why)
+				out.ExcludedCount++
+				dropped = true
+				continue
+			}
+			shown++
+			if len(c.Touches) > 0 {
+				earlier[c.ID] = c.Touches
+				earlierOrder = append(earlierOrder, c.ID)
+			}
+		}
+		if dropped {
+			if o.IncludeUnworkable {
+				sort.SliceStable(all, order)
+			} else {
+				all = slices.DeleteFunc(all, func(s scored) bool { return !s.c.Workable })
+			}
+		}
+	}
 	for k, s := range all {
 		if k >= o.N {
 			break

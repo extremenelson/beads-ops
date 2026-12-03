@@ -63,7 +63,7 @@ func cljOut(t *testing.T) string {
 func TestCljSpecs(t *testing.T) {
 	out := cljOut(t)
 	for _, want := range []string{
-		`"claim" {:id? :optional :text nil :opts {:force :bool, :next :bool, :resume :bool} :required #{}}`,
+		`"claim" {:id? :optional :text nil :opts {:avoid-conflicts :bool, :force :bool, :next :bool, :resume :bool} :required #{}}`,
 		`"note" {:id? true :text :required :opts {:op-id :value} :required #{}}`,
 		`"release" {:id? true :text :optional :opts {:op-id :value, :reason :value} :required #{:reason}}`,
 		`"land" {:id? true :text nil :opts {:forge :value, :op-id :value, :ref :value, :sha :value, :verify :bool} :required #{:ref}}`,

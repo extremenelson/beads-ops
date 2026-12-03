@@ -73,7 +73,7 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 		return &ClaimOut{Run: env.Run.ID, Outcome: OutcomeRefused, Warnings: []string{},
 			Reason: "this run already holds " + strings.Join(held, ", ") + ": work or release it, or claim by id"}, nil
 	}
-	n, err := Next(ctx, env, NextOpts{N: allCandidates})
+	n, err := Next(ctx, env, env.claimNextOpts(allCandidates))
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +122,7 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 			rctx, cancel = context.WithDeadline(ctx, dl.Add(-nextClaimReserve))
 			defer cancel()
 		}
-		n, err := Next(rctx, env, NextOpts{N: allCandidates})
+		n, err := Next(rctx, env, env.claimNextOpts(allCandidates))
 		if err == nil && rctx.Err() != nil {
 			err = rctx.Err()
 		}
@@ -206,8 +206,15 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 	default:
 		out.Reason = fmt.Sprintf("no free bead: skipped %d of the %d workable beads seen; next no longer lists the rest as workable", len(tried), len(seen))
 	}
+	if env.AvoidConflicts && (len(seen) == 0 || len(tried) < len(seen)) {
+		out.Reason += avoidConflictsHint
+	}
 	return finish(out), nil
 }
+
+// avoidConflictsHint ends a claim --next refusal that the conflict screen may
+// explain: with a large enough --n, next names each overlap in why_not.
+const avoidConflictsHint = " (--avoid-conflicts may have left some out: bops next --avoid-conflicts --include-unworkable, with --n above the ready count, says why)"
 
 // seenCount ends a refusal that stopped early with how many workable beads
 // next listed across the walk, so a caller can tell a crowded queue from an
@@ -262,11 +269,18 @@ func spread(cs []Candidate, skip map[string]bool, seed uint64) []string {
 	return out
 }
 
+// claimNextOpts is how claim's callers ask next for n candidates: with
+// AvoidConflicts, screened against live claims only, since a claim takes one
+// bead and candidates need not screen each other.
+func (e *Env) claimNextOpts(n int) NextOpts {
+	return NextOpts{N: n, AvoidConflicts: e.AvoidConflicts, claimsOnly: true}
+}
+
 // nextCandidate is the first workable bead next offers that is not in skip,
 // or "" when there is none or next cannot answer (a warning says why). Next's
 // own warnings, such as a failed fetch, are passed on.
 func (e *Env) nextCandidate(ctx context.Context, skip map[string]bool, warnings *[]string) string {
-	n, err := Next(ctx, e, NextOpts{N: len(skip) + 1})
+	n, err := Next(ctx, e, e.claimNextOpts(len(skip)+1))
 	if err != nil {
 		*warnings = append(*warnings, "next candidate not found: "+err.Error())
 		return ""

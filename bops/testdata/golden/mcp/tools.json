@@ -9,7 +9,7 @@
         "properties": {
           "avoid-conflicts": {
             "default": false,
-            "description": "Also exclude candidates whose touches:<path> labels overlap a live claim's (advisory; a bead with none never conflicts).",
+            "description": "Also exclude candidates whose touches:<path> labels overlap a live claim's, or an earlier workable candidate's in this answer (advisory; a bead with none never conflicts).",
             "type": "boolean"
           },
           "caps": {

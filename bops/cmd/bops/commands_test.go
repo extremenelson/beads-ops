@@ -842,6 +842,7 @@ func TestClaimUsage(t *testing.T) {
 		{"--next", "--force"},  // nor --force
 		{"--next", "--resume"}, // nor --resume
 		{"x-1", "--force", "--resume"},
+		{"x-1", "--resume", "--avoid-conflicts"}, // --resume gives no next_candidate to screen
 	} {
 		stderr, _ := os.CreateTemp(t.TempDir(), "err")
 		code := cmdClaim(context.Background(), m, args, true, stderr, stderr)

@@ -251,7 +251,7 @@ func cmdNext(ctx context.Context, m *manifest.Manifest, args []string, asJSON bo
 	fs := newFlagSet("next", stderr)
 	n := fs.Int("n", 3, "candidates to return")
 	inc := fs.Bool("include-unworkable", false, "also return excluded candidates with why_not")
-	avoid := fs.Bool("avoid-conflicts", false, "exclude candidates whose touches: paths overlap a live claim's")
+	avoid := fs.Bool("avoid-conflicts", false, "exclude candidates whose touches: paths overlap a live claim's or an earlier candidate's")
 	pool := fs.String("pool", "", "serve only pool:<pool>")
 	caps := fs.String("caps", "", "comma-separated capabilities this run offers")
 	fs.Bool("json", false, "")
@@ -279,13 +279,14 @@ func cmdClaim(ctx context.Context, m *manifest.Manifest, args []string, asJSON b
 	force := fs.Bool("force", false, "take over an expired claim or an orphan")
 	resume := fs.Bool("resume", false, "take back a landing bead for PR rework")
 	next := fs.Bool("next", false, "claim a free bead from next, its equal-ranked beads rotated per run")
+	avoid := fs.Bool("avoid-conflicts", false, "screen --next's candidates and the next_candidate hint against live claims' touches: paths (never the <id> named)")
 	fs.Bool("json", false, "")
 	err := parseAnyOrder(fs, args)
 	if err == nil && *next && (fs.NArg() != 0 || *force || *resume) {
 		err = errors.New("--next takes no id, --force or --resume")
 	}
-	if err != nil || (!*next && fs.NArg() != 1) || (*force && *resume) {
-		fmt.Fprintln(stderr, "usage: bops claim <id> [--force | --resume] | bops claim --next")
+	if err != nil || (!*next && fs.NArg() != 1) || (*force && *resume) || (*resume && *avoid) {
+		fmt.Fprintln(stderr, "usage: bops claim <id> [--force | --resume] [--avoid-conflicts, not with --resume] | bops claim --next [--avoid-conflicts]")
 		return exitUsage
 	}
 	env, store, err := newEnv(runstate.Read)
@@ -293,6 +294,7 @@ func cmdClaim(ctx context.Context, m *manifest.Manifest, args []string, asJSON b
 		return emit(m, "claim", asJSON, nil, err, stdout, stderr)
 	}
 	defer store.Close()
+	env.AvoidConflicts = *avoid
 	var out *intent.ClaimOut
 	switch {
 	case *next:

@@ -32,7 +32,7 @@ What should I work on?
 
 | Arg | Type | Default | Doc |
 |---|---|---|---|
-| `--avoid-conflicts` | bool | `false` | Also exclude candidates whose touches:<path> labels overlap a live claim's (advisory; a bead with none never conflicts). |
+| `--avoid-conflicts` | bool | `false` | Also exclude candidates whose touches:<path> labels overlap a live claim's, or an earlier workable candidate's in this answer (advisory; a bead with none never conflicts). |
 | `--caps` | string[]? |  | Capabilities this run offers; beads with unmet needs:<cap> are excluded. |
 | `--include-unworkable` | bool | `false` | Also return excluded candidates with why_not, and the beads open gates alone keep out of bd ready (W05, blocked_by_gates; not in excluded_count). |
 | `--n` | int | `3` |  |
@@ -70,6 +70,7 @@ Take this bead for this run
 
 | Arg | Type | Default | Doc |
 |---|---|---|---|
+| `--avoid-conflicts` | bool | `false` | Screen the candidates --next tries, and the next_candidate hint, as next --avoid-conflicts does against live claims (never the <id> named). Not with --resume. |
 | `--force` | bool | `false` | Take over a claim idle for stale_minutes (default 120), or an orphan. Refused on a landing bead. On success, previous names the last holder, its last note's NEXT/BLOCKER paragraph (note_run), branch and MR, all inferred ledger text. |
 | `<id>` (positional) | string? |  | The bead to claim. Required unless --next. |
 | `--next` | bool | `false` | No id: claim a workable bead in next's order, beads it ranks alike rotated per run, trying the next on lost (re-running next), refused, ref_contention or a bead bd cannot show (at most 5 tries, while 30s of budget is left; skipped lists them). Refused, naming them, when the run already holds a bead. |
@@ -77,7 +78,7 @@ Take this bead for this run
 
 Agents: `--force` is a person's, at the CLI. The MCP tool does not take it and refuses `force: true`, and the generated skills do not list it (instructions only: an agent with a shell can still type it).
 
-Preconditions: an id, or --next and no id (--next takes neither --force nor --resume, and is refused while the run holds any bead); assignee is empty OR --force; status in (open, ready); no run: label; no label listed in blocking_labels (config; --force skips it, and a bead this run already holds answers held); the lock remote (lock.remote, default origin) matches the Dolt remote (lock.mode ref); no other bops process on this machine is working on the bead (waits up to 10 seconds, then ref_contention); --resume: the claim ref's actor is this run's, and its state is landing, or held with a machine= that is not this machine (a held ref with no machine= is refused).
+Preconditions: an id, or --next and no id (--next takes neither --force nor --resume, and is refused while the run holds any bead); --avoid-conflicts not with --resume; assignee is empty OR --force; status in (open, ready); no run: label; no label listed in blocking_labels (config; --force skips it, and a bead this run already holds answers held); the lock remote (lock.remote, default origin) matches the Dolt remote (lock.mode ref); no other bops process on this machine is working on the bead (waits up to 10 seconds, then ref_contention); --resume: the claim ref's actor is this run's, and its state is landing, or held with a machine= that is not this machine (a held ref with no machine= is refused).
 
 Wraps: `with --next: next's reads, then the steps below per candidate (bead wait 2 seconds)`, `plain claim or --resume under lock.mode ref, only when this clone records a ledger conflict: bd dolt pull before the ref push (--resume: before the ref replace); one that stops on ledger_conflict again fails with that code, writing no ref, and one that succeeds clears the record`, `git push refs/bops/claims/<id> (create-only)`, `bd dolt pull`, `bd show <id> --json --include-comments after the pull (the bops:claimed duplicate check; bd comments <id> --json instead when the pull failed or bd left comments out)`, `bd update <id> --claim --add-label run:<ulid> --remove-label <other run:*, bops:hold, bops:landing> --json (one write; its output is the readback)`, `bd comments add <id>`, `no ledger push under lock.mode ref (claim, --force and --resume): the display rides on this machine's next push (land, release, sync, or a reap or sweep that acts); ledger_pending means the local write did not complete; a failed pull is a ledger_pull event and a record status and doctor report; one that stops on ledger_conflict deletes the new ref (--resume: pushes back the ref it replaced, or if that push fails keeps the hold, held, its display with resumed=<run> owed to sync) and fails with that code, writing nothing`, `lock.mode none only: a plain claim (or --force) whose pull stops on ledger_conflict fails with that code before its bd update; bd dolt commit, then bd dolt push (up to 5 tries, each after the first preceded by bd dolt pull)`.
 
