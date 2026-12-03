@@ -57,7 +57,7 @@ func TestCCSkillReferencesTheSkillCommands(t *testing.T) {
 		"| `bops claim [<id>] [--next] [--resume]` | write |",
 		"| `bops note <id> [--op-id] [--file <path>]` | write |",
 		"| `bops release <id> [--op-id] --reason <reason> [--file <path>\\|-]` | write |",
-		"| `bops land <id> [--forge] [--op-id] --ref <ref> --sha <sha> [--verify]` | write |",
+		"| `bops land <id> [--forge] [--op-id] --ref <ref> [--sha] [--verify]` | write |",
 		"**3** negative verdict on a write",
 	} {
 		if !strings.Contains(ref, want) {

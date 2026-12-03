@@ -86,11 +86,14 @@ func (e *Env) fillPrevious(ctx context.Context, cur *ledger.Issue, p *Previous, 
 	p.Branch = pickBranch(branches, cur.ID, here)
 }
 
-// newestMR is the newest landed ref, or else the newest merge request URL in
+// newestMR is the newest landed merge request (not a commit or note: ref,
+// which land --forge none records), or else the newest merge request URL in
 // the comments or, last, the notes.
 func newestMR(landed []ledger.Landed, notes string, comments []bdComment) string {
-	if len(landed) > 0 {
-		return landed[len(landed)-1].Ref
+	for k := len(landed) - 1; k >= 0; k-- {
+		if landRefKind(landed[k].Ref) == refMR {
+			return landed[k].Ref
+		}
 	}
 	// Newest first: comments are oldest first, and notes are older than any
 	// comment only by convention, so they come last.

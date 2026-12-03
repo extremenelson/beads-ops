@@ -963,7 +963,11 @@ func (e *Env) workEvidence(ctx context.Context, id string, cur *ledger.Issue, co
 		return nil, err
 	}
 	for _, l := range landed {
-		ev = append(ev, "mr "+l.Ref)
+		if landRefKind(l.Ref) == refMR {
+			ev = append(ev, "mr "+l.Ref)
+		} else {
+			ev = append(ev, "landed "+l.Ref)
+		}
 	}
 	if comments == nil {
 		if comments, err = e.comments(ctx, id); err != nil {

@@ -1190,6 +1190,10 @@ func (o *LandOut) Negative() bool { return o != nil && negative(o.Outcome) }
 type LandOpts struct {
 	Ref, SHA string
 	Verify   forge.Forge
+	// NoForge is an explicit --forge none: Ref may then be a commit sha or
+	// note:<text>, for work finished with no merge request. SHA defaults to
+	// a commit ref.
+	NoForge bool
 	// OpID names the operation (see opid.go); "" derives it from the run,
 	// ref and sha.
 	OpID string
@@ -1198,15 +1202,29 @@ type LandOpts struct {
 // Land records evidence that work reached its destination. It never merges,
 // pushes a branch, or closes the bead.
 func Land(ctx context.Context, env *Env, id string, o LandOpts) (*LandOut, error) {
-	u, err := url.Parse(o.Ref)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || strings.ContainsAny(o.Ref, " \t\r\n") {
-		return nil, fmt.Errorf("%w: ref %q is not an http(s) URL", ErrPrecondition, o.Ref)
+	kind := landRefKind(o.Ref)
+	switch {
+	case kind == "":
+		return nil, fmt.Errorf("%w: ref %q is not an http(s) URL, a commit sha or note:<text> (letters, digits and ._:/#-, no spaces or //)", ErrPrecondition, o.Ref)
+	case kind != refMR && !o.NoForge:
+		return nil, fmt.Errorf("%w: ref %q is not an http(s) URL; a commit or note: ref, for work with no merge request, needs --forge none", ErrPrecondition, o.Ref)
+	case kind == refNote && o.SHA == "":
+		return nil, fmt.Errorf("%w: a note: ref needs --sha, the commit the work was verified at", ErrPrecondition)
 	}
-	if !hexSHA.MatchString(o.SHA) {
+	if (kind != refCommit || o.SHA != "") && !hexSHA.MatchString(o.SHA) {
 		return nil, fmt.Errorf("%w: sha %q is not a lowercase hex commit id", ErrPrecondition, o.SHA)
 	}
 	if err := lock.ValidateID(id); err != nil {
 		return nil, err
+	}
+	if kind == refCommit {
+		// A commit ref is recorded as the full id it names in this clone, so a
+		// ticket number or a typo is refused, before the bead lock is taken.
+		full, err := env.commitRef(ctx, o.Ref, o.SHA, o.Verify != nil)
+		if err != nil {
+			return nil, err
+		}
+		o.Ref, o.SHA = full, full
 	}
 	op, err := opID(o.OpID, "land", id, env.Run.ID, o.Ref, o.SHA)
 	if err != nil {
@@ -1273,7 +1291,11 @@ func Land(ctx context.Context, env *Env, id string, o LandOpts) (*LandOut, error
 			return &LandOut{ID: id, Outcome: OutcomeLost, Holder: holder, Reason: id + " is no longer held by this run", Warnings: warnings, OpID: op}, nil
 		}
 	}
-	if o.Verify != nil {
+	switch {
+	case o.Verify == nil, kind == refCommit: // a commit was verified before the lock
+	case kind == refNote:
+		warnings = append(warnings, "--verify checked nothing: a note: ref names no commit or merge request")
+	default:
 		head, err := o.Verify.RefSHA(ctx, o.Ref)
 		if err != nil {
 			return nil, fmt.Errorf("could not verify %s: %w", o.Ref, err)
@@ -1334,6 +1356,80 @@ func Land(ctx context.Context, env *Env, id string, o LandOpts) (*LandOut, error
 	return out, nil
 }
 
+// The kinds of landed ref. Every landing before --forge none took others
+// is a merge request URL.
+const (
+	refMR     = "mr"
+	refCommit = "commit"
+	refNote   = "note"
+)
+
+var noteRef = regexp.MustCompile(`^note:[A-Za-z0-9][A-Za-z0-9._:/#-]{0,199}$`)
+
+// landRefKind is the kind of ref, or "" when land takes none. A note's text
+// goes on the event line (SPEC §3.2), so it holds no spaces or quotes, and no
+// "//", so it never reads as a merge request URL to reap's evidence scan.
+func landRefKind(ref string) string {
+	if u, err := url.Parse(ref); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && !strings.ContainsAny(ref, " \t\r\n") {
+		return refMR
+	}
+	if hexSHA.MatchString(ref) {
+		return refCommit
+	}
+	if noteRef.MatchString(ref) && !strings.Contains(ref, "//") {
+		return refNote
+	}
+	return ""
+}
+
+// commitRef resolves a commit ref, and sha when given, to the full id of a
+// commit in this clone; both must name the same one. With verify, a pruning
+// fetch of the lock remote comes first (before the bead lock: it may be
+// slow), and the commit must then be on one of the remote's branches, so a
+// branch deleted there no longer counts.
+func (e *Env) commitRef(ctx context.Context, ref, sha string, verify bool) (string, error) {
+	if e.Lock == nil || e.Lock.Git == nil {
+		return "", fmt.Errorf("%w: no git repository to resolve commit %s in", ErrPrecondition, ref)
+	}
+	remote := e.Lock.RemoteName()
+	git := func(args ...string) (string, error) {
+		res, err := e.Lock.Git.Run(ctx, lock.Cmd{Args: args})
+		return strings.TrimSpace(res.Stdout), err
+	}
+	// A hex string that is also a branch or tag name resolves to that ref's
+	// commit, so the id it gives must start with the hex given.
+	resolve := func(s string) string {
+		full, err := git("rev-parse", "--verify", "--quiet", s+"^{commit}")
+		if err != nil || !strings.HasPrefix(full, s) {
+			return ""
+		}
+		return full
+	}
+	if verify {
+		if _, err := git("fetch", "--quiet", "--prune", "--no-tags", remote); err != nil {
+			return "", fmt.Errorf("could not verify %s: %w", ref, err)
+		}
+	}
+	full := resolve(ref)
+	if full == "" {
+		return "", fmt.Errorf("%w: %s names no commit in this clone (fetch it first)", ErrPrecondition, ref)
+	}
+	if sha != "" && sha != ref && resolve(sha) != full {
+		return "", fmt.Errorf("%w: sha %q is not the commit ref %q", ErrPrecondition, sha, ref)
+	}
+	if !verify {
+		return full, nil
+	}
+	on, err := git("for-each-ref", "--contains", full, "--count=1", "--format=%(refname)", "refs/remotes/"+remote+"/")
+	if err != nil {
+		return "", fmt.Errorf("could not verify %s: %w", ref, err)
+	}
+	if on == "" {
+		return "", fmt.Errorf("%w: commit %s is on no branch of %s: push it first", ErrPrecondition, ref, remote)
+	}
+	return full, nil
+}
+
 // republish pushes the ledger again for a replayed write, whose first run may
 // have stopped before its push or had it rejected. The write itself is
 // recorded, so every failure is a warning: a replay never fails, offline or
@@ -1377,7 +1473,7 @@ func (e *Env) landedRecord(ctx context.Context, id, ref, sha string) (*ledger.La
 	if err != nil {
 		return nil, err
 	}
-	for k := range landed {
+	for k := len(landed) - 1; k >= 0; k-- { // newest first: a ref may be landed again
 		if l := landed[k]; l.Ref == ref && l.SHA == sha && l.Run == e.Run.ID {
 			return &l, nil
 		}
@@ -1509,6 +1605,12 @@ func SweepOnly(ctx context.Context, env *Env, f forge.Forge, dryRun bool, only [
 			// Landed again since the preview: not the landing the person saw.
 			out.Pending = append(out.Pending, i.ID)
 			out.Warnings = append(out.Warnings, i.ID+": latest landed sha "+showSHA(last.SHA)+" is not "+pin+" that --only named, so sweep does not close it; run sweep --dry-run again")
+			continue
+		}
+		if k := landRefKind(last.Ref); k == refCommit || k == refNote {
+			// No merge request will ever merge: a lead closes it.
+			out.Pending = append(out.Pending, i.ID)
+			out.Warnings = append(out.Warnings, i.ID+" landed with no merge request ("+lock.Scrub(last.Ref)+"): sweep never closes it; a lead closes it with bd close, then bops gc deletes its ref")
 			continue
 		}
 		switch f.IsMerged(ctx, last.Ref) {

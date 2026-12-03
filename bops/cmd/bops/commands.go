@@ -397,14 +397,21 @@ func renewDetails(w io.Writer, out *intent.RenewOut) {
 
 func cmdLand(ctx context.Context, m *manifest.Manifest, args []string, asJSON bool, stdout, stderr *os.File) int {
 	fs := newFlagSet("land", stderr)
-	ref := fs.String("ref", "", "URL of the merge request")
-	sha := fs.String("sha", "", "commit the work landed as")
-	verify := fs.Bool("verify", false, "check the ref's commit on the forge first")
-	fs.String("forge", "auto", "auto|github|gitlab|none (used with --verify)")
+	ref := fs.String("ref", "", "URL of the merge request; with --forge none, a commit sha or note:<text>")
+	sha := fs.String("sha", "", "commit the work landed as (a commit ref's own by default)")
+	verify := fs.Bool("verify", false, "check the ref's commit on the forge first (a commit ref: on the lock remote)")
+	fs.String("forge", "auto", "auto|github|gitlab|none (used with --verify; none also takes a ref with no merge request)")
 	opID := fs.String("op-id", "", opIDUsage)
 	fs.Bool("json", false, "")
-	if err := parseAnyOrder(fs, args); err != nil || fs.NArg() != 1 || *ref == "" || *sha == "" {
+	noForge := false
+	err := parseAnyOrder(fs, args)
+	fs.Visit(func(f *flag.Flag) {
+		noForge = noForge || (f.Name == "forge" && f.Value.String() == "none")
+	})
+	// --sha may be left out only for a ref that is no merge request URL.
+	if err != nil || fs.NArg() != 1 || *ref == "" || (*sha == "" && (!noForge || strings.HasPrefix(strings.ToLower(*ref), "http"))) {
 		fmt.Fprintln(stderr, "usage: bops land <id> --ref <url> --sha <sha> [--verify] [--forge auto|github|gitlab|none] [--op-id <id>]")
+		fmt.Fprintln(stderr, "       bops land <id> --forge none --ref <commit-sha>|note:<text> [--sha <sha>] [--verify] [--op-id <id>]")
 		return exitUsage
 	}
 	env, store, err := newEnv(runstate.Read)
@@ -412,7 +419,7 @@ func cmdLand(ctx context.Context, m *manifest.Manifest, args []string, asJSON bo
 		return emit(m, "land", asJSON, nil, err, stdout, stderr)
 	}
 	defer store.Close()
-	opts := intent.LandOpts{Ref: *ref, SHA: *sha, OpID: *opID}
+	opts := intent.LandOpts{Ref: *ref, SHA: *sha, OpID: *opID, NoForge: noForge}
 	if *verify {
 		cfg, err := loadConfig()
 		if err != nil {

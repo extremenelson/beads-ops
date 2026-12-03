@@ -285,11 +285,12 @@ func TestReapKeepsWorkThatArrivesWithTheTakeoversPull(t *testing.T) {
 }
 
 func TestReapEvidenceSources(t *testing.T) {
-	_, b, bdB := reapWorld(t, "x-gh", "x-landed", "x-notes", "x-desc", "x-ac", "x-bare", "x-pr", "x-bang",
+	_, b, bdB := reapWorld(t, "x-gh", "x-landed", "x-landnote", "x-notes", "x-desc", "x-ac", "x-bare", "x-pr", "x-bang",
 		"x-mr", "x-paren", "x-port", "x-repo", "x-none")
 	bdB.beads["x-gh"].Comments = []string{"PR at https://github.com/o/r/pull/7 for review"}
 	bdB.beads["x-notes"].Notes = "see https://bitbucket.example.com/p/r/pull-requests/3"
 	bdB.beads["x-landed"].Metadata = json.RawMessage(`{"bops":{"landed":[{"ref":"https://github.com/o/r/pull/8","sha":"abc","run":"A","at":"t"}]}}`)
+	bdB.beads["x-landnote"].Metadata = json.RawMessage(`{"bops":{"landed":[{"ref":"note:rotated-key","sha":"abc","run":"A","at":"t"}]}}`)
 	bdB.beads["x-desc"].Description = "Opened https://gitlab.example.com/g/p/-/merge_requests/9."
 	bdB.beads["x-ac"].Acceptance = "Merged as https://github.com/o/r/pull/10"
 	// References without a scheme.
@@ -307,18 +308,19 @@ func TestReapEvidenceSources(t *testing.T) {
 	}
 	ev := keptEvidence(out)
 	for id, want := range map[string]string{
-		"x-gh":     "mr https://github.com/o/r/pull/7",
-		"x-landed": "mr https://github.com/o/r/pull/8",
-		"x-notes":  "mr https://bitbucket.example.com/p/r/pull-requests/3",
-		"x-desc":   "mr https://gitlab.example.com/g/p/-/merge_requests/9",
-		"x-ac":     "mr https://github.com/o/r/pull/10",
-		"x-bare":   "mr github.com/o/r/pull/12",
-		"x-pr":     "mr PR #128",
-		"x-bang":   "mr !45",
-		"x-mr":     "mr MR !46",
-		"x-paren":  "mr !47",
-		"x-port":   "mr gitlab.example.com:8443/g/p/-/merge_requests/3",
-		"x-repo":   "mr g/p!48",
+		"x-gh":       "mr https://github.com/o/r/pull/7",
+		"x-landed":   "mr https://github.com/o/r/pull/8",
+		"x-landnote": "landed note:rotated-key", // land --forge none: work, but no merge request
+		"x-notes":    "mr https://bitbucket.example.com/p/r/pull-requests/3",
+		"x-desc":     "mr https://gitlab.example.com/g/p/-/merge_requests/9",
+		"x-ac":       "mr https://github.com/o/r/pull/10",
+		"x-bare":     "mr github.com/o/r/pull/12",
+		"x-pr":       "mr PR #128",
+		"x-bang":     "mr !45",
+		"x-mr":       "mr MR !46",
+		"x-paren":    "mr !47",
+		"x-port":     "mr gitlab.example.com:8443/g/p/-/merge_requests/3",
+		"x-repo":     "mr g/p!48",
 	} {
 		if ev[id] != want {
 			t.Errorf("%s evidence = %q, want %q", id, ev[id], want)

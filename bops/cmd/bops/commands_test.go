@@ -1172,3 +1172,31 @@ func TestShownInvalidIDMatchesShowID(t *testing.T) {
 		}
 	}
 }
+
+// land needs --sha unless --forge none is given, which takes a commit or
+// note: ref whose sha Land checks.
+func TestLandShaIsOptionalOnlyWithForgeNone(t *testing.T) {
+	m, err := manifest.Parse(bops.ManifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	for _, tc := range []struct {
+		args  []string
+		usage bool
+	}{
+		{[]string{"x-1", "--ref", "note:done"}, true},
+		{[]string{"x-1", "--ref", "abc1234", "--forge", "github"}, true},
+		{[]string{"x-1", "--forge", "none", "--ref", "HTTPS://github.com/o/r/pull/7"}, true},
+		{[]string{"x-1", "--ref", "note:done", "--forge", "none"}, false},
+		{[]string{"x-1", "--forge", "none", "--ref", "abc1234"}, false},
+	} {
+		stderr, _ := os.CreateTemp(t.TempDir(), "err")
+		code := cmdLand(context.Background(), m, tc.args, true, stderr, stderr)
+		msg, _ := os.ReadFile(stderr.Name())
+		if (code == exitUsage) != tc.usage {
+			t.Errorf("%v: exit %d, stderr %q; usage %v", tc.args, code, msg, tc.usage)
+		}
+	}
+}

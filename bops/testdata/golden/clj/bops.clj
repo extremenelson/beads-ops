@@ -32,7 +32,7 @@
    "note" {:id? true :text :required :opts {:op-id :value} :required #{}}
    "renew" {:id? true :text nil :opts {} :required #{}}
    "release" {:id? true :text :optional :opts {:op-id :value, :reason :value} :required #{:reason}}
-   "land" {:id? true :text nil :opts {:forge :value, :op-id :value, :ref :value, :sha :value, :verify :bool} :required #{:ref :sha}}
+   "land" {:id? true :text nil :opts {:forge :value, :op-id :value, :ref :value, :sha :value, :verify :bool} :required #{:ref}}
    "sweep" {:id? false :text nil :opts {:dry-run :bool, :forge :value, :only :value} :required #{}}
    "stale" {:id? false :text nil :opts {:all-machines :bool, :older-than :value} :required #{}}
    "status" {:id? false :text nil :opts {:mine :bool, :older-than :value, :stale :bool} :required #{}}
@@ -162,7 +162,7 @@
   ([cfg id opts] (call cfg "release" id opts)))
 
 (defn land
-  "Record that work reached its destination. Runs `bops land`; returns {:exit :doc :err}.\n   opts: :forge (one of auto, github, gitlab, none); :op-id (string?); :ref (url, required); :sha (string, required); :verify (bool)."
+  "Record that work reached its destination. Runs `bops land`; returns {:exit :doc :err}.\n   opts: :forge (one of auto, github, gitlab, none); :op-id (string?); :ref (string, required); :sha (string?); :verify (bool)."
   ([cfg id] (land cfg id {}))
   ([cfg id opts] (call cfg "land" id opts)))
 

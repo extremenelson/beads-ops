@@ -89,15 +89,37 @@ Planned stop with work complete → §2.5. Planned stop with work incomplete →
 
 ### 2.5 Close
 
-Closing is a claim that acceptance criteria are met. Before `bd close`:
+Closing is a claim that acceptance criteria are met. Before you finish:
 
 - [ ] every acceptance criterion is verifiably true (tests, output, link)
 - [ ] follow-ups are filed and linked (`discovered-from`)
 - [ ] RESOLUTION note written if the outcome differed from the design
-- [ ] `bd close <id> --reason "<what was done, how verified, PR/commit ref>"`
+- [ ] finish, as below, citing what was done and how it was verified
 - [ ] `bd ready --json` — report what just became unblocked
 
-Agents close tasks and features. **Only a lead closes epics**, after confirming the parent outcome — not merely that all children are closed.
+**On a `bops` ledger** an agent never runs `bd close`: it leaves the claim ref on the remote (§12). It finishes with `bops`, and the close follows the merge:
+
+```bash
+bops land <id> --ref <pr-url> --sha "$(git rev-parse HEAD)" --verify
+bops release <id> --reason done --file - <<'EOF'
+<what was done, how verified>
+EOF
+```
+
+`release --reason` takes only `done`, `blocked`, `scope`, `abandoned` or `human`, so the verification goes in the release's `--file` text (on its `bops:released` comment) or a `bops note`, and in the PR. After the PR merges, preview `bops sweep`, then a person (or a scheduled job) runs `bops sweep --dry-run=false --only <would_close_only>`: each entry is `<id>@<landed sha>`, so the real run closes only the landing the preview showed (`--only` also takes a bare id). It closes the bead with the reason `merged via <pr-url> (<sha>)` and deletes its ref.
+
+**No PR** (an operator task, a ledger-only change): land with `--forge none` and a ref that is not a merge request, then release `done` as above:
+
+```bash
+bops land <id> --forge none --ref <commit-sha> --verify       # a pushed commit, recorded as its full id; --verify finds it on a lock remote branch
+bops land <id> --forge none --ref note:<text> --sha "$(git rev-parse HEAD)"   # nothing to point at; <text> is letters, digits and ._:/#-, no spaces or //
+```
+
+`--verify` on a note checks nothing, and says so. `sweep` never closes such a bead: it lists it under `pending` with a warning. A lead reads the verification and closes it with `bd close <id> --reason "<verified by …>"`. `release --reason done` clears the assignee, so this normally works as is. Add `--force` only if bd refuses because the bead still names another assignee (`cannot close: assignee is X, actor is Y`), since `--force` also skips bd's other checks. Once the landing ref is `stale_minutes` old, `bops gc` deletes it (preview, then `--dry-run=false --only <id>`), since `bd close` leaves it on the remote.
+
+**On a ledger without `bops`:** `bd close <id> --reason "<what was done, how verified, PR/commit ref>"`.
+
+On a ledger without `bops`, agents close tasks and features; on a `bops` ledger, `bops sweep` or a lead closes them. **Only a lead closes epics**, after confirming the parent outcome — not merely that all children are closed.
 
 ---
 
@@ -293,7 +315,7 @@ Policy:
 
 | Work | Form | End state |
 |---|---|---|
-| Feature, bug, spec — anything someone will look at later | **mol** (`bd mol pour` / regular beads) | `bd close` |
+| Feature, bug, spec — anything someone will look at later | **mol** (`bd mol pour` / regular beads) | closed: on a `bops` ledger by the `bops` finish (§2.5), else `bd close` |
 | Grooming, review pass, health check, agent coordination scratch | **wisp** (`bd mol wisp <proto>`) | `squash` if there were findings, `burn` if not |
 | Repeatable workflow (release, onboarding, FinOps quick-scan, Debian migration of one host) | **proto / formula** | spawn per run |
 
@@ -520,6 +542,8 @@ bops release <id> --reason scope
 ```
 
 **A pending release** (`pending_releases` from `session-start`). A worktree released a bead (a `reap`, a `release` whose ledger push or claim-ref delete failed, or a `release --reason done` that stopped after its claim ref went landing) and was removed before it finished. It is not a claim, so do not release it again or `claim --force` it: `session-start` changes nothing of another run's, and `bops sync` from any worktree of the clone pushes the release and deletes its ref (a done release's landing ref stays for `sweep`).
+
+**A landing with no PR.** A bead landed with `--forge none` and a commit or `note:` ref (§2.5) has nothing to merge, so `sweep` lists it under `pending` with a warning and never closes it. A lead reads the verification on the bead, closes it with `bd close <id> --reason "…"` (adding `--force` only if bd refuses because the bead still names another assignee), and lets `bops gc` delete its landing ref once that ref is `stale_minutes` old.
 
 **An abandoned landing.** The bead was released `done`, its PR was closed unmerged, and its holder is not coming back. `claim --force` refuses a landing ref and `sweep` leaves it pending. A lead reads the actor from the ref (above), then acts as that actor, from any machine:
 
