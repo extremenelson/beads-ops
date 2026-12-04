@@ -86,6 +86,8 @@ A healthy run (`--json`, trimmed):
 }
 ```
 
+Warnings do not change the exit code. One to act on before the first claim: `dolt.auto-commit is batch, not on` (or `off`). Every ledger push `bops` makes commits the store's whole Dolt working set first, so under that policy other bd writes not yet committed are published with it; run `bd config set dolt.auto-commit on` and unset `BD_DOLT_AUTO_COMMIT` ([PROCESS §8](PROCESS.md#8-multi-machine-and-offline)).
+
 Exit 0 means the lock will work from this machine. Any failure exits 1, and the failing check carries a `code` and a `next` line with the fix. Later checks are `skip` when an earlier one fails.
 
 ## 4. Prove the lock with two clones

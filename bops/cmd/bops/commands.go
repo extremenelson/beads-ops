@@ -609,16 +609,18 @@ func selectForge(ctx context.Context, fs *flag.FlagSet, cfg config.Config, run f
 	return forge.Select(ctx, name, cfg.LockRemote, run)
 }
 
-// doctorBD answers doctor's bd calls: the Dolt remote list, and one list of
-// every bead when blocking_labels are configured. Tests replace it.
+// doctorBD answers doctor's bd calls: the Dolt remote list, the Dolt
+// auto-commit policy, and one list of every bead when blocking_labels are
+// configured. Tests replace it.
 var doctorBD bdx.Runner = bdx.Exec{}
 
 // cmdDoctor checks the lock remote (lock.remote, default origin), read and
 // push access, lock support, and that a Dolt remote is on the same
 // repository. It needs no run state. It reads the ledger for its Dolt remote
 // list and, when blocking_labels are configured, for one list of every bead,
-// to warn of a label no bead carries (bops-jmp). With lock.mode none every
-// lock check is skipped; the label warning still runs. A failed check exits 1 with the first failure's
+// to warn of a label no bead carries (bops-jmp), and for bd's Dolt auto-commit
+// policy, to warn when it is not on. With lock.mode none every
+// lock check is skipped; the auto-commit and label warnings still run. A failed check exits 1 with the first failure's
 // code, and the document still lists every check.
 func cmdDoctor(ctx context.Context, m *manifest.Manifest, args []string, asJSON bool, stdout, stderr *os.File) int {
 	fs := newFlagSet("doctor", stderr)
@@ -672,6 +674,9 @@ func cmdDoctor(ctx context.Context, m *manifest.Manifest, args []string, asJSON 
 		} else {
 			out.Warnings = append(out.Warnings, p.Warnings()...) // unpublished is normal between pushes: a warning
 		}
+	}
+	if w := intent.AutoCommitWarning(ctx, doctorBD); w != "" {
+		out.Warnings = append(out.Warnings, w) // every ledger push commits the whole working set, so batch or off publishes others' work
 	}
 	if u, err := intent.UnmatchedBlockingLabels(ctx, doctorBD, cfg.BlockingLabels); err != nil {
 		out.Warnings = append(out.Warnings, "blocking_labels not checked: bd could not list the beads: "+lock.Scrub(err.Error()))
