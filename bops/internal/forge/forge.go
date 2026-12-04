@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/extremenelson/beads-ops/bops/internal/proc"
 )
 
 // Merged is the answer to is_merged.
@@ -87,9 +89,10 @@ type Runner func(ctx context.Context, name string, args ...string) ([]byte, erro
 // Exec runs a real command.
 func Exec(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
-	// A child the command left holding its output (an ssh Match exec, say)
-	// must not keep Run waiting past ctx.
-	cmd.WaitDelay = time.Second
+	// Asked to stop with SIGTERM when ctx ends, killed a second later. The
+	// second also bounds the wait for a child the command left holding its
+	// output (an ssh Match exec, say), so Run does not wait past it.
+	proc.Stop(cmd, time.Second)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	err := cmd.Run()

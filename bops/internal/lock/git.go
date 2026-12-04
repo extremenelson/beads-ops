@@ -8,15 +8,22 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/extremenelson/beads-ops/bops/internal/proc"
 )
 
 // callTimeout bounds one git call. A push cut off here is settled by re-reading
 // the ref, so a timeout cannot produce a wrong answer.
 const callTimeout = 20 * time.Second
 
-// waitDelay bounds how long Run waits, after the deadline kills git, for git's
-// output pipes to close. git's ssh child inherits them and can outlive git by
-// minutes (ServerAliveInterval*ServerAliveCountMax), so without this a call cut
+// waitDelay is how long git has to exit after the SIGTERM a cancelled call
+// sends it before it is killed, and how long Run then waits for git's output
+// pipes to close. SIGTERM rather than a kill lets git remove the ref *.lock
+// files it holds (a fetch --prune into refs/bops/seen/ cut off mid
+// transaction); a kill leaves them, and every later fetch in a worktree
+// sharing the git dir then fails until someone deletes them. git's ssh child
+// inherits the pipes and can outlive git by minutes
+// (ServerAliveInterval*ServerAliveCountMax), so without this bound a call cut
 // off at callTimeout could still block long after it.
 const waitDelay = 2 * time.Second
 
@@ -65,7 +72,7 @@ func (e Exec) Run(ctx context.Context, c Cmd) (Output, error) {
 	cmd.Stdin = strings.NewReader(c.Stdin)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
-	cmd.WaitDelay = waitDelay
+	proc.Stop(cmd, waitDelay)
 	err := cmd.Run()
 	return Output{Stdout: out.String(), Stderr: errb.String()}, err
 }
@@ -85,6 +92,7 @@ func (e Exec) env(ctx context.Context, c Cmd) []string {
 	}
 	cmd := exec.CommandContext(ctx, "git", "config", "--get", "core.sshCommand")
 	cmd.Dir = e.Dir
+	proc.Stop(cmd, waitDelay)
 	configured, _ := cmd.Output() // exits non-zero when unset
 	if ssh := sshCommand(os.Getenv, strings.TrimSpace(string(configured))); ssh != "" {
 		vars = append(vars, "GIT_SSH_COMMAND="+ssh)
