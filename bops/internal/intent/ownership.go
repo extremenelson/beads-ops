@@ -381,7 +381,7 @@ func (e *Env) display(ctx context.Context, cur *ledger.Issue, actor, run string,
 	switch {
 	case cur.Assignee == "" && (cur.Status == "open" || cur.Status == "ready"):
 		fields = []string{"--claim"}
-	case keepParked && (cur.Status == "blocked" || cur.Status == "deferred"):
+	case keepParked && parkedStatus(cur.Status):
 		// A person parked a held bead after the claim; sync repairs who holds
 		// it, never its status (bops-yr2).
 		if cur.Assignee != actor {

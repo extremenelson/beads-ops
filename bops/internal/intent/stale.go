@@ -66,7 +66,7 @@ type Orphan struct {
 // held, released by its holder, so gc keeps its ref (see parkedClaim).
 type Parked struct {
 	ID          string    `json:"id"`
-	Status      string    `json:"status"` // the bead's status: blocked, deferred or another not in progress or closed
+	Status      string    `json:"status"` // the bead's status: blocked or deferred
 	Run         string    `json:"run"`
 	Actor       string    `json:"actor"`
 	At          time.Time `json:"at"`
@@ -189,9 +189,9 @@ func (s *invalidSet) total() int { return len(s.at) + len(s.past) }
 // heartbeat_at and its newest bops: comment. A landing ref is waiting on a
 // PR and is neither stale nor an orphan. A ref whose `at` is unreadable or in
 // the future is never stale, matching claim --force. An old held ref with no
-// in-progress claim is read with bd show: one whose bead still carries its
-// claim outside the in-progress list (parked as blocked or deferred) is
-// listed under parked, not orphans, as gc keeps it (see parkedRef). A ref
+// in-progress claim is read with bd show: one whose blocked or deferred bead
+// still carries its claim is listed under parked, not orphans, as gc keeps
+// it (see parkedRef); one whose bead is open, say, is an orphan. A ref
 // whose bead is in progress is never read: it is not parked.
 //
 // A claim or ref whose id is not a valid bead id is left out, with a warning,

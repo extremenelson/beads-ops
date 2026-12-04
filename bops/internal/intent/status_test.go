@@ -132,6 +132,9 @@ func TestStatusShowsAParkedClaimAsParked(t *testing.T) {
 		{"deferred", "tester", nil, intent.StatusParked},        // by its assignee alone
 		{"blocked", "someone", []string{"run:Z"}, intent.StatusOrphan},
 		{"open", "", nil, intent.StatusOrphan},
+		{"open", "tester", []string{"run:C"}, intent.StatusOrphan}, // only blocked or deferred is parked
+		{"ready", "", []string{"run:C"}, intent.StatusOrphan},
+		{"in_review", "tester", []string{"run:C"}, intent.StatusOrphan},
 		{"closed", "tester", []string{"run:C"}, intent.StatusClosed},
 		{"closed", "", nil, intent.StatusClosed},
 	} {

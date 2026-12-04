@@ -422,8 +422,8 @@ func TestGCOnlyAnAbsentRefIsNotNegative(t *testing.T) {
 }
 
 // A held bead a person parked (blocked or deferred) is still held: gc keeps
-// its ref, as stale lists it under parked. One showing another claim is an
-// orphan gc deletes.
+// its ref, as stale lists it under parked. One showing another claim, or an
+// open bead still carrying the ref's claim, is an orphan gc deletes.
 func TestGCKeepsTheRefOfAParkedClaim(t *testing.T) {
 	for _, tc := range []struct {
 		status, assignee string
@@ -435,6 +435,10 @@ func TestGCKeepsTheRefOfAParkedClaim(t *testing.T) {
 		{"blocked", "", []string{"run:C"}, true},
 		{"deferred", "tester", nil, true},
 		{"blocked", "someone", []string{"run:Z"}, false},
+		{"open", "tester", []string{"run:C"}, false}, // only blocked or deferred is parked
+		{"open", "tester", nil, false},
+		{"ready", "", []string{"run:C"}, false},
+		{"in_review", "tester", []string{"run:C"}, false}, // a status bd lets a team define
 	} {
 		_, c, g, bd := gcWorld(t)
 		n := bd.beads["x-orphan"]
@@ -453,6 +457,38 @@ func TestGCKeepsTheRefOfAParkedClaim(t *testing.T) {
 		} else if gcIDs(out.Deleted) != "x-orphan" {
 			t.Errorf("%+v: want the orphan deleted: %+v", tc, out)
 		}
+	}
+}
+
+// A bead set open from parked within stale_minutes, still carrying an old
+// ref's claim, is kept: the ref is old by design, and its holder's sync may
+// yet show the bead in progress. Once the bead has been quiet that long, the
+// ref is an orphan gc deletes when no work shows.
+func TestGCKeepsARefWhoseBeadLeftParkedWithinStaleMinutes(t *testing.T) {
+	_, c, g, bd := gcWorld(t)
+	n := bd.beads["x-orphan"]
+	n.Status, n.Assignee, n.Labels, n.Updated = "open", "tester", []string{"run:C"}, time.Now().UTC().Add(-10*time.Minute)
+	out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gcIDs(out.Kept) != "x-orphan" || !strings.Contains(out.Kept[0].Detail, "changed within stale_minutes") || liveSHA(t, c, "x-orphan") == "" {
+		t.Fatalf("%+v", out)
+	}
+	for _, at := range []time.Time{{}, time.Now().UTC().Add(time.Hour)} { // unreadable, or ahead of this clock
+		n.Updated = at
+		if out, err = intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}}); err != nil || gcIDs(out.Kept) != "x-orphan" || !strings.Contains(out.Kept[0].Detail, "check it by hand") {
+			t.Fatalf("updated %v: %+v, %v", at, out, err)
+		}
+	}
+	// stale_minutes (120) and 10 minutes ago: inside the 15 minutes of skew.
+	n.Updated = time.Now().UTC().Add(-130 * time.Minute)
+	if out, err = intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}, DryRun: true}); err != nil || gcIDs(out.Kept) != "x-orphan" || !strings.Contains(out.Kept[0].Detail, "changed within stale_minutes") {
+		t.Fatalf("within the skew: %+v, %v", out, err)
+	}
+	n.Updated = time.Now().UTC().Add(-3 * time.Hour)
+	if out, err = intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}}); err != nil || gcIDs(out.Deleted) != "x-orphan" {
+		t.Fatalf("%+v, %v", out, err)
 	}
 }
 
