@@ -1,0 +1,446 @@
+package intent_test
+
+import (
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/extremenelson/beads-ops/bops/internal/intent"
+	"github.com/extremenelson/beads-ops/bops/internal/lock"
+)
+
+// parkedStatuses are the statuses a person can move a claimed bead to by
+// hand, other than closed: none is one sweep reads.
+var parkedStatuses = []string{"blocked", "deferred", "open"}
+
+// givenBack checks a done release of a bead not in progress was given back
+// with no done display: its status left as the person set it, no
+// bops:landing, the claim taken off (no assignee, no run label) and run's
+// bops:released reason=done comment written once, so a repeat replays.
+func givenBack(t *testing.T, bd *fakeBD, before int, id, status, run string) {
+	t.Helper()
+	noLandingAdded(t, bd, before, id)
+	b := bd.beads[id]
+	n := 0
+	for _, c := range b.Comments {
+		if strings.HasPrefix(c, "bops:released run="+run+" reason=done ") {
+			n++
+		}
+	}
+	runLabel := slices.ContainsFunc(b.Labels, func(l string) bool { return strings.HasPrefix(l, "run:") })
+	if b.Status != status || b.Assignee != "" || runLabel || slices.Contains(b.Labels, "bops:landing") || n != 1 {
+		t.Errorf("ledger = %+v, %d released comments; want status %s, the claim off, no bops:landing, one release comment", b, n, status)
+	}
+	for _, c := range bd.calls[before:] {
+		if c[0] == "update" && slices.Contains(c, id) && slices.Contains(c, "--status") {
+			t.Errorf("status written: bd %v", c)
+		}
+	}
+}
+
+// A release --reason done whose display is still owed, on a bead a person
+// parked after the release, gets no done display: bops:landing there is a
+// label sweep (in-progress beads only) would never take off. sync gives the
+// hold back (the claim taken off, the release's comment written, the status
+// left) and deletes the landing ref, which no landing shows any more.
+func TestReleaseDonePendingOnAParkedBeadWritesNoDisplay(t *testing.T) {
+	for _, status := range parkedStatuses {
+		t.Run(status, func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			doneDisplayFails(t, a, bd, "")()
+			bd.beads["x-1"].Status = status
+			before := len(bd.calls)
+			out, err := intent.Sync(bg, a.env, false)
+			if err != nil || len(out.LostClaims) != 0 || strings.Contains(strings.Join(out.Warnings, "\n"), "x-1") {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			if _, ok := a.store.Entry("x-1"); ok {
+				t.Error("hold kept")
+			}
+			givenBack(t, bd, before, "x-1", status, "A")
+			claimRefDeleted(t, a, "x-1")
+		})
+	}
+}
+
+// The release's own repeat does the same, with its op and text, so it
+// finds its record and answers replayed: the text is on the ledger.
+func TestReleaseDonePendingOnAParkedBeadIsReplayedByItsRepeat(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "shipped")()
+	bd.beads["x-1"].Status = "blocked"
+	before := len(bd.calls)
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "done", "shipped")
+	if err != nil || out.Outcome != intent.OutcomeReleased || !out.Replayed || out.SavedTo != "" {
+		t.Fatalf("%+v, %v; want it replayed", out, err)
+	}
+	givenBack(t, bd, before, "x-1", "blocked", "A")
+	if c := bd.beads["x-1"].Comments; !strings.HasSuffix(c[len(c)-1], "op="+out.OpID+"\nshipped") {
+		t.Errorf("comment = %q", c[len(c)-1])
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	claimRefDeleted(t, a, "x-1")
+}
+
+// Another run's claim on the parked bead (claimed and parked since) is left
+// alone: the hold is dropped and the landing ref deleted, nothing written.
+func TestReleaseDonePendingOnAParkedBeadLeavesAnotherRunsClaim(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "")()
+	b := bd.beads["x-1"]
+	b.Status, b.Assignee, b.Labels = "blocked", "other", []string{"run:B"}
+	before := len(bd.calls)
+	if out, err := intent.Sync(bg, a.env, false); err != nil || strings.Contains(strings.Join(out.Warnings, "\n"), "x-1") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	for _, c := range bd.calls[before:] {
+		if slices.Contains(c, "x-1") && (c[0] == "update" || c[0] == "label" || c[0] == "comments" && c[1] == "add") {
+			t.Errorf("wrote the ledger: bd %v", c)
+		}
+	}
+	if b.Assignee != "other" || !slices.Contains(b.Labels, "run:B") {
+		t.Errorf("ledger = %+v; another run's claim overwritten", b)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	claimRefDeleted(t, a, "x-1")
+}
+
+// A first release --reason done of a bead a person parked while it was held
+// is given back the same way: no bops:landing, the status left as the
+// person set it, the claim ref deleted rather than made landing, the text on
+// the ledger, and a warning naming the status. A repeat replays.
+func TestReleaseDoneOnAParkedBeadGivesTheHoldBackWithNoDisplay(t *testing.T) {
+	for _, status := range parkedStatuses {
+		t.Run(status, func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			mustClaim(t, a, "x-1")
+			markLanded(bd.beads["x-1"])
+			bd.beads["x-1"].Status = status
+			before, pushes := len(bd.calls), bd.count("dolt push")
+			out, err := intent.ReleaseWithText(bg, a.env, "x-1", "done", "shipped")
+			if err != nil || out.Outcome != intent.OutcomeReleased || out.LedgerPending || out.RefPending || out.SavedTo != "" {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			if !slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.Contains(w, status) }) {
+				t.Errorf("warnings = %q; want one naming %s", out.Warnings, status)
+			}
+			givenBack(t, bd, before, "x-1", status, "A")
+			if c := bd.beads["x-1"].Comments; !strings.HasSuffix(c[len(c)-1], "\nshipped") {
+				t.Errorf("comment = %q", c[len(c)-1])
+			}
+			if bd.count("dolt push") == pushes {
+				t.Error("not pushed")
+			}
+			if _, ok := a.store.Entry("x-1"); ok {
+				t.Error("hold kept")
+			}
+			claimRefDeleted(t, a, "x-1")
+			again, err := intent.ReleaseWithText(bg, a.env, "x-1", "done", "shipped")
+			if err != nil || again.Outcome != intent.OutcomeReleased || !again.Replayed {
+				t.Fatalf("repeat: %+v, %v; want it replayed", again, err)
+			}
+		})
+	}
+}
+
+// A done release with no land record on a parked bead is still refused, the
+// hold kept: only a closed bead skips the land check.
+func TestReleaseDoneOnAParkedBeadWithoutALandRecordIsRefused(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	bd.beads["x-1"].Status = "blocked"
+	out, err := intent.Release(bg, a.env, "x-1", "done")
+	if err != nil || out.Outcome != intent.OutcomeRefused || !strings.Contains(out.Detail, "land record") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if _, ok := a.store.Entry("x-1"); !ok {
+		t.Error("hold dropped")
+	}
+}
+
+// With the lock off, and for a hold claimed with it off once it is on, a
+// done release of a parked bead is given back the same way: with the lock
+// off the ledger is the only lock, so the claim must come off.
+func TestReleaseDoneOnAParkedBeadWithoutARefIsGivenBack(t *testing.T) {
+	for _, lockOn := range []bool{false, true} {
+		t.Run(map[bool]string{false: "lock off", true: "legacy hold"}[lockOn], func(t *testing.T) {
+			bd := newBD()
+			bd.add("x-1")
+			r := lockOffRig(t, "A", bd)
+			if out, err := intent.Claim(bg, r.env, "x-1", false); err != nil || out.Outcome != intent.OutcomeClaimed {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			markLanded(bd.beads["x-1"])
+			bd.beads["x-1"].Status = "deferred"
+			r.env.LockOff = !lockOn
+			if lockOn {
+				r.env.Lock.Git = quietNoGit{}
+			}
+			before := len(bd.calls)
+			out, err := intent.Release(bg, r.env, "x-1", "done")
+			if err != nil || out.Outcome != intent.OutcomeReleased || !strings.Contains(out.Detail, "deferred") {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			givenBack(t, bd, before, "x-1", "deferred", "A")
+			if _, ok := r.store.Entry("x-1"); ok {
+				t.Error("hold kept")
+			}
+		})
+	}
+}
+
+// With the lock off, sync gives back a done release still owed on a bead
+// set parked or reopened that still shows the hold's claim.
+func TestLockOffSyncGivesBackAnOwedReleaseOnAParkedBead(t *testing.T) {
+	for _, status := range parkedStatuses {
+		t.Run(status, func(t *testing.T) {
+			r := owedDoneOff(t)
+			r.bd.beads["x-1"].Status = status
+			before := len(r.bd.calls)
+			out, err := intent.Sync(bg, r.env, false)
+			if err != nil {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			noBeadWarning(t, out.Warnings)
+			givenBack(t, r.bd, before, "x-1", status, "A")
+			if _, ok := r.store.Entry("x-1"); ok {
+				t.Error("hold not dropped")
+			}
+		})
+	}
+}
+
+// closedGivenBack checks a release of a closed bead with reason: released, a
+// warning naming the close, the bead still closed with its claim taken off,
+// no label of the release's reason, its comment written once, and the hold
+// gone.
+func closedGivenBack(t *testing.T, out *intent.ReleaseOut, err error, bd *fakeBD, hold func() bool, reason string) {
+	t.Helper()
+	if err != nil || out.Outcome != intent.OutcomeReleased || out.LedgerPending {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.Contains(w, "closed") }) {
+		t.Errorf("warnings = %q; want one naming the close", out.Warnings)
+	}
+	b := bd.beads["x-1"]
+	n := 0
+	for _, c := range b.Comments {
+		if strings.HasPrefix(c, "bops:released run=A reason="+reason+" ") {
+			n++
+		}
+	}
+	bad := slices.ContainsFunc(b.Labels, func(l string) bool {
+		return strings.HasPrefix(l, "run:") || l == "bops:landing" || l == "bops:hold" || l == intent.LabelNeedsHuman
+	})
+	if b.Status != "closed" || b.Assignee != "" || bad || n != 1 {
+		t.Errorf("ledger = %+v, %d released comments; want it closed, its claim off, no reason label", b, n)
+	}
+	for _, c := range bd.calls {
+		if c[0] == "update" && slices.Contains(c, "--status") {
+			t.Errorf("status written on a closed bead: bd %v", c)
+		}
+	}
+	if hold() {
+		t.Error("hold kept")
+	}
+}
+
+// Any release of a bead a person closed by hand, with or without a land
+// record, skips the land check, leaves the bead closed (a scope release no
+// longer reopens it), deletes the claim ref and drops the hold. A repeat
+// replays.
+func TestReleaseOfABeadClosedByHandLeavesItClosed(t *testing.T) {
+	for _, reason := range intent.ReleaseReasons {
+		t.Run(reason, func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			mustClaim(t, a, "x-1")
+			bd.beads["x-1"].Status = "closed" // no land record
+			bd.calls = nil
+			out, err := intent.Release(bg, a.env, "x-1", reason)
+			closedGivenBack(t, out, err, bd, func() bool { _, ok := a.store.Entry("x-1"); return ok }, reason)
+			claimRefDeleted(t, a, "x-1")
+			again, err := intent.Release(bg, a.env, "x-1", reason)
+			if err != nil || again.Outcome != intent.OutcomeReleased || !again.Replayed {
+				t.Fatalf("repeat: %+v, %v; want it replayed", again, err)
+			}
+		})
+	}
+}
+
+// The same with the lock off, and for a hold claimed with it off.
+func TestReleaseOfABeadClosedByHandWithoutARefLeavesItClosed(t *testing.T) {
+	for _, lockOn := range []bool{false, true} {
+		for _, reason := range []string{"done", "scope", "human"} {
+			t.Run(map[bool]string{false: "lock off", true: "legacy hold"}[lockOn]+"/"+reason, func(t *testing.T) {
+				bd := newBD()
+				bd.add("x-1")
+				r := lockOffRig(t, "A", bd)
+				if out, err := intent.Claim(bg, r.env, "x-1", false); err != nil || out.Outcome != intent.OutcomeClaimed {
+					t.Fatalf("%+v, %v", out, err)
+				}
+				bd.beads["x-1"].Status = "closed"
+				r.env.LockOff = !lockOn
+				if lockOn {
+					r.env.Lock.Git = quietNoGit{}
+				}
+				bd.calls = nil
+				out, err := intent.Release(bg, r.env, "x-1", reason)
+				closedGivenBack(t, out, err, bd, func() bool { _, ok := r.store.Entry("x-1"); return ok }, reason)
+			})
+		}
+	}
+}
+
+// A close that lands between the release's status check and its display
+// write (another process on this ledger) still never has its status
+// changed: a scope release writes no --status open on it.
+func TestReleaseScopeOnABeadClosedMeanwhileLeavesItClosed(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	shows := 0
+	bd.fail = func(args []string) error {
+		if args[0] == "show" && slices.Contains(args, "x-1") {
+			if shows++; shows == 2 { // the display's own read
+				bd.beads["x-1"].Status = "closed"
+			}
+		}
+		return nil
+	}
+	bd.calls = nil
+	out, err := intent.Release(bg, a.env, "x-1", "scope")
+	if err != nil || out.Outcome != intent.OutcomeReleased {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	b := bd.beads["x-1"]
+	if b.Status != "closed" || slices.Contains(b.Labels, "bops:hold") {
+		t.Errorf("ledger = %+v; want it left closed, with no bops:hold", b)
+	}
+}
+
+// A done release's display write that first sees the bead parked (after
+// the release's own check made the ref landing) adds no bops:landing and
+// writes the rest of the give-back; the landing ref stays, and gc deletes
+// it once it sees the release's comment on a bead with no bops:landing.
+func TestReleaseDoneOnABeadParkedMeanwhileAddsNoLanding(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	markLanded(bd.beads["x-1"])
+	shows := 0
+	bd.fail = func(args []string) error {
+		if args[0] == "show" && slices.Contains(args, "x-1") {
+			if shows++; shows == 2 { // the display's own read
+				bd.beads["x-1"].Status = "blocked"
+			}
+		}
+		return nil
+	}
+	before := len(bd.calls)
+	out, err := intent.Release(bg, a.env, "x-1", "done")
+	if err != nil || out.Outcome != intent.OutcomeReleased {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	givenBack(t, bd, before, "x-1", "blocked", "A")
+	if ref, err := a.env.Lock.Read(bg, "x-1"); err != nil || ref == nil || ref.State != lock.StateLanding {
+		t.Errorf("ref = %+v, %v; want the landing ref left for gc", ref, err)
+	}
+}
+
+// A claim whose own ledger display never landed leaves the bead reading
+// open, though no person parked it: a done release then refuses, changing
+// nothing, rather than give back a bead whose merge request is open. Once
+// sync writes the display, the release goes on as usual.
+func TestReleaseDoneWhoseClaimDisplayIsPendingIsRefused(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	broken := true
+	bd.fail = func(args []string) error {
+		if broken && args[0] == "update" {
+			return errors.New("bd update: boom")
+		}
+		return nil
+	}
+	if out, err := intent.Claim(bg, a.env, "x-1", false); err != nil || out.Outcome != intent.OutcomeClaimed || !out.LedgerPending {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	broken = false
+	markLanded(bd.beads["x-1"])
+	sha := liveSHA(t, a, "x-1")
+	before := len(bd.calls)
+	out, err := intent.Release(bg, a.env, "x-1", "done")
+	if err != nil || out.Outcome != intent.OutcomeRefused || !strings.Contains(out.Detail, "bops sync") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if slices.ContainsFunc(bd.calls[before:], func(c []string) bool {
+		return slices.Contains(c, "x-1") && (c[0] == "update" || c[0] == "comments" && c[1] == "add")
+	}) {
+		t.Errorf("wrote the ledger: %v", bd.calls[before:])
+	}
+	if _, ok := a.store.Entry("x-1"); !ok || liveSHA(t, a, "x-1") != sha {
+		t.Error("hold or ref changed")
+	}
+	if _, err := intent.Sync(bg, a.env, false); err != nil {
+		t.Fatal(err)
+	}
+	out, err = intent.Release(bg, a.env, "x-1", "done")
+	if err != nil || out.Outcome != intent.OutcomeReleased || !slices.Contains(bd.beads["x-1"].Labels, "bops:landing") {
+		t.Fatalf("%+v, %v, ledger %+v", out, err, bd.beads["x-1"])
+	}
+}
+
+// A give-back of an owed display whose push fails keeps the hold marked
+// delete pending, so the next sync deletes the landing ref rather than
+// finish it as a landing and leave it.
+func TestReleaseDonePendingOnAParkedBeadWhosePushFailsDeletesTheRefLater(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "")()
+	bd.beads["x-1"].Status = "blocked"
+	pushFails := true
+	bd.fail = func(args []string) error {
+		if pushFails && args[0] == "dolt" && args[1] == "push" {
+			return errors.New("bd dolt push: unreachable")
+		}
+		return nil
+	}
+	before := len(bd.calls)
+	// sync's own push fails too, so it errs; the hold's warning says why.
+	if out, _ := intent.Sync(bg, a.env, false); out == nil || !strings.Contains(strings.Join(out.Warnings, "\n"), "x-1") {
+		t.Fatalf("%+v; want a warning", out)
+	}
+	givenBack(t, bd, before, "x-1", "blocked", "A")
+	if e, ok := a.store.Entry("x-1"); !ok || !e.DeletePending {
+		t.Fatalf("journal = %+v, %v; want the hold kept, delete pending", e, ok)
+	}
+	pushFails = false
+	if out, err := intent.Sync(bg, a.env, false); err != nil {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	claimRefDeleted(t, a, "x-1")
+	givenBack(t, bd, before, "x-1", "blocked", "A")
+}

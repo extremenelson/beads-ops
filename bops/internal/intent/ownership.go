@@ -1567,7 +1567,7 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 			env.event("release", id, "ledger_check", OutcomeLost, "", nil)
 			return out, nil
 		}
-		if refused, err := env.refuseUnlanded(cur, id, reason, sha, out); refused || err != nil {
+		if done, err := env.releaseByLedgerStatus(ctx, out, text, cur, ""); done || err != nil {
 			return out, err
 		}
 		if env.unpublished(ctx) {
@@ -1575,13 +1575,15 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 			out.Warnings = append(out.Warnings, noDoltRemoteWarning)
 		}
 	} else {
-		if entry.Legacy() && reason == "done" { // no ref to verify; check the ledger alone
+		if entry.Legacy() { // no ref to verify; check the ledger alone
 			var err error
-			if cur, err = env.show(ctx, id); err != nil {
+			if cur, err = env.show(ctx, id); err != nil && reason == "done" {
 				return out.fail(err)
-			}
-			if refused, err := env.refuseUnlanded(cur, id, reason, sha, out); refused || err != nil {
-				return out, err
+			} // for another reason a failed read is not closed, and releaseDisplay warns
+			if cur != nil {
+				if done, err := env.releaseByLedgerStatus(ctx, out, text, cur, ""); done || err != nil {
+					return out, err
+				}
 			}
 		}
 		if !entry.Legacy() {
@@ -1595,13 +1597,6 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 		if w := env.noLedgerRemoteWarning(ctx); w != "" {
 			publish = false
 			out.Warnings = append(out.Warnings, w)
-		}
-	}
-	if (env.LockOff || entry.Legacy()) && reason == "done" {
-		// With no ref, the closed check comes here, before any write;
-		// verifyHold makes it for a ref, before the ref goes landing.
-		if done, err := env.releasedOnClosed(ctx, out, reason, text, cur, ""); done || err != nil {
-			return out, err
 		}
 	}
 	if keepRef && publish && !env.LockOff && !entry.Legacy() && reason != "done" && env.Store != nil {
@@ -1665,39 +1660,114 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 	return out, nil
 }
 
-// releasedOnClosed settles a done release on a bead this clone's ledger
-// shows closed (bd close by hand) once its land record is checked and before
-// anything else is written: doneOnClosed writes its display, minus
-// bops:landing, as it does when finishDone finishes one. It is this run's
-// release, under out's op and with text, so a repeat replays. verifyHold
-// calls it for a hold with a ref, and releaseLocked for a legacy hold's and
-// one with the lock off. cur is the bead as the land check read it, so one
-// read decides both. With sha, the ref verifyHold just found still this
-// run's, that ref is deleted, leased on sha, rather than left for gc: a
-// claim ref renewed after the close is newer than the bead's last ledger
-// change, and gc keeps such a ref for good once the bead shows work. A
-// delete that fails keeps the hold marked delete pending and sets
-// ref_pending (bops sync deletes it), as releaseLocked does; a ref another
-// run took meanwhile answers lost. With no sha the hold is dropped. The
-// ledger is then pushed; a failed push sets ledger_pending with a warning
-// (bops sync publishes it), and it answers released. A failed write fails
-// the release and keeps the hold, so its repeat writes it. It reports
+// releaseByLedgerStatus is the release's check of the bead's ledger status,
+// cur, read under the bead's lock before the ref or the ledger changes. A
+// release of any reason on a closed bead is given back there, with no land
+// check: the bead stays closed. A done release then meets the land check
+// (refuseUnlanded), and one on a bead a person set blocked, deferred or
+// open is given back the same way: a done display, with bops:landing, is
+// written only on an in_progress bead (releasedNotInProgress). sha is the
+// ref verifyHold found still this run's, or "" with no ref. It reports
 // whether the release ended there.
-func (e *Env) releasedOnClosed(ctx context.Context, out *ReleaseOut, reason, text string, cur *ledger.Issue, sha string) (bool, error) {
-	if reason != "done" {
+func (e *Env) releaseByLedgerStatus(ctx context.Context, out *ReleaseOut, text string, cur *ledger.Issue, sha string) (bool, error) {
+	if done, err := e.releasedNotInProgress(ctx, out, text, cur, sha, true); done || err != nil {
+		return true, err
+	}
+	if refused, err := e.refuseUnlanded(cur, out.ID, out.Reason, sha, out); refused || err != nil {
+		return true, err
+	}
+	if refused := e.refuseUndisplayed(out, cur, sha); refused {
+		return true, nil
+	}
+	return e.releasedNotInProgress(ctx, out, text, cur, sha, false)
+}
+
+// refuseUndisplayed refuses a done release of a bead not in progress whose
+// hold's own claim display never reached this ledger (ledger_pending, a
+// claim whose display write failed): the bead reads open because the claim
+// was never shown, not because a person parked it, and giving it back would
+// hand a bead with an open merge request to the next claim. bops sync
+// writes the display; the release is then retried. Nothing is changed.
+func (e *Env) refuseUndisplayed(out *ReleaseOut, cur *ledger.Issue, sha string) bool {
+	if out.Reason != "done" || cur == nil || cur.Status == "in_progress" || cur.Status == "closed" {
+		return false
+	}
+	h, ok := e.Lock.Journal.Entry(out.ID)
+	if !ok || !h.LedgerPending || h.Given() {
+		return false
+	}
+	out.Outcome = OutcomeRefused
+	out.Detail = out.ID + " reads " + cur.Status + " because this claim's ledger display is not written yet: run bops sync from this checkout, then release again"
+	e.event("release", out.ID, "ledger_check", OutcomeRefused, sha, nil)
+	return true
+}
+
+// dropOrDelete ends a release given back without its usual display: with
+// sha, the ref still this run's, that ref is deleted, leased on sha (a
+// failed delete keeps the hold marked delete pending and sets ref_pending,
+// as releaseLocked does; a ref another run took meanwhile answers lost);
+// with no sha the hold is dropped.
+func (e *Env) dropOrDelete(ctx context.Context, out *ReleaseOut, sha string) error {
+	if sha == "" {
+		if err := e.Lock.Journal.Drop(out.ID); err != nil {
+			_, err = out.fail(err)
+			return err
+		}
+		return nil
+	}
+	res, err := e.Lock.Delete(ctx, out.ID, sha)
+	switch {
+	case err != nil:
+		out.RefPending = true
+		w := "claim ref not removed yet, bops sync from this checkout deletes it: " + lock.Scrub(err.Error())
+		if !slices.Contains(out.Warnings, w) {
+			out.Warnings = append(out.Warnings, w)
+		}
+		e.event("release", out.ID, "ref_delete", "pending", sha, err)
+	case res.Outcome == lock.Lost:
+		out.Outcome, out.Holder = OutcomeLost, e.holder(res.Holder)
+		out.Detail = "another run took the claim ref of " + out.ID + " meanwhile"
+		e.event("release", out.ID, "ref_delete", OutcomeLost, sha, nil)
+	default:
+		out.Detail += ", and its claim ref deleted"
+		e.event("release", out.ID, "ref_delete", OutcomeReleased, sha, nil)
+	}
+	return nil
+}
+
+// releasedNotInProgress gives back the hold of a release of a bead this
+// clone's ledger shows not in progress, before anything else is written:
+// one of any reason on a closed bead (bd close by hand, with or without a
+// land record), or with closedOnly false a done one on a bead a person set
+// blocked, deferred or open. giveBackShown writes the release's comment,
+// under its reason, as this run's release under out's op and with text, so
+// a repeat replays, and clears the assignee and run labels (a half-written
+// bops:landing taken off too). No status change and no label of the
+// release's reason (bops:landing, bops:hold or needs-human) is written:
+// bops:landing on a bead not in progress is a label sweep, reading
+// in-progress beads only, would never take off, and a closed bead stays
+// closed. cur is the bead as read under the bead's lock. The ref, or the
+// hold with no sha, goes as dropOrDelete says: a claim ref renewed after a
+// close is newer than the bead's last ledger change, and gc keeps such a
+// ref for good once the bead shows work, so it is deleted rather than left
+// for gc. The ledger is then pushed; a failed push sets ledger_pending with
+// a warning (bops sync publishes it). It answers released, with a warning
+// naming the status. A failed write fails the release and keeps the hold,
+// so its repeat writes it. It reports whether the release ended there.
+func (e *Env) releasedNotInProgress(ctx context.Context, out *ReleaseOut, text string, cur *ledger.Issue, sha string, closedOnly bool) (bool, error) {
+	if cur == nil || cur.Status == "in_progress" {
+		return false, nil
+	}
+	if cur.Status != "closed" && (closedOnly || out.Reason != "done") {
 		return false, nil
 	}
 	h, ok := e.Lock.Journal.Entry(out.ID)
 	if !ok {
 		return false, nil
 	}
-	closed, err := e.doneOnClosed(ctx, out.ID, h, cur, e.Run.ID, out.OpID, text)
-	if err != nil {
+	if err := e.giveBackShown(ctx, out.ID, h, cur, e.Run.ID, out.Reason, out.OpID, text, true); err != nil {
 		_, err = out.fail(err)
 		return true, err
-	}
-	if !closed {
-		return false, nil
 	}
 	out.committed = true // the text is in the local ledger
 	warn := func(w string) {
@@ -1706,26 +1776,15 @@ func (e *Env) releasedOnClosed(ctx context.Context, out *ReleaseOut, reason, tex
 		}
 	}
 	out.Outcome = OutcomeReleased
-	out.Detail = out.ID + " is closed on the ledger, so its release display was written without bops:landing"
-	if sha == "" {
-		if err := e.Lock.Journal.Drop(out.ID); err != nil {
-			_, err = out.fail(err)
-			return true, err
-		}
+	if cur.Status == "closed" {
+		out.Detail = out.ID + " is closed on the ledger, so the release left it closed: its claim taken off, with no bops:landing and no status change"
+		warn(out.ID + " was closed on the ledger (bd close) before this release --reason " + out.Reason + "; it stays closed")
 	} else {
-		res, err := e.Lock.Delete(ctx, out.ID, sha)
-		switch {
-		case err != nil:
-			out.RefPending = true
-			warn("claim ref not removed yet, bops sync from this checkout deletes it: " + lock.Scrub(err.Error()))
-			e.event("release", out.ID, "ref_delete", "pending", sha, err)
-		case res.Outcome == lock.Lost:
-			out.Outcome, out.Holder = OutcomeLost, e.holder(res.Holder)
-			e.event("release", out.ID, "ref_delete", OutcomeLost, sha, nil)
-		default:
-			out.Detail += ", and its claim ref deleted"
-			e.event("release", out.ID, "ref_delete", OutcomeReleased, sha, nil)
-		}
+		out.Detail = out.ID + " is " + cur.Status + " on the ledger, not in progress, so its claim was taken off with no bops:landing and no status change"
+		warn(out.ID + " was set " + cur.Status + " on the ledger before this release --reason done, so it got no bops:landing (sweep reads in-progress beads only) and will not be closed when its merge request merges; close it by hand once it does")
+	}
+	if err := e.dropOrDelete(ctx, out, sha); err != nil {
+		return true, err
 	}
 	switch w := e.noLedgerRemoteWarning(ctx); {
 	case e.unpublished(ctx):
@@ -1744,7 +1803,7 @@ func (e *Env) releasedOnClosed(ctx context.Context, out *ReleaseOut, reason, tex
 			e.event("release", out.ID, "ledger", "pending", h.SHA, err)
 		}
 	}
-	e.event("release", out.ID, "done", "closed", h.SHA, nil)
+	e.event("release", out.ID, "done", cur.Status, h.SHA, nil)
 	return true, nil
 }
 
@@ -1884,7 +1943,7 @@ func (e *Env) refuseUnlanded(cur *ledger.Issue, id, reason, sha string, out *Rel
 // verifyHold confirms the ref is still this run's, and for a done release
 // marks it landing before any ledger write. A done release of a bead this
 // clone's ledger shows closed ends here instead, the ref deleted rather than
-// made landing (releasedOnClosed): a landing ref written after the close
+// made landing (releasedNotInProgress): a landing ref written after the close
 // would look to gc like a reopened bead's claim, and be kept. It returns
 // the ref's sha.
 func (e *Env) verifyHold(ctx context.Context, id, reason, text string, entry runstate.Entry, out *ReleaseOut) (string, bool, error) {
@@ -1911,21 +1970,22 @@ func (e *Env) verifyHold(ctx context.Context, id, reason, text string, entry run
 		e.event("release", id, "ref_check", OutcomeLost, live, nil)
 		return "", true, nil
 	}
-	if reason != "done" {
-		return live, false, nil
-	}
-	// Still this run's: refuse a done with nothing landed before the ref
+	// Still this run's: a release of a closed bead, or a done one with
+	// nothing landed or on a bead not in progress, ends before the ref
 	// becomes landing, so a displaced holder hears lost, not this.
 	cur, err := e.show(ctx, id)
 	if err != nil {
+		if reason != "done" {
+			return live, false, nil // not read closed; releaseDisplay warns on the ledger
+		}
 		_, err = out.fail(err)
 		return "", true, err
 	}
-	if refused, err := e.refuseUnlanded(cur, id, reason, live, out); refused || err != nil {
+	if done, err := e.releaseByLedgerStatus(ctx, out, text, cur, live); done || err != nil {
 		return "", true, err
 	}
-	if done, err := e.releasedOnClosed(ctx, out, reason, text, cur, live); done || err != nil {
-		return "", true, err
+	if reason != "done" {
+		return live, false, nil
 	}
 	if e.Store != nil {
 		// Write-ahead: a release killed once its ref is landing and before
@@ -1971,23 +2031,33 @@ func (e *Env) releaseDisplayAs(ctx context.Context, id, run, reason, text, op st
 	}
 	// One update: the assignee, status and labels change together.
 	update := []string{"update", id, "--assignee", ""}
-	switch reason {
-	case "blocked":
+	switch {
+	case cur.Status == "closed": // a release never changes a closed bead's status
+	case reason == "blocked":
 		update = append(update, "--status", "blocked")
-	case "human", "scope", "abandoned":
+	case reason == "human" || reason == "scope" || reason == "abandoned":
 		update = append(update, "--status", "open")
 	}
 	var labels labelOps
 	if label := map[string]string{"human": LabelNeedsHuman, "scope": "bops:hold", "abandoned": "bops:hold", "done": "bops:landing"}[reason]; label != "" {
 		labels.add = []string{label}
 	}
-	if reason == "done" && cur.Status == "closed" {
+	switch {
+	case cur.Status == "closed":
 		// Closed since the caller's closed check (a close this read is the
-		// first to see): bops:landing on a closed bead is never taken off.
+		// first to see): no label of the reason, and bops:landing on a
+		// closed bead is never taken off.
 		labels.add = nil
 		if cur.HasLabel("bops:landing") {
 			labels.remove = append(labels.remove, "bops:landing")
 		}
+	case reason == "done" && cur.Status != "in_progress":
+		// Moved off in_progress since the caller's check: no bops:landing,
+		// which sweep (in-progress beads only) would never take off. The
+		// rest is written, as releasedNotInProgress gives it back; the
+		// landing ref stays, and gc deletes it once it sees this release's
+		// comment on a bead with no bops:landing.
+		labels.add = nil
 	}
 	for _, r := range cur.LabelsWithPrefix("run:") {
 		labels.remove = append(labels.remove, "run:"+r)
@@ -2335,12 +2405,12 @@ func (e *Env) syncHeld(ctx context.Context, name string, h cloneHold, refs map[s
 // other run's (its run label, the only one), or shows the display only part
 // written (bops:landing, no run label, and no bops:released comment of that
 // release; written again, its update changes nothing). A bead closed by
-// hand that shows the same owes it too, and doneOnClosed writes it without
-// bops:landing (taking off a half-written one), as a release on a closed
-// bead does with the lock on. A bead reopened or parked owes nothing here:
-// bops:landing on it is a label sweep, reading in-progress beads only, would
-// never take off. Neither does one bd says does not exist, and another
-// run's claim is never overwritten.
+// hand, reopened or parked (blocked, deferred or open) that shows the same
+// owes it too, and giveBackShown writes it without bops:landing (taking off
+// a half-written one) or a status change, as a release on such a bead does
+// with the lock on: bops:landing on a bead not in progress is a label sweep,
+// reading in-progress beads only, would never take off. A bead bd says does
+// not exist owes nothing, and another run's claim is never overwritten.
 // A release that was not a done one (its display written, its ledger_pending
 // left from its claim) shows neither, so it is not mistaken for one. Writing
 // it is finishDone's display write, as the release that marked the hold; the
@@ -2366,11 +2436,9 @@ func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold) error {
 		e.event("release", h.id, "ledger_check", "not_owed", h.entry.SHA, nil)
 		return nil
 	}
-	if cur.Status == "closed" {
+	if cur.Status != "in_progress" {
 		run, op, text := e.owedDoneAs(h.id, h.entry, h.run, "", "")
-		if closed, err := e.doneOnClosed(ctx, h.id, h.entry, cur, run, op, text); closed || err != nil {
-			return err
-		}
+		return e.giveBackShown(ctx, h.id, h.entry, cur, run, "done", op, text, true)
 	}
 	return e.writeOwedDoneAs(ctx, h.id, h.entry, h.run, "", "")
 }
@@ -2378,7 +2446,7 @@ func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold) error {
 // owesDoneOff is writeOwedDoneOff's reading of the ledger. It reads the
 // comments only when cur was shown without them.
 func (e *Env) owesDoneOff(ctx context.Context, cur *ledger.Issue, h cloneHold) (bool, error) {
-	if (cur.Status != "in_progress" && cur.Status != "closed") || h.run == "" {
+	if h.run == "" {
 		return false, nil
 	}
 	runs := cur.LabelsWithPrefix("run:")
@@ -2391,7 +2459,7 @@ func (e *Env) owesDoneOff(ctx context.Context, cur *ledger.Issue, h cloneHold) (
 		return true, nil // the claim is still shown
 	}
 	if !cur.HasLabel("bops:landing") {
-		return false, nil // doneOnClosed writes its comment first, so leaves the claim shown
+		return false, nil // giveBackShown writes its comment first, so leaves the claim shown
 	}
 	var texts []string
 	if cur.CommentsRead {

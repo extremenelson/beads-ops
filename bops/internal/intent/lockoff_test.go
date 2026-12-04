@@ -758,7 +758,10 @@ func TestLockOffSyncWritesNoDisplayTheLedgerNoLongerOwes(t *testing.T) {
 			b.Assignee, b.Labels = "", []string{"bops:landing"}
 			b.Comments = []string{"bops:released run=A reason=done op=op-1"}
 		},
-		"reopened":           func(r *offRig) { r.bd.beads["x-1"].Status = "open" },
+		"reopened, another run": func(r *offRig) {
+			b := r.bd.beads["x-1"]
+			b.Status, b.Labels = "open", []string{"run:B"}
+		},
 		"another run":        func(r *offRig) { r.bd.beads["x-1"].Labels = []string{"run:B"} },
 		"another run beside": func(r *offRig) { r.bd.beads["x-1"].Labels = []string{"run:A", "run:B"} },
 		"not a done release": func(r *offRig) {
