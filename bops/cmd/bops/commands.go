@@ -260,11 +260,28 @@ func cmdNext(ctx context.Context, m *manifest.Manifest, args []string, asJSON bo
 	n := fs.Int("n", 3, "candidates to return")
 	inc := fs.Bool("include-unworkable", false, "also return excluded candidates with why_not")
 	avoid := fs.Bool("avoid-conflicts", false, "exclude candidates whose touches: paths overlap a live claim's or an earlier candidate's")
+	pendingFlag := fs.String("pending", "", "with --avoid-conflicts: comma-separated bead ids dispatched but not yet claimed, screened as live claims")
 	pool := fs.String("pool", "", "serve only pool:<pool>")
 	caps := fs.String("caps", "", "comma-separated capabilities this run offers")
 	fs.Bool("json", false, "")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: bops next [--n 3] [--pool <name>] [--caps a,b] [--include-unworkable] [--avoid-conflicts]")
+	err := fs.Parse(args)
+	// An empty --pending (nothing dispatched yet, a binding's empty list)
+	// means none.
+	pending, _ := idsFlag(fs, "pending", *pendingFlag)
+	var bad error // --pending's own misuse; the flag set reports a parse error itself
+	if len(pending) > 0 && !*avoid {
+		bad = errors.New("--pending needs --avoid-conflicts")
+	}
+	for _, id := range pending {
+		if bad == nil {
+			bad = lock.ValidateID(id)
+		}
+	}
+	if err != nil || bad != nil || fs.NArg() != 0 {
+		if err == nil && bad != nil {
+			fmt.Fprintln(stderr, "bops next:", bad)
+		}
+		fmt.Fprintln(stderr, "usage: bops next [--n 3] [--pool <name>] [--caps a,b] [--include-unworkable] [--avoid-conflicts [--pending <id>,<id>]]")
 		return exitUsage
 	}
 	env, store, err := newEnv(runstate.Read)
@@ -278,7 +295,7 @@ func cmdNext(ctx context.Context, m *manifest.Manifest, args []string, asJSON bo
 	if *caps != "" {
 		env.Run.Caps = strings.Split(*caps, ",")
 	}
-	out, err := intent.Next(ctx, env, intent.NextOpts{N: *n, IncludeUnworkable: *inc, AvoidConflicts: *avoid})
+	out, err := intent.Next(ctx, env, intent.NextOpts{N: *n, IncludeUnworkable: *inc, AvoidConflicts: *avoid, Pending: pending})
 	return emit(m, "next", asJSON, out, err, stdout, stderr)
 }
 
@@ -287,7 +304,7 @@ func cmdClaim(ctx context.Context, m *manifest.Manifest, args []string, asJSON b
 	force := fs.Bool("force", false, "take over an expired claim or an orphan")
 	resume := fs.Bool("resume", false, "take back a landing bead for PR rework")
 	next := fs.Bool("next", false, "claim a free bead from next, its equal-ranked beads rotated per run")
-	avoid := fs.Bool("avoid-conflicts", false, "screen --next's candidates and the next_candidate hint against live claims' touches: paths (never the <id> named)")
+	avoid := fs.Bool("avoid-conflicts", false, "screen --next's candidates and the next_candidate hint against live claims' touches: paths; once a claim succeeds, warn on each live claim it overlaps (never refuses)")
 	fs.Bool("json", false, "")
 	err := parseAnyOrder(fs, args)
 	if err == nil && *next && (fs.NArg() != 0 || *force || *resume) {
@@ -852,14 +869,20 @@ func cmdGC(ctx context.Context, m *manifest.Manifest, args []string, asJSON bool
 // onlyIDs splits --only into bead ids. It reports false when the flag was
 // given but names none.
 func onlyIDs(fs *flag.FlagSet, only string) ([]string, bool) {
+	return idsFlag(fs, "only", only)
+}
+
+// idsFlag splits the comma-separated flag name, whose value is v, into
+// bead ids. It reports false when the flag was given but names none.
+func idsFlag(fs *flag.FlagSet, name, v string) ([]string, bool) {
 	var ids []string
-	for _, id := range strings.Split(only, ",") {
+	for _, id := range strings.Split(v, ",") {
 		if id = strings.TrimSpace(id); id != "" {
 			ids = append(ids, id)
 		}
 	}
 	set := false
-	fs.Visit(func(f *flag.Flag) { set = set || f.Name == "only" })
+	fs.Visit(func(f *flag.Flag) { set = set || f.Name == name })
 	return ids, !set || len(ids) > 0
 }
 

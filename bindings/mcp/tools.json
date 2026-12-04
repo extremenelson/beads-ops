@@ -32,6 +32,13 @@
             "default": 3,
             "type": "integer"
           },
+          "pending": {
+            "description": "With --avoid-conflicts: beads dispatched from an earlier answer whose claims have not landed yet. Their touches:<path> labels screen candidates as a live claim's do (why_not names them pending), and they are not offered themselves. A short id counts as the bead bd resolves it to; an empty list means none. One bd cannot show, or not a valid bead id, is named in warnings and screens nothing; a closed one screens nothing.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "pool": {
             "description": "Serve only beads labelled pool:<pool>.",
             "type": "string"

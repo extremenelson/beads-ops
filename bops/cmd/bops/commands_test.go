@@ -1290,3 +1290,26 @@ func TestLandShaIsOptionalOnlyWithForgeNone(t *testing.T) {
 		}
 	}
 }
+
+// next --pending needs --avoid-conflicts and valid ids; misuse is a usage
+// error before anything is read. An empty --pending means none.
+func TestNextPendingUsage(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"next", "--pending", "x-1"}, "needs --avoid-conflicts"},
+		{[]string{"next", "--avoid-conflicts", "--pending", "x-1,-x"}, "not a valid bead id"},
+	} {
+		stdout, _ := os.CreateTemp(t.TempDir(), "out")
+		stderr, _ := os.CreateTemp(t.TempDir(), "err")
+		code := run(tc.args, stdout, stderr)
+		msg, _ := os.ReadFile(stderr.Name())
+		if code != exitUsage || !strings.Contains(string(msg), tc.want) || !strings.Contains(string(msg), "usage: bops next") {
+			t.Errorf("%v: exit %d, stderr %q; want usage naming %q", tc.args, code, msg, tc.want)
+		}
+	}
+}
