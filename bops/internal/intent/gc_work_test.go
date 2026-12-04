@@ -48,6 +48,23 @@ func TestGCKeepsAnOrphanWhoseBeadHasABranch(t *testing.T) {
 	}
 }
 
+// An open bead that still carries an old ref's claim (reopened after a plain
+// bd close, or set open by hand with the assignee left) is not a parked
+// claim: its ref is an orphan, kept only when its work evidence shows.
+func TestGCJudgesAnOpenBeadCarryingTheClaimByItsWorkEvidence(t *testing.T) {
+	a, c, g, bd := gcWorld(t)
+	n := bd.beads["x-orphan"]
+	n.Status, n.Assignee, n.Labels = "open", "tester", []string{"run:C"}
+	pushBranch(t, c, "work/x-orphan")
+	out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := gcKeptDetail(out, "x-orphan"); !strings.Contains(d, "shows work") || strings.Contains(d, "parked") || liveSHA(t, a, "x-orphan") == "" {
+		t.Fatalf("kept detail = %q; out = %+v", d, out)
+	}
+}
+
 func TestGCKeepsAnOrphanLabelledOrWithAnMROnTheBead(t *testing.T) {
 	_, _, g, bd := gcWorld(t)
 	bd.beads["x-orphan"].Labels = []string{"needs-land"}

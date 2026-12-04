@@ -162,6 +162,9 @@ func TestStaleListsAParkedClaimAsParkedNotAnOrphan(t *testing.T) {
 		{"blocked", "someone", []string{"run:Z"}, false}, // another claim's display
 		{"closed", "tester", []string{"run:C"}, false},   // gc deletes a closed bead's ref
 		{"open", "", nil, false},
+		{"open", "tester", []string{"run:C"}, false}, // only blocked or deferred is parked
+		{"in_review", "tester", []string{"run:C"}, false},
+		{"ready", "", []string{"run:C"}, false},
 	} {
 		a, bd, _ := staleWorld(t)
 		n := bd.beads["x-orphan"]

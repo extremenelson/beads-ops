@@ -135,7 +135,8 @@ func (e *Env) resumeHolds(refs map[string]lock.Ref, warnings *[]string) []Resume
 // past OlderThan but its comments could not be read. The beads of refs
 // outside the in-progress list are read in one bd call (refBeads): a closed
 // bead's ref is closed, and a held ref that would be an orphan is parked when
-// its bead still carries the ref's claim, as stale lists it; a bead not read
+// its blocked or deferred bead still carries the ref's claim, as stale lists
+// it (parkedClaim); a bead not read
 // leaves its ref judged from the ref alone. Unlike stale, a mismatched stale
 // ref is one orphan row, not also a stale one, and same_machine also counts
 // the ref's machine. Branch and MR are inferred as claim --force's previous

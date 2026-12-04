@@ -145,8 +145,12 @@ func (w *gcWork) listing(ctx context.Context, e *Env) ([]workBranch, error) {
 // orphan `stale --all-machines` lists (a held ref, older than stale_minutes,
 // whose bead shows no claim by that run or actor; a bead missing from the
 // ledger counts). Landing refs of beads still in progress are sweep's, and are
-// left alone, as is every ref whose bead is open or in progress with a
-// matching claim.
+// left alone, as is every ref whose bead is in progress with a matching
+// claim, or blocked or deferred with it (a parked claim, see parkedClaim). An
+// open bead that still carries an old ref's claim is not parked: its ref is
+// an orphan, kept while the bead changed within stale_minutes (its holder's
+// sync may yet show it in progress) or its updated_at is unreadable or
+// ahead of this clock.
 //
 // A landing ref whose bead is neither closed nor in progress (closed by hand
 // and reopened, say) and carries no bops:landing is deleted too (why
@@ -547,8 +551,16 @@ func (e *Env) gcVerdict(cur *ledger.Issue, r lock.Ref, orphan bool) (*gcCandidat
 	switch {
 	case parkedClaim(cur, r):
 		return nil, "the bead is " + cur.Status + " but still carries this ref's claim (its run label or assignee): a parked claim, released by its holder"
-	case holdsClaim(cur, r):
+	case cur.Status == "in_progress" && holdsClaim(cur, r):
 		return nil, "" // claimed since stale read the ledger
+	case holdsClaim(cur, r) && (cur.UpdatedAt.IsZero() || cur.UpdatedAt.After(e.now().Add(gcSkew))):
+		return nil, "the bead is " + cur.Status + " and still carries this ref's claim (its run label or assignee), but its updated_at is unreadable or ahead of this clock; check it by hand (PROCESS.md, an orphan ref)"
+	case holdsClaim(cur, r) && cur.UpdatedAt.After(e.now().Add(-e.staleAfter()-gcSkew)):
+		// Not parked, but changed within stale_minutes (a parked bead set
+		// open, say): the ref is old by design, so its age says nothing, and
+		// its holder's sync may yet show the bead in progress again. gcSkew
+		// allows for a holder whose clock runs behind.
+		return nil, "the bead is " + cur.Status + " and still carries this ref's claim (its run label or assignee), and changed within stale_minutes: its holder's sync may show it in progress again; gc judges it once the bead has been quiet that long"
 	}
 	return &gcCandidate{ref: r, why: GCOrphan, work: true, cur: cur}, ""
 }
@@ -584,13 +596,22 @@ func holdsClaim(cur *ledger.Issue, r lock.Ref) bool {
 	return cur.HasLabel("run:"+r.Run) || (cur.Assignee != "" && cur.Assignee == r.Actor)
 }
 
-// parkedClaim reports whether cur, neither in progress nor closed, still
-// carries ref r's claim: a held bead a person parked (blocked, deferred). It
-// is still held, released by its holder, though it is outside the
-// in-progress list stale and status read claims from. gc keeps its ref, and
-// stale and status list it as parked, not as an orphan, by this one rule.
+// parkedStatus reports whether status is one a person parks a held bead
+// in: blocked or deferred. sync's display repair leaves such a status as it
+// is, and parkedClaim counts only these.
+func parkedStatus(status string) bool {
+	return status == "blocked" || status == "deferred"
+}
+
+// parkedClaim reports whether cur, blocked or deferred, still carries ref
+// r's claim: a held bead a person parked. It is still held, released by its
+// holder, though it is outside the in-progress list stale and status read
+// claims from. gc keeps its ref, and stale and status list it as parked, not
+// as an orphan, by this one rule. A bead in any other status (open, say,
+// after a plain bd close and reopen) is not parked: its old ref is an orphan,
+// which gc deletes only after its work-evidence checks.
 func parkedClaim(cur *ledger.Issue, r lock.Ref) bool {
-	return cur.Status != "in_progress" && cur.Status != "closed" && holdsClaim(cur, r)
+	return parkedStatus(cur.Status) && holdsClaim(cur, r)
 }
 
 // bdNoIssue is bd's --json error for an id with no bead (bd 1.3.x and the
