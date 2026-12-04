@@ -9,7 +9,7 @@
         "properties": {
           "avoid-conflicts": {
             "default": false,
-            "description": "Also exclude candidates whose touches:<path> labels overlap a live claim's, or an earlier workable candidate's in this answer (advisory; a bead with none never conflicts).",
+            "description": "Also exclude candidates whose touches:<path> labels overlap a live claim's, or an earlier workable candidate's in this answer (advisory; a bead with none never conflicts). Fails closed: when the live claims cannot be read, no candidate is workable (why_not and a warning say so).",
             "type": "boolean"
           },
           "caps": {
@@ -33,7 +33,7 @@
             "type": "integer"
           },
           "pending": {
-            "description": "With --avoid-conflicts: beads dispatched from an earlier answer whose claims have not landed yet. Their touches:<path> labels screen candidates as a live claim's do (why_not names them pending), and they are not offered themselves. A short id counts as the bead bd resolves it to; an empty list means none. One bd cannot show, or not a valid bead id, is named in warnings and screens nothing; a closed one screens nothing.",
+            "description": "With --avoid-conflicts: beads dispatched from an earlier answer whose claims have not landed yet. Their touches:<path> labels screen candidates as a live claim's do (why_not names them pending), and they are not offered themselves. A short id counts as the bead bd resolves it to; an empty list means none. One bd cannot show, or not a valid bead id, is named in warnings and screens nothing; a closed one screens nothing. A bd show that fails otherwise fails the screen closed.",
             "items": {
               "type": "string"
             },

@@ -110,7 +110,12 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 	// cannot spend what a claim from the old list still needs (that claim
 	// then meets the remote and says unreachable). The old list is kept when
 	// next cannot answer, runs out of time, or could not read the claim refs
-	// (its list would then screen out no claimed bead).
+	// (its list would then screen out no claimed bead). With
+	// --avoid-conflicts, a refresh that ran and could not read the live
+	// claims, failed or ran out of time stops the walk instead (screenDown):
+	// the old list does not screen the bead just lost, and the screen fails
+	// closed. A refresh skipped for want of budget still walks the old list.
+	screenDown := n.screenDown
 	refresh := func() {
 		dl, ok := ctx.Deadline()
 		if ok && time.Until(dl) < 2*nextClaimReserve {
@@ -125,6 +130,17 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 		n, err := Next(rctx, env, env.claimNextOpts(allCandidates))
 		if err == nil && rctx.Err() != nil {
 			err = rctx.Err()
+		}
+		// A cancelled command is an error, not a verdict: the walk's next
+		// claim meets it.
+		if env.AvoidConflicts && ctx.Err() == nil && (err != nil || n.screenDown) {
+			if err != nil {
+				addWarnings([]string{"candidates not refreshed after a lost race: " + lock.Scrub(err.Error())})
+			} else {
+				addWarnings(n.Warnings)
+			}
+			screenDown, queue = true, nil
+			return
 		}
 		if err == nil {
 			for _, w := range n.Warnings {
@@ -204,6 +220,11 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 	}
 	out := &ClaimOut{Run: env.Run.ID, Outcome: OutcomeRefused}
 	switch {
+	case screenDown:
+		out.Reason = "no candidate tried: --avoid-conflicts could not read live claims, so it fails closed (see warnings)"
+		if len(tried) > 0 {
+			out.Reason = fmt.Sprintf("stopped after %d tries: --avoid-conflicts could not read live claims on the refresh, so it fails closed (see warnings)", len(tried))
+		}
 	case len(seen) == 0:
 		out.Reason = "no workable bead: next lists none"
 	case len(tried) == len(seen):
@@ -211,7 +232,7 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 	default:
 		out.Reason = fmt.Sprintf("no free bead: skipped %d of the %d workable beads seen; next no longer lists the rest as workable", len(tried), len(seen))
 	}
-	if env.AvoidConflicts && (len(seen) == 0 || len(tried) < len(seen)) {
+	if env.AvoidConflicts && !screenDown && (len(seen) == 0 || len(tried) < len(seen)) {
 		out.Reason += avoidConflictsHint
 	}
 	return finish(out), nil

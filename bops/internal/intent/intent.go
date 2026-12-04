@@ -898,6 +898,9 @@ type NextOut struct {
 	ExcludedCount  int         `json:"excluded_count"`
 	LedgerRevision string      `json:"ledger_revision"`
 	Warnings       []string    `json:"warnings,omitempty"`
+	// screenDown: --avoid-conflicts could not read the live claims, so
+	// every candidate is unworkable (whyScreenDown).
+	screenDown bool
 }
 
 // NextOpts are the `next` arguments.
@@ -925,6 +928,15 @@ type NextOpts struct {
 // refs, so W14 screened nothing.
 const warnClaimsUnread = "could not read local claims: "
 
+// warnScreenDown opens next's warning that --avoid-conflicts could not read
+// the live claims (the in-progress list, or the claim refs under lock.mode
+// ref), and whyScreenDown is the why_not it then gives every candidate: the
+// screen fails closed rather than pass beads it could not check.
+const (
+	warnScreenDown = "--avoid-conflicts could not read live claims, so no candidate is workable: "
+	whyScreenDown  = "screen: --avoid-conflicts could not read live claims (fails closed; see warnings)"
+)
+
 // Next implements SPEC.md §5: filter `bd ready` through Lint and the claim
 // refs (W14), then order.
 func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
@@ -949,10 +961,11 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 	}
 	lenv := LintEnv{Pool: env.Run.Pool, Caps: env.caps(), Now: env.now(), StaleAfter: env.staleAfter(), HoldFor: env.HoldFor, BlockingLabels: env.BlockingLabels}
 	out := &NextOut{Candidates: []Candidate{}}
-	if listErr != nil { // next still answers: without the list it loses the ordering step and most of the conflict screen
+	if listErr != nil { // next still answers: without the list it loses the ordering step, and the conflict screen fails closed
 		out.Warnings = append(out.Warnings, "ordering ignores work in progress: "+lock.Scrub(listErr.Error()))
 		if o.AvoidConflicts {
-			out.Warnings = append(out.Warnings, "conflict screening sees only claimed beads bd ready still lists: "+lock.Scrub(listErr.Error()))
+			out.Warnings = append(out.Warnings, warnScreenDown+"in-progress list: "+lock.Scrub(listErr.Error()))
+			out.screenDown = true
 		}
 	}
 	// bd ready never returns a bead behind an open gate, so W05 can only
@@ -988,6 +1001,10 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 		if err != nil {
 			out.Warnings = append(out.Warnings, warnClaimsUnread+lock.Scrub(err.Error()))
 			refsRead = false
+			if o.AvoidConflicts {
+				out.Warnings = append(out.Warnings, warnScreenDown+"claim refs: "+lock.Scrub(err.Error()))
+				out.screenDown = true
+			}
 		}
 		for _, r := range seen {
 			claims[r.ID] = r
@@ -997,7 +1014,9 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 	var liveOrder []string
 	var liveStale map[string]bool
 	if o.AvoidConflicts {
-		live = liveTouches(inProgress, ready, claims)
+		claimed := liveClaims(inProgress, ready, claims)
+		live = touchesOf(claimed)
+		out.Warnings = append(out.Warnings, pitfallWarnings(claimed, "claimed")...)
 		for id := range live {
 			liveOrder = append(liveOrder, id)
 		}
@@ -1009,7 +1028,12 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 	var pendingOrder []string
 	var pendingNamed map[string]bool
 	if o.AvoidConflicts && len(o.Pending) > 0 {
-		pending, pendingNamed = env.pendingTouches(ctx, o.Pending, live, inProgress, ready, &out.Warnings)
+		var failed error
+		pending, pendingNamed, failed = env.pendingTouches(ctx, o.Pending, live, inProgress, ready, &out.Warnings)
+		if failed != nil {
+			out.Warnings = append(out.Warnings, warnScreenDown+"pending beads: "+lock.Scrub(failed.Error()))
+			out.screenDown = true
+		}
 		pendingOrder = slices.Sorted(maps.Keys(pending))
 		out.Warnings = append(out.Warnings, wholeRepoWarnings(pending, pendingOrder, "pending")...)
 	}
@@ -1050,7 +1074,10 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 			c.Workable = false
 			c.WhyNot = append(c.WhyNot, "pending: named in --pending")
 		}
-		if o.AvoidConflicts && len(c.Touches) > 0 {
+		if out.screenDown {
+			c.Workable = false
+			c.WhyNot = append(c.WhyNot, whyScreenDown)
+		} else if o.AvoidConflicts && len(c.Touches) > 0 {
 			if why := conflict(i.ID, c.Touches, live, liveOrder, "claimed", liveStale); why != "" {
 				c.Workable = false
 				c.WhyNot = append(c.WhyNot, why)

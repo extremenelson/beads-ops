@@ -32,6 +32,59 @@ func touches(i *ledger.Issue) []string {
 	return out
 }
 
+// touchesPitfalls is the bead's touches: labels that never overlap as the
+// writer likely meant, each with why: an absolute path (a leading / is
+// dropped, a drive letter kept), a ~ path (~ is a directory name here), or a
+// near-miss prefix (Touches:, touch:, any case), which declares nothing.
+// Paths are compared case-sensitively, as git does, so another case is no
+// pitfall: it names another file. A value that covers the whole repo ("/")
+// is left to wholeRepoWarnings.
+func touchesPitfalls(i *ledger.Issue) []string {
+	var out []string
+	for _, l := range i.Labels {
+		name, v, ok := strings.Cut(l, ":")
+		if !ok {
+			continue
+		}
+		if !strings.HasPrefix(l, TouchesPrefix) {
+			switch strings.ToLower(strings.TrimSpace(name)) {
+			case "touches", "touch":
+				out = append(out, l+" (not the touches: prefix, so it declares nothing)")
+			}
+			continue
+		}
+		v = strings.ReplaceAll(strings.TrimSpace(v), `\`, "/")
+		root := touchRoot(v)
+		rel := v // a leading ./ hides nothing: ./~/x is still a ~ path
+		for strings.HasPrefix(rel, "./") {
+			rel = rel[2:]
+		}
+		switch {
+		case root == ".":
+		case strings.HasPrefix(v, "/") || len(v) > 2 && v[1] == ':' && v[2] == '/' && isLetter(v[0]):
+			out = append(out, l+" (absolute: paths are repo-relative, so it is read as "+root+")")
+		case strings.HasPrefix(rel, "~"):
+			out = append(out, l+" (~ is not expanded: paths are repo-relative, so it is read as "+root+")")
+		}
+	}
+	return out
+}
+
+func isLetter(b byte) bool { return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' }
+
+// pitfallWarnings warns, for each claim in order with a touches: label
+// touchesPitfalls flags, that the screen reads it as written. whose is
+// "claimed" or "pending", as in conflict.
+func pitfallWarnings(claims []*ledger.Issue, whose string) []string {
+	var out []string
+	for _, i := range claims {
+		if ps := touchesPitfalls(i); len(ps) > 0 {
+			out = append(out, fmt.Sprintf("%s %s: W16 %s; --avoid-conflicts reads it as shown", whose, i.ID, strings.Join(ps, "; ")))
+		}
+	}
+	return out
+}
+
 // touchRoot is the directory or file a declared path covers. A path is
 // repo-relative with / separators, compared case-sensitively; a leading ./ or
 // / and a trailing / are dropped. A glob covers the directory above its first
@@ -68,18 +121,32 @@ func touchesOverlap(a, b string) bool {
 // in-progress list, then in ready, where a claim the ledger has not caught up
 // with still reads open. A bead found in neither declares nothing here.
 func liveTouches(inProgress, ready []ledger.Issue, refs map[string]lock.Ref) map[string][]string {
+	return touchesOf(liveClaims(inProgress, ready, refs))
+}
+
+// touchesOf is the declared paths of each bead that declares any, by id.
+func touchesOf(beads []*ledger.Issue) map[string][]string {
+	out := map[string][]string{}
+	for _, i := range beads {
+		if t := touches(i); len(t) > 0 {
+			out[i.ID] = t
+		}
+	}
+	return out
+}
+
+// liveClaims is the beads liveTouches reads, by id.
+func liveClaims(inProgress, ready []ledger.Issue, refs map[string]lock.Ref) []*ledger.Issue {
 	byID := map[string]*ledger.Issue{}
 	for k := range ready {
 		byID[ready[k].ID] = &ready[k]
 	}
-	out := map[string][]string{}
+	live := map[string]*ledger.Issue{}
 	for k := range inProgress {
 		i := &inProgress[k]
 		byID[i.ID] = i
 		if i.Assignee != "" || len(i.LabelsWithPrefix("run:")) > 0 || i.HasLabel("bops:landing") {
-			if t := touches(i); len(t) > 0 {
-				out[i.ID] = t
-			}
+			live[i.ID] = i
 		}
 	}
 	for id, r := range refs {
@@ -87,10 +154,12 @@ func liveTouches(inProgress, ready []ledger.Issue, refs map[string]lock.Ref) map
 			continue
 		}
 		if i := byID[id]; i != nil {
-			if t := touches(i); len(t) > 0 {
-				out[id] = t
-			}
+			live[id] = i
 		}
+	}
+	out := make([]*ledger.Issue, 0, len(live))
+	for _, id := range slices.Sorted(maps.Keys(live)) {
+		out = append(out, live[id])
 	}
 	return out
 }
@@ -182,8 +251,10 @@ func conflict(id string, mine []string, live map[string][]string, order []string
 // short id (bd resolves one without its prefix) maps to the bead bd names;
 // a bead bd cannot show, or an id that is not a valid bead id, is named in a
 // warning and screens nothing, and a closed one screens nothing. A bd that
-// fails for another reason stops the reads: the rest are named unread.
-func (e *Env) pendingTouches(ctx context.Context, pending []string, live map[string][]string, inProgress, ready []ledger.Issue, warnings *[]string) (out map[string][]string, named map[string]bool) {
+// fails for another reason stops the reads: the rest are named unread, and
+// failed is that error, on which next fails closed as it does when it cannot
+// read the live claims.
+func (e *Env) pendingTouches(ctx context.Context, pending []string, live map[string][]string, inProgress, ready []ledger.Issue, warnings *[]string) (out map[string][]string, named map[string]bool, failed error) {
 	byID := map[string]*ledger.Issue{}
 	for _, l := range [][]ledger.Issue{ready, inProgress} {
 		for k := range l {
@@ -192,16 +263,19 @@ func (e *Env) pendingTouches(ctx context.Context, pending []string, live map[str
 	}
 	out, named = map[string][]string{}, map[string]bool{}
 	add := func(i *ledger.Issue) {
+		if named[i.ID] { // named twice (an id and its short form): once is enough
+			return
+		}
 		named[i.ID] = true
 		if _, ok := live[i.ID]; ok || i.Status == "closed" {
 			return
 		}
+		*warnings = append(*warnings, pitfallWarnings([]*ledger.Issue{i}, "pending")...)
 		if t := touches(i); len(t) > 0 {
 			out[i.ID] = t
 		}
 	}
 	var bad, unread []string
-	var failed error
 	for _, id := range pending {
 		switch {
 		case lock.ValidateID(id) != nil: // bd would read a leading '-' as a flag
@@ -239,7 +313,7 @@ func (e *Env) pendingTouches(ctx context.Context, pending []string, live map[str
 		}
 		*warnings = append(*warnings, fmt.Sprintf("pending %s not screened: %s", strings.Join(unread, ", "), why))
 	}
-	return out, named
+	return out, named, failed
 }
 
 // claimOverlaps is run after this run claims id with --avoid-conflicts: it
@@ -252,7 +326,8 @@ func (e *Env) pendingTouches(ctx context.Context, pending []string, live map[str
 // this fetch is not seen: the later of two racing claims warns, the earlier
 // may not. The reads are advisory and come after the claim is won, so they
 // run under overlapClock: a slow remote cuts the check short (a warning says
-// so) rather than holding the claim's answer.
+// so) rather than holding the claim's answer. Unlike next's screen it does
+// not fail closed: a read that fails, live claims unread included, warns.
 func (e *Env) claimOverlaps(ctx context.Context, id string) []string {
 	const prefix = "touches overlap check after the claim: "
 	octx, cancel := context.WithTimeout(ctx, overlapClock)
@@ -324,6 +399,11 @@ func (e *Env) overlapReads(ctx context.Context, id, prefix string) []string {
 		}
 	}
 	inProgress, err := listInProgress(ctx, e)
+	if err != nil && !refsRead {
+		// Neither source of live claims read (with the lock off the refs are
+		// none): nothing to check against. It warns; the claim stands.
+		return append(ws, prefix+"not run: could not read live claims: "+lock.Scrub(err.Error()))
+	}
 	if err != nil {
 		ws = append(ws, prefix+"in-progress list not read, so only claim refs are seen: "+lock.Scrub(err.Error()))
 	}

@@ -190,3 +190,50 @@ func TestWholeRepoWarnings(t *testing.T) {
 		}
 	}
 }
+
+// Only spellings that never match as meant are pitfalls: another case is
+// another path (paths are case-sensitive, as in git), and "/" is the whole
+// repo, which next warns on separately.
+func TestTouchesPitfalls(t *testing.T) {
+	for label, want := range map[string]string{
+		"touches:/abs/x":     "touches:/abs/x (absolute: paths are repo-relative, so it is read as abs/x)",
+		`touches:C:\repo\x`:  `touches:C:\repo\x (absolute: paths are repo-relative, so it is read as C:/repo/x)`,
+		"touches:~/x":        "touches:~/x (~ is not expanded: paths are repo-relative, so it is read as ~/x)",
+		"Touches:docs/":      "Touches:docs/ (not the touches: prefix, so it declares nothing)",
+		"touch:docs/":        "touch:docs/ (not the touches: prefix, so it declares nothing)",
+		"TOUCH:docs/":        "TOUCH:docs/ (not the touches: prefix, so it declares nothing)",
+		"touches:./~/x":      "touches:./~/x (~ is not expanded: paths are repo-relative, so it is read as ~/x)",
+		"touched:2026-12-01": "",
+		"touches:.//x":       "",
+		"touches :docs/":     "touches :docs/ (not the touches: prefix, so it declares nothing)",
+		"touches:Docs/X.md":  "",
+		"touches:/":          "",
+		"touches:./docs/":    "",
+		"touches:docs/~x":    "",
+		"touchesdocs/":       "",
+		"pool:touches":       "",
+		"needs:touches:/abs": "",
+	} {
+		got := touchesPitfalls(&ledger.Issue{Labels: []string{label}})
+		if want == "" && len(got) != 0 || want != "" && !slices.Equal(got, []string{want}) {
+			t.Errorf("touchesPitfalls(%q) = %q, want %q", label, got, want)
+		}
+	}
+}
+
+// W16 warns on a pitfall and passes otherwise; --strict makes it fail.
+func TestLintW16(t *testing.T) {
+	i := &ledger.Issue{ID: "x-1", Status: "open", AcceptanceCriteria: "ac", Parent: "x-e", Labels: []string{"touches:docs/", "Touches:bops/", "touches:/etc/x"}}
+	r := Lint(i, LintEnv{})
+	want := Rule{"W16", "touches: label not matched as written: Touches:bops/ (not the touches: prefix, so it declares nothing); touches:/etc/x (absolute: paths are repo-relative, so it is read as etc/x)"}
+	if !r.Workable || !slices.Equal(r.Warns, []Rule{want}) {
+		t.Errorf("lint = %+v, want workable with %+v", r, want)
+	}
+	if r := Lint(i, LintEnv{Strict: true}); r.Workable || !slices.Contains(r.Fails, want) {
+		t.Errorf("strict lint = %+v", r)
+	}
+	i.Labels = []string{"touches:docs/"}
+	if r := Lint(i, LintEnv{}); len(r.Warns) != 0 || !slices.Contains(r.Passes, "W16") {
+		t.Errorf("clean lint = %+v", r)
+	}
+}
