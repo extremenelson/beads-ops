@@ -205,7 +205,9 @@ func TestReleaseDoneOnAParkedBeadWithoutARefIsGivenBack(t *testing.T) {
 }
 
 // With the lock off, sync gives back a done release still owed on a bead
-// set parked or reopened that still shows the hold's claim.
+// set parked or reopened that still shows the hold's claim: its run label
+// and assignee taken off, so the ledger, the only lock, shows no holder and
+// another run's claim of the bead, once open, is not refused.
 func TestLockOffSyncGivesBackAnOwedReleaseOnAParkedBead(t *testing.T) {
 	for _, status := range parkedStatuses {
 		t.Run(status, func(t *testing.T) {
@@ -220,6 +222,11 @@ func TestLockOffSyncGivesBackAnOwedReleaseOnAParkedBead(t *testing.T) {
 			givenBack(t, r.bd, before, "x-1", status, "A")
 			if _, ok := r.store.Entry("x-1"); ok {
 				t.Error("hold not dropped")
+			}
+			r.bd.beads["x-1"].Status = "open"
+			b := lockOffRig(t, "B", r.bd)
+			if out, err := intent.Claim(bg, b.env, "x-1", false); err != nil || out.Outcome != intent.OutcomeClaimed {
+				t.Fatalf("claim after the give-back: %+v, %v", out, err)
 			}
 		})
 	}

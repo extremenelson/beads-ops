@@ -2209,6 +2209,8 @@ type SyncOut struct {
 type cloneHold struct {
 	id       string
 	run      string
+	worktree string // the holding worktree's root; empty for this run's own
+	name     string // the holding run's BOPS_RUN name; "" for a worktree's own
 	stranded bool
 	entry    runstate.Entry
 }
@@ -2249,7 +2251,7 @@ func (e *Env) allHolds() []cloneHold {
 	for _, h := range e.Store.Holds() {
 		if !seen[h.ID] {
 			seen[h.ID] = true
-			holds = append(holds, cloneHold{id: h.ID, run: h.Run, stranded: h.Stranded, entry: h.Entry})
+			holds = append(holds, cloneHold{id: h.ID, run: h.Run, worktree: h.Worktree, name: h.Name, stranded: h.Stranded, entry: h.Entry})
 		}
 	}
 	return holds
@@ -2471,6 +2473,34 @@ func (e *Env) syncHeld(ctx context.Context, name string, h cloneHold, refs map[s
 	}
 }
 
+// releaseAdvice is the clause naming the bops release that finishes h, a
+// given hold of a done release sync keeps. A release refuses a live hold of
+// another run, so the advice runs as the holding run: under its BOPS_RUN
+// name, or with BOPS_RUN cleared for a worktree's own run when this sync
+// runs under a name it may have inherited or the release runs in another
+// worktree, and in its worktree if that is not this one. A stranded hold's release runs from any worktree of this
+// clone, as any run.
+func (e *Env) releaseAdvice(h cloneHold) string {
+	cmd := "bops release " + h.id + " --reason done"
+	if h.stranded && h.run != e.Run.ID {
+		return "or " + cmd + ", run from any worktree of this clone, gives it back"
+	}
+	name, here := h.name, h.run == e.Run.ID || h.worktree == "" || e.Store != nil && h.worktree == e.Store.Worktree()
+	if h.run == e.Run.ID {
+		name = e.Run.Name
+	}
+	switch {
+	case name != "":
+		cmd = "BOPS_RUN=" + name + " " + cmd
+	case e.Run.Name != "" || !here: // a shell elsewhere may have a name exported
+		cmd = "BOPS_RUN= " + cmd
+	}
+	if here {
+		return "or " + cmd + " gives it back"
+	}
+	return "or " + cmd + ", run in the worktree \"" + h.worktree + "\", gives it back"
+}
+
 // writeOwedDoneOff writes, under lock.mode none, the display a release
 // --reason done made under lock.mode ref still owes (ledger_pending), before
 // sync drops its given hold: with the lock off the ledger is the only lock,
@@ -2569,7 +2599,7 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 	if e.LockOff {            // no ref to settle against, so no hold is lost here
 		if h.entry.Given() { // released under the lock, which is off now: only an owed display is left
 			if err := e.writeOwedDoneOff(ctx, h); err != nil {
-				out.Warnings = append(out.Warnings, h.id+": "+lock.Scrub(err.Error())+"; the next bops sync retries it, or bops release "+h.id+" gives it back")
+				out.Warnings = append(out.Warnings, h.id+": "+lock.Scrub(err.Error())+"; the next bops sync retries it, "+e.releaseAdvice(h))
 				return false // kept, so that sync retries the display
 			}
 			if err := e.Lock.Journal.Drop(h.id); err != nil {
