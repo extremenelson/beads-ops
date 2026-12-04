@@ -84,6 +84,8 @@ type Env struct {
 // HoldStore is the part of the clone's state that spans worktrees.
 type HoldStore interface {
 	Holds() []runstate.Hold
+	// Worktree is the root of the worktree this command runs in.
+	Worktree() string
 	SetLedgerPending(id string, pending bool) error
 	SetReleasePending(id string, pending bool) error
 	SetReleaseOwed(id, run, op string) error

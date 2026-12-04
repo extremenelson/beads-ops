@@ -702,7 +702,8 @@ func TestLockOffSyncKeepsAnOwedReleaseWhoseDisplayFails(t *testing.T) {
 		t.Fatalf("%+v, %v", out, err)
 	}
 	if !slices.ContainsFunc(out.Warnings, func(w string) bool {
-		return strings.HasPrefix(w, "x-1: ") && strings.Contains(w, "not on the ledger yet")
+		return strings.HasPrefix(w, "x-1: ") && strings.Contains(w, "not on the ledger yet") &&
+			strings.HasSuffix(w, "or bops release x-1 --reason done gives it back")
 	}) {
 		t.Errorf("warnings = %v", out.Warnings)
 	}
@@ -719,6 +720,129 @@ func TestLockOffSyncKeepsAnOwedReleaseWhoseDisplayFails(t *testing.T) {
 	}
 	if _, ok := r.store.Entry("x-1"); ok {
 		t.Error("hold not dropped")
+	}
+}
+
+// A given hold of another run whose owed display keeps failing is kept,
+// and the warning names the release that gives it back, which refuses a
+// live hold of another run: in its worktree, under its BOPS_RUN name if it
+// has one (in this worktree too). Once that worktree is removed (a
+// stranded hold), any worktree of the clone may run it, and does.
+func TestLockOffSyncKeptHoldOfAnotherRunNamesItsRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name, run, syncAs string
+		here              bool
+	}{
+		{"sibling worktree", "", "", false},
+		{"named run in a sibling worktree", "loop", "", false},
+		{"named run in this worktree", "loop", "", true},
+		{"worktree's own run, from a named sync", "", "orch", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bd := newBD()
+			n := bd.add("x-1")
+			n.Assignee, n.Status, n.Labels = "tester", "in_progress", []string{"run:SIB"}
+			markLanded(n)
+			r := lockOffRig(t, "A", bd) // its bareRemote isolates the state the stores below share
+			dir := filepath.Join(t.TempDir(), "main")
+			git(t, filepath.Dir(dir), "init", "-q", dir)
+			git(t, dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init")
+			wt := dir
+			if !tc.here {
+				wt = filepath.Join(t.TempDir(), "wt")
+				git(t, dir, "worktree", "add", "-q", wt, "-b", "wt")
+			}
+			t.Setenv("BOPS_RUN", tc.run)
+			sib := openStore(t, wt, "SIB")
+			if err := sib.Confirm("x-1", "0123456789abcdef0123456789abcdef01234567"); err != nil {
+				t.Fatal(err)
+			}
+			if err := sib.SetReleaseOwed("x-1", "", ""); err != nil {
+				t.Fatal(err)
+			}
+			sib.Close()
+			t.Setenv("BOPS_RUN", tc.syncAs)
+			s := openStore(t, dir, "A")
+			r.env.Store, r.env.Run, r.env.Lock.Journal, r.store = s, s.Run(), s, s
+			bd.fail = func(args []string) error {
+				if args[0] == "update" {
+					return errors.New("bd: database is locked")
+				}
+				return nil
+			}
+			warned := func(want string) {
+				t.Helper()
+				out, err := intent.Sync(bg, r.env, false)
+				if err != nil {
+					t.Fatalf("%+v, %v", out, err)
+				}
+				if !slices.ContainsFunc(out.Warnings, func(w string) bool {
+					return strings.HasPrefix(w, "x-1: ") && strings.HasSuffix(w, "; the next bops sync retries it, "+want)
+				}) {
+					t.Errorf("warnings = %q; want one ending %q", out.Warnings, want)
+				}
+			}
+			cmd := "bops release x-1 --reason done"
+			if tc.run != "" || tc.syncAs != "" || !tc.here {
+				cmd = "BOPS_RUN=" + tc.run + " " + cmd
+			}
+			if tc.here {
+				warned("or " + cmd + " gives it back")
+				// The advised release, run here as the named run, finishes it.
+				bd.fail = nil
+				t.Setenv("BOPS_RUN", tc.run)
+				named := openStore(t, dir, "SIB")
+				r.env.Store, r.env.Run, r.env.Lock.Journal, r.env.Lock.Run = named, named.Run(), named, "SIB"
+				out, err := intent.Release(bg, r.env, "x-1", "done")
+				if err != nil || out.Outcome != intent.OutcomeReleased {
+					t.Fatalf("release as the named run: %+v, %v", out, err)
+				}
+				if b := bd.beads["x-1"]; b.Assignee != "" || slices.Contains(b.Labels, "run:SIB") {
+					t.Errorf("ledger = %+v; want the claim taken off", b)
+				}
+				return
+			}
+			real, err := filepath.EvalSymlinks(wt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			warned("or " + cmd + ", run in the worktree \"" + real + "\", gives it back")
+			git(t, dir, "worktree", "remove", "--force", wt)
+			warned("or bops release x-1 --reason done, run from any worktree of this clone, gives it back")
+			bd.fail = nil
+			out, err := intent.Release(bg, r.env, "x-1", "done")
+			if err != nil || out.Outcome != intent.OutcomeReleased {
+				t.Fatalf("release of the stranded hold: %+v, %v", out, err)
+			}
+			if _, ok := r.store.Entry("x-1"); ok {
+				t.Error("hold kept")
+			}
+			if b := bd.beads["x-1"]; b.Assignee != "" || slices.Contains(b.Labels, "run:SIB") {
+				t.Errorf("ledger = %+v; want the claim taken off", b)
+			}
+		})
+	}
+}
+
+// A sync run under a BOPS_RUN name advises its own kept hold's release
+// under that name, so it is not refused from a shell without it.
+func TestLockOffSyncKeptHoldOfANamedRunNamesIt(t *testing.T) {
+	t.Setenv("BOPS_RUN", "loop")
+	r := owedDoneOff(t)
+	r.bd.fail = func(args []string) error {
+		if args[0] == "update" {
+			return errors.New("bd: database is locked")
+		}
+		return nil
+	}
+	out, err := intent.Sync(bg, r.env, false)
+	if err != nil {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool {
+		return strings.HasPrefix(w, "x-1: ") && strings.HasSuffix(w, "or BOPS_RUN=loop bops release x-1 --reason done gives it back")
+	}) {
+		t.Errorf("warnings = %q", out.Warnings)
 	}
 }
 

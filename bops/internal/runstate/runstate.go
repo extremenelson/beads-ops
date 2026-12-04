@@ -157,7 +157,8 @@ type Hold struct {
 	ID       string
 	Run      string
 	Worktree string
-	Stranded bool // the worktree that took this hold no longer exists
+	Name     string // the BOPS_RUN name of a named run; "" for a worktree's own
+	Stranded bool   // the worktree that took this hold no longer exists
 	Entry    Entry
 }
 
@@ -184,6 +185,16 @@ func keyWorktree(key string) string {
 		return key[:i]
 	}
 	return key
+}
+
+// keyName is the run name of a state key; "" for a worktree's own run, or
+// for a name BOPS_RUN could not hold (an edited state file), so none goes
+// into a command bops advises.
+func keyName(key string) string {
+	if i := strings.LastIndex(key, runSep); i >= 0 && runNamePattern.MatchString(key[i+len(runSep):]) {
+		return key[i+len(runSep):]
+	}
+	return ""
 }
 
 // runNamePattern is what BOPS_RUN may be: short, and plain enough to sit in
@@ -944,7 +955,7 @@ func (s *Store) Holds() []Hold {
 		worktree := keyWorktree(key)
 		_, err := os.Stat(worktree)
 		for id, e := range r.Held {
-			out = append(out, Hold{ID: id, Run: r.ID, Worktree: worktree, Stranded: errors.Is(err, os.ErrNotExist), Entry: e})
+			out = append(out, Hold{ID: id, Run: r.ID, Worktree: worktree, Name: keyName(key), Stranded: errors.Is(err, os.ErrNotExist), Entry: e})
 		}
 	}
 	sort.Slice(out, func(a, b int) bool {
