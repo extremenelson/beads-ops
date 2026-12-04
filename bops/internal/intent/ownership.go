@@ -279,7 +279,12 @@ func (e *Env) ledgerHolder(cur *ledger.Issue) *Holder {
 // first only when the try before it reached its push or failed at its pull:
 // after a failed commit nothing was pushed, so there is no rejection to
 // resolve, and the retry goes straight back to the commit rather than ask
-// for a pull over the same dirty working set.
+// for a pull over the same dirty working set. A retry after a failed pull
+// pulls again rather than commit first: measured on bd 1.3.4 under each
+// dolt.auto-commit policy, its pull commits the working set itself before
+// it merges, so uncommitted rows did not make a pull fail, except a
+// same-cell merge conflict, which ends the retries anyway (see
+// docs/research/2026-11-ledger-contention.md).
 //
 // A pull that stops on a merge conflict needing a person ends the retries at
 // once, and a later pushLedger in the same command returns that error
