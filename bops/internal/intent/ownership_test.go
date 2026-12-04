@@ -356,6 +356,7 @@ type flakyGit struct {
 	beforePush func()
 	afterSeen  func() // runs once, after the first read of refs/bops/seen
 	seenFail   bool   // every read of refs/bops/seen fails
+	failReads  int    // the next this many ls-remote reads fail as offline
 }
 
 func (g *flakyGit) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
@@ -363,6 +364,10 @@ func (g *flakyGit) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
 		hook := g.beforePush
 		g.beforePush = nil
 		hook()
+	}
+	if c.Args[0] == "ls-remote" && g.failReads > 0 {
+		g.failReads--
+		return lock.Output{Stderr: "fatal: unable to access remote"}, errors.New("exit status 128")
 	}
 	if g.offline && (c.Args[0] == "push" || c.Args[0] == "ls-remote" || c.Args[0] == "fetch") || g.lsRemote && c.Args[0] == "ls-remote" {
 		return lock.Output{Stderr: "fatal: unable to access remote"}, errors.New("exit status 128")
