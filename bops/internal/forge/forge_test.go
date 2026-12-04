@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -423,6 +426,24 @@ func TestExecDoesNotWaitOnAChildHoldingOutput(t *testing.T) {
 	}
 	if d := time.Since(start); d > 3*time.Second {
 		t.Errorf("Exec waited %v on a lingering child", d)
+	}
+}
+
+// Exec asks a cancelled command to stop with SIGTERM, which it can handle,
+// rather than killing it outright.
+func TestExecSendsSIGTERMWhenCancelled(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("SIGTERM is POSIX; Windows kills the command")
+	}
+	mark := filepath.Join(t.TempDir(), "term")
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := Exec(ctx, "sh", "-c", `trap 'echo term > "`+mark+`"; exit 143' TERM
+while :; do sleep 0.05; done`); err == nil {
+		t.Fatal("a cancelled command returned no error")
+	}
+	if b, err := os.ReadFile(mark); err != nil || string(b) != "term\n" {
+		t.Errorf("the command did not see SIGTERM: %q, %v", b, err)
 	}
 }
 
