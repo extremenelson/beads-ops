@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	bops "github.com/extremenelson/beads-ops/bops"
 	"github.com/extremenelson/beads-ops/bops/internal/manifest"
@@ -260,5 +262,31 @@ func TestRunSelfScrubsOnlyNonJSON(t *testing.T) {
 	got, isErr = runSelf(t.Context(), script("stderr", "echo 'fatal: https://ci:s3cret@h/r failed' >&2; exit 1"), nil, nil)
 	if !isErr || strings.Contains(got, "s3cret") || !strings.Contains(got, "https://***@h/r") {
 		t.Errorf("stderr = %q, error %v; want it scrubbed, as an error", got, isErr)
+	}
+}
+
+// A tool call's bops is asked to stop with SIGTERM, which it handles by
+// stopping its own git calls cleanly, not killed outright.
+func TestRunSelfStopsWithSIGTERM(t *testing.T) {
+	skipNoSignals(t)
+	dir := t.TempDir()
+	ready := filepath.Join(dir, "ready")
+	self := filepath.Join(dir, "self")
+	body := "#!/bin/sh\ntrap 'printf \"%s\\n\" \"{\\\"stopped\\\":true}\"; exit 1' TERM\n: > '" + ready + "'\nwhile :; do sleep 0.1; done\n"
+	if err := os.WriteFile(self, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if _, err := os.Stat(ready); err == nil {
+				break
+			}
+		}
+		cancel()
+	}()
+	got, isErr := runSelf(ctx, self, nil, nil)
+	if !isErr || got != `{"stopped":true}` {
+		t.Errorf("runSelf = %q, error %v; want the child's own report of SIGTERM", got, isErr)
 	}
 }
