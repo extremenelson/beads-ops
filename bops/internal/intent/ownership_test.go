@@ -201,8 +201,14 @@ func (b *fakeBD) Run(_ context.Context, args ...string) ([]byte, error) {
 		return nil, nil
 	case "update":
 		n := b.beads[args[1]]
+		if k := slices.Index(args, "--if-status"); k > 0 && n.Status != args[k+1] {
+			// As bd: a mismatch writes nothing and exits 13.
+			return nil, fmt.Errorf("status mismatch: %s has status %q, expected %q", args[1], n.Status, args[k+1])
+		}
 		for i := 2; i < len(args); i++ {
 			switch args[i] {
+			case "--if-status":
+				i++
 			case "--metadata":
 				raw, err := os.ReadFile(strings.TrimPrefix(args[i+1], "@"))
 				if err != nil {
