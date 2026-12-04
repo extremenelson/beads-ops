@@ -68,6 +68,14 @@ type Entry struct {
 	// killed before it marked the hold is still finished as its own.
 	ReleaseRun string `json:"release_run,omitempty"`
 	ReleaseOp  string `json:"release_op,omitempty"`
+	// ReleaseSHA is, with a done release's write-ahead, the hold's sha it was
+	// written over: the record is that release's only on the landing that
+	// replaced this sha (Confirm drops it on any later write). A bops before
+	// it drops the field on its next write, so a landing that bops writes
+	// later as the same run, over a write-ahead whose own landing never
+	// landed, is not taken for the recorded release. Additive, as
+	// release_run is; an owed hold's record (SetReleaseOwed) has none.
+	ReleaseSHA string `json:"release_sha,omitempty"`
 	// Resumed is, on a claim --resume hold whose pull stopped on
 	// ledger_conflict and whose put-back of the replaced ref failed, that
 	// ref's run: the display owed carries resumed=<run>, as the resume's own
@@ -568,8 +576,12 @@ func (s *Store) Confirm(id, sha string) error {
 		// is this claim now, and sync must not go on to delete it. What a
 		// given hold recorded of its release goes with it; a done release's
 		// write-ahead stays, as the write confirmed may be its landing.
-		if e.Given() {
-			e.ReleaseRun, e.ReleaseOp = "", ""
+		// That write-ahead is the release's only while this write replaces
+		// the sha it was recorded over: a write over any later sha is not
+		// its landing, and one with no sha recorded (a bops before
+		// release_sha, which drops it) is not tied to one.
+		if e.Given() || e.ReleaseSHA != e.SHA {
+			e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = "", "", ""
 		}
 		e.SHA, e.Intended, e.Phase, e.DeletePending, e.ReleasePending = sha, "", PhaseHeld, false, false
 		if r != s.run {
@@ -606,7 +618,7 @@ func (s *Store) IntendDelete(id string) error {
 		r := s.holder(id)
 		if e, ok := r.Held[id]; ok {
 			if !e.Given() { // not a done release: drop a done release's write-ahead
-				e.ReleaseRun, e.ReleaseOp = "", ""
+				e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = "", "", ""
 			}
 			e.DeletePending = true
 			r.Held[id] = e
@@ -656,7 +668,7 @@ func (s *Store) SetReleasePending(id string, pending bool) error {
 		if e, ok := r.Held[id]; ok {
 			found = true
 			if pending && !e.Given() { // not a done release: drop a done release's write-ahead
-				e.ReleaseRun, e.ReleaseOp = "", ""
+				e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = "", "", ""
 			}
 			e.ReleasePending = pending
 			r.Held[id] = e
@@ -684,7 +696,7 @@ func (s *Store) SetReleaseOwed(id, run, op string) error {
 		if e, ok := r.Held[id]; ok {
 			found = true
 			e.ReleasePending, e.LedgerPending = true, true
-			e.ReleaseRun, e.ReleaseOp = run, op
+			e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = run, op, ""
 			r.Held[id] = e
 		}
 	})
@@ -697,16 +709,18 @@ func (s *Store) SetReleaseOwed(id, run, op string) error {
 // SetReleaseIntent records, on id's hold, the run and op of a release
 // --reason done before its ref goes landing (write-ahead): one killed before
 // it marks the hold owed (SetReleaseOwed) is then finished as that release,
-// not as the hold's own run's. It marks nothing pending, and a confirmed
-// write keeps it (the landing's own); SetReleaseOwed replaces it, and a
-// release that is not a done one (SetReleasePending, IntendDelete) drops it.
+// not as the hold's own run's. It records the hold's sha with it
+// (ReleaseSHA) and marks nothing pending. A confirmed write over that sha
+// keeps it (the landing's own) and any later one drops it; SetReleaseOwed
+// replaces it, and a release that is not a done one (SetReleasePending,
+// IntendDelete) drops it.
 func (s *Store) SetReleaseIntent(id, run, op string) error {
 	found := false
 	err := s.update(func() {
 		r := s.holder(id)
 		if e, ok := r.Held[id]; ok {
 			found = true
-			e.ReleaseRun, e.ReleaseOp = run, op
+			e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = run, op, e.SHA
 			r.Held[id] = e
 		}
 	})

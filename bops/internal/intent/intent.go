@@ -497,13 +497,18 @@ func (e *Env) markLanding(ctx context.Context, cmd, id string, ref *lock.Ref) (*
 // the run whose release wrote it, which for a stranded hold is not the
 // hold's own run: the display is written as that release's, so its repeat
 // replays. It is under the op the release recorded before its ref went
-// landing (SetReleaseIntent), when that was this run's, or else under the
-// run's plain op; "" when the commit names no run fit for an event line.
+// landing (SetReleaseIntent), when that was this run's and this landing
+// replaced the sha it was recorded over, or else under the run's plain op;
+// "" when the commit names no run fit for an event line. A record with no
+// sha, or with the hold's own (nothing replaced it), is another landing's:
+// one a bops before release_sha wrote as the same run, over a write-ahead
+// whose own landing never landed, which that bops answers for under its
+// plain op.
 func landingReleaser(id string, h runstate.Entry, ref *lock.Ref) (run, op string) {
 	if ref == nil || !opIDPattern.MatchString(ref.Run) {
 		return "", ""
 	}
-	if h.ReleaseRun == ref.Run && opIDPattern.MatchString(h.ReleaseOp) {
+	if h.ReleaseRun == ref.Run && opIDPattern.MatchString(h.ReleaseOp) && h.ReleaseSHA != "" && h.ReleaseSHA != h.SHA {
 		return h.ReleaseRun, h.ReleaseOp
 	}
 	plain, err := opID("", "release", id, ref.Run, "done", "")
