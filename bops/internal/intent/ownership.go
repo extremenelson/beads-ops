@@ -1535,24 +1535,17 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 	if err != nil {
 		return out.fail(err)
 	}
-	if lost != nil {
-		out.Outcome, out.Holder = OutcomeLost, lost
+	if env.releaseSettled(ctx, out, text, finished, lost) {
 		return out, nil
 	}
 	entry, ok := env.holdFor(id)
-	if finished || !ok {
+	if !ok {
 		if env.replayRelease(ctx, id, op, text, out) {
 			return out, nil
 		}
 		if env.replayFinishedDone(ctx, id, text, op, out) {
 			return out, nil
 		}
-	}
-	if finished {
-		out.Outcome, out.Detail = OutcomeRefused, "an earlier release of "+id+" had not finished; that is done now, and this run no longer holds it"
-		return out, nil
-	}
-	if !ok {
 		out.Outcome, out.Detail = OutcomeRefused, "this run does not hold "+id+"; claim --force is how a bead changes hands"
 		return out, nil
 	}
@@ -1946,12 +1939,74 @@ func (e *Env) refuseUnlanded(cur *ledger.Issue, id, reason, sha string, out *Rel
 	return true, nil
 }
 
+// releaseSettled is the release's answer once settleReleaseAs has finished
+// an earlier release of the bead (finished) or found its ref another run's
+// (lost): lost, a replay of this release, or refused. It reports whether the
+// release ends there.
+func (e *Env) releaseSettled(ctx context.Context, out *ReleaseOut, text string, finished bool, lost *Holder) bool {
+	id, op := out.ID, out.OpID
+	if lost != nil {
+		out.Outcome, out.Holder = OutcomeLost, lost
+		return true
+	}
+	if !finished {
+		return false
+	}
+	if e.replayRelease(ctx, id, op, text, out) || e.replayFinishedDone(ctx, id, text, op, out) {
+		return true
+	}
+	out.Outcome, out.Detail = OutcomeRefused, "an earlier release of "+id+" had not finished; that is done now, and this run no longer holds it"
+	return true
+}
+
+// finishFoundLanding is verifyHold's handling of a live ref that is landing
+// at the hold's sha once settled: a release --reason done that stopped before
+// it marked the hold, whose landing write was still in flight when
+// markLandingHold could not read the ref. It is finished as markLandingHold
+// would have finished it (marked owed, then finishDone with the ref already
+// read, which writes and pushes its display and leaves the landing ref for
+// sweep, or for a bead parked meanwhile deletes it), and never given back
+// under this release's reason. With no store the hold is
+// dropped and sweep closes the landing. A hold markLanding leaves unmarked
+// (none after a settle that kept it this run's) is refused, the ref kept.
+func (e *Env) finishFoundLanding(ctx context.Context, id, reason, text string, ref *lock.Ref, out *ReleaseOut) error {
+	_, marked, dropped, err := e.markLanding(ctx, "release", id, ref)
+	if err != nil {
+		_, err = out.fail(err)
+		return err
+	}
+	if dropped {
+		out.Outcome, out.Detail = OutcomeRefused, "the claim ref of "+id+" is an earlier release --reason done's landing; this run no longer holds it, and sweep closes the bead once its merge request merges"
+		return nil
+	}
+	finished, lost := false, (*Holder)(nil)
+	if marked {
+		sop, stext := "", ""
+		if reason == "done" {
+			sop, stext = out.OpID, text
+		}
+		if h, ok := e.Lock.Journal.Entry(id); !ok {
+			finished = true
+		} else if finished, lost, err = e.finishDone(ctx, id, h, nil, sop, stext); err != nil {
+			_, err = out.fail(err)
+			return err
+		}
+	}
+	if !e.releaseSettled(ctx, out, text, finished, lost) {
+		out.Outcome, out.Detail = OutcomeRefused, "the claim ref of "+id+" is landing (a release --reason done not finished): bops sync from this checkout finishes it"
+	}
+	return nil
+}
+
 // verifyHold confirms the ref is still this run's, and for a done release
 // marks it landing before any ledger write. A done release of a bead this
 // clone's ledger shows closed ends here instead, the ref deleted rather than
 // made landing (releasedNotInProgress): a landing ref written after the close
-// would look to gc like a reopened bead's claim, and be kept. It returns
-// the ref's sha.
+// would look to gc like a reopened bead's claim, and be kept. A ref already
+// landing at the hold's sha (a done release that stopped before marking it,
+// unseen by markLandingHold) is finished as that release, whatever this
+// one's reason, and never given back under this one (finishFoundLanding).
+// It returns the ref's sha.
 func (e *Env) verifyHold(ctx context.Context, id, reason, text string, entry runstate.Entry, out *ReleaseOut) (string, bool, error) {
 	ref, err := e.Lock.Read(ctx, id)
 	if err != nil {
@@ -1975,6 +2030,13 @@ func (e *Env) verifyHold(ctx context.Context, id, reason, text string, entry run
 		out.Outcome, out.Holder = OutcomeLost, e.holder(ref)
 		e.event("release", id, "ref_check", OutcomeLost, live, nil)
 		return "", true, nil
+	}
+	if ref != nil && ref.State == lock.StateLanding {
+		// The ref went landing under this hold (a done release that stopped
+		// before marking it, which markLandingHold could not read): finish
+		// that release, whatever this one's reason, rather than give the
+		// landed bead back and delete its landing ref.
+		return "", true, e.finishFoundLanding(ctx, id, reason, text, ref, out)
 	}
 	// Still this run's: a release of a closed bead, or a done one with
 	// nothing landed or on a bead not in progress, ends before the ref
