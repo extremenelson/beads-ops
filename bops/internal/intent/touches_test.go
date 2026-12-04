@@ -2,6 +2,7 @@ package intent_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -233,31 +234,276 @@ func TestNextAvoidConflictsSaysWhenALedgerClaimIsStale(t *testing.T) {
 	}
 }
 
-// When the in-progress list cannot be read, the screen still uses the claim
-// refs and says it saw only those.
-func TestNextAvoidConflictsWarnsWhenTheListFails(t *testing.T) {
+// When the in-progress list cannot be read, the screen cannot see the live
+// claims' paths, so it fails closed: every candidate is unworkable, one that
+// declares no path included, and a warning says why. Without
+// --avoid-conflicts next answers as before.
+func TestNextAvoidConflictsFailsClosedWhenTheListFails(t *testing.T) {
 	remote := bareRemote(t)
 	bdA, bdB := newBD(), newBD()
 	bdA.add("x-1").Labels = []string{"touches:docs/"}
 	bdB.add("x-1")
 	a, b := client(t, remote, "A", bdA), client(t, remote, "B", bdB)
 	mustClaim(t, a, "x-1")
-	bdB.ready = touchRows([]string{"x-1", "docs/"}, []string{"x-2", "docs/a.md"})
+	bdB.ready = touchRows([]string{"x-2", "bops/"}, []string{"x-3"})
 	bdB.fail = func(args []string) error {
 		if args[0] == "list" {
 			return fmt.Errorf("list down")
 		}
 		return nil
 	}
+	out, err := intent.Next(bg, b.env, intent.NextOpts{N: 10, IncludeUnworkable: true, AvoidConflicts: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := workable(out); len(got) != 0 || out.ExcludedCount != 2 {
+		t.Errorf("workable = %v, excluded_count = %d, want none and 2", got, out.ExcludedCount)
+	}
+	for _, id := range []string{"x-2", "x-3"} {
+		if c := candidate(out, id); c == nil || !slices.Contains(c.WhyNot, "screen: --avoid-conflicts could not read live claims (fails closed; see warnings)") {
+			t.Errorf("%s: %+v", id, c)
+		}
+	}
+	if !slices.Contains(out.Warnings, "--avoid-conflicts could not read live claims, so no candidate is workable: in-progress list: list down") {
+		t.Errorf("warnings = %v", out.Warnings)
+	}
+	out, err = intent.Next(bg, b.env, intent.NextOpts{N: 10})
+	if err != nil || !slices.Equal(workable(out), []string{"x-2", "x-3"}) {
+		t.Errorf("without --avoid-conflicts: %+v, %v", out, err)
+	}
+}
+
+// Claim refs that cannot be read (lock.mode ref) fail the screen closed too.
+func TestNextAvoidConflictsFailsClosedWhenTheRefsCannotBeRead(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	b := client(t, remote, "B", bd)
+	bd.ready = touchRows([]string{"x-2", "bops/"}, []string{"x-3"})
+	b.git.seenFail = true
 	out, err := intent.Next(bg, b.env, intent.NextOpts{N: 10, AvoidConflicts: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := workable(out); len(got) != 0 {
-		t.Errorf("workable = %v, want none", got)
+	if len(out.Candidates) != 0 || !slices.ContainsFunc(out.Warnings, func(w string) bool {
+		return strings.HasPrefix(w, "--avoid-conflicts could not read live claims, so no candidate is workable: claim refs: ")
+	}) {
+		t.Errorf("%+v", out)
 	}
-	if !strings.Contains(strings.Join(out.Warnings, ";"), "conflict screening sees only claimed beads bd ready still lists") {
-		t.Errorf("warnings = %v", out.Warnings)
+}
+
+// With the lock off the in-progress list is the only source of live claims:
+// when it fails the screen fails closed.
+func TestNextAvoidConflictsFailsClosedWithTheLockOff(t *testing.T) {
+	bd := newBD()
+	r := lockOffRig(t, "B", bd)
+	bd.ready = touchRows([]string{"x-2", "bops/"})
+	bd.fail = func(args []string) error {
+		if args[0] == "list" {
+			return fmt.Errorf("list down")
+		}
+		return nil
+	}
+	out, err := intent.Next(bg, r.env, intent.NextOpts{N: 10, AvoidConflicts: true})
+	if err != nil || len(out.Candidates) != 0 || !slices.Contains(out.Warnings, "--avoid-conflicts could not read live claims, so no candidate is workable: in-progress list: list down") {
+		t.Errorf("%+v, %v", out, err)
+	}
+}
+
+// claim --next fails closed with next: it tries nothing, and says why.
+func TestClaimNextAvoidConflictsFailsClosed(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	b := client(t, remote, "B", bd)
+	claimRows(bd, []string{"x-1"}, []string{"x-2", "bops/"})
+	b.env.AvoidConflicts = true
+	bd.fail = func(args []string) error {
+		if args[0] == "list" {
+			return fmt.Errorf("list down")
+		}
+		return nil
+	}
+	out, err := intent.ClaimNext(bg, b.env)
+	if err != nil || out.Outcome != intent.OutcomeRefused || len(out.Skipped) != 0 ||
+		out.Reason != "no candidate tried: --avoid-conflicts could not read live claims, so it fails closed (see warnings)" ||
+		!slices.Contains(out.Warnings, "--avoid-conflicts could not read live claims, so no candidate is workable: in-progress list: list down") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+}
+
+// A refresh after a lost race that cannot read the live claims stops the
+// walk: the old list never screened the bead just lost.
+func TestClaimNextAvoidConflictsStopsWhenTheRefreshFailsClosed(t *testing.T) {
+	remote := bareRemote(t)
+	bdA, bdB := newBD(), newBD()
+	bdA.add("x-1").Labels = []string{"touches:bops/"}
+	a, b := client(t, remote, "A", bdA), client(t, remote, "B", bdB)
+	claimRows(bdB, []string{"x-1", "bops/"}, []string{"x-2", "bops/x.go"}, []string{"x-3", "docs/"})
+	b.env.ClaimSeed = func() uint64 { return 0 }
+	b.env.AvoidConflicts = true
+	b.git.beforePush = func() {
+		mustClaim(t, a, "x-1")
+		b.git.seenFail = true
+	}
+	out, err := intent.ClaimNext(bg, b.env)
+	if err != nil || out.Outcome != intent.OutcomeRefused || len(out.Skipped) != 1 ||
+		out.Reason != "stopped after 1 tries: --avoid-conflicts could not read live claims on the refresh, so it fails closed (see warnings)" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+}
+
+// A refresh that fails outright (here bd ready; a refresh that runs out of
+// time takes the same path) stops the walk too under --avoid-conflicts.
+func TestClaimNextAvoidConflictsStopsWhenTheRefreshFails(t *testing.T) {
+	remote := bareRemote(t)
+	bdA, bdB := newBD(), newBD()
+	bdA.add("x-1").Labels = []string{"touches:bops/"}
+	a, b := client(t, remote, "A", bdA), client(t, remote, "B", bdB)
+	claimRows(bdB, []string{"x-1", "bops/"}, []string{"x-2", "bops/x.go"}, []string{"x-3", "docs/"})
+	b.env.ClaimSeed = func() uint64 { return 0 }
+	b.env.AvoidConflicts = true
+	lost := false
+	b.git.beforePush = func() {
+		mustClaim(t, a, "x-1")
+		lost = true
+	}
+	bdB.fail = func(args []string) error {
+		if lost && args[0] == "ready" {
+			return fmt.Errorf("ready down")
+		}
+		return nil
+	}
+	out, err := intent.ClaimNext(bg, b.env)
+	if err != nil || out.Outcome != intent.OutcomeRefused || len(out.Skipped) != 1 ||
+		!strings.HasPrefix(out.Reason, "stopped after 1 tries: --avoid-conflicts could not read live claims on the refresh") ||
+		!slices.Contains(out.Warnings, "candidates not refreshed after a lost race: ready down") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+}
+
+// A command cancelled during the refresh is not reported as the screen
+// failing closed: it is an error, which the walk's next step meets.
+func TestClaimNextAvoidConflictsCancelledRefreshIsNoVerdict(t *testing.T) {
+	remote := bareRemote(t)
+	bdA, bdB := newBD(), newBD()
+	bdA.add("x-1").Labels = []string{"touches:bops/"}
+	a, b := client(t, remote, "A", bdA), client(t, remote, "B", bdB)
+	claimRows(bdB, []string{"x-1", "bops/"}, []string{"x-2", "bops/x.go"}, []string{"x-3", "docs/"})
+	b.env.ClaimSeed = func() uint64 { return 0 }
+	b.env.AvoidConflicts = true
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	lost := false
+	b.git.beforePush = func() {
+		mustClaim(t, a, "x-1")
+		lost = true
+	}
+	bdB.fail = func(args []string) error {
+		if lost && args[0] == "ready" {
+			cancel()
+			return ctx.Err()
+		}
+		return nil
+	}
+	out, err := intent.ClaimNext(ctx, b.env)
+	if out != nil && strings.Contains(out.Reason, "could not read live claims") {
+		t.Fatalf("a cancelled refresh read as screen down: %+v, %v", out, err)
+	}
+}
+
+// A pending bead from the ready list named twice warns once.
+func TestNextAvoidConflictsPendingTwiceWarnsOnce(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	a := client(t, remote, "A", bd)
+	bd.ready = []byte(strings.Replace(string(touchRows([]string{"x-1", "x.go"}, []string{"x-2"})), `"touches:x.go"`, `"touch:x.go"`, 1))
+	out, err := intent.Next(bg, a.env, intent.NextOpts{N: 10, AvoidConflicts: true, Pending: []string{"x-1", "x-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(slices.DeleteFunc(slices.Clone(out.Warnings), func(w string) bool { return !strings.HasPrefix(w, "pending x-1: W16") })); n != 1 {
+		t.Errorf("pending x-1 warned %d times, want once: %q", n, out.Warnings)
+	}
+}
+
+// A refused claim's next_candidate hint fails closed too: none is named.
+func TestClaimNextCandidateFailsClosed(t *testing.T) {
+	remote := bareRemote(t)
+	bdA, bdB := newBD(), newBD()
+	bdA.add("x-1")
+	a, b := client(t, remote, "A", bdA), client(t, remote, "B", bdB)
+	mustClaim(t, a, "x-1")
+	claimRows(bdB, []string{"x-1"}, []string{"x-2"})
+	b.env.AvoidConflicts = true
+	bdB.fail = func(args []string) error {
+		if args[0] == "list" {
+			return fmt.Errorf("list down")
+		}
+		return nil
+	}
+	out, err := intent.Claim(bg, b.env, "x-1", false)
+	if err != nil || out.Outcome != intent.OutcomeLost || out.NextCandidate != "" ||
+		!slices.Contains(out.Warnings, "--avoid-conflicts could not read live claims, so no candidate is workable: in-progress list: list down") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+}
+
+// The check after a claim only warns: with the lock off and the list down it
+// has no live claims to read, says so, and the claim stands.
+func TestClaimAvoidConflictsWarnsWhenNoClaimsCanBeRead(t *testing.T) {
+	bd := newBD()
+	bd.add("x-1").Labels = []string{"touches:bops/"}
+	r := lockOffRig(t, "B", bd)
+	r.env.AvoidConflicts = true
+	claimed := false
+	bd.fail = func(args []string) error {
+		if args[0] == "update" {
+			claimed = true
+		}
+		if claimed && args[0] == "list" {
+			return fmt.Errorf("list down")
+		}
+		return nil
+	}
+	out, err := intent.Claim(bg, r.env, "x-1", false)
+	if err != nil || out.Outcome != intent.OutcomeClaimed || !slices.Contains(out.Warnings, "touches overlap check after the claim: not run: could not read live claims: list down") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+}
+
+// next warns on a live or pending claim whose touches: labels never match as
+// written, and a candidate's own show as W16 in why.
+func TestNextAvoidConflictsWarnsOnPitfalls(t *testing.T) {
+	remote := bareRemote(t)
+	bd := newBD()
+	bd.add("x-busy").Labels = []string{"touches:/repo/docs/", "touches:bops/"}
+	bd.add("x-p").Labels = []string{"Touches:cmd/"}
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-busy")
+	b := client(t, remote, "B", bd)
+	bd.ready = []byte(strings.Replace(string(touchRows([]string{"x-1", "~/notes"}, []string{"x-2", "x.go"})), `"touches:x.go"`, `"touch:x.go"`, 1))
+	out, err := intent.Next(bg, b.env, intent.NextOpts{N: 10, AvoidConflicts: true, Pending: []string{"x-p", "x-p"}}) // twice: warned once
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []string{
+		"claimed x-busy: W16 touches:/repo/docs/ (absolute: paths are repo-relative, so it is read as repo/docs); --avoid-conflicts reads it as shown",
+		"pending x-p: W16 Touches:cmd/ (not the touches: prefix, so it declares nothing); --avoid-conflicts reads it as shown",
+	} {
+		if !slices.Contains(out.Warnings, w) {
+			t.Errorf("warnings = %q, want %q", out.Warnings, w)
+		}
+	}
+	if n := len(slices.DeleteFunc(slices.Clone(out.Warnings), func(w string) bool { return !strings.HasPrefix(w, "pending x-p: W16") })); n != 1 {
+		t.Errorf("pending x-p warned %d times, want once: %q", n, out.Warnings)
+	}
+	if c := candidate(out, "x-1"); c == nil || !c.Workable || !slices.Contains(c.Why, "W16 (warn): touches: label not matched as written: touches:~/notes (~ is not expanded: paths are repo-relative, so it is read as ~/notes)") {
+		t.Errorf("x-1: %+v", c)
+	}
+	if c := candidate(out, "x-2"); c == nil || !slices.ContainsFunc(c.Why, func(w string) bool {
+		return strings.HasPrefix(w, "W16 (warn): touches: label not matched as written: touch:x.go")
+	}) {
+		t.Errorf("x-2: %+v", c)
+	}
+	out, err = intent.Next(bg, b.env, intent.NextOpts{N: 10})
+	if err != nil || slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.Contains(w, "W16") }) {
+		t.Errorf("without --avoid-conflicts: %+v, %v", out, err)
 	}
 }
 
@@ -621,6 +867,12 @@ func TestNextAvoidConflictsPending(t *testing.T) {
 	remote, bd := bareRemote(t), newBD()
 	a := client(t, remote, "A", bd)
 	bd.add("x-gone").Labels = []string{"touches:web/"} // in neither list: read with bd show
+	bd.fail = func(args []string) error {
+		if args[0] == "show" && slices.Contains(args, "x-nope") {
+			return errors.New("no issues found matching the provided IDs") // bd's own wording
+		}
+		return nil
+	}
 	bd.ready = touchRows(
 		[]string{"x-1", "bops/"},
 		[]string{"x-2", "bops/x.go"},
@@ -647,7 +899,7 @@ func TestNextAvoidConflictsPending(t *testing.T) {
 	if out.ExcludedCount != 3 {
 		t.Errorf("excluded_count = %d, want 3", out.ExcludedCount)
 	}
-	if !slices.Contains(out.Warnings, "pending x-nope not screened: no bead x-nope") {
+	if !slices.Contains(out.Warnings, "pending x-nope not screened: bd show found none") {
 		t.Errorf("warnings = %q", out.Warnings)
 	}
 
@@ -685,8 +937,8 @@ func TestNextAvoidConflictsPendingClaimedSinceAndWholeRepo(t *testing.T) {
 	}
 }
 
-// A bd that cannot show the pending beads leaves them unscreened, named in
-// a warning; next still answers.
+// A bd that cannot show the pending beads leaves them unscreened, named in a
+// warning, and the screen fails closed: it cannot tell what they declare.
 func TestNextAvoidConflictsPendingShowFails(t *testing.T) {
 	remote, bd := bareRemote(t), newBD()
 	a := client(t, remote, "A", bd)
@@ -701,7 +953,8 @@ func TestNextAvoidConflictsPendingShowFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(out.Warnings, "pending x-p, x-q not screened: show down") || !slices.Equal(workable(out), []string{"x-1"}) {
+	if !slices.Contains(out.Warnings, "pending x-p, x-q not screened: show down") || len(workable(out)) != 0 ||
+		!slices.Contains(out.Warnings, "--avoid-conflicts could not read live claims, so no candidate is workable: pending beads: show down") {
 		t.Errorf("%+v", out)
 	}
 }
