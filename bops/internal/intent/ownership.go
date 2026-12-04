@@ -602,6 +602,11 @@ type ClaimOut struct {
 	Held     bool     `json:"held,omitempty"`
 	Next     string   `json:"next,omitempty"`
 	Warnings []string `json:"warnings,omitempty"`
+	// ScreenDown is, with --avoid-conflicts, that the screen failed closed
+	// (next's screen_down): a claim --next refused for it, or a lost or
+	// refused claim whose next_candidate hint names none for it. The empty
+	// answer is then a read failure to retry, not an empty queue.
+	ScreenDown bool `json:"screen_down,omitempty"`
 	// handoff is what a takeover read of the bead, for Claim to fill
 	// Previous from once the bead lock is let go.
 	handoff *handoffSrc
@@ -656,7 +661,7 @@ func (o *ClaimOut) fail(err error) (*ClaimOut, error) {
 func Claim(ctx context.Context, env *Env, id string, force bool) (*ClaimOut, error) {
 	out, err := claimOne(ctx, env, id, force)
 	if err == nil && out != nil && out.Negative() {
-		out.NextCandidate = env.nextCandidate(ctx, map[string]bool{id: true}, &out.Warnings)
+		out.NextCandidate, out.ScreenDown = env.nextCandidate(ctx, map[string]bool{id: true}, &out.Warnings)
 	}
 	if out != nil && out.handoff != nil {
 		// After the bead lock is let go, and bounded by handoffClock within

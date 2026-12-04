@@ -32,14 +32,14 @@ What should I work on?
 
 | Arg | Type | Default | Doc |
 |---|---|---|---|
-| `--avoid-conflicts` | bool | `false` | Also exclude candidates whose touches:<path> labels overlap a live claim's, or an earlier workable candidate's in this answer (advisory; a bead with none never conflicts). Fails closed: when the live claims cannot be read, no candidate is workable (why_not and a warning say so). |
+| `--avoid-conflicts` | bool | `false` | Also exclude candidates whose touches:<path> labels overlap a live claim's, or an earlier workable candidate's in this answer (advisory; a bead with none never conflicts). Fails closed: when the live claims cannot be read, or (lock.mode ref) the claim refs cannot be fetched, no candidate is workable (why_not and a warning say so) and screen_down is true. |
 | `--caps` | string[]? |  | Capabilities this run offers; beads with unmet needs:<cap> are excluded. |
 | `--include-unworkable` | bool | `false` | Also return excluded candidates with why_not, and the beads open gates alone keep out of bd ready (W05, blocked_by_gates; not in excluded_count). |
 | `--n` | int | `3` |  |
 | `--pending` | string[]? |  | With --avoid-conflicts: beads dispatched from an earlier answer whose claims have not landed yet. Their touches:<path> labels screen candidates as a live claim's do (why_not names them pending), and they are not offered themselves. A short id counts as the bead bd resolves it to; an empty list means none. One bd cannot show, or not a valid bead id, is named in warnings and screens nothing; a closed one screens nothing. A bd show that fails otherwise fails the screen closed. |
 | `--pool` | string? |  | Serve only beads labelled pool:<pool>. |
 
-Wraps: `bd ready --json`, `bd list --status in_progress --json`, `git fetch refs/bops/claims/* (one round trip, so W14 sees claims the ledger has not caught up with; on failure a warning and the last sync's copy)`, `with --include-unworkable: bd gate list --limit 0 --json, bd blocked --json, bd show <id> --json (each bead open gates alone hold back)`, `with --pending: bd show <id> --json for each pending bead in neither list`.
+Wraps: `bd ready --json`, `bd list --status in_progress --json`, `git fetch refs/bops/claims/* (one round trip, so W14 sees claims the ledger has not caught up with; on failure a warning and the last sync's copy; with --avoid-conflicts the screen fails closed)`, `with --include-unworkable: bd gate list --limit 0 --json, bd blocked --json, bd show <id> --json (each bead open gates alone hold back)`, `with --pending: bd show <id> --json for each pending bead in neither list`.
 
 Output:
 
@@ -61,7 +61,8 @@ Output:
   ],
   "excluded_count": "int",
   "ledger_revision": "string",
-  "warnings": "string[]?"
+  "warnings": "string[]?",
+  "screen_down": "bool? (--avoid-conflicts failed closed: a read to retry, not an empty queue)"
 }
 ```
 
@@ -107,7 +108,8 @@ Output:
   "previous": "object?",
   "held": "bool? (--resume failed with ledger_conflict, exit 1, but holds the bead: the ref it replaced could not be put back; see next, and status resume_holds)",
   "next": "string?",
-  "warnings": "string[]?"
+  "warnings": "string[]?",
+  "screen_down": "bool? (--avoid-conflicts failed closed, as next's screen_down: claim --next refused for it, or a lost or refused claim's next_candidate names none for it)"
 }
 ```
 

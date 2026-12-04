@@ -246,7 +246,8 @@ func conflict(id string, mine []string, live map[string][]string, order []string
 // orchestrator has dispatched them from an earlier answer, but their claims
 // have not landed yet, so they screen candidates as live claims do. named is
 // every pending bead by its full id, for next to leave out. A bead already
-// in live (claimed since) is left to it. Each is read from the ready or
+// in claimed (a live claim since, with paths or none) is left to it, so its
+// W16 warning comes once, as the claim's. Each is read from the ready or
 // in-progress list next already holds, else with bd show, one per bead so a
 // short id (bd resolves one without its prefix) maps to the bead bd names;
 // a bead bd cannot show, or an id that is not a valid bead id, is named in a
@@ -254,7 +255,7 @@ func conflict(id string, mine []string, live map[string][]string, order []string
 // fails for another reason stops the reads: the rest are named unread, and
 // failed is that error, on which next fails closed as it does when it cannot
 // read the live claims.
-func (e *Env) pendingTouches(ctx context.Context, pending []string, live map[string][]string, inProgress, ready []ledger.Issue, warnings *[]string) (out map[string][]string, named map[string]bool, failed error) {
+func (e *Env) pendingTouches(ctx context.Context, pending []string, claimed map[string]bool, inProgress, ready []ledger.Issue, warnings *[]string) (out map[string][]string, named map[string]bool, failed error) {
 	byID := map[string]*ledger.Issue{}
 	for _, l := range [][]ledger.Issue{ready, inProgress} {
 		for k := range l {
@@ -267,7 +268,7 @@ func (e *Env) pendingTouches(ctx context.Context, pending []string, live map[str
 			return
 		}
 		named[i.ID] = true
-		if _, ok := live[i.ID]; ok || i.Status == "closed" {
+		if claimed[i.ID] || i.Status == "closed" {
 			return
 		}
 		*warnings = append(*warnings, pitfallWarnings([]*ledger.Issue{i}, "pending")...)
@@ -287,11 +288,7 @@ func (e *Env) pendingTouches(ctx context.Context, pending []string, live map[str
 		case named[id] || slices.Contains(unread, id):
 		case failed != nil:
 			unread = append(unread, id)
-		default:
-			if _, ok := live[id]; ok {
-				named[id] = true
-				continue
-			}
+		default: // a live claim is read from the lists above, so this one is not
 			cur, err := e.show(ctx, id)
 			if err != nil {
 				if !beadMissing(err) {
