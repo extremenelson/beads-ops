@@ -115,7 +115,7 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 	// claims, failed or ran out of time stops the walk instead (screenDown):
 	// the old list does not screen the bead just lost, and the screen fails
 	// closed. A refresh skipped for want of budget still walks the old list.
-	screenDown := n.screenDown
+	screenDown := n.ScreenDown
 	refresh := func() {
 		dl, ok := ctx.Deadline()
 		if ok && time.Until(dl) < 2*nextClaimReserve {
@@ -133,7 +133,7 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 		}
 		// A cancelled command is an error, not a verdict: the walk's next
 		// claim meets it.
-		if env.AvoidConflicts && ctx.Err() == nil && (err != nil || n.screenDown) {
+		if env.AvoidConflicts && ctx.Err() == nil && (err != nil || n.ScreenDown) {
 			if err != nil {
 				addWarnings([]string{"candidates not refreshed after a lost race: " + lock.Scrub(err.Error())})
 			} else {
@@ -221,6 +221,7 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 	out := &ClaimOut{Run: env.Run.ID, Outcome: OutcomeRefused}
 	switch {
 	case screenDown:
+		out.ScreenDown = true
 		out.Reason = "no candidate tried: --avoid-conflicts could not read live claims, so it fails closed (see warnings)"
 		if len(tried) > 0 {
 			out.Reason = fmt.Sprintf("stopped after %d tries: --avoid-conflicts could not read live claims on the refresh, so it fails closed (see warnings)", len(tried))
@@ -304,12 +305,14 @@ func (e *Env) claimNextOpts(n int) NextOpts {
 
 // nextCandidate is the first workable bead next offers that is not in skip,
 // or "" when there is none or next cannot answer (a warning says why). Next's
-// own warnings, such as a failed fetch, are passed on.
-func (e *Env) nextCandidate(ctx context.Context, skip map[string]bool, warnings *[]string) string {
+// own warnings, such as a failed fetch, are passed on. screenDown is next's
+// screen_down: with --avoid-conflicts the screen failed closed, so none is
+// named.
+func (e *Env) nextCandidate(ctx context.Context, skip map[string]bool, warnings *[]string) (id string, screenDown bool) {
 	n, err := Next(ctx, e, e.claimNextOpts(len(skip)+1))
 	if err != nil {
 		*warnings = append(*warnings, "next candidate not found: "+lock.Scrub(err.Error()))
-		return ""
+		return "", false
 	}
 	for _, w := range n.Warnings {
 		if !slices.Contains(*warnings, w) {
@@ -318,8 +321,8 @@ func (e *Env) nextCandidate(ctx context.Context, skip map[string]bool, warnings 
 	}
 	for _, c := range n.Candidates {
 		if c.Workable && !skip[c.ID] {
-			return c.ID
+			return c.ID, false
 		}
 	}
-	return ""
+	return "", n.ScreenDown
 }

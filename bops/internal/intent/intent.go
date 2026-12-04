@@ -898,9 +898,11 @@ type NextOut struct {
 	ExcludedCount  int         `json:"excluded_count"`
 	LedgerRevision string      `json:"ledger_revision"`
 	Warnings       []string    `json:"warnings,omitempty"`
-	// screenDown: --avoid-conflicts could not read the live claims, so
-	// every candidate is unworkable (whyScreenDown).
-	screenDown bool
+	// ScreenDown: --avoid-conflicts could not read the live claims (or,
+	// under lock.mode ref, fetch the claim refs), so every
+	// candidate is unworkable (whyScreenDown). A caller tells a transient
+	// read failure from an empty queue by it, and retries.
+	ScreenDown bool `json:"screen_down,omitempty"`
 }
 
 // NextOpts are the `next` arguments.
@@ -937,6 +939,27 @@ const (
 	whyScreenDown  = "screen: --avoid-conflicts could not read live claims (fails closed; see warnings)"
 )
 
+// fetchContentionWait is how long next waits before its one retry of a
+// claim-ref fetch that met ref_contention: another bops process on this
+// clone (a worktree of it) was fetching the same refs.
+const fetchContentionWait = 500 * time.Millisecond
+
+// fetchClaims refreshes the local copy of the claim refs, retrying once a
+// fetch that met another process's fetch on this clone, so parallel runs
+// racing for beads do not fail the --avoid-conflicts screen closed on each
+// other.
+func (e *Env) fetchClaims(ctx context.Context) error {
+	err := e.Lock.Fetch(ctx)
+	if lock.CodeOf(err) == lock.CodeContention && ctx.Err() == nil {
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < 2*fetchContentionWait {
+			return err // no budget for the wait and a second fetch
+		}
+		e.sleepFor(fetchContentionWait)
+		err = e.Lock.Fetch(ctx)
+	}
+	return err
+}
+
 // Next implements SPEC.md §5: filter `bd ready` through Lint and the claim
 // refs (W14), then order.
 func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
@@ -965,7 +988,7 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 		out.Warnings = append(out.Warnings, "ordering ignores work in progress: "+lock.Scrub(listErr.Error()))
 		if o.AvoidConflicts {
 			out.Warnings = append(out.Warnings, warnScreenDown+"in-progress list: "+lock.Scrub(listErr.Error()))
-			out.screenDown = true
+			out.ScreenDown = true
 		}
 	}
 	// bd ready never returns a bead behind an open gate, so W05 can only
@@ -992,9 +1015,18 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 		// The ledger lags the refs: a bead another machine has claimed reads
 		// open here until its ledger push lands and this clone pulls. One
 		// fetch brings every claim ref, with its holder, so W14 skips it.
+		// With --avoid-conflicts a failed fetch fails the screen closed: the
+		// last sync's copy misses claims made on other machines since, so
+		// it could pass a candidate that overlaps one. Local (session-start,
+		// after a sync that worked) skips the fetch on purpose.
 		if !o.Local {
-			if err := env.Lock.Fetch(ctx); err != nil {
-				out.Warnings = append(out.Warnings, "claim refs not refreshed, W14 uses the last sync's copy: "+lock.Scrub(err.Error()))
+			if err := env.fetchClaims(ctx); err != nil {
+				if o.AvoidConflicts {
+					out.Warnings = append(out.Warnings, warnScreenDown+"claim refs not refreshed: "+lock.Scrub(err.Error()))
+					out.ScreenDown = true
+				} else {
+					out.Warnings = append(out.Warnings, "claim refs not refreshed, W14 uses the last sync's copy: "+lock.Scrub(err.Error()))
+				}
 			}
 		}
 		seen, err := env.Lock.Seen(ctx)
@@ -1003,7 +1035,7 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 			refsRead = false
 			if o.AvoidConflicts {
 				out.Warnings = append(out.Warnings, warnScreenDown+"claim refs: "+lock.Scrub(err.Error()))
-				out.screenDown = true
+				out.ScreenDown = true
 			}
 		}
 		for _, r := range seen {
@@ -1013,9 +1045,14 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 	var live map[string][]string
 	var liveOrder []string
 	var liveStale map[string]bool
+	var claimedIDs map[string]bool // every live claim, paths declared or not
 	if o.AvoidConflicts {
 		claimed := liveClaims(inProgress, ready, claims)
 		live = touchesOf(claimed)
+		claimedIDs = map[string]bool{}
+		for _, i := range claimed {
+			claimedIDs[i.ID] = true
+		}
 		out.Warnings = append(out.Warnings, pitfallWarnings(claimed, "claimed")...)
 		for id := range live {
 			liveOrder = append(liveOrder, id)
@@ -1029,10 +1066,10 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 	var pendingNamed map[string]bool
 	if o.AvoidConflicts && len(o.Pending) > 0 {
 		var failed error
-		pending, pendingNamed, failed = env.pendingTouches(ctx, o.Pending, live, inProgress, ready, &out.Warnings)
+		pending, pendingNamed, failed = env.pendingTouches(ctx, o.Pending, claimedIDs, inProgress, ready, &out.Warnings)
 		if failed != nil {
 			out.Warnings = append(out.Warnings, warnScreenDown+"pending beads: "+lock.Scrub(failed.Error()))
-			out.screenDown = true
+			out.ScreenDown = true
 		}
 		pendingOrder = slices.Sorted(maps.Keys(pending))
 		out.Warnings = append(out.Warnings, wholeRepoWarnings(pending, pendingOrder, "pending")...)
@@ -1074,7 +1111,7 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 			c.Workable = false
 			c.WhyNot = append(c.WhyNot, "pending: named in --pending")
 		}
-		if out.screenDown {
+		if out.ScreenDown {
 			c.Workable = false
 			c.WhyNot = append(c.WhyNot, whyScreenDown)
 		} else if o.AvoidConflicts && len(c.Touches) > 0 {
@@ -1158,6 +1195,11 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 			break
 		}
 		out.Candidates = append(out.Candidates, s.c)
+	}
+	// A command cancelled or out of time is an error, not a screen to
+	// retry: the read that failed closed most likely met the deadline.
+	if out.ScreenDown && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	return out, nil
 }

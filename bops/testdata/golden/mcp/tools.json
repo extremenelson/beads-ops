@@ -9,7 +9,7 @@
         "properties": {
           "avoid-conflicts": {
             "default": false,
-            "description": "Also exclude candidates whose touches:<path> labels overlap a live claim's, or an earlier workable candidate's in this answer (advisory; a bead with none never conflicts). Fails closed: when the live claims cannot be read, no candidate is workable (why_not and a warning say so).",
+            "description": "Also exclude candidates whose touches:<path> labels overlap a live claim's, or an earlier workable candidate's in this answer (advisory; a bead with none never conflicts). Fails closed: when the live claims cannot be read, or (lock.mode ref) the claim refs cannot be fetched, no candidate is workable (why_not and a warning say so) and screen_down is true.",
             "type": "boolean"
           },
           "caps": {

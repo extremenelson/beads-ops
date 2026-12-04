@@ -2,6 +2,7 @@ package intent_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -256,8 +257,8 @@ func TestNextAvoidConflictsFailsClosedWhenTheListFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := workable(out); len(got) != 0 || out.ExcludedCount != 2 {
-		t.Errorf("workable = %v, excluded_count = %d, want none and 2", got, out.ExcludedCount)
+	if got := workable(out); len(got) != 0 || out.ExcludedCount != 2 || !out.ScreenDown {
+		t.Errorf("workable = %v, excluded_count = %d, screen_down = %v, want none, 2 and true", got, out.ExcludedCount, out.ScreenDown)
 	}
 	for _, id := range []string{"x-2", "x-3"} {
 		if c := candidate(out, id); c == nil || !slices.Contains(c.WhyNot, "screen: --avoid-conflicts could not read live claims (fails closed; see warnings)") {
@@ -283,10 +284,190 @@ func TestNextAvoidConflictsFailsClosedWhenTheRefsCannotBeRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(out.Candidates) != 0 || !slices.ContainsFunc(out.Warnings, func(w string) bool {
+	if len(out.Candidates) != 0 || !out.ScreenDown || !slices.ContainsFunc(out.Warnings, func(w string) bool {
 		return strings.HasPrefix(w, "--avoid-conflicts could not read live claims, so no candidate is workable: claim refs: ")
 	}) {
 		t.Errorf("%+v", out)
+	}
+}
+
+// A failed claim-ref fetch (lock.mode ref) fails the screen closed: the last
+// sync's copy misses claims made elsewhere since. --local skips the fetch on
+// purpose and screens against that copy, and plain next keeps it with a
+// warning.
+func TestNextAvoidConflictsFailsClosedWhenTheFetchFails(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	b := client(t, remote, "B", bd)
+	bd.ready = touchRows([]string{"x-2", "bops/"}, []string{"x-3"})
+	b.git.offline = true
+	out, err := intent.Next(bg, b.env, intent.NextOpts{N: 10, IncludeUnworkable: true, AvoidConflicts: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := workable(out); len(got) != 0 || !out.ScreenDown || out.ExcludedCount != 2 {
+		t.Errorf("workable = %v, screen_down = %v, excluded_count = %d", got, out.ScreenDown, out.ExcludedCount)
+	}
+	for _, id := range []string{"x-2", "x-3"} {
+		if c := candidate(out, id); c == nil || !slices.Contains(c.WhyNot, "screen: --avoid-conflicts could not read live claims (fails closed; see warnings)") {
+			t.Errorf("%s: %+v", id, c)
+		}
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool {
+		return strings.HasPrefix(w, "--avoid-conflicts could not read live claims, so no candidate is workable: claim refs not refreshed: ")
+	}) || slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.HasPrefix(w, "claim refs not refreshed, W14") }) {
+		t.Errorf("warnings = %q, want the screen's alone", out.Warnings)
+	}
+	out, err = intent.Next(bg, b.env, intent.NextOpts{N: 10, AvoidConflicts: true, Local: true})
+	if err != nil || !slices.Equal(workable(out), []string{"x-2", "x-3"}) || out.ScreenDown {
+		t.Errorf("--local: %+v, %v", out, err)
+	}
+	out, err = intent.Next(bg, b.env, intent.NextOpts{N: 10})
+	if err != nil || !slices.Equal(workable(out), []string{"x-2", "x-3"}) || out.ScreenDown ||
+		!slices.ContainsFunc(out.Warnings, func(w string) bool {
+			return strings.HasPrefix(w, "claim refs not refreshed, W14 uses the last sync's copy: ")
+		}) {
+		t.Errorf("without --avoid-conflicts: %+v, %v", out, err)
+	}
+}
+
+// A fetch that meets another process's fetch on this clone is retried once
+// before the screen fails closed; a second contention fails it closed.
+func TestNextAvoidConflictsRetriesAContendedFetch(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	b := client(t, remote, "B", bd)
+	bd.ready = touchRows([]string{"x-2", "bops/"})
+	b.git.fetchLock = 1
+	out, err := intent.Next(bg, b.env, intent.NextOpts{N: 10, AvoidConflicts: true})
+	if err != nil || out.ScreenDown || !slices.Equal(workable(out), []string{"x-2"}) || len(out.Warnings) != 0 {
+		t.Fatalf("one contention: %+v, %v", out, err)
+	}
+	b.git.fetchLock = 2
+	out, err = intent.Next(bg, b.env, intent.NextOpts{N: 10, AvoidConflicts: true})
+	if err != nil || !out.ScreenDown || len(workable(out)) != 0 {
+		t.Fatalf("two contentions: %+v, %v", out, err)
+	}
+}
+
+// A screen that fails closed because the command ran out of time is the
+// command's error, not screen_down.
+func TestNextAvoidConflictsCancelledIsNoScreenDown(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	b := client(t, remote, "B", bd)
+	bd.ready = touchRows([]string{"x-2", "bops/"})
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	bd.fail = func(args []string) error {
+		if args[0] == "list" {
+			cancel()
+			return ctx.Err()
+		}
+		return nil
+	}
+	out, err := intent.Next(ctx, b.env, intent.NextOpts{N: 10, AvoidConflicts: true})
+	if !errors.Is(err, context.Canceled) || out != nil {
+		t.Fatalf("%+v, %v", out, err)
+	}
+}
+
+// claim --next under a failed fetch fails closed with next: it tries
+// nothing, and says so in screen_down as well as in its reason.
+func TestClaimNextAvoidConflictsFailsClosedWhenTheFetchFails(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	b := client(t, remote, "B", bd)
+	claimRows(bd, []string{"x-1"}, []string{"x-2", "bops/"})
+	b.env.AvoidConflicts = true
+	b.git.offline = true
+	out, err := intent.ClaimNext(bg, b.env)
+	if err != nil || out.Outcome != intent.OutcomeRefused || !out.ScreenDown || len(out.Skipped) != 0 ||
+		out.Reason != "no candidate tried: --avoid-conflicts could not read live claims, so it fails closed (see warnings)" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+}
+
+// screen_down is set only when the screen fails closed: an empty queue, or
+// one the screen merely narrows, leaves it false on next and claim --next.
+func TestScreenDownOnlyWhenTheScreenFailsClosed(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	b := client(t, remote, "B", bd)
+	bd.ready = []byte("[]")
+	out, err := intent.Next(bg, b.env, intent.NextOpts{N: 10, AvoidConflicts: true})
+	if err != nil || out.ScreenDown || len(out.Candidates) != 0 {
+		t.Fatalf("next on an empty queue: %+v, %v", out, err)
+	}
+	b.env.AvoidConflicts = true
+	c, err := intent.ClaimNext(bg, b.env)
+	if err != nil || c.Outcome != intent.OutcomeRefused || c.ScreenDown {
+		t.Fatalf("claim --next on an empty queue: %+v, %v", c, err)
+	}
+}
+
+// screen_down is the wire name on next and claim, present only when true.
+func TestScreenDownJSONKey(t *testing.T) {
+	for _, v := range []any{&intent.NextOut{ScreenDown: true}, &intent.ClaimOut{ScreenDown: true}} {
+		if b, err := json.Marshal(v); err != nil || !strings.Contains(string(b), `"screen_down":true`) {
+			t.Errorf("%T: %s, %v", v, b, err)
+		}
+	}
+	for _, v := range []any{&intent.NextOut{}, &intent.ClaimOut{}} {
+		if b, _ := json.Marshal(v); strings.Contains(string(b), "screen_down") {
+			t.Errorf("%T: screen_down present when false: %s", v, b)
+		}
+	}
+}
+
+// A refused claim's hint fails closed the same way, with screen_down.
+func TestClaimRefusedHintFailsClosed(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	b := client(t, remote, "B", bd)
+	claimRows(bd, []string{"x-1"}, []string{"x-2"})
+	bd.beads["x-1"].Assignee = "someone"
+	b.env.AvoidConflicts = true
+	bd.fail = func(args []string) error {
+		if args[0] == "list" {
+			return fmt.Errorf("list down")
+		}
+		return nil
+	}
+	out, err := intent.Claim(bg, b.env, "x-1", false)
+	if err != nil || out.Outcome != intent.OutcomeRefused || out.NextCandidate != "" || !out.ScreenDown {
+		t.Fatalf("%+v, %v", out, err)
+	}
+}
+
+// A lost claim whose hint finds no other bead says no screen_down: the
+// screen ran (TestClaimNextCandidateFailsClosed covers one that did not).
+func TestClaimHintNoScreenDownWhenNoneIsLeft(t *testing.T) {
+	remote := bareRemote(t)
+	bdA, bdB := newBD(), newBD()
+	bdA.add("x-1")
+	a, b := client(t, remote, "A", bdA), client(t, remote, "B", bdB)
+	mustClaim(t, a, "x-1")
+	claimRows(bdB, []string{"x-1"})
+	b.env.AvoidConflicts = true
+	out, err := intent.Claim(bg, b.env, "x-1", false)
+	if err != nil || out.Outcome != intent.OutcomeLost || out.NextCandidate != "" || out.ScreenDown {
+		t.Fatalf("%+v, %v", out, err)
+	}
+}
+
+// A claimed bead also named in --pending warns its W16 once, as the claim.
+func TestNextAvoidConflictsClaimedAndPendingWarnsOnce(t *testing.T) {
+	remote := bareRemote(t)
+	bd := newBD()
+	bd.add("x-busy").Labels = []string{"touch:x.go"}
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-busy")
+	b := client(t, remote, "B", bd)
+	bd.ready = touchRows([]string{"x-1"})
+	out, err := intent.Next(bg, b.env, intent.NextOpts{N: 10, AvoidConflicts: true, Pending: []string{"x-busy"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(slices.DeleteFunc(slices.Clone(out.Warnings), func(w string) bool { return !strings.Contains(w, "x-busy: W16") })); n != 1 {
+		t.Errorf("x-busy warned %d times, want once: %q", n, out.Warnings)
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.HasPrefix(w, "claimed x-busy: W16") }) {
+		t.Errorf("warnings = %q, want the claim's W16", out.Warnings)
 	}
 }
 
@@ -303,7 +484,7 @@ func TestNextAvoidConflictsFailsClosedWithTheLockOff(t *testing.T) {
 		return nil
 	}
 	out, err := intent.Next(bg, r.env, intent.NextOpts{N: 10, AvoidConflicts: true})
-	if err != nil || len(out.Candidates) != 0 || !slices.Contains(out.Warnings, "--avoid-conflicts could not read live claims, so no candidate is workable: in-progress list: list down") {
+	if err != nil || len(out.Candidates) != 0 || !out.ScreenDown || !slices.Contains(out.Warnings, "--avoid-conflicts could not read live claims, so no candidate is workable: in-progress list: list down") {
 		t.Errorf("%+v, %v", out, err)
 	}
 }
@@ -321,7 +502,7 @@ func TestClaimNextAvoidConflictsFailsClosed(t *testing.T) {
 		return nil
 	}
 	out, err := intent.ClaimNext(bg, b.env)
-	if err != nil || out.Outcome != intent.OutcomeRefused || len(out.Skipped) != 0 ||
+	if err != nil || out.Outcome != intent.OutcomeRefused || len(out.Skipped) != 0 || !out.ScreenDown ||
 		out.Reason != "no candidate tried: --avoid-conflicts could not read live claims, so it fails closed (see warnings)" ||
 		!slices.Contains(out.Warnings, "--avoid-conflicts could not read live claims, so no candidate is workable: in-progress list: list down") {
 		t.Fatalf("%+v, %v", out, err)
@@ -343,7 +524,7 @@ func TestClaimNextAvoidConflictsStopsWhenTheRefreshFailsClosed(t *testing.T) {
 		b.git.seenFail = true
 	}
 	out, err := intent.ClaimNext(bg, b.env)
-	if err != nil || out.Outcome != intent.OutcomeRefused || len(out.Skipped) != 1 ||
+	if err != nil || out.Outcome != intent.OutcomeRefused || len(out.Skipped) != 1 || !out.ScreenDown ||
 		out.Reason != "stopped after 1 tries: --avoid-conflicts could not read live claims on the refresh, so it fails closed (see warnings)" {
 		t.Fatalf("%+v, %v", out, err)
 	}
@@ -371,7 +552,7 @@ func TestClaimNextAvoidConflictsStopsWhenTheRefreshFails(t *testing.T) {
 		return nil
 	}
 	out, err := intent.ClaimNext(bg, b.env)
-	if err != nil || out.Outcome != intent.OutcomeRefused || len(out.Skipped) != 1 ||
+	if err != nil || out.Outcome != intent.OutcomeRefused || len(out.Skipped) != 1 || !out.ScreenDown ||
 		!strings.HasPrefix(out.Reason, "stopped after 1 tries: --avoid-conflicts could not read live claims on the refresh") ||
 		!slices.Contains(out.Warnings, "candidates not refreshed after a lost race: ready down") {
 		t.Fatalf("%+v, %v", out, err)
@@ -403,7 +584,7 @@ func TestClaimNextAvoidConflictsCancelledRefreshIsNoVerdict(t *testing.T) {
 		return nil
 	}
 	out, err := intent.ClaimNext(ctx, b.env)
-	if out != nil && strings.Contains(out.Reason, "could not read live claims") {
+	if out != nil && (strings.Contains(out.Reason, "could not read live claims") || out.ScreenDown) {
 		t.Fatalf("a cancelled refresh read as screen down: %+v, %v", out, err)
 	}
 }
@@ -438,7 +619,7 @@ func TestClaimNextCandidateFailsClosed(t *testing.T) {
 		return nil
 	}
 	out, err := intent.Claim(bg, b.env, "x-1", false)
-	if err != nil || out.Outcome != intent.OutcomeLost || out.NextCandidate != "" ||
+	if err != nil || out.Outcome != intent.OutcomeLost || out.NextCandidate != "" || !out.ScreenDown ||
 		!slices.Contains(out.Warnings, "--avoid-conflicts could not read live claims, so no candidate is workable: in-progress list: list down") {
 		t.Fatalf("%+v, %v", out, err)
 	}
@@ -953,7 +1134,7 @@ func TestNextAvoidConflictsPendingShowFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(out.Warnings, "pending x-p, x-q not screened: show down") || len(workable(out)) != 0 ||
+	if !slices.Contains(out.Warnings, "pending x-p, x-q not screened: show down") || len(workable(out)) != 0 || !out.ScreenDown ||
 		!slices.Contains(out.Warnings, "--avoid-conflicts could not read live claims, so no candidate is workable: pending beads: show down") {
 		t.Errorf("%+v", out)
 	}
