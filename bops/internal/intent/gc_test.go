@@ -416,7 +416,7 @@ func TestGCOnlyNamingAKeptRefIsNegative(t *testing.T) {
 func TestGCOnlyAnAbsentRefIsNotNegative(t *testing.T) {
 	_, _, g, _ := gcWorld(t)
 	out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-none"}})
-	if err != nil || out.Negative() || len(out.Skipped) != 0 || !slices.Contains(out.Warnings, "x-none: no claim ref, so nothing to delete") {
+	if err != nil || out.Negative() || len(out.Skipped) != 0 || !slices.Contains(out.Warnings, "x-none: no claim ref and nothing gc takes off, so nothing to delete") {
 		t.Fatalf("%+v, %v", out, err)
 	}
 }

@@ -896,6 +896,10 @@ func gcDetails(w io.Writer, out *intent.GCOut) {
 	}{{"would delete", out.WouldDelete, true}, {"deleted", out.Deleted, false}, {"kept", out.Kept, false}, {"failed", out.Failed, false}, {"skipped", out.Skipped, false}} {
 		for _, g := range list.gs {
 			what := strings.TrimSpace(g.Why + " " + g.State)
+			if g.Label != "" {
+				// taken off the bead too; with no state, there is no ref
+				what = strings.TrimSpace(what + " + " + g.Label)
+			}
 			if g.Run != "" {
 				// ref commit text: shown escaped when a shell would act on it
 				what += ", run " + intent.ShowRun(g.Run) + " by " + orDashText(intent.ShowActor(g.Actor))

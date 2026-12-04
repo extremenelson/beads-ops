@@ -50,7 +50,15 @@ const (
 	// GCReopened is a done release's landing ref whose bead, closed by hand
 	// and reopened, is open again without bops:landing: no landing shows it.
 	GCReopened = "reopened"
+	// GCLanded is a done release's bops:landing left on a bead that is no
+	// longer in progress (closed by hand, or by another clone's sweep, and
+	// maybe reopened): gc takes the label off, and deletes the landing ref
+	// when there is one.
+	GCLanded = "landed"
 )
+
+// labelLanding is the label a done release's display puts on its bead.
+const labelLanding = "bops:landing"
 
 // GCRef is a claim ref gc deleted, would delete, kept or could not delete.
 type GCRef struct {
@@ -62,6 +70,9 @@ type GCRef struct {
 	AgeMinutes  int    `json:"age_minutes"`
 	SameMachine bool   `json:"same_machine"`
 	Detail      string `json:"detail,omitempty"`
+	// Label is bops:landing when gc takes that label off the bead too (or
+	// would). An entry with no State has no claim ref: only the label goes.
+	Label string `json:"label,omitempty"`
 	// Only is the --only entry naming this ref, set on would_delete entries:
 	// the id. gc never judges a ref whose name is not a valid bead id (see
 	// validRefs), so it is empty only as OnlyEntry's fallback.
@@ -77,9 +88,9 @@ type GCOut struct {
 	Failed      []GCRef  `json:"failed"`
 	Skipped     []GCRef  `json:"skipped"`
 	Warnings    []string `json:"warnings"`
-	// InvalidIDs lists the claim refs and in-progress beads gc never judged
-	// because their id is not a valid bead id. They never make the run
-	// negative.
+	// InvalidIDs lists the claim refs, and the beads (in progress, or
+	// carrying bops:landing), gc never judged because their id is not a
+	// valid bead id. They never make the run negative.
 	InvalidIDs []InvalidID `json:"invalid_ids"`
 	// InvalidIDsTotal counts them all; invalid_ids lists up to
 	// InvalidIDsMax of each kind.
@@ -103,6 +114,12 @@ type gcCandidate struct {
 	// bead's last ledger change), so reap's work evidence is checked first.
 	work bool
 	cur  *ledger.Issue // the bead as read; nil when it is not on the ledger
+	// unlabel says bops:landing comes off the bead too, once the bead's
+	// comments show the done release that wrote it.
+	unlabel bool
+	// noRef is a bead carrying bops:landing with no claim ref: ref is not a
+	// real ref, only the id and the run of its last done release.
+	noRef bool
 }
 
 // gcWork is what gc's work-evidence checks share across refs: the branch
@@ -136,8 +153,20 @@ func (w *gcWork) listing(ctx context.Context, e *Env) ([]workBranch, error) {
 // reopened), once the bead's comments show the ref's run's release --reason
 // done: no landing shows it any more, and the bead's next claim would meet
 // it. Without that comment the landing's ledger write may be pending, and
-// the ref is kept. One whose bead carries bops:landing is a live landing,
-// left alone.
+// the ref is kept.
+//
+// A done release's bops:landing on a bead that is not in progress (closed,
+// open, blocked, deferred) is a landing no sweep will finish, as sweep reads
+// in-progress beads only: gc takes the label off (why landed, or closed for
+// a closed bead's landing ref; label bops:landing) and deletes the landing
+// ref, once the bead's comments show the ref's run's release --reason done,
+// written no earlier than the ref less gcSkew. Without that comment the
+// ref and the label stay (a closed bead's ref goes, as any closed bead's,
+// with the label left). A bead with the label and no claim ref (another
+// clone's sweep deleted it) loses the label when its last bops:released
+// comment is a release --reason done (gcLabelled). The labels come off this
+// clone's ledger, which the real run then pushes once. An in-progress
+// landing is sweep's.
 //
 // A ref whose name is not a valid bead id is never judged: it is left alone,
 // with a warning, listed under invalid_ids, and its id is never passed to bd
@@ -258,12 +287,16 @@ func GC(ctx context.Context, env *Env, o GCOpts) (*GCOut, error) {
 			cands = append(cands, *c)
 		}
 	}
+	cands = append(cands, env.gcLabelled(ctx, seen, only, o.DryRun, st.invalid, out)...)
+	out.InvalidIDs, out.InvalidIDsTotal = st.invalid.list(), st.invalid.total()
 	for _, id := range only {
 		named := func(g GCRef) bool { return g.ID == id }
-		if !slices.ContainsFunc(seen, func(r lock.Ref) bool { return r.ID == id }) {
+		if !slices.ContainsFunc(seen, func(r lock.Ref) bool { return r.ID == id }) &&
+			!slices.ContainsFunc(cands, func(c gcCandidate) bool { return c.ref.ID == id }) &&
+			!slices.ContainsFunc(out.Kept, named) && !slices.ContainsFunc(out.Failed, named) {
 			// Already gone, as after a rerun of a run that was cut short:
 			// what was asked for holds, so the run is not negative.
-			out.Warnings = append(out.Warnings, id+": no claim ref, so nothing to delete")
+			out.Warnings = append(out.Warnings, id+": no claim ref and nothing gc takes off, so nothing to delete")
 			continue
 		}
 		if !slices.ContainsFunc(cands, func(c gcCandidate) bool { return c.ref.ID == id }) && !slices.ContainsFunc(out.Kept, named) &&
@@ -305,6 +338,15 @@ func GC(ctx context.Context, env *Env, o GCOpts) (*GCOut, error) {
 			out.Deleted = append(out.Deleted, g)
 		}
 	}
+	if !o.DryRun && slices.ContainsFunc(out.Deleted, func(g GCRef) bool { return g.Label != "" }) {
+		// On its own clock, as the deletes: the labels are off already.
+		pctx, pcancel := context.WithTimeout(context.WithoutCancel(ctx), gcDeleteClock)
+		err := env.pushLedger(pctx)
+		pcancel()
+		if err != nil {
+			failures = append(failures, fmt.Errorf("bops:landing is off on this machine's ledger, but the ledger push failed (bops sync pushes it): %w", err))
+		}
+	}
 	sort.Slice(out.Kept, func(a, b int) bool { return out.Kept[a].ID < out.Kept[b].ID })
 	return out, errors.Join(failures...)
 }
@@ -323,6 +365,12 @@ func (e *Env) gcRef(c *gcCandidate, r lock.Ref, detail string) GCRef {
 		SameMachine: e.clonesRuns()[r.Run]}
 	if c != nil {
 		g.Why = c.why
+		if c.unlabel {
+			g.Label = labelLanding
+		}
+		if c.noRef {
+			g.State = ""
+		}
 	}
 	if !r.At.IsZero() {
 		g.AgeMinutes = int(e.now().Sub(r.At).Minutes())
@@ -402,15 +450,40 @@ func (e *Env) gcJudge(ctx context.Context, r lock.Ref, orphan bool, read *ledger
 		return nil, gcUnread + lock.Scrub(err.Error())
 	}
 	c, keep := e.gcVerdict(cur, r, orphan)
-	if c != nil && c.why == GCReopened {
-		if keep, err := e.gcDoneShown(ctx, r); err != nil || keep != "" {
-			if err != nil {
-				return nil, gcUnread + lock.Scrub(err.Error())
-			}
+	if c != nil && (c.why == GCReopened || c.why == GCLanded || c.unlabel) {
+		keep, err := e.gcDoneShown(ctx, r)
+		switch {
+		case c.why == GCClosed && (err != nil || keep != ""):
+			// The closed bead's ref goes all the same; the label only by
+			// the rule for a bead with no ref, as the next gc would judge it.
+			c.unlabel, c.note = e.gcClosedLabel(ctx, cur, err)
+		case err != nil:
+			return nil, gcUnread + lock.Scrub(err.Error())
+		case keep != "":
 			return nil, keep
 		}
 	}
 	return c, keep
+}
+
+// gcClosedLabel decides bops:landing on a closed bead whose landing ref gc
+// deletes though the comments do not show the ref's run's done release (or
+// could not be read: err): the label comes off when the bead's last
+// bops:released is a done one, as gcLabelled judges a bead with the label
+// and no ref, which the bead is once the ref is gone. Otherwise it stays,
+// and the note says why; a closed bead's label is never a live landing, so
+// neither keeps the ref.
+func (e *Env) gcClosedLabel(ctx context.Context, cur *ledger.Issue, err error) (bool, string) {
+	if err == nil {
+		var keep string
+		if _, keep, err = e.gcLastDone(ctx, cur); err == nil && keep == "" {
+			return true, ""
+		}
+	}
+	if err != nil {
+		return false, "bops:landing stays on the bead: its comments could not be read: " + lock.Scrub(err.Error())
+	}
+	return false, "bops:landing stays on the bead: its comments show no release --reason done by the ref's run since the ref was written, and its last release is not a done one"
 }
 
 // gcUnread begins the detail of a ref whose bead could not be read.
@@ -453,11 +526,15 @@ func (e *Env) gcVerdict(cur *ledger.Issue, r lock.Ref, orphan bool) (*gcCandidat
 		// MR, its branch) for good, so a ref written shortly before a plain
 		// bd close would be kept for ever; the young-ref rule above covers
 		// skew while the ref is younger than stale_minutes.
-		return &gcCandidate{ref: r, why: GCClosed, work: r.At.After(cur.UpdatedAt), cur: cur}, ""
+		return &gcCandidate{ref: r, why: GCClosed, work: r.At.After(cur.UpdatedAt), cur: cur,
+			unlabel: r.State == lock.StateLanding && cur.HasLabel(labelLanding)}, ""
 	}
 	if r.State == lock.StateLanding && cur.Status != "in_progress" {
-		if cur.HasLabel("bops:landing") {
-			return nil, "" // a live landing, however the bead's status was set
+		if cur.HasLabel(labelLanding) {
+			// Closed by hand and reopened with the label on it, or parked:
+			// no sweep reads it, so the label and the ref go once
+			// gcDoneShown finds the done release that wrote the label.
+			return &gcCandidate{ref: r, why: GCLanded, cur: cur, unlabel: true}, ""
 		}
 		// Reopened after a hand close: the release display was written
 		// without bops:landing, or someone took it off. gcDoneShown checks
@@ -498,7 +575,7 @@ func (e *Env) gcDoneShown(ctx context.Context, r lock.Ref) (string, error) {
 			return "", nil
 		}
 	}
-	return "the bead is not in progress and has no bops:landing, but shows no release --reason done by the ref's run since the ref was written: a landing whose ledger write may be pending; check it by hand (PROCESS.md, an orphan ref)", nil
+	return "the bead is not in progress, but shows no release --reason done by the ref's run since the ref was written: a landing whose ledger write may be pending; check it by hand (PROCESS.md, an orphan ref)", nil
 }
 
 // holdsClaim reports whether cur carries ref r's claim: r's run: label, or
@@ -546,6 +623,9 @@ func (e *Env) gcOne(ctx context.Context, c gcCandidate, g *GCRef, warnings *[]st
 		g.Detail = why
 		return gcKept, nil
 	}
+	if c.noRef {
+		return e.gcUnlabelOne(ctx, c, g)
+	}
 	cur, err := e.show(ctx, id)
 	again := &gcCandidate{ref: c.ref, why: GCOrphan, work: true} // still missing, still an orphan
 	switch {
@@ -566,10 +646,14 @@ func (e *Env) gcOne(ctx context.Context, c gcCandidate, g *GCRef, warnings *[]st
 			e.event("gc", id, "ledger_changed", eventDeferred, c.ref.SHA, nil)
 			return gcKept, nil
 		}
-		g.Why = again.why // a closed bead reopened since is deleted as reopened
-		if again.why == GCReopened {
+		// A closed bead reopened since is deleted as reopened; the label is
+		// set once it is off.
+		g.Why, g.Label = again.why, ""
+		if again.why == GCReopened || again.why == GCLanded || again.unlabel {
 			keep, err := e.gcDoneShown(ctx, c.ref)
 			switch {
+			case again.why == GCClosed && (err != nil || keep != ""):
+				again.unlabel, g.Detail = e.gcClosedLabel(ctx, cur, err)
 			case err != nil:
 				g.Detail = "re-read: " + lock.Scrub(err.Error())
 				return gcLost, err
@@ -616,6 +700,163 @@ func (e *Env) gcOne(ctx context.Context, c gcCandidate, g *GCRef, warnings *[]st
 		return gcLost, nil
 	}
 	e.event("gc", id, "ref_delete", "deleted", c.ref.SHA, nil)
+	if again.unlabel {
+		if err := e.gcUnlabel(dctx, id, c.ref.SHA); err != nil { // the ref is gone: finish on the delete's clock
+			g.Detail = "the ref is deleted, but bops:landing stayed on the bead; run gc again: " + lock.Scrub(err.Error())
+			return gcLost, err
+		}
+		g.Label = labelLanding
+	}
+	return gcDeleted, nil
+}
+
+// gcUnlabel takes bops:landing off bead id on this machine's ledger; GC
+// pushes the ledger once its deletes are done.
+func (e *Env) gcUnlabel(ctx context.Context, id, sha string) error {
+	if _, err := e.BD.Run(ctx, "label", "remove", id, labelLanding); err != nil {
+		e.event("gc", id, "label_remove", "failed", sha, err)
+		return err
+	}
+	e.event("gc", id, "label_remove", "removed", sha, nil)
+	return nil
+}
+
+// gcLabelled finds the beads gc's ref pass never sees: not in progress,
+// carrying bops:landing, with no claim ref (seen, as gc read the refs). A
+// sweep on another machine closed the bead and deleted its ref, and then a
+// done release's display, written here before the close but pushed after it,
+// merged bops:landing back in; or a hand close merged under a pushed display
+// and the closed bead's ref is gone since. No sweep reads such a bead, as it
+// is not in progress. One whose last bops:released comment is a release
+// --reason done is a candidate to take the label off (why landed, no state);
+// one whose last is not, or that has none, is listed under kept, and one
+// whose comments cannot be read under failed. A bead a hold of this clone
+// names is kept: that release is still this clone's to finish. The listing
+// is bd list --label bops:landing --all; a listing that fails is a warning,
+// and the refs are judged all the same.
+func (e *Env) gcLabelled(ctx context.Context, seen []lock.Ref, only []string, dryRun bool, invalid *invalidSet, out *GCOut) []gcCandidate {
+	raw, err := e.BD.Run(ctx, "list", "--label", labelLanding, "--all", "--limit", "0", "--json")
+	var issues []ledger.Issue
+	if err == nil {
+		issues, err = ledger.DecodeIssues(raw)
+	}
+	if err != nil {
+		why := "beads carrying bops:landing could not be listed, so none had it taken off: " + lock.Scrub(err.Error())
+		out.Warnings = append(out.Warnings, why)
+		for _, id := range only { // named, and maybe such a bead: not judged, so never quietly done
+			if !slices.ContainsFunc(seen, func(r lock.Ref) bool { return r.ID == id }) {
+				out.Failed = append(out.Failed, GCRef{ID: id, Detail: why})
+			}
+		}
+		return nil
+	}
+	var cands []gcCandidate
+	for k := range issues {
+		cur := &issues[k]
+		if cur.Status == "in_progress" || !cur.HasLabel(labelLanding) ||
+			slices.ContainsFunc(seen, func(r lock.Ref) bool { return r.ID == cur.ID }) ||
+			(len(only) > 0 && !slices.Contains(only, cur.ID)) {
+			continue
+		}
+		if lock.ValidateID(cur.ID) != nil {
+			invalid.add(&out.Warnings, cur.ID, SeenLedger)
+			continue
+		}
+		ref := lock.Ref{ID: cur.ID}
+		c := gcCandidate{ref: ref, why: GCLanded, cur: cur, unlabel: true, noRef: true}
+		keep := e.heldHere(cur.ID)
+		if keep == "" {
+			if ctx.Err() != nil {
+				out.Failed = append(out.Failed, e.gcRef(&c, ref, gcNoTime))
+				continue
+			}
+			var run string
+			run, keep, err = e.gcLastDone(ctx, cur)
+			if err != nil {
+				out.Failed = append(out.Failed, e.gcRef(&c, ref, gcUnread+lock.Scrub(err.Error())))
+				continue
+			}
+			c.ref.Run = run
+		}
+		if keep != "" {
+			out.Kept = append(out.Kept, e.gcRef(&c, c.ref, keep))
+			if slices.Contains(only, cur.ID) && !dryRun {
+				out.namedKept++
+			}
+			continue
+		}
+		cands = append(cands, c)
+	}
+	return cands
+}
+
+// gcLastDone reads cur's comments and returns the run of its last
+// bops:released comment when that is a release --reason done, the release
+// whose display wrote bops:landing, or else why gc leaves the label.
+func (e *Env) gcLastDone(ctx context.Context, cur *ledger.Issue) (run, keep string, err error) {
+	cs, err := e.comments(ctx, cur.ID)
+	if err != nil {
+		return "", "", err
+	}
+	reason, at := "", time.Time{}
+	for _, c := range cs {
+		// The newest by created_at: a Dolt merge of several clones' comments
+		// need not list them in time order. Equal times keep list order.
+		if k, f := eventFields(c.Text); k == evReleased && f["op"] != "" && !c.CreatedAt.Before(at) {
+			run, reason, at = f["run"], f["reason"], c.CreatedAt
+		}
+	}
+	if reason == "done" && run != "" {
+		return run, "", nil
+	}
+	return "", "the bead is " + cur.Status + " and carries bops:landing with no claim ref, but its last bops release is not --reason done, so gc leaves the label; take it off by hand (bd label remove) once no landing is pending", nil
+}
+
+// gcUnlabelOne is gcOne for a bead carrying bops:landing with no claim ref:
+// under the bead's lock it reads the bead and its comments again, and the
+// claim ref from the remote, and takes the label off only while the bead is
+// still not in progress, still carries it, its last bops release is still a
+// release --reason done, and still no claim ref names it.
+func (e *Env) gcUnlabelOne(ctx context.Context, c gcCandidate, g *GCRef) (gcResult, error) {
+	id := c.ref.ID
+	g.Label = ""
+	cur, err := e.show(ctx, id)
+	if err != nil {
+		g.Detail = "re-read: " + lock.Scrub(err.Error())
+		return gcLost, err
+	}
+	if cur.Status == "in_progress" || !cur.HasLabel(labelLanding) {
+		g.Detail = "changed since gc read it: now " + cur.Status
+		if !cur.HasLabel(labelLanding) {
+			g.Detail += ", without bops:landing"
+		}
+		e.event("gc", id, "ledger_changed", eventDeferred, "", nil)
+		return gcKept, nil
+	}
+	run, keep, err := e.gcLastDone(ctx, cur)
+	switch {
+	case err != nil:
+		g.Detail = "re-read: " + lock.Scrub(err.Error())
+		return gcLost, err
+	case keep != "":
+		g.Detail = keep
+		e.event("gc", id, "ledger_changed", eventDeferred, "", nil)
+		return gcKept, nil
+	}
+	g.Run = run
+	if _, found, err := e.Lock.Live(ctx, id); err != nil {
+		g.Detail = "re-read the claim ref: " + lock.Scrub(err.Error())
+		return gcLost, err
+	} else if found {
+		g.Detail = "a claim ref names the bead since gc read the refs; run gc --dry-run again"
+		e.event("gc", id, "ref_changed", eventDeferred, "", nil)
+		return gcKept, nil
+	}
+	if err := e.gcUnlabel(ctx, id, ""); err != nil {
+		g.Detail = "label remove: " + lock.Scrub(err.Error())
+		return gcLost, err
+	}
+	g.Label = labelLanding
 	return gcDeleted, nil
 }
 

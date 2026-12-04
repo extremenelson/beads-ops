@@ -16,7 +16,8 @@ import (
 //	x-reopen    done release shown, then closed by hand and reopened
 //	            without bops:landing                          delete (reopened)
 //	x-blocked   the same, then parked blocked                 delete (reopened)
-//	x-labelled  reopened, bops:landing still on it            untouched: live
+//	x-labelled  reopened, bops:landing still on it            delete (landed),
+//	            bops:landing taken off
 //	x-unshown   no bops:released by the ref's run on it       kept: maybe pending
 func reopenWorld(t *testing.T) (a, g *rig, bd *fakeBD) {
 	t.Helper()
@@ -54,7 +55,7 @@ func TestGCDeletesTheLandingRefOfABeadReopenedAfterAHandClose(t *testing.T) {
 	for _, x := range prev.WouldDelete {
 		why[x.ID] = x.Why
 	}
-	if why["x-reopen"] != intent.GCReopened || why["x-blocked"] != intent.GCReopened || why["x-labelled"] != "" || why["x-unshown"] != "" {
+	if why["x-reopen"] != intent.GCReopened || why["x-blocked"] != intent.GCReopened || why["x-labelled"] != intent.GCLanded || why["x-unshown"] != "" {
 		t.Fatalf("would_delete = %+v", prev.WouldDelete)
 	}
 	kept := map[string]string{}
@@ -63,9 +64,6 @@ func TestGCDeletesTheLandingRefOfABeadReopenedAfterAHandClose(t *testing.T) {
 	}
 	if !strings.Contains(kept["x-unshown"], "ledger write may be pending") {
 		t.Errorf("x-unshown kept = %q: %+v", kept["x-unshown"], prev.Kept)
-	}
-	if _, ok := kept["x-labelled"]; ok {
-		t.Errorf("a live landing was listed: %+v", prev.Kept)
 	}
 	for _, id := range []string{"x-reopen", "x-blocked"} {
 		if liveSHA(t, a, id) == "" {
@@ -92,18 +90,21 @@ func TestGCDeletesTheLandingRefOfABeadReopenedAfterAHandClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{"x-labelled", "x-unshown", "x-landing"} {
+	for _, id := range []string{"x-unshown", "x-landing"} {
 		if liveSHA(t, a, id) == "" {
 			t.Errorf("gc deleted %s's ref: %+v", id, all)
 		}
+	}
+	if liveSHA(t, a, "x-labelled") != "" || slices.Contains(bd.beads["x-labelled"].Labels, "bops:landing") {
+		t.Errorf("x-labelled kept its ref or bops:landing: %+v", all)
 	}
 	if !strings.Contains(gcIDs(all.Kept), "x-unshown") {
 		t.Errorf("kept = %+v", all.Kept)
 	}
 }
 
-// The real run re-reads the bead under its lock: a landing shown again since
-// the preview (bops:landing back on it) is kept.
+// The real run re-reads the bead under its lock: a landing in progress again
+// since the preview (resumed) is sweep's, and kept.
 func TestGCReChecksAReopenedBeadUnderTheLock(t *testing.T) {
 	a, g, bd := reopenWorld(t)
 	shows := 0
@@ -112,7 +113,7 @@ func TestGCReChecksAReopenedBeadUnderTheLock(t *testing.T) {
 		if args[0] == "show" && args[1] == "x-reopen" {
 			if shows++; shows == 2 {
 				n := bd.beads["x-reopen"]
-				n.Labels = append(n.Labels, "bops:landing")
+				n.Status, n.Labels = "in_progress", append(n.Labels, "bops:landing")
 			}
 		}
 		return prev(args)
