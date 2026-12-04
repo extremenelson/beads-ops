@@ -42,6 +42,20 @@
 #       (default all): control takeover person labels close comment
 #       takeover-release takeover-first takeover-multi park delete
 #       delete-today.
+#   measure dirty  <workdir> [case...]
+#       Pulls over an uncommitted working set: for each case, on a new local
+#       bare remote and two clones, clone A writes with
+#       BD_DOLT_AUTO_COMMIT=off (rows left uncommitted, standing in for an
+#       interrupted command or an auto-merged pull), clone B makes its edit
+#       and pushes, then A runs bd dolt push (rejected unless B made no
+#       edit), bd dolt pull, bd dolt commit and bd dolt push, and B reads
+#       the remote. A's calls after its write run under MEASURE_POLICY
+#       (dolt.auto-commit: on, the default, batch or off), and A's Dolt log
+#       is read after its pull. Needs dolt on PATH. Results:
+#       <workdir>/dirty.tsv and <workdir>/cases/dirty-<case>/. Cases (A's
+#       write-B's edit, default all): notes-none notes-other notes-samerow
+#       notes-samecell comment-commentother comment-commentsame
+#       label-labelsame label-other.
 #
 # Env: MEASURE_DELAY_MS (default 0, whole milliseconds) sleeps before every
 # git fetch, push and ls-remote, bops's claim-ref traffic and the git calls
@@ -74,7 +88,7 @@ common() {
 	"$REAL_GIT" -C "$W" rev-parse --is-inside-work-tree >/dev/null 2>&1 && die "$W is inside a git work tree: use a scratch directory"
 	for f in "$W"/* "$W"/.[!.]*; do
 		case ${f##*/} in
-		bin | config | state | tmp | seed | m[0-9]* | verify | verify.tsv | verify.c | calls.tsv | started | finished | shape | origin.git | setup.log | cases | pulls.tsv) ;;
+		bin | config | state | tmp | seed | m[0-9]* | verify | verify.tsv | verify.c | calls.tsv | started | finished | shape | origin.git | setup.log | cases | pulls.tsv | dirty.tsv) ;;
 		*) die "$W holds $f, which this script did not make: use a new directory" ;;
 		esac
 	done
@@ -543,12 +557,13 @@ pc_dirty() {
 	rm -rf "$t"
 }
 
-# pc_row CASEDIR STEP EXIT SIDE OUTFILE: one row of pulls.tsv.
+# pc_row CASEDIR STEP EXIT SIDE OUTFILE: one row of $ROWS (pulls.tsv, or
+# dirty.tsv for dirty; each mode sets it).
 pc_row() {
 	local d=$1
 	printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${d##*/}" "$2" "$3" "$( [ -n "$4" ] && pc_dirty "$d/$4" || echo)" \
 		"$( [ -n "$4" ] && pc_snap "$d/$4" "$(cat "$d/id")" || echo)" \
-		"$( [ -n "$5" ] && tr '\n\r\t' '   ' <"$5" | sed 's/  */ /g' | cut -c1-400 || echo)" >>"$W/pulls.tsv"
+		"$( [ -n "$5" ] && tr '\n\r\t' '   ' <"$5" | sed 's/  */ /g' | cut -c1-400 || echo)" >>"$ROWS"
 }
 
 # pc_after CASEDIR [MODE]: A pulls and pushes; B reads the remote; then B
@@ -582,10 +597,11 @@ pc_after() {
 	return "$first"
 }
 
-# pc_case NAME [MODE]: one case on its own copy of the seeded remote, run by
-# pc_after in MODE. Returns A's first pull's exit.
-pc_case() {
-	local name=$1 st=${2:-} d="$W/cases/$1${2:+.$2}" id other side
+# case_init CASEDIR NAME: a fresh copy of the seeded remote in CASEDIR, two
+# clones of it (A and B), and the seeded beads' ids in CASEDIR/id and
+# CASEDIR/other.
+case_init() {
+	local d=$1 side id other
 	rm -rf "$d"
 	mkdir -p "$d"
 	cp -R "$W/origin.git" "$d/origin.git"
@@ -595,9 +611,17 @@ pc_case() {
 	done
 	id=$(cd "$d/A" && bd list --json --all --limit 0 | jq -r '.[] | select(.title == "contention 0000") | .id')
 	other=$(cd "$d/A" && bd list --json --all --limit 0 | jq -r '.[] | select(.title == "contention 0001") | .id')
-	[ -n "$id" ] && [ -n "$other" ] || die "$name: no seeded beads"
+	[ -n "$id" ] && [ -n "$other" ] || die "$2: no seeded beads"
 	echo "$id" >"$d/id"
 	echo "$other" >"$d/other"
+}
+
+# pc_case NAME [MODE]: one case on its own copy of the seeded remote, run by
+# pc_after in MODE. Returns A's first pull's exit.
+pc_case() {
+	local name=$1 st=${2:-} d="$W/cases/$1${2:+.$2}" id other
+	case_init "$d" "$name"
+	id=$(cat "$d/id") other=$(cat "$d/other")
 	# Setup steps exit the script on failure (q's die only ends its subshell),
 	# so a write that did not happen is never measured as a clean pull.
 	if [ "$name" = delete-today ]; then
@@ -662,7 +686,8 @@ pulls() {
 	(seed "$W/origin.git" 2) || exit 1
 	(cd "$W/seed" && ids=$(bd list --json --all --limit 0 | jq -er '.[].id') && [ "$(printf '%s\n' "$ids" | wc -l)" -eq 2 ] &&
 		for b in $ids; do q bd label add "$b" area:seed; done && q bd dolt push) || die "cannot label the seeded beads"
-	printf 'case\tstep\texit\tuncommitted\tassignee|status|labels|title|priority|notes|updated_at|closed_at|comments|newest bops: comment\toutput\n' >"$W/pulls.tsv"
+	ROWS=$W/pulls.tsv
+	printf 'case\tstep\texit\tuncommitted\tassignee|status|labels|title|priority|notes|updated_at|closed_at|comments|newest bops: comment\toutput\n' >"$ROWS"
 	[ $# -gt 0 ] || set -- $PULL_CASES
 	# A pull that stops is run again from the start with each strategy. With
 	# MEASURE_COMMIT=1 each case also runs again with bd dolt commit after
@@ -671,7 +696,93 @@ pulls() {
 		pc_case "$c" || { pc_case "$c" ours; pc_case "$c" theirs; }
 		[ "${MEASURE_COMMIT:-0}" = 1 ] && pc_case "$c" commit
 	done
-	awk -F'\t' '{printf "%-18s %-36s %-4s %-18s %s\n%57s%s\n", $1, $2, $3, $4, $5, "", $6}' "$W/pulls.tsv"
+	awk -F'\t' '{printf "%-18s %-36s %-4s %-18s %s\n%57s%s\n", $1, $2, $3, $4, $5, "", $6}' "$ROWS"
+}
+
+# ------------------------------------------------------------ dirty pulls
+#
+# Does bd dolt pull refuse to merge over an uncommitted working set? If it
+# did, a push retry whose pull failed would pull again over the same rows
+# and never reach the commit that would clear them.
+
+DIRTY_CASES="notes-none notes-other notes-samerow notes-samecell comment-commentother comment-commentsame label-labelsame label-other"
+
+# dc_step CASEDIR STEP SIDE CMD...: run CMD in CASEDIR/SIDE as that side's
+# actor and log it with pc_row. A's calls run under MEASURE_POLICY.
+dc_step() {
+	local d=$1 step=$2 side=$3 rc
+	shift 3
+	if [ "$side" = A ]; then
+		(cd "$d/A" && BD_DOLT_AUTO_COMMIT=$MEASURE_POLICY BEADS_ACTOR=devA "$@") >"$d/out" 2>&1
+	else
+		(cd "$d/$side" && BEADS_ACTOR=dev$side "$@") >"$d/out" 2>&1
+	fi
+	rc=$?
+	pc_row "$d" "$step" "$rc" "$side" "$d/out"
+}
+
+# dc_log CASEDIR: A's three newest Dolt commit messages, from a copy of its
+# store, as a row: how the pull cleared the working set.
+dc_log() {
+	local t="$W/tmp/log"
+	rm -rf "$t"
+	local out
+	if cp -R "$1/A/.beads/embeddeddolt/beads" "$t" 2>/dev/null &&
+		out=$(cd "$t" && dolt sql -r csv -q 'select message from dolt_log order by date desc limit 3' 2>/dev/null); then
+		printf '%s\n' "$out" | tail -n +2 >"$1/out"
+	else
+		echo err >"$1/out"
+	fi
+	rm -rf "$t"
+	pc_row "$1" "A dolt log, newest first" "" "" "$1/out"
+}
+
+# dc_case NAME: one case on its own copy of the seeded remote.
+dc_case() {
+	local name=$1 d="$W/cases/dirty-$1" id other
+	case_init "$d" "$name"
+	id=$(cat "$d/id") other=$(cat "$d/other")
+	case $name in
+	comment-*) (cd "$d/A" && BD_DOLT_AUTO_COMMIT=off BEADS_ACTOR=devA q bd comments add "$id" "uncommitted on A") ;;
+	label-*) (cd "$d/A" && BD_DOLT_AUTO_COMMIT=off BEADS_ACTOR=devA q bd label add "$id" area:a) ;;
+	*) (cd "$d/A" && BD_DOLT_AUTO_COMMIT=off BEADS_ACTOR=devA q bd update "$id" --notes "uncommitted on A") ;;
+	esac || exit 1
+	sleep 1.2 # B's write carries a later updated_at
+	case $name in
+	*-none) : ;;
+	*-other) (cd "$d/B" && BEADS_ACTOR=devB q bd update "$other" --title "renamed on B") ;;
+	*-samerow) (cd "$d/B" && BEADS_ACTOR=devB q bd update "$id" --title "renamed on B") ;;
+	*-samecell) (cd "$d/B" && BEADS_ACTOR=devB q bd update "$id" --notes "B's notes") ;;
+	*-commentother) (cd "$d/B" && BEADS_ACTOR=devB q bd comments add "$other" "B's comment") ;;
+	*-commentsame) (cd "$d/B" && BEADS_ACTOR=devB q bd comments add "$id" "B's comment") ;;
+	*-labelsame) (cd "$d/B" && BEADS_ACTOR=devB q bd label add "$id" area:b) ;;
+	esac || exit 1
+	(cd "$d/B" && BEADS_ACTOR=devB q bd dolt push) || exit 1
+	pc_row "$d" "A before push" "" A ""
+	dc_step "$d" "A push" A bd dolt push
+	dc_step "$d" "A pull" A bd dolt pull
+	dc_log "$d"
+	dc_step "$d" "A bd dolt commit" A bd dolt commit
+	dc_step "$d" "A push again" A bd dolt push
+	dc_step "$d" "B pull: remote" B bd dolt pull
+}
+
+# dirty [CASE...]: seed one remote with two beads, then run each case.
+dirty() {
+	local c
+	command -v dolt >/dev/null || die "dolt not on PATH (dirty reads copies of a store with it)"
+	case ${MEASURE_POLICY:=on} in on | batch | off) ;; *) die "MEASURE_POLICY must be on, batch or off" ;; esac
+	for c in "$@"; do
+		case " $DIRTY_CASES " in *" $c "*) ;; *) die "unknown case '$c' (cases: $DIRTY_CASES)" ;; esac
+	done
+	[ -e "$W/origin.git" ] && die "$W already holds a run: use a new directory"
+	q git init -q --bare "$W/origin.git"
+	(seed "$W/origin.git" 2) || exit 1
+	ROWS=$W/dirty.tsv
+	printf 'case\tstep\texit\tuncommitted\tassignee|status|labels|title|priority|notes|updated_at|closed_at|comments|newest bops: comment\toutput\n' >"$ROWS"
+	[ $# -gt 0 ] || set -- $DIRTY_CASES
+	for c in "$@"; do dc_case "$c"; done
+	awk -F'\t' '{printf "%-26s %-24s %-4s %-18s %s\n%71s%s\n", $1, $2, $3, $4, $5, "", $6}' "$ROWS"
 }
 
 cmd=${1:-}
@@ -715,6 +826,12 @@ pulls)
 	common "$1"
 	shift
 	pulls "$@"
+	;;
+dirty)
+	[ $# -ge 1 ] || die "usage: dirty <workdir> [case...]"
+	common "$1"
+	shift
+	dirty "$@"
 	;;
 *) awk 'NR > 1 && !/^#/ {exit} NR > 1 {sub(/^# ?/, ""); print}' "$0"; exit 2 ;;
 esac

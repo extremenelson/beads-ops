@@ -764,3 +764,108 @@ All the [limits above](#limits) apply, and:
   with load, so at high load the push ratio undercounts what went
   unpublished.
 - bd 1.3.4 and bops `391afd1` only.
+
+## Pulls over an uncommitted working set (2026-12-04)
+
+> **Measured 2026-12-04** on the same Mac, bd 1.3.4 (Homebrew, embedded
+> Dolt), a local bare git repository as the remote, two clones of it. The
+> Dolt CLI 2.7.8 only read copies of a store. Every case ran under
+> `dolt.auto-commit` on (three times: twice by hand, once with the
+> harness), batch and off, with the same exits each time.
+
+### Question
+
+`pushLedger` commits the working set at the start of each try, after that
+try's pull. A try whose pull fails without a merge conflict leaves the next
+try to pull again before it reaches that commit. If `bd dolt pull` refused to
+merge over an uncommitted working set (the rows an auto-merged pull leaves,
+[above](#same-row-pulls-on-an-unpushed-claim-display-2026-11-27), or that an
+interrupted command left behind), every remaining try would fail at that same
+pull and never reach the commit that would clear it. Does it?
+
+### Answer
+
+- **No: bd 1.3.4's pull commits the working set itself before it merges.**
+  In every case A's `bd dolt pull` left nothing uncommitted, and A's Dolt
+  log showed a `bd: commit pending changes by beads` commit under the merge
+  (or as the head when the pull stopped). An uncommitted `issues`, `labels`
+  or `comments` table did not make a pull fail, whether the remote edit was
+  to another bead, to the same row, to the same bead's labels or comments,
+  or absent. The auto-commit policy the pull ran under (on, batch or off)
+  changed nothing: under batch and off, the policies in which bd writes
+  leave rows uncommitted and so the ones that matter here, the pull
+  committed them the same way, and so it did with `off` set by
+  `bd config set dolt.auto-commit off` in A's clone (three cases, by hand)
+  rather than by the environment. The rejected push before each pull left
+  the rows uncommitted in every case, so the commit was the pull's. For
+  the auto-merge leftovers in particular, the same-row measurement above
+  already saw it: there, A's next merging pull committed them.
+- **The only failed pull was a same-cell conflict, and committing first
+  would not have changed it.** When B edited the very cell A had left
+  uncommitted (`notes`), the pull exited 1 with `merge conflicts in issues
+  require operator resolution; merge aborted and working set restored`:
+  bops reads that as `ledger_conflict` and stops retrying. The pull had
+  already committed A's rows, so a `bd dolt commit` before it would have
+  met the same conflict; a committed same-cell edit stops the same way
+  ([MULTI-DEV-PLAN §6](../MULTI-DEV-PLAN.md#6-conflicts-and-recovery)).
+- **So `pushLedger` needs no commit before a retry's pull.** A pull that
+  fails for another reason (a remote that cannot be reached, a store held by
+  another process) does not fail because of the working set, and the next
+  pull clears that set when it succeeds; the commit after it then prints
+  `Nothing to commit.`. A newer bd that stops committing inside its pull
+  would change this: re-run `dirty` (its log row shows the pull's commit)
+  under each policy before relying on another bd version.
+- **The pull's commit sweeps up the whole working set.** It commits every
+  uncommitted row in the store, another process's included, under bd's
+  generic message, even when the merge then stops on a conflict
+  (`notes-samecell`). That is the same sweep as the `bd dolt commit` bops
+  runs before each push, which `doctor` already warns of under batch or
+  off; it adds no new exposure, but under those policies any bops pull,
+  claim-path pulls included, can publish another process's writes at the
+  next push.
+
+### Results
+
+A wrote with `BD_DOLT_AUTO_COMMIT=off`, leaving the table shown
+uncommitted, and did not push; 1.2 s later B made its edit and pushed. A
+then ran `bd dolt push` (rejected, except in `notes-none`), `bd dolt pull`,
+`bd dolt commit` and `bd dolt push`, each under the policy measured, and B
+pulled to read the remote. The table is the same under on, batch and off.
+
+| Case: A's uncommitted write - B's edit | A uncommitted after its push, before its pull | A pull | A uncommitted after pull | Commit | A push | Remote |
+|---|---|---|---|---|---|---|
+| notes - none | `issues` | 0 | none | Nothing to commit. | 0 | A's notes |
+| notes - title of another bead | `issues` | 0 | none | Nothing to commit. | 0 | both edits |
+| notes - title of the same bead | `issues` | 0 (auto-merged) | none | Nothing to commit. | 0 | both edits |
+| notes - notes of the same bead | `issues` | **1: merge conflict, aborted** | none (A's notes committed) | Nothing to commit. | 1 (rejected) | B's notes |
+| comment - comment on another bead | `comments` | 0 | none | Nothing to commit. | 0 | both comments |
+| comment - comment on the same bead | `comments` | 0 | none | Nothing to commit. | 0 | both comments |
+| label - label on the same bead | `labels` | 0 | none | Nothing to commit. | 0 | both labels |
+| label - title of another bead | `labels` | 0 | none | Nothing to commit. | 0 | both edits |
+
+### Method
+
+[`2026-11-ledger-contention.sh`](2026-11-ledger-contention.sh) `dirty`:
+
+```sh
+bash docs/research/2026-11-ledger-contention.sh dirty /tmp/dirty                  # every case, policy on
+MEASURE_POLICY=off bash docs/research/2026-11-ledger-contention.sh dirty /tmp/dirty-off   # A's calls under off (or batch)
+bash docs/research/2026-11-ledger-contention.sh dirty /tmp/dirty-s notes-samecell  # one case
+```
+
+### Limits
+
+- bd 1.3.4 only, one host, a local remote. A pull that fails for a reason
+  other than a conflict (an unreachable remote, a held store) was not
+  provoked: what matters is that the working set is not a reason, and that
+  is what was measured.
+- The uncommitted rows were made with `BD_DOLT_AUTO_COMMIT=off`, not by
+  killing a command or by an auto-merged pull. An auto-merged pull leaves
+  `labels` and `comments` modified (never `conflict`, above), which the
+  `label-*` and `comment-*` cases match, and the same-row measurement saw a
+  merging pull commit those leftovers; a command killed in the middle of a
+  multi-table write or of a merge was not measured. A store left mid-merge
+  could make every retry's pull fail for a reason no pull clears; that is
+  the same on every bops build and was not tried.
+- Only the `issues`, `labels` and `comments` tables were left uncommitted;
+  dependencies, events and config were not.
