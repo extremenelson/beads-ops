@@ -17,7 +17,7 @@ const (
 	StatusStale   = "stale"   // held and idle longer than OlderThan (what stale lists)
 	StatusLanding = "landing" // done, waiting on its merge request
 	StatusOrphan  = "orphan"  // a held ref older than OlderThan with no claim on the ledger
-	StatusParked  = "parked"  // a held ref older than OlderThan whose blocked or deferred bead still carries its claim
+	StatusParked  = "parked"  // a held ref older than OlderThan whose blocked or deferred bead still carries its run: label
 	StatusClosed  = "closed"  // a held or landing ref whose bead is closed, which gc deletes unless it finds work (not a young ref written after the close, as gc keeps it)
 	StatusUnknown = "unknown" // staleness could not be judged: an unreadable or future-dated ref, a future ledger time, or unread comments
 )
@@ -135,8 +135,8 @@ func (e *Env) resumeHolds(refs map[string]lock.Ref, warnings *[]string) []Resume
 // past OlderThan but its comments could not be read. The beads of refs
 // outside the in-progress list are read in one bd call (refBeads): a closed
 // bead's ref is closed, and a held ref that would be an orphan is parked when
-// its blocked or deferred bead still carries the ref's claim, as stale lists
-// it (parkedClaim); a bead not read
+// its blocked or deferred bead still carries the ref's run: label, as stale
+// lists it (parkedClaim); a bead not read
 // leaves its ref judged from the ref alone. Unlike stale, a mismatched stale
 // ref is one orphan row, not also a stale one, and same_machine also counts
 // the ref's machine. Branch and MR are inferred as claim --force's previous
@@ -416,7 +416,7 @@ func (w *statusRow) judge(comments []bdComment, commentsOK bool, now, cutoff tim
 		return StatusUnknown, time.Time{} // an unreadable or future at is never stale, and claim --force refuses it
 	case w.hasRef:
 		stale := !r.At.After(cutoff)
-		if i == nil || !(i.HasLabel("run:"+r.Run) || i.Assignee == r.Actor) {
+		if i == nil || !holdsClaim(i, r) {
 			switch {
 			case stale && w.bead != nil && parkedClaim(w.bead, r): // a held bead a person parked, as stale lists it
 				return StatusParked, r.At
