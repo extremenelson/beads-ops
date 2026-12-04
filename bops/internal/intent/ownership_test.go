@@ -246,7 +246,17 @@ func (b *fakeBD) Run(_ context.Context, args ...string) ([]byte, error) {
 	case "list":
 		if slices.Contains(args, "--limit") {
 			out := []map[string]any{}
+			label := ""
+			if k := slices.Index(args, "--label"); k > 0 {
+				label = args[k+1]
+			}
 			for id, n := range b.beads {
+				if label != "" { // with --all, as gc lists them: any status
+					if slices.Contains(n.Labels, label) {
+						out = append(out, b.issue(id, n))
+					}
+					continue
+				}
 				if n.Status == "in_progress" {
 					out = append(out, b.issue(id, n))
 				}

@@ -217,7 +217,7 @@
             "type": "string"
           },
           "only": {
-            "description": "Comma-separated bead ids, normally the ones a preview listed under would_delete: act on these only. Each would_delete entry's only is the entry to pass; none when the id, read from a ref name, is not a valid bead id. One whose ref is no longer one gc deletes is listed under skipped; one with no ref at all is a warning; an empty list is a usage error.",
+            "description": "Comma-separated bead ids, normally the ones a preview listed under would_delete: act on these only. Each would_delete entry's only is the entry to pass; none when the id, read from a ref name, is not a valid bead id. One whose ref is no longer one gc deletes is listed under skipped; one with no ref and nothing gc takes off is a warning (failed when the beads carrying bops:landing could not be listed); an empty list is a usage error.",
             "type": "string"
           }
         },

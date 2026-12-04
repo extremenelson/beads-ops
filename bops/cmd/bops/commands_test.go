@@ -872,13 +872,14 @@ func TestGCDetailsPrintsEachRefWithoutControlBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	gcDetails(f, &intent.GCOut{
-		WouldDelete: []intent.GCRef{{ID: "x-1", Why: intent.GCClosed, State: "landing", Run: "R", Actor: "a"}},
-		Kept:        []intent.GCRef{{ID: "x-2", State: "held", Run: "R", Detail: "held by run R\x1b[31m"}},
-		Skipped:     []intent.GCRef{{ID: "x-3", Detail: "not a ref gc deletes now"}},
+		WouldDelete: []intent.GCRef{{ID: "x-1", Why: intent.GCClosed, State: "landing", Run: "R", Actor: "a"},
+			{ID: "x-4", Why: intent.GCLanded, Run: "R", Label: "bops:landing"}},
+		Kept:    []intent.GCRef{{ID: "x-2", State: "held", Run: "R", Detail: "held by run R\x1b[31m"}},
+		Skipped: []intent.GCRef{{ID: "x-3", Detail: "not a ref gc deletes now"}},
 	})
 	b, _ := os.ReadFile(f.Name())
 	got := string(b)
-	for _, want := range []string{"would delete x-1 (closed landing, run R by a)", "kept x-2 (held, run R by -): held by run R", "skipped x-3: not a ref gc deletes now"} {
+	for _, want := range []string{"would delete x-1 (closed landing, run R by a)", "would delete x-4 (landed + bops:landing, run R by -)", "kept x-2 (held, run R by -): held by run R", "skipped x-3: not a ref gc deletes now"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}
