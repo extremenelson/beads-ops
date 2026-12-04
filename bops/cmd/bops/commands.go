@@ -52,7 +52,11 @@ func emit(m *manifest.Manifest, cmd string, asJSON bool, result any, err error, 
 	} else {
 		fmt.Fprintf(stdout, "ok=%t\n", env.OK)
 		if result != nil && !reflect.ValueOf(result).IsNil() {
-			printKV(stdout, result)
+			printKV(stdout, result, pushWarnings...)
+		} else {
+			for _, w := range pushWarnings {
+				fmt.Fprintln(stderr, "warning:", cleanText(flattenLines(w)))
+			}
 		}
 	}
 	switch {
@@ -88,15 +92,20 @@ func document(env envelope, result any) map[string]any {
 		rb, _ := json.Marshal(result)
 		_ = json.Unmarshal(rb, &merged)
 	}
-	if len(gateWarnings) > 0 {
+	if extra := append(slices.Clone(gateWarnings), pushWarnings...); len(extra) > 0 {
 		ws, _ := merged["warnings"].([]any)
-		for _, w := range gateWarnings {
+		for _, w := range extra {
 			ws = append(ws, w)
 		}
 		merged["warnings"] = ws
 	}
 	return merged
 }
+
+// pushWarnings are added to this command's document by its ledger pushes:
+// the Env newEnv makes passes them here (Env.PushWarn), at most one per
+// command. run resets it for each command.
+var pushWarnings []string
 
 // emitHook writes a SessionStart document as Claude Code hook output: the
 // harness parses JSON on stdout as hook control and injects only
@@ -128,8 +137,9 @@ func emitHook(m *manifest.Manifest, cmd, event string, result any, err error, st
 // list, which has the --only shape, never offers it to paste. Reap's
 // would_release and gc's would_delete list each entry's only (reap's pins
 // the holder) and leave out an entry without one: reapDetails and gcDetails
-// name it.
-func printKV(w *os.File, v any) {
+// name it. extra are warnings the command added outside the result (a ledger
+// push's), listed after the result's own.
+func printKV(w *os.File, v any, extra ...string) {
 	onlyList := ""
 	switch v.(type) {
 	case *intent.ReapOut:
@@ -140,6 +150,16 @@ func printKV(w *os.File, v any) {
 	b, _ := json.Marshal(v)
 	var m map[string]any
 	_ = json.Unmarshal(b, &m)
+	if len(extra) > 0 {
+		if m == nil { // a result that is not a JSON object
+			m = map[string]any{}
+		}
+		ws, _ := m["warnings"].([]any)
+		for _, x := range extra {
+			ws = append(ws, x)
+		}
+		m["warnings"] = ws
+	}
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)
@@ -248,8 +268,12 @@ func newEnv(mode runstate.Mode) (*intent.Env, *runstate.Store, error) {
 		run.Caps = cfg.Caps
 	}
 	l := &lock.Lock{Git: lock.Exec{Dir: root}, Journal: store, Run: run.ID, Actor: run.Actor, Machine: run.Machine, Remote: cfg.LockRemote}
-	return &intent.Env{BD: bdx.Exec{}, Run: run, Store: store, Lock: l, LockOff: cfg.LockOff(), StaleAfter: cfg.StaleAfter(), HoldFor: cfg.HoldFor(), BlockingLabels: cfg.BlockingLabels, BeadWait: beadWait, Command: commandName}, store, nil
+	return &intent.Env{BD: bdx.Exec{}, Run: run, Store: store, Lock: l, LockOff: cfg.LockOff(), StaleAfter: cfg.StaleAfter(), HoldFor: cfg.HoldFor(), BlockingLabels: cfg.BlockingLabels, BeadWait: beadWait, Command: commandName, PushWarn: addPushWarning}, store, nil
 }
+
+// addPushWarning keeps a warning a ledger push of this command found for
+// its document.
+func addPushWarning(w string) { pushWarnings = append(pushWarnings, w) }
 
 // beadWait is how long a command waits for a bead another bops process on
 // this machine is working on. It is well inside every command's budget.

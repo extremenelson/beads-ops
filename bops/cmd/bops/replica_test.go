@@ -59,7 +59,8 @@ type replica struct {
 	dir   string
 	state string
 	actor string
-	path  string // prepended to PATH, for stubs
+	path  string   // prepended to PATH, for stubs
+	extra []string // more environment, after the rest
 }
 
 func (r *replica) env() []string {
@@ -69,6 +70,7 @@ func (r *replica) env() []string {
 	if r.path != "" {
 		env = append(env, "PATH="+r.path+string(os.PathListSeparator)+os.Getenv("PATH"))
 	}
+	env = append(env, r.extra...)
 	// The suite runs bd directly as well as through bops; both must keep git
 	// maintenance in the foreground, or a detached repack in the Dolt cache
 	// races the next read (bops-3tm).
@@ -826,5 +828,51 @@ func TestReplicaLandWarnsOfABranchReapCannotSee(t *testing.T) {
 	x = a.bops("land", id, "--ref", "https://github.com/o/r/pull/3", "--sha", head)
 	if x.outcome() != "landed" || x.str("next") != "" || strings.Contains(x.Raw, "does not carry") {
 		t.Errorf("warned on a branch that carries the id: %s", x.Raw)
+	}
+}
+
+// A command that pushes the ledger warns, once, when the auto-commit policy
+// its own bd calls run under is batch or off: here BD_DOLT_AUTO_COMMIT set
+// only in the environment of the bops call, which doctor run elsewhere would
+// not see. The push still happens. A command under on says nothing.
+func TestReplicaPushWarnsUnderBatchAutoCommit(t *testing.T) {
+	a, b := replicas(t, "actor-a", "actor-b")
+	ids := beads(t, a, b, 2)
+	for _, id := range ids {
+		if x := a.bops("claim", id); x.outcome() != "claimed" {
+			t.Fatal(x.Raw, x.Err)
+		}
+	}
+	autoCommit := func(ws []string) []string {
+		var out []string
+		for _, w := range ws {
+			if strings.HasPrefix(w, "dolt.auto-commit") {
+				out = append(out, w)
+			}
+		}
+		return out
+	}
+	if x := a.bops("sync"); x.Exit != 0 || len(autoCommit(x.list("warnings"))) != 0 {
+		t.Fatalf("sync under on: %s %s", x.Raw, x.Err)
+	}
+	a.extra = []string{"BD_DOLT_AUTO_COMMIT=batch"}
+	x := a.bops("release", ids[0], "--reason", "scope")
+	if x.Exit != 0 || x.Out["ledger_pending"] == true {
+		t.Fatalf("release under batch: %s %s", x.Raw, x.Err)
+	}
+	if ws := autoCommit(x.list("warnings")); len(ws) != 1 || !strings.HasPrefix(ws[0], "dolt.auto-commit is batch, not on") {
+		t.Errorf("release under batch warned %q", ws)
+	}
+	a.extra = []string{"BD_DOLT_AUTO_COMMIT=off"}
+	if x := a.bops("sync"); x.Exit != 0 || len(autoCommit(x.list("warnings"))) != 1 {
+		t.Errorf("sync under off: %s %s", x.Raw, x.Err)
+	}
+	a.extra = nil
+	if x := a.bops("release", ids[1], "--reason", "scope"); x.Exit != 0 || len(autoCommit(x.list("warnings"))) != 0 {
+		t.Errorf("release under on: %s %s", x.Raw, x.Err)
+	}
+	b.must("bd", "dolt", "pull")
+	if v := b.show(ids[0]); v.Status == "in_progress" {
+		t.Errorf("the release under batch was not published: %+v", v)
 	}
 }

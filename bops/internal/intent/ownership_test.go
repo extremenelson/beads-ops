@@ -57,6 +57,9 @@ type fakeBD struct {
 	// federation is `federation status --json`; nil answers one reachable
 	// remote, origin, with nothing ahead or behind.
 	federation []byte
+	// autoCommit is `config get dolt.auto-commit --json`'s value; "" prints
+	// nothing.
+	autoCommit string
 }
 
 func newBD() *fakeBD {
@@ -113,6 +116,11 @@ func (b *fakeBD) Run(_ context.Context, args ...string) ([]byte, error) {
 		return nil, nil
 	case "heartbeat":
 		return nil, nil
+	case "config":
+		if b.autoCommit == "" {
+			return nil, nil
+		}
+		return []byte(`{"key":"dolt.auto-commit","value":"` + b.autoCommit + `"}`), nil
 	case "federation":
 		var rs []struct{ URL string }
 		_ = json.Unmarshal([]byte(b.remotes), &rs)
