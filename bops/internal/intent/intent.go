@@ -70,6 +70,12 @@ type Env struct {
 	// means a seed derived from the run id; tests set it to fix the order (a
 	// seed of 0 keeps next's order).
 	ClaimSeed func() uint64
+	// PushWarn, when set, is passed the warning this command's first ledger
+	// push finds bd's dolt.auto-commit policy batch or off (warnAutoCommit),
+	// for the command's result. Nil asks bd nothing.
+	PushWarn func(string)
+	// autoCommitRead is set once warnAutoCommit has read the policy.
+	autoCommitRead bool
 	// ledgerConflict is set once a pull in this command stopped on a merge
 	// conflict that needs a person: later pulls and pushes return it.
 	ledgerConflict error

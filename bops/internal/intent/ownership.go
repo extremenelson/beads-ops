@@ -289,7 +289,13 @@ func (e *Env) ledgerHolder(cur *ledger.Issue) *Holder {
 // (pushed or failed) and the number of tries it made. Since a claim no
 // longer pushes, these lines from land, release and sweep are what measure
 // push contention (MULTI-DEV-PLAN §1's switch condition).
+//
+// A push that will commit (no ledger conflict recorded) first has
+// warnAutoCommit read bd's auto-commit policy, once per command.
 func (e *Env) pushLedger(ctx context.Context) error {
+	if e.ledgerConflict == nil {
+		e.warnAutoCommit(ctx)
+	}
 	tries := 0
 	err := e.pushLedgerTries(ctx, &tries)
 	e.pushEvent(tries, err)

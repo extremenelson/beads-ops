@@ -20,6 +20,7 @@ import (
 	"github.com/extremenelson/beads-ops/bops/internal/intent"
 	"github.com/extremenelson/beads-ops/bops/internal/lock"
 	"github.com/extremenelson/beads-ops/bops/internal/manifest"
+	"github.com/extremenelson/beads-ops/bops/internal/runstate"
 )
 
 func emitted(t *testing.T, result any, err error) (int, map[string]any) {
@@ -1311,5 +1312,58 @@ func TestNextPendingUsage(t *testing.T) {
 		if code != exitUsage || !strings.Contains(string(msg), tc.want) || !strings.Contains(string(msg), "usage: bops next") {
 			t.Errorf("%v: exit %d, stderr %q; want usage naming %q", tc.args, code, msg, tc.want)
 		}
+	}
+}
+
+// A ledger push's warning (Env.PushWarn) joins the result's own warnings, in
+// the JSON document and on the key=value warnings line, after them; with no
+// result it still reaches the document.
+func TestPushWarningsJoinTheResultsWarnings(t *testing.T) {
+	configDir(t, "")
+	gateWarnings, pushWarnings = nil, nil
+	t.Cleanup(func() { pushWarnings = nil })
+	env, store, err := newEnv(runstate.Read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	env.PushWarn("dolt.auto-commit is batch, not on: x")
+	out := &intent.ClaimOut{Outcome: intent.OutcomeClaimed, Warnings: []string{"own"}}
+	doc := document(envelope{Contract: 1, Command: "release", OK: true}, out)
+	if ws, _ := doc["warnings"].([]any); len(ws) != 2 || ws[0] != "own" || ws[1] != "dolt.auto-commit is batch, not on: x" {
+		t.Errorf("document warnings = %v", doc["warnings"])
+	}
+	doc = document(envelope{Contract: 1, Command: "sync"}, (*intent.SyncOut)(nil))
+	if ws, _ := doc["warnings"].([]any); len(ws) != 1 {
+		t.Errorf("document without a result: warnings = %v", doc["warnings"])
+	}
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	printKV(f, out, pushWarnings...)
+	b, _ := os.ReadFile(f.Name())
+	if want := "warnings=own,dolt.auto-commit is batch, not on: x\n"; !strings.Contains(string(b), want) {
+		t.Errorf("printKV printed:\n%q\nwant a line %q", b, want)
+	}
+}
+
+// In text mode a push warning with no result to carry it goes to stderr.
+func TestPushWarningsReachStderrWithoutAResult(t *testing.T) {
+	m, err := manifest.Parse(bops.ManifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateWarnings, pushWarnings = nil, []string{"dolt.auto-commit is batch, not on: x"}
+	t.Cleanup(func() { pushWarnings = nil })
+	dir := t.TempDir()
+	out, _ := os.Create(filepath.Join(dir, "out"))
+	errf, _ := os.Create(filepath.Join(dir, "err"))
+	emit(m, "sync", false, (*intent.SyncOut)(nil), errors.New("push failed"), out, errf)
+	if b, _ := os.ReadFile(errf.Name()); !strings.Contains(string(b), "warning: dolt.auto-commit is batch, not on: x") {
+		t.Errorf("stderr = %q", b)
+	}
+	if b, _ := os.ReadFile(out.Name()); strings.Contains(string(b), "dolt.auto-commit") {
+		t.Errorf("stdout = %q", b)
 	}
 }
