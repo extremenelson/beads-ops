@@ -876,3 +876,76 @@ func TestReplicaPushWarnsUnderBatchAutoCommit(t *testing.T) {
 		t.Errorf("the release under batch was not published: %+v", v)
 	}
 }
+
+// A retried push keeps both sides of a same-row merge. A and B each set the
+// assignee of one bead and add a label to it; A's push lands just before B's
+// sync pushes, so B's first push is rejected and pushLedger pulls and pushes
+// again. That pull settles the issue row field by field, and on bd 1.3.4 it
+// leaves A's unioned label in B's working set only, so the merge commit lacks
+// it: only the commit each try makes before it pushes publishes it. A fresh
+// clone must see both labels. Labels alone, with no field both sides
+// changed, merge committed and would not show the gap.
+func TestReplicaRetriedPushKeepsSameRowMergedLabels(t *testing.T) {
+	a, b := replicas(t, "actor-a", "actor-b")
+	id := beads(t, a, b, 1)[0]
+	realBD, err := exec.LookPath("bd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A's label is committed locally and published only from inside B's
+	// first push, after B's sync has pulled: that push is then rejected.
+	a.must("bd", "update", id, "--assignee", "dev-a", "--add-label", "from-a")
+	// The stub reads its paths and A's identity from the environment, so no
+	// value is pasted into shell source. It marks A's push only once that push
+	// succeeded, so a failed injection is told apart from a lost label.
+	stubs, marks := t.TempDir(), t.TempDir()
+	raced, injected, pushes, aLog := filepath.Join(marks, "raced"), filepath.Join(marks, "injected"), filepath.Join(marks, "pushes"), filepath.Join(marks, "a-push.log")
+	script := `#!/bin/sh
+case " $* " in *" dolt push "*|*" dolt "*" push "*)
+  echo push >> "$SUITE_PUSHES"
+  if [ ! -e "$SUITE_RACED" ]; then
+    : > "$SUITE_RACED"
+    (cd "$SUITE_A_DIR" && BEADS_ACTOR="$SUITE_A_ACTOR" XDG_STATE_HOME="$SUITE_A_STATE" BOPS_MACHINE="$SUITE_A_MACHINE" "$SUITE_BD" dolt push) > "$SUITE_A_LOG" 2>&1 && : > "$SUITE_INJECTED"
+  fi;;
+esac
+exec "$SUITE_BD" "$@"
+`
+	if err := os.WriteFile(filepath.Join(stubs, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// updated_at has one-second resolution, and bd settles the row by it: a
+	// tie stops the pull for a person instead.
+	time.Sleep(1500 * time.Millisecond)
+	b.must("bd", "update", id, "--assignee", "dev-b", "--add-label", "from-b")
+	b.path = stubs
+	b.extra = []string{"SUITE_BD=" + realBD, "SUITE_PUSHES=" + pushes, "SUITE_RACED=" + raced, "SUITE_INJECTED=" + injected, "SUITE_A_LOG=" + aLog,
+		"SUITE_A_DIR=" + a.dir, "SUITE_A_ACTOR=" + a.actor, "SUITE_A_STATE=" + a.state, "SUITE_A_MACHINE=" + filepath.Base(a.dir)}
+	x := b.bops("sync")
+	if x.Exit != 0 || x.Out["pushed"] != true {
+		t.Fatalf("sync: %d %s %s", x.Exit, x.Raw, x.Err)
+	}
+	if _, err := os.Stat(raced); err != nil {
+		t.Fatalf("the bd stub never saw B's push: %v", err)
+	}
+	if _, err := os.Stat(injected); err != nil {
+		out, _ := os.ReadFile(aLog)
+		t.Fatalf("A's push from inside B's first push failed, so nothing was injected: %v\n%s", err, out)
+	}
+	if n := pushCount(t, pushes); n < 2 {
+		t.Fatalf("B's first push was not rejected and retried: %d pushes", n)
+	}
+
+	bare := strings.TrimSpace(a.must("git", "remote", "get-url", "origin"))
+	root := filepath.Dir(a.dir)
+	c := &replica{t: t, dir: filepath.Join(root, "c"), state: filepath.Join(root, "state-c"), actor: "actor-c"}
+	(&replica{t: t, dir: root, state: c.state, actor: "seed"}).must("git", "clone", "-q", bare, c.dir)
+	c.identify()
+	c.must("bd", "bootstrap", "--yes")
+	v := c.show(id)
+	if v.Assignee != "dev-b" {
+		t.Errorf("B's later update did not win the row, so the pull did not settle it last-write-wins as measured: %+v", v)
+	}
+	if !slices.Contains(v.Labels, "from-a") || !slices.Contains(v.Labels, "from-b") {
+		t.Errorf("a fresh clone must see both labels: %+v", v)
+	}
+}
