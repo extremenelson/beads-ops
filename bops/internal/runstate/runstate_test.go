@@ -1235,13 +1235,13 @@ func TestSetReleaseIntentSurvivesConfirm(t *testing.T) {
 	if err := s.Confirm("x-1", "bbb"); err != nil {
 		t.Fatal(err)
 	}
-	if e, _ := open(t, root, Read).Entry("x-1"); e.Given() || e.LedgerPending || e.SHA != "bbb" || e.ReleaseRun != "run-a" || e.ReleaseOp != "op-a" {
-		t.Fatalf("reopened entry = %+v; want the write-ahead kept, nothing pending", e)
+	if e, _ := open(t, root, Read).Entry("x-1"); e.Given() || e.LedgerPending || e.SHA != "bbb" || e.ReleaseRun != "run-a" || e.ReleaseOp != "op-a" || e.ReleaseSHA != "aaa" {
+		t.Fatalf("reopened entry = %+v; want the write-ahead kept with the sha it was written over, nothing pending", e)
 	}
 	if err := s.SetReleasePending("x-1", true); err != nil {
 		t.Fatal(err)
 	}
-	if e, _ := open(t, root, Read).Entry("x-1"); !e.ReleasePending || e.ReleaseRun != "" || e.ReleaseOp != "" {
+	if e, _ := open(t, root, Read).Entry("x-1"); !e.ReleasePending || e.ReleaseRun != "" || e.ReleaseOp != "" || e.ReleaseSHA != "" {
 		t.Fatalf("entry = %+v; a release that is not done records no done release", e)
 	}
 	// A ref delete of a hold not given (a release that is not done) drops it too.
@@ -1254,7 +1254,7 @@ func TestSetReleaseIntentSurvivesConfirm(t *testing.T) {
 	if err := s.IntendDelete("x-2"); err != nil {
 		t.Fatal(err)
 	}
-	if e, _ := open(t, root, Read).Entry("x-2"); !e.DeletePending || e.ReleaseRun != "" || e.ReleaseOp != "" {
+	if e, _ := open(t, root, Read).Entry("x-2"); !e.DeletePending || e.ReleaseRun != "" || e.ReleaseOp != "" || e.ReleaseSHA != "" {
 		t.Fatalf("entry = %+v; a delete records no done release", e)
 	}
 	// A hold already owed keeps the release it records.
@@ -1264,8 +1264,63 @@ func TestSetReleaseIntentSurvivesConfirm(t *testing.T) {
 	if err := s.SetReleasePending("x-1", true); err != nil {
 		t.Fatal(err)
 	}
-	if e, _ := open(t, root, Read).Entry("x-1"); !e.ReleasePending || !e.LedgerPending || e.ReleaseRun != "run-b" || e.ReleaseOp != "op-b" {
-		t.Fatalf("entry = %+v; want the owed release kept", e)
+	if e, _ := open(t, root, Read).Entry("x-1"); !e.ReleasePending || !e.LedgerPending || e.ReleaseRun != "run-b" || e.ReleaseOp != "op-b" || e.ReleaseSHA != "" {
+		t.Fatalf("entry = %+v; want the owed release kept, tied to no sha", e)
+	}
+}
+
+// A done release's write-ahead is its landing's only: a confirmed write over
+// a later sha than the one it was recorded over drops it, as does one over a
+// record with no sha (a bops before release_sha dropped it).
+func TestReleaseIntentGoesWithAWriteNotOverItsSHA(t *testing.T) {
+	root, _ := repo(t)
+	s := open(t, root, Read)
+	for _, step := range []func() error{
+		func() error { return s.Confirm("x-1", "aaa") },
+		func() error { return s.SetReleaseIntent("x-1", "run-a", "op-a") },
+		func() error { return s.Confirm("x-1", "bbb") }, // its landing
+		func() error { return s.Confirm("x-1", "ccc") }, // a later write
+	} {
+		if err := step(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); e.ReleaseRun != "" || e.ReleaseOp != "" || e.ReleaseSHA != "" {
+		t.Fatalf("entry = %+v; want the write-ahead dropped by a write over a later sha", e)
+	}
+	// A landing that never landed (Abandon) leaves the record over the
+	// hold's own sha, which no landing has replaced.
+	if err := s.SetReleaseIntent("x-1", "run-a", "op-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Intend("x-1", "lll"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Abandon("x-1"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); e.SHA != "ccc" || e.Intended != "" || e.ReleaseRun != "run-a" || e.ReleaseSHA != "ccc" {
+		t.Fatalf("entry = %+v; want the record kept over the unchanged sha", e)
+	}
+	if err := s.SetReleaseIntent("x-1", "run-a", "op-a"); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(s.dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"release_sha": "ccc"`) {
+		t.Fatalf("release_sha not written:\n%s", b)
+	}
+	// What a bops before release_sha leaves: the record without its sha.
+	if err := os.WriteFile(filepath.Join(s.dir, "state.json"), []byte(strings.Replace(string(b), `"release_sha": "ccc"`, `"release_sha": ""`, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm("x-1", "ddd"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); e.ReleaseRun != "" || e.ReleaseOp != "" {
+		t.Fatalf("entry = %+v; want a record with no sha dropped", e)
 	}
 }
 
