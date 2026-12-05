@@ -59,7 +59,7 @@ func emit(m *manifest.Manifest, cmd string, asJSON bool, result any, err error, 
 			printKV(stdout, result, extra...)
 		} else {
 			for _, w := range extra {
-				fmt.Fprintln(stderr, "warning:", cleanText(flattenLines(w)))
+				fmt.Fprintln(stderr, "warning:", oneLine(w))
 			}
 		}
 	}
@@ -82,7 +82,7 @@ func wrap(m *manifest.Manifest, cmd string, result any, err error, stderr io.Wri
 	if err != nil {
 		env.Error = lock.Scrub(err.Error())
 		env.Code = lock.CodeOf(err)
-		fmt.Fprintf(stderr, "bops %s: %s (did NOT run to completion)\n", cmd, env.Error)
+		fmt.Fprintf(stderr, "bops %s: %s (did NOT run to completion)\n", cmd, oneLine(env.Error))
 	}
 	return env, negative
 }
@@ -402,7 +402,7 @@ func cmdNext(ctx context.Context, m *manifest.Manifest, args []string, asJSON bo
 	}
 	if err != nil || bad != nil || fs.NArg() != 0 {
 		if err == nil && bad != nil {
-			fmt.Fprintln(stderr, "bops next:", bad)
+			fmt.Fprintln(stderr, "bops next:", errLine(bad))
 		}
 		fmt.Fprintln(stderr, "usage: bops next [--n 3] [--pool <name>] [--caps a,b] [--include-unworkable] [--avoid-conflicts [--pending <id>,<id>]]")
 		return exitUsage
@@ -502,7 +502,7 @@ func cmdNote(ctx context.Context, m *manifest.Manifest, args []string, asJSON bo
 	}
 	text, err := noteText(*file, stdinUntilSignal(), isTerminal(os.Stdin))
 	if err != nil {
-		fmt.Fprintln(stderr, "bops note:", lock.Scrub(err.Error()))
+		fmt.Fprintln(stderr, "bops note:", errLine(err))
 		if interrupted() {
 			return exitCantRun
 		}
@@ -542,7 +542,7 @@ func renewDetails(w io.Writer, out *intent.RenewOut) {
 	for _, b := range out.Beads {
 		line := lock.ShowID(b.ID) + " " + b.Outcome
 		if b.Reason != "" {
-			line += ": " + cleanText(b.Reason)
+			line += ": " + textLine(b.Reason)
 		}
 		fmt.Fprintln(w, line)
 	}
@@ -579,7 +579,7 @@ func cmdLand(ctx context.Context, m *manifest.Manifest, args []string, asJSON bo
 			return emit(m, "land", asJSON, nil, err, stdout, stderr)
 		}
 		if opts.Verify, err = selectForge(ctx, fs, cfg, forge.Exec); err != nil {
-			fmt.Fprintln(stderr, "bops land:", err)
+			fmt.Fprintln(stderr, "bops land:", errLine(err))
 			return exitUsage
 		}
 	}
@@ -613,7 +613,7 @@ func cmdSweep(ctx context.Context, m *manifest.Manifest, args []string, asJSON b
 	}
 	f, err := selectForge(ctx, fs, cfg, forge.Exec)
 	if err != nil {
-		fmt.Fprintln(stderr, "bops sweep:", err)
+		fmt.Fprintln(stderr, "bops sweep:", errLine(err))
 		return exitUsage
 	}
 	env, store, err := newEnv(runstate.Read)
@@ -655,7 +655,7 @@ func cmdRelease(ctx context.Context, m *manifest.Manifest, args []string, asJSON
 	}
 	text, err := releaseText(*file, stdinUntilSignal())
 	if err != nil {
-		fmt.Fprintln(stderr, "bops release:", lock.Scrub(err.Error()))
+		fmt.Fprintln(stderr, "bops release:", errLine(err))
 		if interrupted() {
 			return exitCantRun
 		}
@@ -940,7 +940,7 @@ func cmdReap(ctx context.Context, m *manifest.Manifest, args []string, asJSON bo
 	}
 	f, err := selectForge(ctx, fs, cfg, forge.Exec)
 	if err != nil {
-		fmt.Fprintln(stderr, "bops reap:", err)
+		fmt.Fprintln(stderr, "bops reap:", errLine(err))
 		return exitUsage
 	}
 	env, store, err := newEnv(runstate.Read)
@@ -979,7 +979,7 @@ func cmdGC(ctx context.Context, m *manifest.Manifest, args []string, asJSON bool
 	}
 	f, err := selectForge(ctx, fs, cfg, forge.Exec)
 	if err != nil {
-		fmt.Fprintln(stderr, "bops gc:", err)
+		fmt.Fprintln(stderr, "bops gc:", errLine(err))
 		return exitUsage
 	}
 	env, store, err := newEnv(runstate.Read)
@@ -1043,11 +1043,25 @@ func gcDetails(w io.Writer, out *intent.GCOut) {
 				line += " (" + what + ")"
 			}
 			if g.Detail != "" {
-				line += ": " + cleanText(g.Detail)
+				line += ": " + textLine(g.Detail)
 			}
 			fmt.Fprintln(w, line)
 		}
 	}
+}
+
+// oneLine is error or warning text as a terminal line shows it: scrubbed,
+// then textLine, so a server's remote: lines in an error cannot add a line
+// that reads as a key=value or another bops line.
+func oneLine(s string) string { return textLine(lock.Scrub(s)) }
+
+// errLine is an error's text as oneLine shows it.
+func errLine(err error) string { return textLine(lock.Scrub(err.Error())) }
+
+// textLine is ledger, ref or command text as one terminal line: its lines
+// joined with one space, a tab made a space, other control characters ?.
+func textLine(s string) string {
+	return cleanText(strings.ReplaceAll(flattenLines(s), "\t", " "))
 }
 
 // flattenLines joins s's lines, each trimmed of the white space around it,
@@ -1093,7 +1107,7 @@ func savedTo(p string) string {
 // reapDetails prints what printKV's id lists leave out: why each claim was
 // kept, and what to do about each one reap could not finish.
 func reapDetails(w io.Writer, out *intent.ReapOut) {
-	clean := cleanText // ledger and ref text can hold terminal control sequences
+	clean := textLine // ledger and ref text can hold terminal control sequences and line breaks
 	where := func(same bool) string {
 		if same {
 			return "this machine"

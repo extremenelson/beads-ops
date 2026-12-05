@@ -83,7 +83,7 @@ func cmdGuard(m *manifest.Manifest, args []string, asJSON bool, stdin io.Reader,
 	if *file != "" && *file != "-" {
 		f, err := os.Open(*file)
 		if err != nil {
-			fmt.Fprintln(stderr, "bops guard:", err)
+			fmt.Fprintln(stderr, "bops guard:", errLine(err))
 			return exitUsage
 		}
 		defer f.Close()
