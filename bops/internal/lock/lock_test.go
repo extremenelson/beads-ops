@@ -657,6 +657,38 @@ func TestShowID(t *testing.T) {
 	}
 }
 
+// IsShownID takes exactly what ShowID gives an invalid id, cut ones and ones
+// whose text holds ...sha256- included, and nothing ShowID would not give:
+// an escaped safe byte, upper-case hex, a valid id, a short cut.
+func TestIsShownID(t *testing.T) {
+	sum := strings.Repeat("0f", 16)
+	for _, id := range []string{"", "-x-1", "x;$(id)", "é\n", strings.Repeat("x;", 200), "x;id", `a\b`, "x\x1b[31m\u202e", "a.lock", "a...sha256-" + sum, strings.Repeat(";", 200), strings.Repeat("a", 129), strings.Repeat("a", 127) + "é"} {
+		if s := ShowID(id); !IsShownID(s) {
+			t.Errorf("ShowID(%q) = %s not recognised", id, s)
+		}
+	}
+	for _, s := range []string{
+		"x-1", "invalid-id:x-1", `invalid-id:\x61`, `invalid-id:x\x3Bid`, `invalid-id:x\x3`, `invalid-id:x\y3b`, `invalid-id:\x+f`,
+		"invalid-id:a b", `invalid-id:ab\`, "invalid-id:" + strings.Repeat("a", 129), "invalid-id:" + strings.Repeat(`\x3b`, 200),
+		"invalid-id:" + strings.Repeat("a", 127) + "...sha256-" + sum,
+		"invalid-id:" + strings.Repeat("a", 128) + "...sha256-" + strings.ToUpper(sum),
+		"invalid-id:" + strings.Repeat("a", 128) + "...sha256-" + sum[1:],
+		"invalid-ref:x\\x3bid",
+	} {
+		if IsShownID(s) {
+			t.Errorf("%q taken as ShowID's form", s)
+		}
+	}
+	if !IsShownID("invalid-id:" + strings.Repeat("a", 128) + "...sha256-" + sum) {
+		t.Error("a cut id with any digest not recognised")
+	}
+	for r := rune(0x80); r <= unicode.MaxRune; r++ {
+		if idSafe(r) {
+			t.Fatalf("idSafe takes non-ASCII %U; IsShownID's cut check assumes ASCII", r)
+		}
+	}
+}
+
 func TestEncodeRefusesLineBreaks(t *testing.T) {
 	if _, err := (Message{Actor: "a\nrun=forged"}).encode(); CodeOf(err) != CodeBadMessage {
 		t.Errorf("err = %v", err)

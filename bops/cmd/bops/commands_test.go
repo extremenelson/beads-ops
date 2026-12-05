@@ -1286,6 +1286,20 @@ func TestGCKVAndDetailsNameInvalidRefsBySHA(t *testing.T) {
 	}
 }
 
+// printKV's free text and warnings print a bidi override or isolate as ?,
+// so ledger text cannot display differently from its bytes.
+func TestPrintKVCleansBidiControls(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	printKV(f, map[string]any{"reason": "ok\u202etxt.exe", "warnings": []string{"a\u2066b\u2067c\u2068d\u2069e"}})
+	b, _ := os.ReadFile(f.Name())
+	if got, want := string(b), "reason=ok?txt.exe\nwarnings=a?b?c?d?e\n"; got != want {
+		t.Errorf("printKV printed %q, want %q", got, want)
+	}
+}
+
 // Joiners, which scripts and emoji need, survive; bidi controls do not.
 func TestCleanTextKeepsJoiners(t *testing.T) {
 	if got := cleanText("a\u200db\u200cc\u202ed\u2028e"); got != "a\u200db\u200cc?d?e" {
@@ -1317,17 +1331,24 @@ func TestGCAndReapDetailsEscapeShellRunAndActor(t *testing.T) {
 	}
 }
 
-// Every invalid id lock.ShowID shows, empty and cut ones included, is in the
-// form printKV prints as is; raw text that only looks like it is not.
-func TestShownInvalidIDMatchesShowID(t *testing.T) {
-	for _, raw := range []string{"", "-x-1", "x;$(id)", `a\b`, "é\n", strings.Repeat("x;", 200)} {
-		if s := lock.ShowID(raw); !shownInvalidID(s) {
-			t.Errorf("ShowID(%q) = %q not recognised", raw, s)
+// printKV prints an invalid_ids entry already in lock.ShowID's form as is,
+// cut ones included, and escapes raw text that only looks like that form.
+func TestPrintKVPrintsShownInvalidIDsAsIs(t *testing.T) {
+	cut := lock.ShowID(strings.Repeat("x;", 200))
+	for id, want := range map[string]string{
+		lock.ShowID("x;$(id)"): `invalid-id:x\x3b\x24\x28id\x29`,
+		cut:                    cut,
+		"invalid-id:x-1":       `invalid-id:invalid-id\x3ax-1`,
+		"invalid-id:a b":       `invalid-id:invalid-id\x3aa\x20b`,
+	} {
+		f, err := os.CreateTemp(t.TempDir(), "out")
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	for _, raw := range []string{"x-1", "invalid-id:ab\\", "invalid-id:a\\x3", "invalid-id:a b", "invalid-id:" + strings.Repeat("a", 129)} {
-		if shownInvalidID(raw) {
-			t.Errorf("%q taken as ShowID's form", raw)
+		printKV(f, &intent.SweepOut{InvalidIDs: []intent.InvalidID{{ID: id}}})
+		b, _ := os.ReadFile(f.Name())
+		if !strings.Contains(string(b), "invalid_ids="+want+"\n") {
+			t.Errorf("%q: want invalid_ids=%s in:\n%s", id, want, b)
 		}
 	}
 }

@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -237,7 +236,7 @@ func printKV(w *os.File, v any, extra ...string) {
 							}
 							continue
 						}
-						if (k == "invalid_ids" || o["why"] == intent.GCInvalid) && shownInvalidID(id) { // already lock.ShowID's form
+						if (k == "invalid_ids" || o["why"] == intent.GCInvalid) && lock.IsShownID(id) { // already lock.ShowID's form
 							parts = append(parts, id)
 							continue
 						}
@@ -307,16 +306,6 @@ func addIDListKeys(t reflect.Type, keys map[string]func(string) string) {
 		}
 	}
 }
-
-// shownInvalidIDForm is the form lock.ShowID gives an invalid id: up to
-// 128 bytes, each a safe byte or \xNN, then, for a longer id, ...sha256- and
-// 32 hex digits.
-var shownInvalidIDForm = regexp.MustCompile(`^invalid-id:(?:[A-Za-z0-9._-]|\\x[0-9a-f]{2}){0,128}(?:\.\.\.sha256-[0-9a-f]{32})?$`)
-
-// shownInvalidID reports whether id is already in lock.ShowID's form for an
-// invalid id. printKV prints such an id as is rather than escaping it again,
-// and escapes anything else.
-func shownInvalidID(id string) bool { return shownInvalidIDForm.MatchString(id) }
 
 // flagSetMade sees each command's FlagSet as it is made. The flags are defined
 // before any parse, so a test that runs a command with -h can read every flag
@@ -1069,7 +1058,7 @@ func gcDetails(w io.Writer, out *intent.GCOut) {
 				what = strings.TrimPrefix(what+"; not a valid bead id, so --only cannot name it", "; ")
 			}
 			shownID := lock.ShowID(g.ID)
-			if g.Why == intent.GCInvalid && shownInvalidID(g.ID) {
+			if g.Why == intent.GCInvalid && lock.IsShownID(g.ID) {
 				shownID = g.ID // a --ref-sha entry's id is already lock.ShowID's form
 			}
 			line := fmt.Sprintf("%s %s", list.name, shownID)
@@ -1085,7 +1074,7 @@ func gcDetails(w io.Writer, out *intent.GCOut) {
 	for _, x := range out.InvalidIDs {
 		// listed already, or failed, where the sha read may be stale
 		listed := slices.ContainsFunc(slices.Concat(out.WouldDelete, out.Failed), func(g intent.GCRef) bool { return g.Why == intent.GCInvalid && g.ID == x.ID })
-		if lock.FullSHA(x.SHA) && shownInvalidID(x.ID) && !listed {
+		if lock.FullSHA(x.SHA) && lock.IsShownID(x.ID) && !listed {
 			fmt.Fprintf(w, "invalid ref %s (sha %s): not a valid bead id, so gc never judges it; preview its delete with bops gc --ref-sha %s\n", x.ID, x.SHA, x.SHA)
 		}
 	}

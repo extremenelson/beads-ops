@@ -193,9 +193,66 @@ func isID(id string) bool {
 // whole id's SHA-256 after, so two long ids that share the first showIDMax
 // bytes still show as two ids.
 func ShowID(id string) string {
-	return ShowText("invalid-id", id, isID(id), func(r rune) bool {
-		return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-'
-	})
+	return ShowText(invalidIDKind, id, isID(id), idSafe)
+}
+
+// invalidIDKind is the kind ShowID writes before an invalid id.
+const invalidIDKind = "invalid-id"
+
+// idSafe is the runes ShowID writes as they are in an invalid id. They are
+// all ASCII, so a cut always keeps exactly showIDMax bytes, as IsShownID
+// assumes.
+func idSafe(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-'
+}
+
+// IsShownID reports whether s is in the form ShowID gives an invalid id, so
+// a caller can print it as is rather than escape it again: s decodes to an
+// id ShowID shows as s, or to the first showIDMax bytes of one cut, followed
+// by showIDCut and showIDSumHex lower-case hex digits. The head is checked by
+// running ShowID's own escaping and the cut uses ShowText's constants, so the
+// two cannot drift. A cut id's digest cannot be checked without the whole id,
+// so any digest of the right form is taken; it only tells long ids apart.
+func IsShownID(s string) bool {
+	rest, ok := strings.CutPrefix(s, invalidIDKind+":")
+	const sumLen = len(showIDCut) + showIDSumHex
+	if !ok || len(rest) > len(`\xff`)*showIDMax+sumLen { // longer than any ShowID output
+		return false
+	}
+	if id, ok := unshowID(rest); ok && ShowID(id) == s {
+		return true
+	}
+	if len(rest) < sumLen || !strings.HasPrefix(rest[len(rest)-sumLen:], showIDCut) {
+		return false
+	}
+	head, sum := rest[:len(rest)-sumLen], rest[len(rest)-showIDSumHex:]
+	if strings.Trim(sum, "0123456789abcdef") != "" {
+		return false
+	}
+	id, ok := unshowID(head)
+	return ok && len(id) == showIDMax && ShowText(invalidIDKind, id, false, idSafe) == invalidIDKind+":"+head
+}
+
+// unshowID undoes ShowText's \xNN escapes; ok is false for a backslash that
+// does not start one.
+func unshowID(s string) (string, bool) {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' {
+			b.WriteByte(s[i])
+			continue
+		}
+		if i+4 > len(s) || s[i+1] != 'x' {
+			return "", false
+		}
+		v, err := strconv.ParseUint(s[i+2:i+4], 16, 8)
+		if err != nil {
+			return "", false
+		}
+		b.WriteByte(byte(v))
+		i += 3
+	}
+	return b.String(), true
 }
 
 // ShowText is ref or ledger text of one kind as a terminal shows it, in
@@ -225,7 +282,7 @@ func ShowText(kind, s string, ok bool, safe func(rune) bool) string {
 	}
 	if len(s) > showIDMax {
 		sum := sha256.Sum256([]byte(s))
-		b.WriteString("...sha256-" + hex.EncodeToString(sum[:16]))
+		b.WriteString(showIDCut + hex.EncodeToString(sum[:showIDSumHex/2]))
 	}
 	return b.String()
 }
@@ -233,6 +290,13 @@ func ShowText(kind, s string, ok bool, safe func(rune) bool) string {
 // showIDMax is how many bytes of an invalid id ShowID, or of any text
 // ShowText escapes, shows.
 const showIDMax = 128
+
+// showIDCut, then showIDSumHex hex digits of the whole text's SHA-256, follow
+// the first showIDMax bytes of text ShowText cuts.
+const (
+	showIDCut    = "...sha256-"
+	showIDSumHex = 32
+)
 
 // Acquire creates the ref, succeeding only if it does not exist.
 func (l *Lock) Acquire(ctx context.Context, id string) (*Result, error) {
