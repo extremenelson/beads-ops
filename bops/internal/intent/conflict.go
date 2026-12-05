@@ -68,6 +68,7 @@ func (e *Env) doltPull(ctx context.Context) ([]byte, error) {
 	b, err := withLockRetry(ctx, e, "dolt", "pull")
 	switch {
 	case err == nil:
+		e.pulls++
 		e.clearLedgerConflict(start)
 		e.clearPullFailure(ctx, start)
 	case isLedgerConflict(err):

@@ -79,6 +79,9 @@ type Env struct {
 	// ledgerConflict is set once a pull in this command stopped on a merge
 	// conflict that needs a person: later pulls and pushes return it.
 	ledgerConflict error
+	// pulls counts the ledger pulls this command made that succeeded, so a
+	// caller can tell whether a push's retry merged others' writes in (sweep).
+	pulls int
 }
 
 // HoldStore is the part of the clone's state that spans worktrees.
@@ -2098,11 +2101,120 @@ func SweepOnly(ctx context.Context, env *Env, f forge.Forge, dryRun bool, only [
 		}
 	}
 	if len(out.Closed) > 0 && publish {
-		if err := env.pushLedger(ctx); err != nil {
-			failures = append(failures, fmt.Errorf("closed locally; push failed (bops sync pushes it): %w", err))
+		if err := env.pushSwept(ctx, merged, out); err != nil {
+			failures = append(failures, fmt.Errorf("closed locally (and reopened any bead its warnings name); push failed (bops sync pushes it): %w", err))
 		}
 	}
 	return out, errors.Join(failures...)
+}
+
+// pushSwept pushes sweep's closes. A push that pulled first (a retry after a
+// rejected push) may have merged in a landing another machine appended to a
+// bead after sweep's own pull: Dolt merges that landed record and sweep's
+// status=closed cell by cell, with no conflict, leaving a closed bead whose
+// latest landing nobody judged. So after any such pull every bead sweep
+// closed is read again (reopenRelanded), and one reopened is pushed again,
+// until a push pulls nothing or reopens nothing; each round reopens a bead
+// or ends, so it ends. A failed push still re-checks what its pulls merged,
+// and returns its error: bops sync pushes the reopen with the close. One
+// that stopped on a merge conflict re-checks nothing: the ledger is
+// mid-merge, and a person resolves it first.
+func (e *Env) pushSwept(ctx context.Context, merged []sweepCandidate, out *SweepOut) error {
+	for {
+		pulls := e.pulls
+		err := e.pushLedger(ctx)
+		if e.pulls == pulls || isLedgerConflict(err) || !e.reopenRelanded(ctx, merged, out) || err != nil {
+			return err
+		}
+	}
+}
+
+// reopenRelanded reads again each bead sweep closed (merged, listed under
+// out.Closed), under the bead's lock, and reports whether it reopened any.
+// One whose latest landed record is no longer the one sweep closed it on was
+// landed again elsewhere: a closed one goes back to in_progress, keeping
+// that landing for a later sweep to judge (bd update --if-status closed,
+// which also clears closed_at), and moves from closed to pending, with a
+// warning. sweep took bops:landing off after its close, and the merge keeps
+// that removal when the other machine's release left the label as it was,
+// so the reopen puts it back unless a run: label shows a live claim (a hold
+// whose landing is not released yet, which its release labels); without it
+// a later sweep, with no landing ref to find under lock.mode none, would
+// never judge the landing. A bead not closed any more is moved the same
+// way, with a warning only. One that is busy (sweep never waits for a
+// bead), cannot be read, or that bd fails to reopen stays closed but moves
+// from closed to unknown, with a warning naming what to check or run, so
+// the run does not report it closed (and a named one exits 3).
+func (e *Env) reopenRelanded(ctx context.Context, merged []sweepCandidate, out *SweepOut) bool {
+	reopened := false
+	for _, c := range merged {
+		if slices.Contains(out.Closed, c.issue.ID) && e.reopenOne(ctx, c, out) {
+			reopened = true
+		}
+	}
+	return reopened
+}
+
+// reopenOne is reopenRelanded for one bead sweep closed.
+func (e *Env) reopenOne(ctx context.Context, c sweepCandidate, out *SweepOut) bool {
+	id := c.issue.ID
+	unknown := func(w string, err error) bool {
+		e.event("sweep", id, "reopen_check", OutcomeError, "", err)
+		out.Warnings = append(out.Warnings, w)
+		out.Closed = slices.DeleteFunc(out.Closed, func(s string) bool { return s == id })
+		out.Unknown = append(out.Unknown, id)
+		return false
+	}
+	unlock, err := e.lockBead(ctx, "sweep", id, &out.Warnings, 0)
+	if err != nil {
+		return unknown(id+": closed, but could not be checked after the push pulled the ledger, for a landing made elsewhere meanwhile: run bd show "+id+" and reopen it if it landed again: "+lock.Scrub(err.Error()), err)
+	}
+	defer unlock()
+	cur, err := e.show(ctx, id)
+	var landed []ledger.Landed
+	if err == nil {
+		landed, err = cur.Landed()
+	}
+	if err != nil {
+		return unknown(id+": closed, but could not be read again after the push pulled the ledger, to check for a landing made elsewhere meanwhile: run bd show "+id+" and reopen it if it landed again: "+lock.Scrub(err.Error()), err)
+	}
+	if len(landed) == 0 || landed[len(landed)-1] == c.last {
+		return false // still the landing sweep closed on
+	}
+	last := landed[len(landed)-1]
+	again := "landed again elsewhere (latest landed sha " + showSHA(last.SHA) + " via " + lock.Scrub(last.Ref) + ") after sweep closed it"
+	reopened := false
+	if cur.Status == "closed" {
+		args := []string{"update", id, "--status", "in_progress", "--if-status", "closed"}
+		// A claim shown by another run than the one whose landing sweep
+		// closed: that landing's own run: label may still be on the bead.
+		held := slices.ContainsFunc(cur.LabelsWithPrefix("run:"), func(r string) bool { return r != c.last.Run })
+		if !cur.HasLabel("bops:landing") && !held {
+			args = append(args, "--add-label", "bops:landing")
+		}
+		if _, err := e.BD.Run(ctx, args...); err != nil {
+			if strings.Contains(err.Error(), "status mismatch") {
+				// --if-status: someone moved it off closed since the read.
+				out.Warnings = append(out.Warnings, id+": "+again+", and it is no longer closed, so sweep leaves it")
+				out.Closed = slices.DeleteFunc(out.Closed, func(s string) bool { return s == id })
+				out.Pending = append(out.Pending, id)
+				return false
+			}
+			return unknown(id+": "+again+", and sweep could not reopen it: run `bd update "+id+" --status in_progress --add-label bops:landing` (without --add-label if a run: label shows a claim): "+lock.Scrub(err.Error()), err)
+		}
+		reopened = true
+		w := id + ": " + again + ", so sweep reopened it to in_progress, keeping that landing for a later sweep to judge"
+		if held {
+			w = id + ": " + again + ", so sweep reopened it to in_progress, keeping that landing; a run: label shows it held, so a later sweep judges it once that run releases it"
+		}
+		out.Warnings = append(out.Warnings, w)
+		e.event("sweep", id, "reopen", "reopened", "", nil)
+	} else {
+		out.Warnings = append(out.Warnings, id+": "+again+", and it is "+lock.Scrub(cur.Status)+" now, so sweep leaves it")
+	}
+	out.Closed = slices.DeleteFunc(out.Closed, func(s string) bool { return s == id })
+	out.Pending = append(out.Pending, id)
+	return reopened
 }
 
 // sweepGone sorts a bead --only named, pinned to landed sha pin if not "",
