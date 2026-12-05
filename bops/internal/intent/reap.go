@@ -1100,7 +1100,7 @@ func (e *Env) reapOne(ctx context.Context, c StaleClaim, d *ReapDone, warnings *
 		orDash(c.Actor), orDash(ShowRun(c.Run)), c.AgeMinutes, searched)
 	relctx, relcancel := context.WithTimeout(context.WithoutCancel(ctx), releaseClock)
 	defer relcancel()
-	rel, err := releaseKeepingRef(relctx, e, c.ID, "abandoned", note)
+	rel, err := releaseUnderLock(relctx, e, c.ID, "abandoned", note)
 	if rel != nil {
 		warn(rel.Warnings)
 		d.Outcome, d.Detail, d.SavedTo = rel.Outcome, rel.Detail, rel.SavedTo
@@ -1127,14 +1127,15 @@ func (e *Env) reapOne(ctx context.Context, c StaleClaim, d *ReapDone, warnings *
 	return err
 }
 
-// releaseKeepingRef is ReleaseWithText under a bead lock the caller holds,
-// keeping the claim ref until the release's ledger push lands.
-func releaseKeepingRef(ctx context.Context, e *Env, id, reason, text string) (*ReleaseOut, error) {
+// releaseUnderLock is ReleaseWithText under a bead lock the caller holds.
+// As any release of a reason but done, it keeps the claim ref until the
+// release's ledger push lands.
+func releaseUnderLock(ctx context.Context, e *Env, id, reason, text string) (*ReleaseOut, error) {
 	out, err := newRelease(e, id, reason, text, "")
 	if err != nil {
 		return nil, err
 	}
-	out, err = releaseLocked(ctx, e, out, text, true)
+	out, err = releaseLocked(ctx, e, out, text)
 	out.keepText(text)
 	return out, err
 }

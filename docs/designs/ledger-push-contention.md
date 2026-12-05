@@ -92,14 +92,14 @@ It is the fastest claim possible. But every reader listed under Constraints woul
 Today (`intent/ownership.go`, `internal/runstate`, state.json currently version 6):
 
 - `ledger_pending` on a hold means the claim's display write or its push failed; `bops sync` from the same run re-runs the display from the ref and pushes.
-- `release_pending` is used only by `reap`'s releases: the release is written to the local ledger, and the claim ref stays until a push carries it, so no machine sees the ref gone while the remote still shows the claim. A plain `bops release` that hands a bead back pushes and deletes the ref either way: a failed push alone is carried by the next push, but if its local write fails, nothing journals the owed display.
+- `release_pending` marks a release (any reason but `done`, `reap`'s included) written to the local ledger whose claim ref stays until a push carries it, so no machine sees the ref gone while the remote still shows the claim. A release whose local write fails keeps the claim, `ledger_pending`, and fails. (Written before plain `bops release` adopted it: it then deleted the ref either way.)
 - `release --reason done` moves the ref to `landing` and then drops the hold, so if its display write fails nothing repairs it (filed as a bug from the contention measurement).
 
 Under (a):
 
 - A claim whose local display write completes is logged `written` and answers as today; an unpublished claim is the normal case and gets no per-claim flag. `ledger_pending` narrows to "the local write did not complete". The switch-condition count of `pending` against `written` in MULTI-DEV-PLAN §1 then measures only local failures, not push contention, which moves to `land` and `release`; the condition is restated over their push events (step 4).
 - Whether the ledger is published needs no new bops state: any push carries everything, and Dolt knows whether local `main` is ahead of the remote-tracking branch. bd 1.3.4 has no ahead/behind command as such (`bd vc status` gives branch and commit only), `bd sql` is not supported in embedded mode, and `bd diff HEAD origin/main` compares issue rows only, so it misses a label-only or comment-only commit. `bd federation status --json` does it: it fetches each Dolt remote and counts `LocalAhead` and `LocalBehind` against its tracking branch, plus `pendingChanges` (uncommitted rows), and keeps the last counts with `Reachable: false` when the fetch fails. Built in step 4: `status` and `doctor` both spend that fetch, under `lock.mode ref` only, and say when the counts are from the last pull or fetch instead.
-- `release_pending` and every release path are unchanged. The done-display bug and the plain hand-back gap above are independent of this design; their fix (likely a given hold entry with `ledger_pending` that `sync` finishes, as `runstate.Entry.Given()` already supports) does not wait on it, nor it on them.
+- `release_pending` and every release path are unchanged. The done-display bug and the plain hand-back gap above were independent of this design and have since been fixed apart from it: the done display through a given hold that owes it (`release_pending` with `ledger_pending`), the plain hand-back through `release_pending` on the live ref, as `reap` had it.
 - `lock.mode none` keeps its push: there the ledger is the only record of a claim.
 
 ## Risks

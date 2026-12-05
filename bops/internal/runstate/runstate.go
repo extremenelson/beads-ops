@@ -163,7 +163,8 @@ func (h *Held) UnmarshalJSON(b []byte) error {
 // run's live holds as stranded, so it refuses the file instead.
 //
 // Version 6 adds release_pending to a hold: a release written to the local
-// ledger whose push has not landed (reap's). A bops before it would read
+// ledger whose push has not landed (reap's at first; now any release but
+// done). A bops before it would read
 // such a hold as a live claim, show it again and heartbeat it, and drop the
 // flag on its next write, so it refuses the file instead.
 const stateVersion = 6

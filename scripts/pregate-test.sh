@@ -27,7 +27,10 @@ tests=0 fails=0 rc=0
 if ((${#pkgs[@]})); then
   log=$(mktemp)
   # -v prints a --- PASS/FAIL line per top-level test, which the count reads.
-  (cd bops && go test -count=1 -v $(printf '%s\n' "${pkgs[@]}" | sort -u)) >"$log" 2>&1
+  # -timeout 40m as CI's: internal/intent alone runs near go test's default
+  # 10m on a loaded machine, and a timeout there fails the lane with no test
+  # failed.
+  (cd bops && go test -count=1 -timeout 40m -v $(printf '%s\n' "${pkgs[@]}" | sort -u)) >"$log" 2>&1
   go_rc=$?
   grep -E '^(---|ok|FAIL|panic:)' "$log"
   ((go_rc)) && { tail -40 "$log"; rc=$go_rc; }
