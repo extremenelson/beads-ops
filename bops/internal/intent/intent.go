@@ -357,7 +357,8 @@ func (e *Env) finishGivenOff(ctx context.Context, cmd string, h cloneHold, op, t
 // finishRelease finishes a release of id whose ref delete never completed,
 // as sync would, before a command acts on the bead: such a hold was given
 // away, and treating it as held would take the bead back (bops-yph). A
-// release whose ledger push has not landed (reap's) is pushed first, and its
+// release whose ledger push has not landed (any release but done, reap's
+// included) is pushed first, and its
 // ref deleted only once the push has. A release --reason done that is still
 // pending (its ref is landing) has its display written if owed, then pushed,
 // and only its hold dropped: the landing ref stays for sweep. So is one that

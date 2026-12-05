@@ -1676,7 +1676,7 @@ func releaseWithText(ctx context.Context, env *Env, id, reason, text, op string)
 		return out.fail(err)
 	}
 	defer unlock()
-	return releaseLocked(ctx, env, out, text, false)
+	return releaseLocked(ctx, env, out, text)
 }
 
 // newRelease checks a release's arguments and derives its op id.
@@ -1697,12 +1697,16 @@ func newRelease(env *Env, id, reason, text, op string) (*ReleaseOut, error) {
 	return &ReleaseOut{ID: id, Reason: reason, Warnings: []string{}, OpID: op}, nil
 }
 
-// releaseLocked is a release once the bead's lock is held. With keepRef a
-// release whose ledger push fails keeps the claim ref, marked release pending
-// in the journal, until a later push lands (finishRelease, sync); a local
+// releaseLocked is a release once the bead's lock is held. A release of a
+// reason other than done, with a ledger remote and a claim ref, keeps that
+// ref, marked release pending in the journal, until its ledger push lands
+// (finishRelease: sync, or the next command on the bead), so no other
+// machine meets a remote ledger showing the claim with no ref; a local
 // ledger write that fails keeps the claim, ledger pending, and is an error.
-// Without it the ref is deleted either way and sync pushes the ledger later.
-func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, keepRef bool) (*ReleaseOut, error) {
+// A done release keeps its ref as a landing (releaseDone). Otherwise (no
+// ledger remote, no ref, lock.mode none) the ref, if any, is deleted and
+// sync pushes the ledger later.
+func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string) (*ReleaseOut, error) {
 	id, reason, op := out.ID, out.Reason, out.OpID
 	sop, stext := "", ""
 	if reason == "done" {
@@ -1710,6 +1714,9 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 	}
 	finished, lost, err := env.settleReleaseAs(ctx, "release", id, sop, stext)
 	if err != nil {
+		if env.replayPendingRelease(ctx, out, text, err) {
+			return out, nil
+		}
 		return out.fail(err)
 	}
 	if h, ok := env.cloneHoldFor(id); ok && h.entry.Given() && env.LockOff && env.Lock != nil {
@@ -1772,7 +1779,7 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 			var err error
 			if cur, err = env.show(ctx, id); err != nil && reason == "done" {
 				return out.fail(err)
-			} // for another reason a failed read is not closed, and releaseDisplay warns
+			} // for another reason a failed read is not closed, and releaseDisplay warns (a legacy hold has no ref to keep)
 			if cur != nil {
 				if done, err := env.releaseByLedgerStatus(ctx, out, text, cur, ""); done || err != nil {
 					return out, err
@@ -1792,7 +1799,7 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 			out.Warnings = append(out.Warnings, w)
 		}
 	}
-	if keepRef && publish && !env.LockOff && !entry.Legacy() && reason != "done" && env.Store != nil {
+	if publish && !env.LockOff && !entry.Legacy() && reason != "done" && env.Store != nil {
 		if err := env.releaseDisplay(ctx, id, reason, text, op, false); err != nil {
 			// Not released: the claim stands, and sync shows it again.
 			env.setLedgerPending(id, true)
@@ -1809,12 +1816,7 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 		out.committed = true // the text is in the local ledger; the push carries it
 		if err := env.pushLedger(ctx); err != nil {
 			out.Outcome, out.LedgerPending, out.RefPending = OutcomeReleased, true, true
-			if isLedgerConflict(err) {
-				// bops sync fails the same way until a person resolves it.
-				out.Warnings = append(out.Warnings, "ledger push pending: the claim ref stays until it lands, and the ledger is stuck until a person resolves it; after that bops sync from this checkout pushes it and then deletes the ref: "+lock.Scrub(err.Error()))
-			} else {
-				out.Warnings = append(out.Warnings, "ledger push pending: the claim ref stays until it lands; bops sync from this checkout pushes it and then deletes the ref: "+lock.Scrub(err.Error()))
-			}
+			out.Warnings = append(out.Warnings, releasePushPending(err))
 			env.event("release", id, "ledger", "pending", sha, err)
 			return out, nil
 		}
@@ -1862,6 +1864,60 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 	}
 	env.event("release", id, "ref_delete", out.Outcome, sha, nil)
 	return out, nil
+}
+
+// releasePushPending is the warning of a release whose ledger push failed
+// and whose claim ref stays, release pending, until a push lands.
+func releasePushPending(err error) string {
+	if isLedgerConflict(err) {
+		// bops sync fails the same way until a person resolves it.
+		return "ledger push pending: the claim ref stays until it lands, and the ledger is stuck until a person resolves it; after that bops sync from this checkout pushes it and then deletes the ref: " + lock.Scrub(err.Error())
+	}
+	return "ledger push pending: the claim ref stays until it lands; bops sync from this checkout pushes it and then deletes the ref: " + lock.Scrub(err.Error())
+}
+
+// replayPendingRelease answers a repeat of a release, other than done, that
+// is still pending because its ledger push fails again (err, from
+// settleReleaseAs, or a ref read that cannot reach the remote) on this
+// run's own hold. The pending release is this
+// run's latest bops:released
+// comment on this machine's ledger, written before its hold was marked: when
+// that comment carries the repeat's op and reason, only its push is owed, so
+// the repeat answers released, replayed, with the claim ref still pending,
+// rather than fail. An earlier comment with the same op (an earlier hold's
+// release, the op being derived from run, reason and text) never stands in.
+// Text the recorded release lacks is saved, as replayRelease saves it. It
+// reports whether it answered.
+func (e *Env) replayPendingRelease(ctx context.Context, out *ReleaseOut, text string, err error) bool {
+	pushOwed := errors.Is(err, errReleasePush) || lock.CodeOf(err) == lock.CodeUnreachable // offline, the ref read fails before the push
+	if out.Reason == "done" || !pushOwed || errors.Is(err, errDoneUnfinished) {
+		return false
+	}
+	if h, ok := e.Run.Held[out.ID]; !ok || !h.ReleasePending { // another run's pending hold of the bead in this clone
+		return false
+	}
+	comments, cerr := e.comments(ctx, out.ID)
+	if cerr != nil {
+		out.Warnings = append(out.Warnings, "earlier releases not checked for op "+out.OpID+": "+lock.Scrub(cerr.Error()))
+		return false
+	}
+	var last *recordedOp
+	for _, c := range comments {
+		if k, f := eventFields(c.Text); k == evReleased && f["run"] == e.Run.ID {
+			last = &recordedOp{comment: c, fields: f}
+		}
+	}
+	if last == nil || last.fields["op"] != out.OpID || last.fields["reason"] != out.Reason {
+		return false
+	}
+	out.Outcome, out.Replayed, out.Detail = OutcomeReleased, true, replayNote(out.OpID)
+	out.LedgerPending, out.RefPending = true, true
+	if !out.markTextMissing(text, last.comment.Text) {
+		out.committed = true
+	}
+	out.Warnings = append(out.Warnings, releasePushPending(err))
+	e.event("release", out.ID, "op", "replayed", "", nil)
+	return true
 }
 
 // releaseByLedgerStatus is the release's check of the bead's ledger status,
@@ -2116,13 +2172,22 @@ func (e *Env) replayRelease(ctx context.Context, id, op, text string, out *Relea
 		return false
 	}
 	out.Outcome, out.Replayed, out.Detail = OutcomeReleased, true, replayNote(op)
-	if text != "" && !strings.Contains(strings.TrimSpace(rec.comment.Text), "\n") {
-		out.textMissing = true
-		out.Warnings = append(out.Warnings, "recorded earlier without this text, which is not on the ledger; it is saved to a file (saved_to)")
-	}
+	out.markTextMissing(text, rec.comment.Text)
 	e.event("release", id, "op", "replayed", "", nil)
 	// The first run's ledger push may have failed: publish again.
 	e.republish(ctx, &out.Warnings)
+	return true
+}
+
+// markTextMissing marks a replay whose text the recorded release, comment,
+// was written without: that text is not on the ledger, so it is saved
+// (keepText). It reports whether it marked it.
+func (o *ReleaseOut) markTextMissing(text, comment string) bool {
+	if text == "" || strings.Contains(strings.TrimSpace(comment), "\n") {
+		return false
+	}
+	o.textMissing = true
+	o.Warnings = append(o.Warnings, "recorded earlier without this text, which is not on the ledger; it is saved to a file (saved_to)")
 	return true
 }
 
@@ -2274,7 +2339,7 @@ func (e *Env) verifyHold(ctx context.Context, id, reason, text string, entry run
 	cur, err := e.show(ctx, id)
 	if err != nil {
 		if reason != "done" {
-			return live, false, nil // not read closed; releaseDisplay warns on the ledger
+			return live, false, nil // not read closed; releaseDisplay's read fails too, and the release with it (the claim kept, ledger pending)
 		}
 		_, err = out.fail(err)
 		return "", true, err

@@ -117,56 +117,67 @@ func TestBadOpIDIsRefusedBeforeAnyCall(t *testing.T) {
 	}
 }
 
-// A release whose push was rejected, or whose answer was lost, is retried:
-// the retry writes nothing and answers released.
+// A release whose push was rejected is retried: the retry writes nothing and
+// answers released.
 func TestReleaseRetriedAfterItLandedIsANoOp(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		lose func(*rig)
-	}{
-		{"push rejected", func(a *rig) { rejectPushes(a.bd, 100) }},
-		{"answer lost", func(a *rig) {
-			a.env.BD = &loseAnswer{fakeBD: a.bd, n: 1, match: func(args []string) bool {
-				return isCommentAdd(args) && args[3] == "-f"
-			}}
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			remote, bd := bareRemote(t), newBD()
-			bd.add("x-1")
-			a := client(t, remote, "A", bd)
-			mustClaim(t, a, "x-1")
-			tc.lose(a)
-			text := "BLOCKER: waiting on a key"
-			if out, err := intent.ReleaseWithText(bg, a.env, "x-1", "blocked", text); err != nil || out.Outcome != intent.OutcomeReleased {
-				t.Fatalf("first: %+v, %v", out, err)
-			}
-			bd.fail = nil
-			a.env.BD = bd
-			before, pushes := len(bd.calls), bd.count("dolt push")
-			out, err := intent.ReleaseWithText(bg, a.env, "x-1", "blocked", text)
-			if err != nil || out.Outcome != intent.OutcomeReleased || !out.Replayed || out.Reason != "blocked" || out.Negative() {
-				t.Fatalf("retry: %+v, %v", out, err)
-			}
-			if w := writeCalls(bd.calls[before:]); len(w) != 0 {
-				t.Errorf("retry wrote: %v", w)
-			}
-			// The first run's push may never have happened: the retry publishes.
-			if bd.count("dolt push") == pushes || out.LedgerPending {
-				t.Errorf("retry did not publish: %+v", out)
-			}
-			if n := countPrefix(bd.beads["x-1"].Comments, "bops:released "); n != 1 {
-				t.Errorf("released comments = %d: %v", n, bd.beads["x-1"].Comments)
-			}
-			// Another reason, even under the same op id, is not this release.
-			if out, err := intent.ReleaseOp(bg, a.env, "x-1", "scope", text, out.OpID); err != nil || out.Outcome != intent.OutcomeRefused || out.Replayed {
-				t.Fatalf("same op, other reason: %+v, %v", out, err)
-			}
-			// Another reason is another operation, refused as before.
-			if out, err := intent.Release(bg, a.env, "x-1", "scope"); err != nil || out.Outcome != intent.OutcomeRefused || out.Replayed {
-				t.Fatalf("other reason: %+v, %v", out, err)
-			}
-		})
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	rejectPushes(bd, 100)
+	text := "BLOCKER: waiting on a key"
+	if out, err := intent.ReleaseWithText(bg, a.env, "x-1", "blocked", text); err != nil || out.Outcome != intent.OutcomeReleased {
+		t.Fatalf("first: %+v, %v", out, err)
+	}
+	bd.fail = nil
+	before, pushes := len(bd.calls), bd.count("dolt push")
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "blocked", text)
+	if err != nil || out.Outcome != intent.OutcomeReleased || !out.Replayed || out.Reason != "blocked" || out.Negative() {
+		t.Fatalf("retry: %+v, %v", out, err)
+	}
+	if w := writeCalls(bd.calls[before:]); len(w) != 0 {
+		t.Errorf("retry wrote: %v", w)
+	}
+	// The first run's push never landed: the retry publishes.
+	if bd.count("dolt push") == pushes || out.LedgerPending {
+		t.Errorf("retry did not publish: %+v", out)
+	}
+	if n := countPrefix(bd.beads["x-1"].Comments, "bops:released "); n != 1 {
+		t.Errorf("released comments = %d: %v", n, bd.beads["x-1"].Comments)
+	}
+	// Another reason, even under the same op id, is not this release.
+	if out, err := intent.ReleaseOp(bg, a.env, "x-1", "scope", text, out.OpID); err != nil || out.Outcome != intent.OutcomeRefused || out.Replayed {
+		t.Fatalf("same op, other reason: %+v, %v", out, err)
+	}
+	// Another reason is another operation, refused as before.
+	if out, err := intent.Release(bg, a.env, "x-1", "scope"); err != nil || out.Outcome != intent.OutcomeRefused || out.Replayed {
+		t.Fatalf("other reason: %+v, %v", out, err)
+	}
+}
+
+// A release whose ledger write's answer was lost has not happened as far as
+// bops knows: the claim and its ref stay, ledger pending, and the text is
+// saved. Its retry runs in full, since the hold remains, and releases.
+func TestReleaseWhoseWriteAnswerWasLostKeepsTheClaim(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	a.env.BD = &loseAnswer{fakeBD: bd, n: 1, match: func(args []string) bool {
+		return isCommentAdd(args) && args[3] == "-f"
+	}}
+	text := "BLOCKER: waiting on a key"
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "blocked", text)
+	if err == nil || out.SavedTo == "" || liveSHA(t, a, "x-1") == "" {
+		t.Fatalf("first: %+v, %v; ref %q", out, err, liveSHA(t, a, "x-1"))
+	}
+	if e, ok := a.store.Entry("x-1"); !ok || e.ReleasePending || !e.LedgerPending {
+		t.Fatalf("journal = %+v, %v; want the claim kept, ledger pending", e, ok)
+	}
+	a.env.BD = bd
+	out, err = intent.ReleaseWithText(bg, a.env, "x-1", "blocked", text)
+	if err != nil || out.Outcome != intent.OutcomeReleased || out.Replayed || out.LedgerPending || liveSHA(t, a, "x-1") != "" {
+		t.Fatalf("retry: %+v, %v; ref %q", out, err, liveSHA(t, a, "x-1"))
 	}
 }
 
@@ -423,7 +434,8 @@ func TestReleaseRetriedAfterAPendingDeleteIsReplayed(t *testing.T) {
 	}
 }
 
-// A replayed release whose push is still rejected says so, and saves no text.
+// A replayed release whose push is still rejected says so, keeps its claim
+// ref pending, and saves no text.
 func TestReleaseReplayWithARejectedPushIsAWarning(t *testing.T) {
 	remote, bd := bareRemote(t), newBD()
 	bd.add("x-1")
@@ -435,7 +447,7 @@ func TestReleaseReplayWithARejectedPushIsAWarning(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "blocked", text)
-	if err != nil || !out.Replayed || out.LedgerPending || out.SavedTo != "" || !strings.Contains(strings.Join(out.Warnings, ";"), "not published") {
+	if err != nil || !out.Replayed || !out.LedgerPending || !out.RefPending || out.SavedTo != "" || !strings.Contains(strings.Join(out.Warnings, ";"), "ledger push pending") {
 		t.Fatalf("%+v, %v", out, err)
 	}
 }
