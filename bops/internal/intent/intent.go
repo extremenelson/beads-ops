@@ -1929,9 +1929,19 @@ type SweepOut struct {
 	// closes the bead only through that landing; the bare id when that sha is
 	// not a lowercase hex commit id (ledger text, so not offered to a shell).
 	WouldCloseOnly []string `json:"would_close_only"`
-	Pending        []string `json:"pending"`
-	Unknown        []string `json:"unknown"`
-	Warnings       []string `json:"warnings,omitempty"`
+	// Pending lists landings sweep leaves this run: the merge request has not
+	// merged yet (no warning), or the bead changed since it was read (a
+	// warning says how; one that is no longer a landing stays until it is).
+	Pending []string `json:"pending"`
+	// NeedsLead lists landings no merge request will merge (land --forge
+	// none: the latest landed ref is a commit or note: ref) that are
+	// released (the landed run's landing ref, or with no ref the
+	// bops:landing label). Sweep never closes them and a lead does, so a
+	// caller polling Pending for merges does not wait on them. One held, or
+	// claimed again since it landed, is under Pending with a warning.
+	NeedsLead []string `json:"needs_lead"`
+	Unknown   []string `json:"unknown"`
+	Warnings  []string `json:"warnings,omitempty"`
 	// InvalidIDs lists the in-progress beads left out because their id is not
 	// a valid bead id, up to InvalidIDsMax of them, as stale, status, reap and
 	// gc do. They never change the exit status.
@@ -1976,10 +1986,11 @@ func Sweep(ctx context.Context, env *Env, f forge.Forge, dryRun bool) (*SweepOut
 // does, again at real-run time (the pull, the forge's merge state, the re-read
 // under the bead lock). One landed again since its pin, or that is not an
 // in-progress landing any more, is listed under pending with a warning,
-// unless it is closed already (a warning only). A real run that leaves a
-// named bead under pending or unknown is negative.
+// unless it is closed already (a warning only); one whose latest landing has
+// no merge request is listed under needs_lead. A real run that leaves a named
+// bead under pending, needs_lead or unknown is negative.
 func SweepOnly(ctx context.Context, env *Env, f forge.Forge, dryRun bool, only []string) (*SweepOut, error) {
-	out := &SweepOut{DryRun: dryRun, Closed: []string{}, WouldClose: []string{}, WouldCloseOnly: []string{}, Pending: []string{}, Unknown: []string{}, InvalidIDs: []InvalidID{}}
+	out := &SweepOut{DryRun: dryRun, Closed: []string{}, WouldClose: []string{}, WouldCloseOnly: []string{}, Pending: []string{}, NeedsLead: []string{}, Unknown: []string{}, InvalidIDs: []InvalidID{}}
 	named, pins, err := parsePinned(only, onlyPin{"sha", "a landed sha after @ (7 to 64 lowercase hex digits)", hexSHA.MatchString})
 	if err != nil {
 		return out, err
@@ -2009,7 +2020,7 @@ func SweepOnly(ctx context.Context, env *Env, f forge.Forge, dryRun bool, only [
 	if err != nil {
 		return nil, err
 	}
-	merged := []sweepCandidate{}
+	merged, noMR := []sweepCandidate{}, []sweepCandidate{}
 	invalid := newCappedInvalidSet()
 	found := map[string]bool{} // named ids among the landings listed
 	for k := range issues {
@@ -2043,10 +2054,10 @@ func SweepOnly(ctx context.Context, env *Env, f forge.Forge, dryRun bool, only [
 			out.Warnings = append(out.Warnings, i.ID+": latest landed sha "+showSHA(last.SHA)+" is not "+pin+" that --only named, so sweep does not close it; run sweep --dry-run again")
 			continue
 		}
-		if k := landRefKind(last.Ref); k == refCommit || k == refNote {
-			// No merge request will ever merge: a lead closes it.
-			out.Pending = append(out.Pending, i.ID)
-			out.Warnings = append(out.Warnings, i.ID+" landed with no merge request ("+lock.Scrub(last.Ref)+"): sweep never closes it; a lead closes it with bd close, then bops gc deletes its ref")
+		if noMergeRequest(last.Ref) {
+			// No merge request will ever merge: a lead closes it, once it
+			// is released (sorted below, from its claim ref).
+			noMR = append(noMR, sweepCandidate{i, last})
 			continue
 		}
 		switch f.IsMerged(ctx, last.Ref) {
@@ -2070,26 +2081,27 @@ func SweepOnly(ctx context.Context, env *Env, f forge.Forge, dryRun bool, only [
 	if !dryRun {
 		defer func() { // after sweepOne has sorted every named bead
 			for _, id := range named {
-				if slices.Contains(out.Pending, id) || slices.Contains(out.Unknown, id) {
+				if slices.Contains(out.Pending, id) || slices.Contains(out.NeedsLead, id) || slices.Contains(out.Unknown, id) {
 					out.namedLeft++
 				}
 			}
 		}()
 	}
-	if len(merged) == 0 {
+	if len(merged)+len(noMR) == 0 {
 		return out, nil
 	}
 	refs := map[string]lock.Ref{} // with the lock off, every bead takes the no-ref path
 	if !env.LockOff {
-		if err := env.Lock.Fetch(ctx); err != nil {
+		err := env.Lock.Fetch(ctx)
+		var seen []lock.Ref
+		if err == nil {
+			seen, err = env.Lock.Seen(ctx)
+		}
+		if err != nil {
 			for _, c := range merged {
 				out.Unknown = append(out.Unknown, c.issue.ID)
 			}
-			return out, err
-		}
-		seen, err := env.Lock.Seen(ctx)
-		if err != nil {
-			for _, c := range merged {
+			for _, c := range noMR {
 				out.Unknown = append(out.Unknown, c.issue.ID)
 			}
 			return out, err
@@ -2097,6 +2109,9 @@ func SweepOnly(ctx context.Context, env *Env, f forge.Forge, dryRun bool, only [
 		for _, r := range seen {
 			refs[r.ID] = r // looked up only by a candidate's id, which is valid
 		}
+	}
+	for _, c := range noMR {
+		sortNoMergeRequest(c, refs, out)
 	}
 	var failures []error
 	for _, c := range merged {
@@ -2188,11 +2203,12 @@ func (e *Env) reopenOne(ctx context.Context, c sweepCandidate, out *SweepOut) bo
 	last := landed[len(landed)-1]
 	again := "landed again elsewhere (latest landed sha " + showSHA(last.SHA) + " via " + lock.Scrub(last.Ref) + ") after sweep closed it"
 	reopened := false
+	landing := false // a landing now, not held or claimed again
+	// A claim shown by another run than the one whose landing sweep
+	// closed: that landing's own run: label may still be on the bead.
+	held := slices.ContainsFunc(cur.LabelsWithPrefix("run:"), func(r string) bool { return r != c.last.Run })
 	if cur.Status == "closed" {
 		args := []string{"update", id, "--status", "in_progress", "--if-status", "closed"}
-		// A claim shown by another run than the one whose landing sweep
-		// closed: that landing's own run: label may still be on the bead.
-		held := slices.ContainsFunc(cur.LabelsWithPrefix("run:"), func(r string) bool { return r != c.last.Run })
 		if !cur.HasLabel("bops:landing") && !held {
 			args = append(args, "--add-label", "bops:landing")
 		}
@@ -2206,7 +2222,7 @@ func (e *Env) reopenOne(ctx context.Context, c sweepCandidate, out *SweepOut) bo
 			}
 			return unknown(id+": "+again+", and sweep could not reopen it: run `bd update "+id+" --status in_progress --add-label bops:landing` (without --add-label if a run: label shows a claim): "+lock.Scrub(err.Error()), err)
 		}
-		reopened = true
+		reopened, landing = true, !held
 		w := id + ": " + again + ", so sweep reopened it to in_progress, keeping that landing for a later sweep to judge"
 		if held {
 			w = id + ": " + again + ", so sweep reopened it to in_progress, keeping that landing; a run: label shows it held, so a later sweep judges it once that run releases it"
@@ -2215,10 +2231,47 @@ func (e *Env) reopenOne(ctx context.Context, c sweepCandidate, out *SweepOut) bo
 		e.event("sweep", id, "reopen", "reopened", "", nil)
 	} else {
 		out.Warnings = append(out.Warnings, id+": "+again+", and it is "+lock.Scrub(cur.Status)+" now, so sweep leaves it")
+		landing = cur.Status == "in_progress" && cur.HasLabel("bops:landing") && !held
 	}
 	out.Closed = slices.DeleteFunc(out.Closed, func(s string) bool { return s == id })
+	if landing && noMergeRequest(last.Ref) {
+		// Landed again with no merge request: a later sweep would list it
+		// under needs_lead too, so a caller polling pending never waits on it.
+		out.NeedsLead = append(out.NeedsLead, id)
+		out.Warnings = append(out.Warnings, needsLeadWarning(id, last.Ref))
+		return reopened
+	}
 	out.Pending = append(out.Pending, id)
 	return reopened
+}
+
+// sortNoMergeRequest lists a landing no merge request will merge under
+// needs_lead while it is released, judged as sweepOne judges a merged one:
+// its claim ref the landing ref of the run that landed it, or, with no ref,
+// labelled bops:landing. Otherwise (held before its release, resumed or
+// claimed again since) it is being worked on, and is listed under pending.
+func sortNoMergeRequest(c sweepCandidate, refs map[string]lock.Ref, out *SweepOut) {
+	id := c.issue.ID
+	ref, found := refs[id]
+	if found && ref.State == lock.StateLanding && ref.Run == c.last.Run || !found && c.issue.HasLabel("bops:landing") {
+		out.NeedsLead = append(out.NeedsLead, id)
+		out.Warnings = append(out.Warnings, needsLeadWarning(id, c.last.Ref))
+		return
+	}
+	out.Pending = append(out.Pending, id)
+	out.Warnings = append(out.Warnings, id+" landed with no merge request ("+lock.Scrub(c.last.Ref)+") but is held, or claimed again since, so sweep leaves it; once it is released done, a lead closes it")
+}
+
+// needsLeadWarning is the warning for a landing sweep lists under needs_lead.
+func needsLeadWarning(id, ref string) string {
+	return id + " landed with no merge request (" + lock.Scrub(ref) + "): sweep never closes it; a lead closes it with bd close, then bops gc deletes its ref"
+}
+
+// noMergeRequest reports a landed ref no merge request will ever merge: a
+// commit or note: ref, as land --forge none records.
+func noMergeRequest(ref string) bool {
+	k := landRefKind(ref)
+	return k == refCommit || k == refNote
 }
 
 // sweepGone sorts a bead --only named, pinned to landed sha pin if not "",

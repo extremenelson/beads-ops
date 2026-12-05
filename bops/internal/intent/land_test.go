@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -373,7 +374,7 @@ func TestLandWithNoMergeRequestIsClosedByALeadAndCollectedByGC(t *testing.T) {
 			a.env.Lock.Now = nil
 			for _, dry := range []bool{true, false} {
 				sw, err := intent.Sweep(bg, a.env, mergedForge{}, dry)
-				if err != nil || len(sw.WouldClose)+len(sw.Closed) != 0 || strings.Join(sw.Pending, ",") != "x-1" ||
+				if err != nil || len(sw.WouldClose)+len(sw.Closed)+len(sw.Pending) != 0 || strings.Join(sw.NeedsLead, ",") != "x-1" ||
 					!strings.Contains(strings.Join(sw.Warnings, ";"), "a lead closes it with bd close, then bops gc") {
 					t.Fatalf("sweep (dry %v) must leave it for a lead: %+v, %v", dry, sw, err)
 				}
@@ -423,4 +424,63 @@ func TestLandingAPRAfterANoteLetsSweepCloseIt(t *testing.T) {
 			}
 		})
 	}
+}
+
+// landedWithNote claims x-1 and lands it with --forge none and a note: ref,
+// held (not released yet).
+func landedWithNote(t *testing.T) (*rig, *fakeBD) {
+	t.Helper()
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	commit(t, a.dir)
+	head := git(t, a.dir, "rev-parse", "HEAD")
+	if out, err := intent.Land(bg, a.env, "x-1", intent.LandOpts{Ref: "note:rotated-the-key", SHA: head, NoForge: true}); err != nil || out.Outcome != intent.OutcomeLanded {
+		t.Fatalf("land: %+v, %v", out, err)
+	}
+	return a, bd
+}
+
+// sweep judges a no merge request landing from its claim ref, as it does a
+// merged one, not from the ledger label alone: held before its release, it
+// is pending; released done, it is needs_lead even while its ledger display
+// (bops:landing) is still owed; resumed since, it is pending even while a
+// stale ledger still shows bops:landing.
+func TestSweepSortsANoMergeRequestLandingByItsClaimRef(t *testing.T) {
+	t.Run("held", func(t *testing.T) {
+		a, _ := landedWithNote(t)
+		out, err := intent.Sweep(bg, a.env, mergedForge{}, true)
+		if err != nil || !slices.Equal(out.Pending, []string{"x-1"}) || len(out.NeedsLead) != 0 {
+			t.Fatalf("%+v, %v", out, err)
+		}
+	})
+	t.Run("released, display owed", func(t *testing.T) {
+		a, bd := landedWithNote(t)
+		if rel, err := intent.Release(bg, a.env, "x-1", "done"); err != nil || rel.Outcome != intent.OutcomeReleased {
+			t.Fatalf("release: %+v, %v", rel, err)
+		}
+		bd.beads["x-1"].Labels = []string{"run:" + a.env.Lock.Run} // a ledger that has not taken the display yet
+		out, err := intent.Sweep(bg, a.env, mergedForge{}, true)
+		if err != nil || !slices.Equal(out.NeedsLead, []string{"x-1"}) || len(out.Pending) != 0 {
+			t.Fatalf("%+v, %v", out, err)
+		}
+	})
+	t.Run("resumed, stale label", func(t *testing.T) {
+		a, bd := landedWithNote(t)
+		if rel, err := intent.Release(bg, a.env, "x-1", "done"); err != nil || rel.Outcome != intent.OutcomeReleased {
+			t.Fatalf("release: %+v, %v", rel, err)
+		}
+		if out, err := intent.ClaimResume(bg, a.env, "x-1"); err != nil || out.Outcome != intent.OutcomeClaimed {
+			t.Fatal(out, err)
+		}
+		bd.beads["x-1"].Labels = []string{"bops:landing"} // a stale replica's view
+		out, err := intent.Sweep(bg, a.env, mergedForge{}, true)
+		if err != nil || !slices.Equal(out.Pending, []string{"x-1"}) || len(out.NeedsLead) != 0 {
+			t.Fatalf("%+v, %v", out, err)
+		}
+		if !strings.Contains(strings.Join(out.Warnings, ";"), "x-1 landed with no merge request (note:rotated-the-key) but is held, or claimed again since") {
+			t.Errorf("warnings = %q", out.Warnings)
+		}
+	})
 }
