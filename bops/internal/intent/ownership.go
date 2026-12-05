@@ -777,8 +777,12 @@ func claimLocked(ctx context.Context, env *Env, id string, force bool, from *str
 	if force {
 		name = "claim --force"
 	}
-	if err := env.finishGivenOff(ctx, name, id, "", "", &out.Warnings); err != nil {
-		return out.fail(err)
+	if env.LockOff && env.Lock != nil {
+		if h, ok := env.givenHold(id); ok {
+			if _, err := env.finishGivenOff(ctx, name, h, "", "", &out.Warnings); err != nil {
+				return out.fail(err)
+			}
+		}
 	}
 	if _, err := env.finishRelease(ctx, "claim", id); err != nil {
 		return out.fail(err)
@@ -1536,21 +1540,92 @@ func (o *ReleaseOut) fail(err error) (*ReleaseOut, error) {
 	return o, err
 }
 
-// holdFor finds a hold this run may act on: its own, or one stranded by a
-// removed worktree of this clone. A live sibling worktree's hold is not.
-func (e *Env) holdFor(id string) (runstate.Entry, bool) {
+// cloneHoldFor finds a hold this run may act on, with the run that has it,
+// so what is then done to it (finishGivenOff, dropHold) is done to that
+// hold and no other run's: its own, or one stranded by a removed worktree
+// of this clone, a given one before one that is not (the release lock.mode
+// ref left owing, which a release finishes first). A live sibling
+// worktree's hold is not one.
+func (e *Env) cloneHoldFor(id string) (cloneHold, bool) {
 	if h, ok := e.Run.Held[id]; ok {
-		return h, true
+		return cloneHold{id: id, run: e.Run.ID, entry: h}, true
 	}
 	if e.Store == nil {
-		return runstate.Entry{}, false
+		return cloneHold{}, false
 	}
+	var found cloneHold
 	for _, h := range e.Store.Holds() {
-		if h.ID == id && h.Stranded {
-			return h.Entry, true
+		if h.ID != id || !h.Stranded {
+			continue
+		}
+		c := cloneHold{id: h.ID, run: h.Run, worktree: h.Worktree, name: h.Name, stranded: true, entry: h.Entry}
+		if h.Entry.Given() {
+			return c, true
+		}
+		if found.id == "" {
+			found = c
 		}
 	}
-	return runstate.Entry{}, false
+	return found, found.id != ""
+}
+
+// givenHold finds the hold of id lock.mode ref left given away in this
+// clone, which claim, note and land finish first (finishReleaseOrWarn): this
+// run's when it holds id, given or not; otherwise a given one of another
+// run, a stranded worktree's before a live one's. A live run's hold that is
+// not given is never it: that run still holds the bead.
+func (e *Env) givenHold(id string) (cloneHold, bool) {
+	if h, ok := e.Run.Held[id]; ok {
+		return cloneHold{id: id, run: e.Run.ID, entry: h}, h.Given()
+	}
+	if e.Store == nil {
+		return cloneHold{}, false
+	}
+	var live cloneHold
+	for _, h := range e.Store.Holds() {
+		if h.ID != id || !h.Entry.Given() {
+			continue
+		}
+		c := cloneHold{id: h.ID, run: h.Run, worktree: h.Worktree, name: h.Name, stranded: h.Stranded, entry: h.Entry}
+		if h.Stranded {
+			return c, true
+		}
+		if live.id == "" {
+			live = c
+		}
+	}
+	return live, live.id != ""
+}
+
+// dropHold forgets h's hold, of its own run only: another run of this clone
+// holding the same bead (a live sibling beside a stranded hold) keeps its.
+func (e *Env) dropHold(h cloneHold) error {
+	if e.Store != nil {
+		return e.Store.DropOf(h.run, h.id)
+	}
+	return e.Lock.Journal.Drop(h.id)
+}
+
+// dropGivenBeside forgets, once h's owed done display is written over the
+// claim h made, every other run's given hold of the same bead in this
+// clone: that claim was h's, so another release of it owes nothing, and
+// finishing one would write a second done display over h's. A hold that is
+// not given (a live sibling's claim) is kept. Under lock.mode none only.
+// It returns the runs whose holds it dropped.
+func (e *Env) dropGivenBeside(h cloneHold) ([]string, error) {
+	if e.Store == nil {
+		return nil, nil
+	}
+	var dropped []string
+	for _, o := range e.Store.Holds() {
+		if o.ID == h.id && o.Run != h.run && o.Entry.Given() {
+			if err := e.Store.DropOf(o.Run, o.ID); err != nil {
+				return dropped, err
+			}
+			dropped = append(dropped, o.Run)
+		}
+	}
+	return dropped, nil
 }
 
 // Release gives a claim back with a classified reason. Only the holder can.
@@ -1634,7 +1709,7 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 	if err != nil {
 		return out.fail(err)
 	}
-	if h, ok := env.holdFor(id); ok && h.Given() && env.LockOff && env.Lock != nil {
+	if h, ok := env.cloneHoldFor(id); ok && h.entry.Given() && env.LockOff && env.Lock != nil {
 		out.Warnings = append(out.Warnings, lock.OffWarning)
 		// A release lock.mode ref left unfinished is finished as that
 		// release, as under the lock (settleReleaseAs, with this release's
@@ -1642,16 +1717,19 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 		// written over the claim its hold made only (finishGivenOff), and a
 		// write that fails keeps the hold. Writing this release's own
 		// display regardless would skip that check, and drop the hold even
-		// when the write failed.
-		if err := env.finishGivenOff(ctx, "release", id, sop, stext, &out.Warnings); err != nil {
+		// when the write failed. It is the hold found here that is
+		// finished, not another run's of the same bead.
+		acted, err := env.finishGivenOff(ctx, "release", h, sop, stext, &out.Warnings)
+		if err != nil {
 			return out.fail(err)
 		}
-		finished = true
+		finished = finished || acted
 	}
 	if env.releaseSettled(ctx, out, text, finished, lost) {
 		return out, nil
 	}
-	entry, ok := env.holdFor(id)
+	hold, ok := env.cloneHoldFor(id)
+	entry := hold.entry
 	if !ok {
 		if env.replayRelease(ctx, id, op, text, out) {
 			return out, nil
@@ -1672,7 +1750,7 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 			return out.fail(err)
 		}
 		if holder := env.ledgerHolder(cur); holder != nil {
-			if err := env.Lock.Journal.Drop(id); err != nil {
+			if err := env.dropHold(hold); err != nil { // that hold, not a live sibling's of the bead
 				return out.fail(err)
 			}
 			out.Outcome, out.Holder = OutcomeLost, holder
@@ -1752,7 +1830,18 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 	}
 	out.Outcome = OutcomeReleased
 	if entry.Legacy() || reason == "done" || env.LockOff {
-		if err := env.Lock.Journal.Drop(id); err != nil {
+		drop := func() error { return env.Lock.Journal.Drop(id) }
+		if env.LockOff {
+			drop = func() error { return env.dropHold(hold) } // that hold, not a live sibling's of the bead
+			if reason == "done" && !out.LedgerPending {
+				// Its done display is written over the claim the hold
+				// made: another run's given hold of the bead owes nothing.
+				if _, err := env.dropGivenBeside(hold); err != nil {
+					return out.fail(&lock.Error{Code: lock.CodeJournal, Err: err})
+				}
+			}
+		}
+		if err := drop(); err != nil {
 			return out.fail(err)
 		}
 		env.event("release", id, "done", OutcomeReleased, sha, nil)
@@ -1901,7 +1990,7 @@ func (e *Env) releasedNotInProgress(ctx context.Context, out *ReleaseOut, text s
 			return false, nil
 		} // a ledger no other clone shares: given back as before
 	}
-	if err := e.giveBackShown(ctx, out.ID, h, cur, e.Run.ID, out.Reason, out.OpID, text, true); err != nil {
+	if err := e.giveBackShown(ctx, out.ID, h, "", cur, e.Run.ID, out.Reason, out.OpID, text, true); err != nil {
 		_, err = out.fail(err)
 		return true, err
 	}
@@ -2335,7 +2424,10 @@ type SyncOut struct {
 	// landing at their sha (listStranded). Only an ownOnly sync leaves them,
 	// for session-start to list: a full sync finishes them.
 	pendingReleases []string
-	Warnings        []string `json:"warnings,omitempty"`
+	// droppedBeside names (run, bead) holds this sync dropped as owing
+	// nothing (dropGivenBeside), so they are not then deferred as changed.
+	droppedBeside map[string]bool
+	Warnings      []string `json:"warnings,omitempty"`
 }
 
 type cloneHold struct {
@@ -2369,7 +2461,11 @@ func (e *Env) clearOwnDisplay(ctx context.Context, name string, h cloneHold) err
 	return nil
 }
 
-// allHolds lists every hold in this clone, this worktree's first.
+// allHolds lists every hold in this clone, this worktree's first, one per
+// bead. Under lock.mode none another run's given hold is listed even when a
+// hold of its bead is listed already: what is done to it (writeOwedDoneOff,
+// dropHold) touches that run's hold only, and listing the first hold of the
+// bead alone could leave a release owed behind a live sibling's claim.
 func (e *Env) allHolds() []cloneHold {
 	holds := []cloneHold{}
 	seen := map[string]bool{}
@@ -2381,7 +2477,10 @@ func (e *Env) allHolds() []cloneHold {
 		return holds
 	}
 	for _, h := range e.Store.Holds() {
-		if !seen[h.ID] {
+		if h.Run == e.Run.ID {
+			continue // listed above
+		}
+		if !seen[h.ID] || e.LockOff && h.Entry.Given() {
 			seen[h.ID] = true
 			holds = append(holds, cloneHold{id: h.ID, run: h.Run, worktree: h.Worktree, name: h.Name, stranded: h.Stranded, entry: h.Entry})
 		}
@@ -2651,6 +2750,9 @@ func (e *Env) syncHeld(ctx context.Context, name string, h cloneHold, refs map[s
 	defer unlock()
 	if e.Store != nil {
 		if !e.Store.Matches(h.run, h.id, h.entry) {
+			if out.droppedBeside[h.run+" "+h.id] {
+				return // this sync dropped it, its release owing nothing (dropGivenBeside)
+			}
 			out.Deferred = append(out.Deferred, h.id)
 			e.event(name, h.id, "entry_changed", eventDeferred, "", nil)
 			return
@@ -2751,7 +2853,7 @@ func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold, op, text string
 		// Write-ahead: the display goes under this release's own op, so the
 		// hold records it first, and a check after a crash in between finds
 		// the display written whole rather than write it again (owesDoneOff).
-		if err := e.Store.SetReleaseOwed(h.id, run, op); err != nil {
+		if err := e.Store.SetReleaseOwedOf(h.run, h.id, run, op); err != nil {
 			return "", false, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", h.id, errDoneUnfinished, &lock.Error{Code: lock.CodeJournal, Err: err})
 		}
 		h.entry.ReleaseRun, h.entry.ReleaseOp = run, op
@@ -2764,7 +2866,7 @@ func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold, op, text string
 		}
 	}
 	if cur.Status != "in_progress" {
-		return cur.Status, false, e.giveBackShown(ctx, h.id, h.entry, cur, run, "done", op, text, true)
+		return cur.Status, false, e.giveBackShown(ctx, h.id, h.entry, h.run, cur, run, "done", op, text, true)
 	}
 	return cur.Status, false, e.writeOwedDoneAs(ctx, h.id, h.entry, h.run, op, text)
 }
@@ -2840,7 +2942,7 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 	mine := h.run == e.Run.ID // only this run's live holds are re-displayed and heartbeat (bops-yr2)
 	if e.LockOff {            // no ref to settle against, so no hold is lost here
 		if h.entry.Given() { // released under the lock, which is off now: only an owed display is left
-			_, unmatched, err := e.writeOwedDoneOff(ctx, h, "", "")
+			shown, unmatched, err := e.writeOwedDoneOff(ctx, h, "", "")
 			if err != nil {
 				out.Warnings = append(out.Warnings, h.id+": "+lock.Scrub(err.Error())+"; the next bops sync retries it, "+e.releaseAdvice(h))
 				return false // kept, so that sync retries the display
@@ -2849,7 +2951,20 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 				run, _ := e.owedDoneBy(h.id, h.entry, h.run)
 				out.Warnings = append(out.Warnings, unmatchedWarning(h.id, run))
 			}
-			if err := e.Lock.Journal.Drop(h.id); err != nil {
+			if shown != "" { // before h's own drop, as finishGivenOff does
+				dropped, err := e.dropGivenBeside(h)
+				for _, run := range dropped {
+					if out.droppedBeside == nil {
+						out.droppedBeside = map[string]bool{}
+					}
+					out.droppedBeside[run+" "+h.id] = true
+				}
+				if err != nil {
+					out.Warnings = append(out.Warnings, h.id+": "+lock.Scrub(err.Error())+"; the next bops sync retries it")
+					return false // h kept: the next sync finds its display written and drops the rest
+				}
+			}
+			if err := e.dropHold(h); err != nil {
 				out.Warnings = append(out.Warnings, h.id+": "+lock.Scrub(err.Error()))
 			}
 			return false

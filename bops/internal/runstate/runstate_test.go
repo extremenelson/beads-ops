@@ -379,6 +379,59 @@ func TestStrandedHoldIsFinishedFromAnotherWorktree(t *testing.T) {
 	}
 }
 
+// With two runs of a clone holding the same bead, the ...Of writes and
+// DropOf act on the named run's hold only, from any worktree; a run that
+// does not hold the bead changes nothing.
+func TestOneRunsHoldIsChangedBesideAnothersOfTheSameBead(t *testing.T) {
+	root, _ := repo(t)
+	a := open(t, worktree(t, root, "a"), Read)
+	if err := a.Confirm("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	b := open(t, worktree(t, root, "b"), Write)
+	b.Run().put("x-1", Entry{Phase: PhaseHeld, SHA: "bbb"}) // a Confirm from b would find a's hold
+	if err := b.Save(); err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+	runA, runB := a.Run().ID, b.Run().ID
+	byRun := func() map[string]Entry {
+		t.Helper()
+		out := map[string]Entry{}
+		for _, h := range open(t, root, Read).Holds() {
+			out[h.Run] = h.Entry
+		}
+		return out
+	}
+
+	m := open(t, root, Read)
+	if err := m.SetLedgerPendingOf(runB, "x-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetReleaseOwedOf(runB, "x-1", "R", "op-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetReleaseOwedOf("nobody", "x-1", "R", "op-1"); err == nil {
+		t.Error("SetReleaseOwedOf a run that holds nothing: want an error")
+	}
+	holds := byRun()
+	if e := holds[runA]; e.SHA != "aaa" || e.LedgerPending || e.ReleasePending {
+		t.Errorf("run a's hold = %+v; want it unchanged", e)
+	}
+	if e := holds[runB]; e.SHA != "bbb" || !e.LedgerPending || !e.ReleasePending || e.ReleaseOp != "op-1" {
+		t.Errorf("run b's hold = %+v; want it marked owed", e)
+	}
+	if err := m.DropOf("nobody", "x-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DropOf(runB, "x-1"); err != nil {
+		t.Fatal(err)
+	}
+	if holds := byRun(); len(holds) != 1 || holds[runA].SHA != "aaa" {
+		t.Errorf("holds = %+v; want run a's alone", holds)
+	}
+}
+
 func TestBeadsActorOverridesTheSavedActor(t *testing.T) {
 	root, _ := repo(t)
 	open(t, root, Read)

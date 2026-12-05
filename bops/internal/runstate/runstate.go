@@ -565,6 +565,26 @@ func (s *Store) refresh() error {
 // holder returns the run whose journal has id, preferring this worktree's,
 // so a stranded hold can be finished from any worktree of the clone.
 func (s *Store) holder(id string) *Run {
+	return s.holderOf("", id)
+}
+
+// holderOf is holder for the hold of id that run (a run id) has: with two
+// runs of this clone holding id, a stranded hold and a live sibling's, the
+// one a command found and acts on, not whichever holder picks. "" is any
+// run's, as holder. When run holds no id it is an empty journal, so a write
+// finds nothing to change.
+func (s *Store) holderOf(run, id string) *Run {
+	if run != "" {
+		if _, ok := s.run.Held[id]; ok && s.run.ID == run {
+			return s.run
+		}
+		for _, r := range s.st.Runs {
+			if _, ok := r.Held[id]; ok && r.ID == run {
+				return r
+			}
+		}
+		return &Run{}
+	}
 	if _, ok := s.run.Held[id]; ok {
 		return s.run
 	}
@@ -669,8 +689,14 @@ func (s *Store) IntendDelete(id string) error {
 // SetLedgerPending records whether the ledger display still needs writing.
 // A display no longer owed owes no resumed= annotation either.
 func (s *Store) SetLedgerPending(id string, pending bool) error {
+	return s.SetLedgerPendingOf("", id, pending)
+}
+
+// SetLedgerPendingOf is SetLedgerPending on holder's hold of id only
+// (holderOf): "" is any run's, as SetLedgerPending.
+func (s *Store) SetLedgerPendingOf(holder, id string, pending bool) error {
 	return s.update(func() {
-		r := s.holder(id)
+		r := s.holderOf(holder, id)
 		if e, ok := r.Held[id]; ok {
 			e.LedgerPending = pending
 			if !pending {
@@ -765,9 +791,15 @@ func (s *Store) SetReleasePending(id string, pending bool) error {
 // "" only when that commit names no run fit for an event line, and the
 // release is then written as the hold's own run's (owedDoneBy).
 func (s *Store) SetReleaseOwed(id, run, op string) error {
+	return s.SetReleaseOwedOf("", id, run, op)
+}
+
+// SetReleaseOwedOf is SetReleaseOwed on holder's hold of id only
+// (holderOf): "" is any run's, as SetReleaseOwed.
+func (s *Store) SetReleaseOwedOf(holder, id, run, op string) error {
 	found := false
 	err := s.update(func() {
-		r := s.holder(id)
+		r := s.holderOf(holder, id)
 		if e, ok := r.Held[id]; ok {
 			found = true
 			e.ReleasePending, e.LedgerPending = true, true
@@ -808,6 +840,15 @@ func (s *Store) SetReleaseIntent(id, run, op string) error {
 // Drop forgets id for every run in this clone.
 func (s *Store) Drop(id string) error {
 	return s.update(func() { s.DropHold(id) })
+}
+
+// DropOf forgets id for holder (a run id) only, so finishing one run's hold
+// leaves another run's hold of the same bead. "" is every run's, as Drop.
+func (s *Store) DropOf(holder, id string) error {
+	if holder == "" {
+		return s.Drop(id)
+	}
+	return s.update(func() { s.holderOf(holder, id).Drop(id) })
 }
 
 // Matches reports whether run's journal, as this Store last read the file,
