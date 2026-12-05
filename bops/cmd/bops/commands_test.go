@@ -1467,14 +1467,15 @@ func TestPrintKVShowsIDListsThroughShowID(t *testing.T) {
 	// x-2@abc1234 fails lock.ValidateID: only would_close_only takes <id>@<sha>.
 	list := intent.IDList{"x-1", bad, "x-2@abc1234"}
 	want := "x-1," + shown + "," + lock.ShowID("x-2@abc1234")
+	details := []intent.LostClaim{{ID: "x-1", Holder: &intent.Holder{Run: "B", Generation: 2}}, {ID: bad}, {ID: "x-2@abc1234"}}
 	for _, c := range []struct {
 		out  any
 		keys []string
 	}{
 		{&intent.SweepOut{Closed: list, WouldClose: list, Pending: list, NeedsLead: list, Unknown: list},
 			[]string{"closed", "would_close", "pending", "needs_lead", "unknown"}},
-		{&intent.SyncOut{LostClaims: list, StrandedHolds: list, Deferred: list},
-			[]string{"lost_claims", "stranded_holds", "deferred"}},
+		{&intent.SyncOut{LostClaims: list, StrandedHolds: list, Deferred: list, LostClaimsDetail: details},
+			[]string{"lost_claims", "stranded_holds", "deferred", "lost_claims_detail"}},
 		{&intent.SessionStartOut{Mine: list, LostClaims: list, StrandedHolds: list, PendingReleases: list, Deferred: list},
 			[]string{"mine", "lost_claims", "stranded_holds", "pending_releases", "deferred"}},
 		{&intent.DepsOut{Blocks: list, BlockedBy: list, CriticalPath: list}, []string{"blocks", "blocked_by", "critical_path"}},
@@ -1498,6 +1499,13 @@ func TestPrintKVShowsIDListsThroughShowID(t *testing.T) {
 			if strings.Contains(got, raw) {
 				t.Errorf("%T: %q printed raw in:\n%s", c.out, raw, got)
 			}
+		}
+	}
+
+	// The detail is omitted when nothing was lost.
+	for _, v := range []any{&intent.SyncOut{}, &intent.SessionStartOut{}} {
+		if j, _ := json.Marshal(v); strings.Contains(string(j), "lost_claims_detail") {
+			t.Errorf("%T: %s, want no lost_claims_detail", v, j)
 		}
 	}
 

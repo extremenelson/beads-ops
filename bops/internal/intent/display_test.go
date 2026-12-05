@@ -54,6 +54,9 @@ func TestSyncClearsTheDisplayOnlyWhenTheRefIsGoneAndTheBeadIsStillThisRuns(t *te
 			if !slices.Equal(out.LostClaims, []string{"x-1"}) || len(out.Warnings) != 0 {
 				t.Fatalf("sync: %+v", out)
 			}
+			if d := out.LostClaimsDetail; len(d) != 1 || d[0].ID != "x-1" || (d[0].Holder != nil) != (tc.name == "another run holds it") {
+				t.Errorf("lost_claims_detail = %+v: a holder only while a ref holds the bead", d)
+			}
 			n := bd.beads["x-1"]
 			if tc.cleared {
 				if n.Status != "open" || n.Assignee != "" || slices.Contains(n.Labels, "run:A") {

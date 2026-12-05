@@ -37,6 +37,10 @@ type StatusClaim struct {
 	Actor   string `json:"actor"`
 	Machine string `json:"machine,omitempty"`
 	Run     string `json:"run"`
+	// Generation is the gen= of the row's held or landing claim ref (SPEC
+	// §3.0), as claim and a lost holder report it; omitted with no such ref
+	// or when the ref records none. Display only: it never decides a state.
+	Generation int `json:"generation,omitempty"`
 	// AgeMinutes is since the run's bops:claimed comment, else the bead's
 	// started_at when the bead's claim is the row's (no ref, or a run: label
 	// naming the ref's run); nil when neither is known.
@@ -242,7 +246,7 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 			}
 		}
 		if w.hasRef {
-			c.Run, c.Actor, c.Machine = w.r.Run, w.r.Actor, w.r.Machine
+			c.Run, c.Actor, c.Machine, c.Generation = w.r.Run, w.r.Actor, w.r.Machine, w.r.Gen
 		}
 		w.c = c
 		// --stale needs no comments to drop a claim that is fresh without them.

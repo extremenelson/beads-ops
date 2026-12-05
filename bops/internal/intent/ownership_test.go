@@ -1950,6 +1950,9 @@ func TestSyncReportsADisplacedHold(t *testing.T) {
 	if err != nil || strings.Join(out.LostClaims, ",") != "x-1" {
 		t.Fatalf("%+v, %v", out, err)
 	}
+	if d := out.LostClaimsDetail; len(d) != 1 || d[0].ID != "x-1" || d[0].Holder == nil || d[0].Holder.Run != "B" {
+		t.Errorf("lost_claims_detail = %+v", d)
+	}
 	if bdA.count("heartbeat") != 0 {
 		t.Errorf("no heartbeat for a lost claim: %v", bdA.calls)
 	}
@@ -3940,6 +3943,78 @@ func TestForcedHolderIsFencedByTheLaterGeneration(t *testing.T) {
 				t.Error("hold should be dropped")
 			}
 		})
+	}
+}
+
+// sync names the run that forced a lost claim, with its later generation, in
+// lost_claims_detail beside lost_claims; session-start gives the generation
+// only, leaving the ref's free-text actor and run out of an agent's context.
+func TestSyncNamesTheLaterGenerationOfALostClaim(t *testing.T) {
+	force := func(t *testing.T) *rig {
+		a, b, _, _ := pair(t, "x-1")
+		mustClaim(t, a, "x-1")
+		later(b, 3*time.Hour)
+		mustForce(t, b, "x-1")
+		return a
+	}
+	t.Run("sync", func(t *testing.T) {
+		out, err := intent.Sync(bg, force(t).env, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := out.LostClaimsDetail
+		if !slices.Equal(out.LostClaims, intent.IDList{"x-1"}) || len(d) != 1 || d[0].ID != "x-1" || d[0].Holder == nil ||
+			d[0].Holder.Run != "B" || d[0].Holder.Generation != 2 {
+			t.Errorf("lost_claims = %v, detail = %+v", out.LostClaims, d)
+		}
+	})
+	t.Run("session-start", func(t *testing.T) {
+		out, err := intent.SessionStart(bg, force(t).env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(out.LostClaims, intent.IDList{"x-1"}) || !slices.Equal(out.LostClaimsDetail, []intent.LostGeneration{{ID: "x-1", Generation: 2}}) {
+			t.Errorf("lost_claims = %v, detail = %+v", out.LostClaims, out.LostClaimsDetail)
+		}
+		if b, _ := json.Marshal(out); strings.Contains(string(b), `"run":"B"`) {
+			t.Errorf("session-start names the holder's run: %s", b)
+		}
+	})
+}
+
+// A done release whose ledger push failed keeps its hold release pending;
+// when sync finds its ref taken meanwhile, lost_claims_detail names the run
+// that took it, with that ref's generation.
+func TestSyncNamesTheHolderOfAReleasePendingLostClaim(t *testing.T) {
+	a, b, bdA, _ := pair(t, "x-1")
+	down := donePushFails(t, a, bdA)
+	if _, err := b.env.Lock.Read(bg, "x-1"); err != nil { // B has A's ref commit, so its takeover counts from it
+		t.Fatal(err)
+	}
+	takeOver(t, b, "x-1")
+	*down = false
+	out, err := intent.Sync(bg, a.env, false)
+	if err != nil || !slices.Equal(out.LostClaims, intent.IDList{"x-1"}) {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if d := out.LostClaimsDetail; len(d) != 1 || d[0].ID != "x-1" || d[0].Holder == nil || d[0].Holder.Run != "B" || d[0].Holder.Generation != 2 {
+		t.Errorf("detail = %+v", d)
+	}
+}
+
+// The same, when the ref is gone rather than taken: the lost claim has no
+// holder, not an empty one.
+func TestSyncReleasePendingLostClaimWithRefGoneHasNoHolder(t *testing.T) {
+	a, b, bdA, _ := pair(t, "x-1")
+	down := donePushFails(t, a, bdA)
+	git(t, b.dir, "push", "-q", "--no-verify", "origin", ":refs/bops/claims/x-1")
+	*down = false
+	out, err := intent.Sync(bg, a.env, false)
+	if err != nil || !slices.Equal(out.LostClaims, intent.IDList{"x-1"}) {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if d := out.LostClaimsDetail; len(d) != 1 || d[0].ID != "x-1" || d[0].Holder != nil {
+		t.Errorf("detail = %+v, want x-1 with no holder", d)
 	}
 }
 

@@ -19,8 +19,12 @@ type SessionStartOut struct {
 	// Mine is what this worktree's run holds: resume these before new work.
 	Mine IDList `json:"mine"`
 	// LostClaims and StrandedHolds come from the sync (see SyncOut).
-	LostClaims    IDList `json:"lost_claims"`
-	StrandedHolds IDList `json:"stranded_holds"`
+	LostClaims IDList `json:"lost_claims"`
+	// LostClaimsDetail is sync's, cut to each id and the generation of the
+	// ref now holding it: this document goes into an agent's context, and a
+	// claim ref's actor and run are free text anyone with push access writes.
+	LostClaimsDetail []LostGeneration `json:"lost_claims_detail,omitempty"`
+	StrandedHolds    IDList           `json:"stranded_holds"`
 	// PendingReleases are removed worktrees' holds already given back, whose
 	// ledger push or ref delete is unfinished, or whose ref is a done
 	// release's landing it never marked: run bops sync to finish them.
@@ -31,6 +35,14 @@ type SessionStartOut struct {
 	Synced          bool     `json:"synced"`
 	Prime           string   `json:"prime"`
 	Warnings        []string `json:"warnings"`
+}
+
+// LostGeneration is one of session-start's lost_claims_detail.
+type LostGeneration struct {
+	ID string `json:"id"`
+	// Generation is the gen= of the claim ref now holding the bead; omitted
+	// when no ref does or it records none. Display only.
+	Generation int `json:"generation,omitempty"`
 }
 
 // primeMax caps the prime text, which a PRIME.md override can make any size.
@@ -85,6 +97,13 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 	} else {
 		out.Synced = true
 		out.LostClaims, out.StrandedHolds, out.Deferred = s.LostClaims, s.StrandedHolds, s.Deferred
+		for _, l := range s.LostClaimsDetail {
+			g := LostGeneration{ID: l.ID}
+			if l.Holder != nil {
+				g.Generation = l.Holder.Generation
+			}
+			out.LostClaimsDetail = append(out.LostClaimsDetail, g)
+		}
 		out.PendingReleases = append(out.PendingReleases, s.pendingReleases...)
 		for _, w := range s.Warnings {
 			if w != lock.OffWarning {
