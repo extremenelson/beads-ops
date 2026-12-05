@@ -2,11 +2,14 @@ package intent_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/intent"
 	"github.com/extremenelson/beads-ops/bops/internal/lock"
@@ -242,4 +245,148 @@ func TestDoneReleaseStopsWhenItsWriteAheadFails(t *testing.T) {
 	}
 	doneReleased(t, bd.beads["x-1"], "A")
 	landingStays(t, a, "x-1")
+}
+
+// A done release whose landing never landed leaves its write-ahead on the
+// hold. A release --reason scope after it is not that done release: the
+// write-ahead goes as its ref delete starts, so the hold that delete leaves
+// given (its push failed) carries no done release's record, and sync
+// finishes it as the scope release, with nothing written under the old op.
+func TestANonDoneReleaseDropsAnUnlandedDoneReleasesWriteAhead(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	markLanded(bd.beads["x-1"])
+	held := liveSHA(t, a, "x-1")
+	a.env.Lock.Git = &cutBeforeLanding{Git: a.git}
+	if _, err := intent.ReleaseOp(bg, a.env, "x-1", "done", "shipped", "op-7"); lock.CodeOf(err) != lock.CodeUnreachable {
+		t.Fatalf("release: %v; want its landing push failed", err)
+	}
+	a = rigAt(t, a.dir, "A", bd) // a new process, the network back
+	if e, ok := a.store.Entry("x-1"); !ok || e.Given() || e.ReleaseRun != "A" || e.ReleaseOp != "op-7" || e.ReleaseSHA != held {
+		t.Fatalf("hold = %+v, %v; want it held, the done release recorded ahead", e, ok)
+	}
+	a.git.beforePush = func() { a.git.offline = true } // the ref delete's push fails
+	out, err := intent.Release(bg, a.env, "x-1", "scope")
+	if err != nil || out.Outcome != intent.OutcomeReleased || !out.RefPending {
+		t.Fatalf("%+v, %v; want released, its ref delete pending", out, err)
+	}
+	if e, ok := a.store.Entry("x-1"); !ok || !e.Given() || e.ReleaseRun != "" || e.ReleaseOp != "" || e.ReleaseSHA != "" {
+		t.Fatalf("hold = %+v, %v; want it given, the done release's record gone", e, ok)
+	}
+	a.git.offline = false
+	if out, err := intent.Sync(bg, a.env, false); err != nil || len(out.LostClaims) != 0 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept after sync finished the release")
+	}
+	if ref, err := a.env.Lock.Read(bg, "x-1"); err != nil || ref != nil {
+		t.Errorf("ref = %+v, %v; want it deleted", ref, err)
+	}
+	b := bd.beads["x-1"]
+	all := strings.Join(b.Comments, "\n")
+	if strings.Contains(all, "op=op-7") || strings.Contains(all, "reason=done") || slices.Contains(b.Labels, "bops:landing") {
+		t.Errorf("ledger = %+v; want nothing finished as the done release", b)
+	}
+	if b.Status != "open" || !slices.Contains(b.Labels, "bops:hold") || !strings.Contains(all, "bops:released run=A reason=scope ") {
+		t.Errorf("ledger = %+v; want the scope release shown", b)
+	}
+}
+
+// Sweep over a landing whose hold the release never marked, with the
+// release's write-ahead on it, writes that release's display under its
+// recorded op before it deletes the landing ref: once the ref is gone the
+// hold no longer reads as a landing, and nothing would write it.
+func TestSweepFinishesAnUnmarkedLandingAsItsWriteAheadBeforeDeletingTheRef(t *testing.T) {
+	bd := newBD()
+	a := strandedDoneKilledAfterLanding(t, bd)
+	// The landing commit is A's: sweep closes it as the latest landing's.
+	bd.beads["x-1"].Metadata = json.RawMessage(`{"bops":{"landed":[{"ref":"https://github.com/o/r/pull/1","sha":"abc1234","run":"A","at":"t"}]}}`)
+	// Its landing write settled (adopted, as a command that read the ref
+	// would): the hold is at the landing, nothing in flight, still unmarked.
+	if state, err := a.env.Lock.Settle("x-1", liveSHA(t, a, "x-1")); err != nil || state != lock.Adopted {
+		t.Fatalf("settle: %v, %v", state, err)
+	}
+	if e, ok := a.store.Entry("x-1"); !ok || e.Given() || e.Intended != "" || e.ReleaseRun != "A" || e.ReleaseOp != "op-7" {
+		t.Fatalf("hold = %+v, %v; want it at the landing, unmarked, the release recorded ahead", e, ok)
+	}
+	writtenFirst := false
+	a.git.beforePush = func() { // the landing ref's delete
+		writtenFirst = strings.Contains(strings.Join(bd.beads["x-1"].Comments, "\n"), "run=A reason=done op=op-7")
+	}
+	out, err := intent.Sweep(bg, a.env, mergedForge{}, false)
+	if err != nil || !slices.Contains(out.Closed, "x-1") {
+		t.Fatalf("%+v, %v; want it closed", out, err)
+	}
+	if !writtenFirst {
+		t.Error("the release's display was not written under its recorded op before the ref delete")
+	}
+	if ref, err := a.env.Lock.Read(bg, "x-1"); err != nil || ref != nil {
+		t.Errorf("ref = %+v, %v; want it deleted", ref, err)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept after sweep")
+	}
+	if strings.Contains(strings.Join(bd.beads["x-1"].Comments, "\n"), "run=SIB reason=done") {
+		t.Error("the release was written as the stranded run's")
+	}
+}
+
+// A reap is not a done release either. A done release of a stranded hold
+// whose landing never landed leaves its write-ahead on that hold, and a reap
+// from the same clone takes the claim over (the takeover replaces the sha
+// the record was written over, so the record would stay) and releases it:
+// the hold its failed ledger push leaves release pending carries no done
+// release's record, and sync finishes it as the reap's release.
+func TestAReapDropsAnUnlandedDoneReleasesWriteAhead(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	git(t, a.dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init")
+	wt := filepath.Join(t.TempDir(), "wt")
+	git(t, a.dir, "worktree", "add", "-q", wt, "-b", "wt")
+	mustClaim(t, rigAt(t, wt, "SIB", bd), "x-1")
+	git(t, a.dir, "worktree", "remove", "--force", wt)
+	markLanded(bd.beads["x-1"])
+	main := rigAt(t, a.dir, "A", bd)
+	main.env.Lock.Git = &cutBeforeLanding{Git: main.git}
+	if _, err := intent.ReleaseOp(bg, main.env, "x-1", "done", "shipped", "op-7"); lock.CodeOf(err) != lock.CodeUnreachable {
+		t.Fatalf("release: %v; want its landing push failed", err)
+	}
+	main = rigAt(t, a.dir, "A", bd) // a new process, the network back
+	if e, ok := main.store.Entry("x-1"); !ok || e.Given() || e.ReleaseRun != "A" || e.ReleaseOp != "op-7" {
+		t.Fatalf("hold = %+v, %v; want it held, the done release recorded ahead", e, ok)
+	}
+	bd.beads["x-1"].Metadata = nil // no landed record for reap to keep the claim on
+	later(main, 3*time.Hour)
+	down := true
+	var refAtPush []string
+	pushFails(t, bd, main, "x-1", &down, &refAtPush) // the release's ledger push fails
+	out, err := intent.Reap(bg, main.env, intent.ReapOpts{})
+	if err != nil || reapIDs(out.Released) != "x-1" || !strings.Contains(out.Released[0].Detail, "pending") {
+		t.Fatalf("%+v, %v; want it reaped, its push pending", out, err)
+	}
+	if e, ok := main.store.Entry("x-1"); !ok || !e.ReleasePending || e.ReleaseRun != "" || e.ReleaseOp != "" || e.ReleaseSHA != "" {
+		t.Fatalf("hold = %+v, %v; want it release pending, the done release's record gone", e, ok)
+	}
+	down = false
+	if out, err := intent.Sync(bg, main.env, false); err != nil || len(out.LostClaims) != 0 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if _, ok := main.store.Entry("x-1"); ok {
+		t.Error("hold kept after sync finished the release")
+	}
+	if ref, err := main.env.Lock.Read(bg, "x-1"); err != nil || ref != nil {
+		t.Errorf("ref = %+v, %v; want it deleted", ref, err)
+	}
+	b := bd.beads["x-1"]
+	all := strings.Join(b.Comments, "\n")
+	if strings.Contains(all, "op=op-7") || strings.Contains(all, "reason=done") || slices.Contains(b.Labels, "bops:landing") {
+		t.Errorf("ledger = %+v; want nothing finished as the done release", b)
+	}
+	if !strings.Contains(all, "bops:released run=A reason=abandoned ") {
+		t.Errorf("ledger = %+v; want the reap's release shown", b)
+	}
 }
