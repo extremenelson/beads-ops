@@ -36,7 +36,7 @@ const (
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "guard" {
-		// A hook on every Bash call: local, fails open, nothing to stop
+		// A hook on every Bash and Monitor call: local, fails open, nothing to stop
 		// gently, so a signal ends it at once as before.
 		os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 	}
@@ -102,7 +102,7 @@ func runIn(root context.Context, args []string, stdout, stderr *os.File) int {
 	gateWarnings, pushWarnings, belowMinBops = nil, nil, false
 	signalled = root
 	commandName = name
-	if name == "guard" { // a hook on every Bash call: no gate, no network, fails open
+	if name == "guard" { // a hook on every Bash and Monitor call: no gate, no network, fails open
 		return cmdGuard(m, rest, wantJSON, os.Stdin, isTerminal(os.Stdin), stdout, stderr)
 	}
 	if c, ok := m.Lookup(name); ok && name != "doctor" {

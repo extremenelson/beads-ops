@@ -712,13 +712,13 @@ Refuse a raw bd claim before it runs
 | Arg | Type | Default | Doc |
 |---|---|---|---|
 | `--file <path>` | stdin\|file |  | The shell command to check. Without --hook-json only. |
-| `--hook-json` | bool | `false` | Read Claude Code's PreToolUse payload ({tool_name, tool_input:{command}, cwd}) on stdin instead, and always exit 0: a refusal prints {hookSpecificOutput:{hookEventName:PreToolUse, permissionDecision:deny, permissionDecisionReason}}, anything else prints nothing, so the harness's own permission rules still apply. |
+| `--hook-json` | bool | `false` | Read Claude Code's PreToolUse payload ({tool_name, tool_input:{command}, cwd}) on stdin instead (any tool whose input has a string command: the generated hook matches Bash|Monitor), and always exit 0: a refusal prints {hookSpecificOutput:{hookEventName:PreToolUse, permissionDecision:deny, permissionDecisionReason}}, anything else prints nothing, so the harness's own permission rules still apply. |
 
 Preconditions: refuses only in a worktree with a .beads directory, or whose main checkout has one (the worktree holding the payload cwd, else the current directory), and whose claim lock is on (lock.mode is not none); every other case allows.
 
 Never: run bd or touch the network: its one subprocess is git rev-parse --show-toplevel --git-common-dir, to find the worktree and its main checkout, cut off after 2 s (then the directory itself is used), refuse when it cannot decide (unreadable input or config allows the command, with a warning: it fails open), print an allow decision, which would skip the harness's permission prompt.
 
-Wraps: `finds bd update ... --claim, bd ready ... --claim and bd reclaim in each simple command (after ;, &&, ||, |, subshells, command substitution, also inside double quotes, leading assignments and wrappers such as env and timeout, sh -c and eval), skipping quoted text, comments, heredoc bodies, shifts inside (( )) and --help calls; variables, aliases, sourced scripts and a script on a shell's stdin are not read`.
+Wraps: `finds bd update ... --claim, bd ready ... --claim and bd reclaim in each simple command (after ;, &&, ||, |, subshells, command substitution, also inside double quotes, leading assignments and wrappers such as env and timeout, sh -c and eval, and the script a shell with no -c reads from a heredoc or here-string: bash <<EOF, sh -s <<EOF, cat <<EOF | sh, sudo -s <<EOF), skipping quoted text, comments, other heredoc bodies (but not the command substitutions of an unquoted one), shifts inside (( )) and --help calls; variables, aliases, sourced scripts, script files and a script a substitution builds are not read; reading stops past 16 runes per input byte, allowing the rest`.
 
 Output:
 
