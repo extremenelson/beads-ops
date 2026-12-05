@@ -17,6 +17,12 @@ import (
 // it for each command.
 var gateWarnings []string
 
+// belowMinBops is set by run when minBopsGate let this command through with
+// its warning: newEnv then opens run state ReadOnly, so a read or preview by
+// a bops older than min_bops leaves the state file byte-identical rather
+// than rewrite it without fields this bops does not know. run resets it.
+var belowMinBops bool
+
 // runningVersion is this binary's version as `bops version` reports it.
 // Tests replace it.
 var runningVersion = func() string {

@@ -163,7 +163,18 @@ const (
 	Read Mode = iota
 	// Write holds the clone's lock until Close.
 	Write
+	// ReadOnly sees the current state and never writes the state file: a run
+	// with none recorded gets one in memory only, an older file is not
+	// stamped, and every later write is refused (ErrReadOnly). A bops older
+	// than min_bops opens its reads and previews this way, so a write by it
+	// cannot drop state fields it does not know. Only state.json is covered:
+	// the ledger conflict and pull failure records beside it are written as
+	// in Read, which no read or preview does today, since none pulls.
+	ReadOnly
 )
+
+// ErrReadOnly is a write to a Store opened ReadOnly.
+var ErrReadOnly = errors.New("run state is read-only for this bops, which is older than min_bops; the state file is left as it is")
 
 const lockStale = 5 * time.Minute
 
@@ -241,6 +252,7 @@ type Store struct {
 	st       state
 	run      *Run
 	locked   bool
+	readOnly bool   // opened ReadOnly: the state file is never written
 	token    string // proves the lock file on disk is this Store's
 	// pruneStuck is set whenever a busy LockBead could not take the prune
 	// gate shared: its wait ran out (a stopped prune), or the gate cannot be
@@ -296,7 +308,7 @@ func Open(start string, mode Mode) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{dir: dir, worktree: worktree, name: name, key: runKey(worktree, name)}
+	s := &Store{dir: dir, worktree: worktree, name: name, key: runKey(worktree, name), readOnly: mode == ReadOnly}
 	if mode == Write {
 		if err := s.lock(); err != nil {
 			return nil, err
@@ -312,7 +324,7 @@ func Open(start string, mode Mode) (*Store, error) {
 	// rather than run beside this one unserialized (bops-j9k). It comes
 	// before the actor override, which is this process's alone. A read-only
 	// command that cannot stamp still reads; a later command stamps.
-	if s.st.Version < stateVersion {
+	if s.st.Version < stateVersion && !s.readOnly {
 		if err := s.stamp(mode); err != nil {
 			s.Close()
 			return nil, err
@@ -369,6 +381,10 @@ func (s *Store) ensureRun() error {
 	if s.st.Runs[s.key] != nil {
 		return nil
 	}
+	if s.readOnly { // this process's run, recorded nowhere
+		s.st.Runs[s.key] = s.newRun()
+		return nil
+	}
 	if !s.locked {
 		if err := s.lock(); err != nil {
 			return err
@@ -380,8 +396,13 @@ func (s *Store) ensureRun() error {
 			return nil
 		}
 	}
-	s.st.Runs[s.key] = &Run{ID: NewID(), Name: s.name, Machine: hostname(), Actor: Actor(), StartedAt: time.Now().UTC()}
+	s.st.Runs[s.key] = s.newRun()
 	return s.write()
+}
+
+// newRun is a new run for this Store's key.
+func (s *Store) newRun() *Run {
+	return &Run{ID: NewID(), Name: s.name, Machine: hostname(), Actor: Actor(), StartedAt: time.Now().UTC()}
 }
 
 func (s *Store) read() error {
@@ -415,6 +436,9 @@ func (s *Store) load() (state, error) {
 
 // write replaces the state file atomically. The lock must be held.
 func (s *Store) write() error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	s.st.Version = stateVersion
 	b, err := json.MarshalIndent(s.st, "", "  ")
 	if err != nil {
@@ -499,6 +523,9 @@ func (s *Store) Close() {
 // for that long, so a command never holds it across a network call. A Store
 // opened with Write already holds the lock and keeps it.
 func (s *Store) update(fn func()) error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	if !s.locked {
 		if err := s.lock(); err != nil {
 			return err
