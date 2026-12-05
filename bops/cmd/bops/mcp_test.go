@@ -43,6 +43,7 @@ func TestMCPArgv(t *testing.T) {
 		// An explicit null --only is an empty list (refused), never "no filter".
 		{"reap", map[string]any{"dry-run": true, "only": nil}, []string{"reap", "--dry-run=true", "--only=", "--json"}, ""},
 		{"gc", map[string]any{"only": nil}, []string{"gc", "--dry-run=true", "--only=", "--json"}, ""},
+		{"gc", map[string]any{"ref-sha": nil}, []string{"gc", "--dry-run=true", "--ref-sha=", "--json"}, ""},
 		{"sweep", map[string]any{"only": nil}, []string{"sweep", "--dry-run=true", "--only=", "--json"}, ""},
 		{"sweep", map[string]any{"only": "x-1,x-2"}, []string{"sweep", "--dry-run=true", "--only=x-1,x-2", "--json"}, ""},
 		// reap and gc preview only over MCP: the dry run is always passed.

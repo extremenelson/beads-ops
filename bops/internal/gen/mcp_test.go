@@ -84,7 +84,8 @@ func TestMCPPreviewsAreReadOnlyAndClaimTakesNoForce(t *testing.T) {
 		}
 	}
 	gc, _ := m.Lookup("gc")
-	if got := gen.RealRun(gc); !strings.Contains(got, "--only <only>,... (each would_delete entry's only; skip an entry without one)") {
+	if got := gen.RealRun(gc); !strings.Contains(got, "--only <only>,... (each would_delete entry's only; skip an entry without one)") ||
+		!strings.Contains(got, "--ref-sha <sha>,... (each would_delete entry's sha)") {
 		t.Errorf("RealRun(gc) = %q", got)
 	}
 	sweep, _ := m.Lookup("sweep")

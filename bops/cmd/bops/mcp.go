@@ -133,10 +133,10 @@ func mcpArgv(c *manifest.Command, args map[string]any) ([]string, *string, error
 		v, given := args[an]
 		if v == nil {
 			given = false
-			if _, present := args[an]; present && an == "only" {
+			if _, present := args[an]; present && (an == "only" || an == "ref-sha") {
 				// An explicit null is an empty list, which reap, gc and sweep refuse,
 				// never "no filter": a preview that listed nothing must not widen.
-				argv = append(argv, "--only=")
+				argv = append(argv, "--"+an+"=")
 				continue
 			}
 		}

@@ -110,6 +110,9 @@ const (
 type InvalidID struct {
 	ID   string   `json:"id"`   // as lock.ShowID shows it, never raw
 	Seen []string `json:"seen"` // SeenRef, SeenLedger or both
+	// SHA is the claim ref's object name when it was seen as a ref: what
+	// bops gc --ref-sha takes to delete it without naming it.
+	SHA string `json:"sha,omitempty"`
 }
 
 // IDList is a result's list of bead ids, read from the ledger or from ref
@@ -452,7 +455,7 @@ func (e *Env) claimSnapshot(ctx context.Context, warnings *[]string, invalid *in
 // judge.
 // Its id is ref-name or ledger text: passed to bd it may read as a flag, and
 // a failing bd or forge call copies it, raw, into its error.
-const InvalidIDReason = "not a valid bead id, so bops neither passes it to bd or the forge nor acts on it; a lead removes it by hand"
+const InvalidIDReason = "not a valid bead id, so bops neither passes it to bd or the forge nor acts on it by name; a lead removes it by hand or, for a claim ref, with bops gc --ref-sha <its sha> (in --json, invalid_ids' sha)"
 
 // validRefs returns the refs in seen whose id is a valid bead id, and records
 // the rest in invalid, which warns once for each, shown as lock.ShowID shows
@@ -463,6 +466,9 @@ func validRefs(seen []lock.Ref, warnings *[]string, invalid *invalidSet) []lock.
 	for _, r := range seen {
 		if lock.ValidateID(r.ID) != nil {
 			invalid.add(warnings, r.ID, SeenRef)
+			if k, ok := invalid.at[r.ID]; ok && lock.FullSHA(r.SHA) {
+				invalid.ids[k].SHA = r.SHA
+			}
 			continue
 		}
 		valid = append(valid, r)

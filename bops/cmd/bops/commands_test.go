@@ -839,11 +839,29 @@ func TestGCDefaultsToADryRun(t *testing.T) {
 	if code := cmdGC(context.Background(), m, []string{"--bogus"}, true, stderr, stderr); code != exitUsage {
 		t.Errorf("unknown flag: exit %d, want %d", code, exitUsage)
 	}
-	// An empty --only (a preview that listed nothing) must not widen to every ref.
-	for _, only := range []string{"", ",", " , "} {
-		if code := cmdGC(context.Background(), m, []string{"--dry-run=false", "--only", only}, true, stderr, stderr); code != exitUsage {
-			t.Errorf("--only %q: exit %d, want %d", only, code, exitUsage)
+	// An empty --only or --ref-sha (a preview that listed nothing) must not
+	// widen to every ref.
+	for _, flag := range []string{"--only", "--ref-sha"} {
+		for _, v := range []string{"", ",", " , "} {
+			if code := cmdGC(context.Background(), m, []string{"--dry-run=false", flag, v}, true, stderr, stderr); code != exitUsage {
+				t.Errorf("%s %q: exit %d, want %d", flag, v, code, exitUsage)
+			}
 		}
+	}
+	sha := strings.Repeat("a", 40)
+	for _, args := range [][]string{
+		{"--dry-run=false", "--only", "x-1", "--ref-sha", sha},
+		{"--dry-run=false", "--ref-sha", sha[:12]},
+		{"--dry-run=false", "--ref-sha", strings.ToUpper(sha)},
+		{"--dry-run=false", "--ref-sha", "$(id)"},
+	} {
+		if code := cmdGC(context.Background(), m, args, true, stderr, stderr); code != exitUsage {
+			t.Errorf("%v: exit %d, want %d", args, code, exitUsage)
+		}
+	}
+	b, _ := os.ReadFile(stderr.Name())
+	if strings.Contains(string(b), "$(id)") {
+		t.Errorf("usage error repeats the raw selector: %s", b)
 	}
 }
 
@@ -1217,6 +1235,54 @@ func TestGCDetailsShowsInvalidIDs(t *testing.T) {
 		`kept invalid-id:x\x3bid (held)` + "\n"
 	if got := string(b); got != want {
 		t.Errorf("gcDetails printed %q, want %q", got, want)
+	}
+}
+
+// A gc preview whose only pending refs have invalid names does not read as
+// empty in key=value: invalid_ids names each, escaped, with the total, and
+// the terminal lines give the sha --ref-sha takes. A --ref-sha preview lists
+// each entry's sha under would_delete, the name never raw.
+func TestGCKVAndDetailsNameInvalidRefsBySHA(t *testing.T) {
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+	name := "x;touch${IFS}pwned$(id)`id`|(y)'z'"
+	for _, c := range []struct {
+		out  *intent.GCOut
+		want []string
+	}{
+		{&intent.GCOut{DryRun: true, WouldDelete: []intent.GCRef{},
+			InvalidIDs: []intent.InvalidID{{ID: lock.ShowID(name), Seen: []string{intent.SeenRef}, SHA: sha}}, InvalidIDsTotal: 1},
+			[]string{"would_delete=\n", "invalid_ids=" + lock.ShowID(name) + "\n", "invalid_ids_total=1\n",
+				"invalid ref " + lock.ShowID(name) + " (sha " + sha + "): not a valid bead id, so gc never judges it; preview its delete with bops gc --ref-sha " + sha + "\n"}},
+		{&intent.GCOut{DryRun: true, WouldDelete: []intent.GCRef{{ID: lock.ShowID(name), Why: intent.GCInvalid, State: "held", SHA: sha}},
+			InvalidIDs: []intent.InvalidID{{ID: lock.ShowID(name), Seen: []string{intent.SeenRef}, SHA: sha}}, InvalidIDsTotal: 1},
+			[]string{"would_delete=" + sha + "\n", "would delete " + lock.ShowID(name) + " (invalid_id held; sha " + sha + ", which --ref-sha names)\n"}},
+		{&intent.GCOut{Deleted: []intent.GCRef{{ID: lock.ShowID(name), Why: intent.GCInvalid, State: "held", SHA: sha}}},
+			[]string{"deleted=" + lock.ShowID(name) + "\n", "deleted " + lock.ShowID(name) + " (invalid_id held; sha " + sha + ")\n"}},
+		{&intent.GCOut{Failed: []intent.GCRef{{ID: lock.ShowID(name), Why: intent.GCInvalid, State: "held", SHA: sha, Detail: "the ref moved to another sha since gc read it; run gc --dry-run again"}},
+			InvalidIDs: []intent.InvalidID{{ID: lock.ShowID(name), Seen: []string{intent.SeenRef}, SHA: sha}}, InvalidIDsTotal: 1},
+			[]string{"failed " + lock.ShowID(name) + " (invalid_id held; sha " + sha + "): the ref moved"}},
+	} {
+		f, err := os.CreateTemp(t.TempDir(), "out")
+		if err != nil {
+			t.Fatal(err)
+		}
+		printKV(f, c.out)
+		gcDetails(f, c.out)
+		b, _ := os.ReadFile(f.Name())
+		got := string(b)
+		for _, w := range c.want {
+			if !strings.Contains(got, w) {
+				t.Errorf("missing %q in:\n%s", w, got)
+			}
+		}
+		if len(c.out.WouldDelete)+len(c.out.Failed) > 0 && strings.Contains(got, "invalid ref ") {
+			t.Errorf("a ref listed under would_delete is offered again:\n%s", got)
+		}
+		for _, raw := range []string{"x;touch", "${", "$(", "`", "|(", "'z'"} {
+			if strings.Contains(got, raw) {
+				t.Errorf("%q printed raw in:\n%s", raw, got)
+			}
+		}
 	}
 }
 
