@@ -350,6 +350,9 @@ func newEnv(mode runstate.Mode) (*intent.Env, *runstate.Store, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	if belowMinBops && mode == runstate.Read {
+		mode = runstate.ReadOnly
+	}
 	store, err := runstate.Open(root, mode)
 	if err != nil {
 		return nil, nil, fmt.Errorf("run state: %w", err)

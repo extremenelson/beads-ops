@@ -1425,3 +1425,46 @@ func TestIDTimeReadsNewIDsTime(t *testing.T) {
 		}
 	}
 }
+
+// A ReadOnly open, a bops older than min_bops reading, never writes the
+// state file: it records no new run, stamps no older file, and refuses every
+// later write, so the file stays byte-identical and keeps fields this bops
+// would not know. With no file it creates none.
+func TestReadOnlyOpenNeverWritesTheStateFile(t *testing.T) {
+	root, stateHome := repo(t)
+	r := open(t, root, ReadOnly)
+	if r.Run() == nil || r.Run().ID == "" {
+		t.Fatal("a ReadOnly open must still hand out a run")
+	}
+	if files := stateFiles(t, stateHome); len(files) != 0 {
+		t.Fatalf("a ReadOnly open with no state file created %v", files)
+	}
+
+	open(t, root, Read)
+	path := firstOrEmpty(stateFiles(t, stateHome))
+	// An older version, no run for this worktree, and a field this bops
+	// does not know: each would make a Read open rewrite the file.
+	older := `{"version":5,"runs":{"/elsewhere":{"id":"SIB","machine":"m","actor":"b","started_at":"2026-11-09T00:00:00Z","held":{"x-2":{"sha":"bbb","phase":"held","from_a_newer_bops":"keep"}}}}}`
+	if err := os.WriteFile(path, []byte(older), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r = open(t, root, ReadOnly)
+	if e, ok := r.Entry("x-2"); !ok || e.SHA != "bbb" {
+		t.Fatalf("a ReadOnly open must still read the file: %+v, %v", e, ok)
+	}
+	for name, err := range map[string]error{
+		"SetLedgerPending": r.SetLedgerPending("x-2", true),
+		"Drop":             r.Drop("x-2"),
+		"Intend":           r.Intend("x-3", "ccc"),
+	} {
+		if !errors.Is(err, ErrReadOnly) {
+			t.Errorf("%s on a ReadOnly store: %v, want ErrReadOnly", name, err)
+		}
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != older {
+		t.Fatalf("a ReadOnly open must leave the file byte-identical: %v\n%s", err, b)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(path), "lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a ReadOnly open must leave no state lock: %v", err)
+	}
+}

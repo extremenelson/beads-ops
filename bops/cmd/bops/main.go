@@ -99,7 +99,7 @@ func runIn(root context.Context, args []string, stdout, stderr *os.File) int {
 	}
 	ctx, cancel := context.WithTimeout(root, budget(name))
 	defer cancel()
-	gateWarnings, pushWarnings = nil, nil
+	gateWarnings, pushWarnings, belowMinBops = nil, nil, false
 	signalled = root
 	commandName = name
 	if name == "guard" { // a hook on every Bash call: no gate, no network, fails open
@@ -112,7 +112,7 @@ func runIn(root context.Context, args []string, stdout, stderr *os.File) int {
 			}
 			return emit(m, name, wantJSON, nil, err, stdout, stderr)
 		} else if warn != "" {
-			gateWarnings = []string{warn}
+			gateWarnings, belowMinBops = []string{warn}, true
 			if !wantJSON {
 				fmt.Fprintln(stderr, "warning:", oneLine(warn))
 			}
