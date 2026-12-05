@@ -72,7 +72,8 @@ type Env struct {
 	ClaimSeed func() uint64
 	// PushWarn, when set, is passed the warning this command's first ledger
 	// push finds bd's dolt.auto-commit policy batch or off (warnAutoCommit),
-	// for the command's result. Nil asks bd nothing.
+	// for the command's result, and a reopen's warning from a release with
+	// no warnings of its own to add it to (warnTo). Nil asks bd nothing.
 	PushWarn func(string)
 	// autoCommitRead is set once warnAutoCommit has read the policy.
 	autoCommitRead bool
@@ -430,10 +431,12 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string) (bo
 				// since) is never overwritten.
 				return e.finishDone(ctx, id, h, cur, op, text)
 			}
-			if !h.LedgerPending && !foreign && cur.HasLabel("bops:landing") {
+			by, _ := e.owedDoneBy(id, h, holder)
+			if !h.LedgerPending && !foreign && (cur.HasLabel("bops:landing") || e.unjudged(cur, by)) {
 				// The display was written and the bead closed elsewhere,
-				// merged in under it, and its cleanup has not landed (a
-				// failed check after a pulling push): finishDone pushes,
+				// merged in under it, and its cleanup, or its reopen for a
+				// landing no sweep judged (unjudgedLanding), has not landed
+				// (a failed check after a pulling push): finishDone pushes,
 				// checks again and drops the hold.
 				return e.finishDone(ctx, id, h, cur, op, text)
 			}
@@ -636,16 +639,17 @@ func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, cur *
 		err = fmt.Errorf("the release --reason done of %s is on this machine's ledger but not on the remote yet: %w: %w: %w", id, errReleasePush, errDoneUnfinished, err)
 		if !closed && !h.LedgerPending {
 			// A display written earlier on a bead this ledger now shows
-			// closed still owes its cleanup: say so, so claim --resume
-			// does not take the bead over and drop this hold.
-			if c, rerr := e.show(ctx, id); rerr == nil && c.Status == "closed" && c.HasLabel("bops:landing") {
+			// closed still owes its cleanup, or its reopen for a landing
+			// no sweep judged: say so, so claim --resume does not take the
+			// bead over and drop this hold.
+			if c, rerr := e.show(ctx, id); rerr == nil && c.Status == "closed" && (c.HasLabel("bops:landing") || e.unjudged(c, run)) {
 				err = fmt.Errorf("%w: %w", errClosedCleanup, err)
 			}
 		}
 		return false, nil, err
 	}
 	if !closed {
-		if err := e.closedSincePush(ctx, id, h, run); err != nil {
+		if err := e.closedSincePush(ctx, id, h, run, nil); err != nil {
 			return false, nil, err
 		}
 	}
@@ -716,7 +720,10 @@ func (e *Env) doneOffProgress(ctx context.Context, id string, h runstate.Entry, 
 // display left is taken off, as sweep does after its close: sweep, reading
 // in-progress beads only, would never take it off a closed bead. It clears
 // ledger_pending and pushes nothing, nor drops the hold: the caller does
-// both. It reports whether the bead was closed, and so written here. A
+// both. A bead a sweep elsewhere closed on an earlier landing than run's
+// latest (unjudgedLanding) is reopened instead (reopenUnjudged), and the
+// caller writes the display as on a bead in progress. It reports whether
+// the bead was closed, and so written here. A
 // failed ledger read or write is an error, and the hold stays for a retry.
 // cur is the bead as the caller read it under the bead's lock (the land
 // check's read), or nil to read it here: one read decides both, so a second
@@ -737,6 +744,17 @@ func (e *Env) doneOnClosedAs(ctx context.Context, id string, h runstate.Entry, c
 	}
 	if cur.Status != "closed" {
 		return false, nil
+	}
+	if comment && !e.foreignClaim(cur, id, h, run) {
+		// A sweep elsewhere closed it on an earlier landing, merged in
+		// before this display: reopened, it gets the display as usual.
+		reopened, err := e.reopenUnjudged(ctx, id, cur, run, nil)
+		if err != nil {
+			return false, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", id, errDoneUnfinished, err)
+		}
+		if reopened || cur.Status != "closed" {
+			return false, nil
+		}
 	}
 	return true, e.giveBackShown(ctx, id, h, cur, run, "done", op, text, comment)
 }
@@ -813,8 +831,13 @@ var errClosedCleanup = errors.New("close-elsewhere cleanup not finished")
 // pushed: the push's retry pull, or another process on this clone's ledger,
 // may have merged in a close made in another clone (bd close by hand),
 // leaving bops:landing on a closed bead,
-// which sweep, reading in-progress beads only, would never take off. On such
-// a bead doneOnClosed takes bops:landing (and any run label of run's) off
+// which sweep, reading in-progress beads only, would never take off. A
+// close that is a sweep's of an earlier landing than run's latest (one
+// that took bops:landing off, merged in under that landing) is not cleaned
+// up but reopened (reopenReleased), keeping bops:landing for a later sweep
+// to judge that landing, with a warning to warnings (nil: the command's
+// document). On any other closed bead with bops:landing, doneOnClosed takes
+// bops:landing (and any run label of run's) off
 // and clears the assignee, without a second bops:released comment, and the
 // ledger is pushed again. Another run's claim shown (the bead reopened and
 // claimed since) is left, as is a bead bd says does not exist. A failed
@@ -822,7 +845,7 @@ var errClosedCleanup = errors.New("close-elsewhere cleanup not finished")
 // releaseDone keep the hold, its display written, so the next command or
 // sync checks again; a release that keeps no hold (releaseDisplayAs) only
 // warns.
-func (e *Env) closedSincePush(ctx context.Context, id string, h runstate.Entry, run string) error {
+func (e *Env) closedSincePush(ctx context.Context, id string, h runstate.Entry, run string, warnings *[]string) error {
 	cur, err := e.show(ctx, id)
 	if err != nil {
 		if beadMissing(err) {
@@ -830,7 +853,13 @@ func (e *Env) closedSincePush(ctx context.Context, id string, h runstate.Entry, 
 		}
 		return fmt.Errorf("the release --reason done of %s is pushed, but its bead could not be read again to check for a close another clone pushed meanwhile: %w: %w: %w", id, errClosedCleanup, errDoneUnfinished, err)
 	}
-	if cur.Status != "closed" || !cur.HasLabel("bops:landing") || e.foreignClaim(cur, id, h, run) {
+	if cur.Status != "closed" || e.foreignClaim(cur, id, h, run) {
+		return nil
+	}
+	if l, ok := e.unjudgedLanding(cur, run); ok {
+		return e.reopenReleased(ctx, id, cur, l, warnings)
+	}
+	if !cur.HasLabel("bops:landing") {
 		return nil
 	}
 	if _, err := e.doneOnClosedAs(ctx, id, h, cur, run, "", "", false); err != nil {
@@ -840,6 +869,105 @@ func (e *Env) closedSincePush(ctx context.Context, id string, h runstate.Entry, 
 		return fmt.Errorf("the release --reason done of %s met a close another clone pushed, and its cleanup is on this machine's ledger but not on the remote yet: %w: %w: %w: %w", id, errClosedCleanup, errReleasePush, errDoneUnfinished, err)
 	}
 	return nil
+}
+
+// unjudgedLanding returns cur's latest landed record when it is run's (the
+// landing a done release of run gives back) and cur, closed, carries
+// sweep's close of an earlier landing (sweptOnEarlier): a sweep elsewhere
+// closed the bead, and took bops:landing off, before this landing reached
+// that clone, and a pull merged the close in under it, so no one judged it.
+func (e *Env) unjudgedLanding(cur *ledger.Issue, run string) (ledger.Landed, bool) {
+	landed, err := cur.Landed()
+	if err != nil || len(landed) == 0 {
+		return ledger.Landed{}, false
+	}
+	l := landed[len(landed)-1]
+	return l, run != "" && l.Run == run && sweptOnEarlier(cur, l)
+}
+
+// reopenReleased is closedSincePush's answer to a closed bead whose latest
+// landing l, given back by a done release, no sweep judged
+// (unjudgedLanding): instead of the close's cleanup, the bead goes back to
+// in_progress with bops:landing (reopenLanding), as the done display left
+// it, with a warning (to warnings, or nil for the command's own document),
+// and the ledger is pushed again, re-checked as land's push is. A bead
+// moved off closed meanwhile is left. A failed reopen or push is an error
+// (errClosedCleanup), and the hold that retries it is kept.
+func (e *Env) reopenReleased(ctx context.Context, id string, cur *ledger.Issue, l ledger.Landed, warnings *[]string) error {
+	reopened, err := e.reopenUnjudged(ctx, id, cur, l.Run, warnings)
+	if err != nil {
+		return fmt.Errorf("the release --reason done of %s: %w: %w: %w", id, errClosedCleanup, errDoneUnfinished, err)
+	}
+	if !reopened {
+		return nil
+	}
+	recheck := func() bool {
+		c, err := e.show(ctx, id)
+		if err != nil {
+			return false
+		}
+		again, err := e.reopenUnjudged(ctx, id, c, l.Run, warnings)
+		return err == nil && again
+	}
+	if err := e.pushRechecking(ctx, recheck); err != nil {
+		return fmt.Errorf("the release --reason done of %s reopened its bead after a sweep close of an earlier landing, and the reopen is on this machine's ledger but not on the remote yet: %w: %w: %w: %w", id, errClosedCleanup, errReleasePush, errDoneUnfinished, err)
+	}
+	return nil
+}
+
+// unjudged reports whether cur shows a landing of run's no sweep judged
+// (unjudgedLanding).
+func (e *Env) unjudged(cur *ledger.Issue, run string) bool {
+	_, ok := e.unjudgedLanding(cur, run)
+	return ok
+}
+
+// reopenUnjudged reopens cur, a bead read closed, when its latest landing
+// is run's and no sweep judged it (unjudgedLanding): back to in_progress
+// with bops:landing (reopenLanding), cur's status updated to match, a
+// warning to warnings (nil: the command's document) and the event logged.
+// It pushes nothing. It reports whether it reopened the bead; one moved off
+// closed meanwhile is not, and is left, cur read again so the caller acts
+// on it as it is now. A failed reopen is an error naming the command to
+// run.
+func (e *Env) reopenUnjudged(ctx context.Context, id string, cur *ledger.Issue, run string, warnings *[]string) (bool, error) {
+	l, ok := e.unjudgedLanding(cur, run)
+	if !ok {
+		return false, nil
+	}
+	moved, err := e.reopenLanding(ctx, id, cur, false)
+	if err != nil {
+		return false, fmt.Errorf("a sweep elsewhere closed %s on an earlier landing, merged in under this run's landing, and the bead could not be reopened for it (run bd update %s --status in_progress --add-label bops:landing): %w", id, id, err)
+	}
+	if moved {
+		// Moved off closed since the read: the caller goes on from the
+		// bead as it is now.
+		c, err := e.show(ctx, id)
+		if err != nil {
+			return false, fmt.Errorf("%s moved off closed while it was being reopened, and could not be read again: %w", id, err)
+		}
+		*cur = *c
+		return false, nil
+	}
+	cur.Status = "in_progress"
+	if !cur.HasLabel("bops:landing") {
+		cur.Labels = append(cur.Labels, "bops:landing")
+	}
+	e.event("release", id, "reopen", "reopened", "", nil)
+	e.warnTo(warnings, id+": a sweep elsewhere closed it on an earlier landing before this run's landing ("+showSHA(l.SHA)+" via "+lock.Scrub(l.Ref)+") reached it, and a pull merged that close in under that landing, so the release reopened it to in_progress with bops:landing, keeping that landing for a later sweep to judge")
+	return true, nil
+}
+
+// warnTo adds w to warnings, or with nil passes it to PushWarn for the
+// command's document: a release finished by another command (finishDone)
+// has no warnings of its own.
+func (e *Env) warnTo(warnings *[]string, w string) {
+	switch {
+	case warnings != nil:
+		*warnings = append(*warnings, w)
+	case e.PushWarn != nil:
+		e.PushWarn(w)
+	}
 }
 
 // writeOwedDone is finishDone's display write: it writes the display a
@@ -1760,8 +1888,15 @@ func Land(ctx context.Context, env *Env, id string, o LandOpts) (*LandOut, error
 				}
 			}
 		}
-		// The first run's push may have failed: publish again.
-		env.republish(ctx, &out.Warnings)
+		// The first run's push may have failed: publish again, and for
+		// this run's own landing re-check after a push that pulled, as a
+		// new landing's push is.
+		var recheck func() bool
+		if existing.Run == env.Run.ID {
+			l := *existing
+			recheck = func() bool { return env.reopenLanded(ctx, id, l, &out.Warnings) }
+		}
+		env.republishRechecking(ctx, &out.Warnings, recheck)
 		return out, nil
 	}
 	path, cleanup, err := writeTemp(string(merged))
@@ -1786,10 +1921,55 @@ func Land(ctx context.Context, env *Env, id string, o LandOpts) (*LandOut, error
 		out.Warnings = append(out.Warnings, w)
 		return out, nil
 	}
-	if err := env.pushLedger(ctx); err != nil {
+	// A push that pulled may have merged in a close pushed elsewhere first
+	// (a sweep on an earlier landing, or by hand) under this landing, which
+	// nobody judged: reopenLanded reopens it.
+	if err := env.pushRechecking(ctx, func() bool { return env.reopenLanded(ctx, id, entry, &out.Warnings) }); err != nil {
 		return out, fmt.Errorf("landed locally; push failed: %w", err)
 	}
 	return out, nil
+}
+
+// reopenLanded reads id again after land's push pulled the ledger, and
+// reports whether it reopened it. A bead now closed whose latest landed
+// record is still entry, the one this land wrote, was closed elsewhere
+// before entry reached the remote (a sweep on an earlier landing, or by
+// hand), and the pull merged that close in under entry cell by cell, so no
+// one judged it: it goes back to in_progress (reopenLanding), with a
+// warning, for the release and a later sweep to judge entry. bops:landing
+// is added only when no run: label shows a claim (this run's normally does:
+// its release labels it). A close whose reason is sweep's for entry itself
+// judged it, and is left. A failed read or reopen is a warning naming what
+// to run; nothing more is written.
+func (e *Env) reopenLanded(ctx context.Context, id string, entry ledger.Landed, warnings *[]string) bool {
+	check := "run bd show " + id + " and, if it is closed with this landing last, bd update " + id + " --status in_progress (with --add-label bops:landing unless a run: label shows a claim)"
+	cur, err := e.show(ctx, id)
+	var landed []ledger.Landed
+	if err == nil {
+		landed, err = cur.Landed()
+	}
+	if err != nil {
+		*warnings = append(*warnings, id+": landed, but could not be read again after the push pulled the ledger, to check for a close merged in under this landing: "+check+": "+lock.Scrub(err.Error()))
+		e.event("land", id, "reopen_check", OutcomeError, "", err)
+		return false
+	}
+	if cur.Status != "closed" || len(landed) == 0 || landed[len(landed)-1] != entry || cur.CloseReason == sweepCloseReason(entry) {
+		return false
+	}
+	held := len(cur.LabelsWithPrefix("run:")) > 0
+	moved, err := e.reopenLanding(ctx, id, cur, held)
+	if moved {
+		return false // no longer closed: whoever moved it decides
+	}
+	closed := id + ": closed elsewhere (by a sweep on an earlier landing, or by hand) before this landing reached the remote, and the push's pull merged that close in under it"
+	if err != nil {
+		*warnings = append(*warnings, closed+"; land could not reopen it: "+check+": "+lock.Scrub(err.Error()))
+		e.event("land", id, "reopen", OutcomeError, "", err)
+		return false
+	}
+	*warnings = append(*warnings, closed+", so land reopened it to in_progress, keeping this landing for release --reason done and a later sweep to judge")
+	e.event("land", id, "reopen", "reopened", "", nil)
+	return true
 }
 
 // The kinds of landed ref. Every landing before --forge none took others
@@ -1871,6 +2051,12 @@ func (e *Env) commitRef(ctx context.Context, ref, sha string, verify bool) (stri
 // recorded, so every failure is a warning: a replay never fails, offline or
 // not, and `bops sync` publishes later.
 func (e *Env) republish(ctx context.Context, warnings *[]string) {
+	e.republishRechecking(ctx, warnings, nil)
+}
+
+// republishRechecking is republish whose push, given recheck, re-checks
+// after a push that pulled (pushRechecking).
+func (e *Env) republishRechecking(ctx context.Context, warnings *[]string, recheck func() bool) {
 	if e.unpublished(ctx) {
 		*warnings = append(*warnings, noDoltRemoteWarning)
 		return
@@ -1879,7 +2065,11 @@ func (e *Env) republish(ctx context.Context, warnings *[]string) {
 		*warnings = append(*warnings, w)
 		return
 	}
-	if err := e.pushLedger(ctx); err != nil {
+	push := func() error { return e.pushLedger(ctx) }
+	if recheck != nil {
+		push = func() error { return e.pushRechecking(ctx, recheck) }
+	}
+	if err := push(); err != nil {
 		*warnings = append(*warnings, "recorded locally, ledger not published (run bops sync): "+lock.Scrub(err.Error()))
 	}
 }
@@ -2139,13 +2329,64 @@ func SweepOnly(ctx context.Context, env *Env, f forge.Forge, dryRun bool, only [
 // that stopped on a merge conflict re-checks nothing: the ledger is
 // mid-merge, and a person resolves it first.
 func (e *Env) pushSwept(ctx context.Context, merged []sweepCandidate, out *SweepOut) error {
+	return e.pushRechecking(ctx, func() bool { return e.reopenRelanded(ctx, merged, out) })
+}
+
+// pushRechecking pushes the ledger, and after a push that pulled (e.pulls
+// moved: a retry merged others' writes in) runs recheck, which reads again
+// what this command wrote and reports whether it wrote anything more (a
+// reopen); if it did, it pushes again, until a push pulls nothing or a
+// recheck writes nothing. A failed push still runs recheck on what its pulls
+// merged, then returns its error: bops sync pushes what recheck wrote. One
+// that stopped on a merge conflict runs nothing: the ledger is mid-merge,
+// and a person resolves it first.
+func (e *Env) pushRechecking(ctx context.Context, recheck func() bool) error {
 	for {
 		pulls := e.pulls
 		err := e.pushLedger(ctx)
-		if e.pulls == pulls || isLedgerConflict(err) || !e.reopenRelanded(ctx, merged, out) || err != nil {
+		if e.pulls == pulls || isLedgerConflict(err) || !recheck() || err != nil {
 			return err
 		}
 	}
+}
+
+// sweepCloseReason is the close reason sweep gives a bead it closes on
+// landing l, which names the landing it judged.
+func sweepCloseReason(l ledger.Landed) string {
+	return fmt.Sprintf("%s%s (%s)", sweptPrefix, l.Ref, l.SHA)
+}
+
+// sweptPrefix begins every close reason sweep writes (sweepCloseReason).
+const sweptPrefix = "merged via "
+
+// sweptOnEarlier reports whether cur, closed, carries sweep's close reason
+// for a landing other than l: a sweep closed it on an earlier landing, and
+// l, merged in under that close, was never judged. A close by hand (any
+// other reason, or none) is not.
+func sweptOnEarlier(cur *ledger.Issue, l ledger.Landed) bool {
+	r := cur.CloseReason
+	return cur.Status == "closed" && strings.HasPrefix(r, sweptPrefix) && strings.HasSuffix(r, ")") && r != sweepCloseReason(l)
+}
+
+// reopenLanding moves cur, a bead read closed, back to in_progress with bd
+// update --if-status closed (which also clears closed_at), keeping its
+// latest landing for a later sweep to judge. It adds bops:landing unless the
+// bead carries it or held (a run: label shows a live claim, whose release
+// labels it): without it a later sweep, with no landing ref to find under
+// lock.mode none, would never judge the landing. moved reports a bead
+// someone moved off closed since the read, which bd leaves as it is.
+func (e *Env) reopenLanding(ctx context.Context, id string, cur *ledger.Issue, held bool) (moved bool, err error) {
+	args := []string{"update", id, "--status", "in_progress", "--if-status", "closed"}
+	if !cur.HasLabel("bops:landing") && !held {
+		args = append(args, "--add-label", "bops:landing")
+	}
+	if _, err := e.BD.Run(ctx, args...); err != nil {
+		if strings.Contains(err.Error(), "status mismatch") {
+			return true, nil
+		}
+		return false, err
+	}
+	return false, nil
 }
 
 // reopenRelanded reads again each bead sweep closed (merged, listed under
@@ -2208,18 +2449,13 @@ func (e *Env) reopenOne(ctx context.Context, c sweepCandidate, out *SweepOut) bo
 	// closed: that landing's own run: label may still be on the bead.
 	held := slices.ContainsFunc(cur.LabelsWithPrefix("run:"), func(r string) bool { return r != c.last.Run })
 	if cur.Status == "closed" {
-		args := []string{"update", id, "--status", "in_progress", "--if-status", "closed"}
-		if !cur.HasLabel("bops:landing") && !held {
-			args = append(args, "--add-label", "bops:landing")
-		}
-		if _, err := e.BD.Run(ctx, args...); err != nil {
-			if strings.Contains(err.Error(), "status mismatch") {
-				// --if-status: someone moved it off closed since the read.
-				out.Warnings = append(out.Warnings, id+": "+again+", and it is no longer closed, so sweep leaves it")
-				out.Closed = slices.DeleteFunc(out.Closed, func(s string) bool { return s == id })
-				out.Pending = append(out.Pending, id)
-				return false
-			}
+		if moved, err := e.reopenLanding(ctx, id, cur, held); moved {
+			// --if-status: someone moved it off closed since the read.
+			out.Warnings = append(out.Warnings, id+": "+again+", and it is no longer closed, so sweep leaves it")
+			out.Closed = slices.DeleteFunc(out.Closed, func(s string) bool { return s == id })
+			out.Pending = append(out.Pending, id)
+			return false
+		} else if err != nil {
 			return unknown(id+": "+again+", and sweep could not reopen it: run `bd update "+id+" --status in_progress --add-label bops:landing` (without --add-label if a run: label shows a claim): "+lock.Scrub(err.Error()), err)
 		}
 		reopened, landing = true, !held
@@ -2417,8 +2653,7 @@ func (e *Env) sweepOne(ctx context.Context, c sweepCandidate, refs map[string]lo
 		}
 		e.event("sweep", id, "ref_delete", "deleted", ref.SHA, nil)
 	}
-	reason := fmt.Sprintf("merged via %s (%s)", c.last.Ref, c.last.SHA)
-	if _, err := e.BD.Run(ctx, "close", id, "--reason", reason); err != nil {
+	if _, err := e.BD.Run(ctx, "close", id, "--reason", sweepCloseReason(c.last)); err != nil {
 		out.Unknown = append(out.Unknown, id) // a later sweep finds no ref and closes it
 		return err
 	}

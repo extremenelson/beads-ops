@@ -1731,7 +1731,7 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 		out.LedgerPending = true
 		w := "ledger display pending: "
 		if errors.Is(err, errClosedCleanup) {
-			w = "ledger cleanup pending: the display is published, but bops:landing may be left on a bead another clone closed meanwhile; check the bead: "
+			w = "ledger cleanup pending: the display is published, but a close another clone pushed meanwhile may have left bops:landing on the bead, or, a sweep's of an earlier landing, left this landing unjudged (reopen it with bd update <id> --status in_progress --add-label bops:landing); check the bead: "
 		}
 		out.Warnings = append(out.Warnings, w+lock.Scrub(err.Error()))
 		env.event("release", id, "ledger", "pending", sha, err)
@@ -1761,7 +1761,9 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 // releaseByLedgerStatus is the release's check of the bead's ledger status,
 // cur, read under the bead's lock before the ref or the ledger changes. A
 // release of any reason on a closed bead is given back there, with no land
-// check: the bead stays closed. A done release then meets the land check
+// check: the bead stays closed; but a done release on one a sweep closed on
+// an earlier landing than this run's goes on, and is reopened after its
+// push (closedSincePush). A done release then meets the land check
 // (refuseUnlanded), and one on a bead a person set blocked, deferred or
 // open is given back the same way: a done display, with bops:landing, is
 // written only on an in_progress bead (releasedNotInProgress). sha is the
@@ -1863,6 +1865,28 @@ func (e *Env) releasedNotInProgress(ctx context.Context, out *ReleaseOut, text s
 	if !ok {
 		return false, nil
 	}
+	if out.Reason == "done" && cur.Status == "closed" && !e.foreignClaim(cur, out.ID, h, e.Run.ID) && e.unjudged(cur, e.Run.ID) {
+		// A sweep elsewhere closed it on an earlier landing, merged in
+		// under this run's landing before the release.
+		switch {
+		case e.LockOff || h.Legacy():
+			// No ref to write first: reopened here, and released as on a
+			// bead in progress; the release's push publishes the reopen.
+			reopened, err := e.reopenUnjudged(ctx, out.ID, cur, e.Run.ID, &out.Warnings)
+			if err != nil {
+				_, err = out.fail(err)
+				return true, err
+			}
+			if reopened || cur.Status != "closed" {
+				return false, nil
+			}
+		case e.Store != nil && !e.unpublished(ctx) && e.noLedgerRemoteWarning(ctx) == "":
+			// Not given back: the release goes on (its ref goes landing
+			// first, and the hold is kept until its push lands), and the
+			// check after its push (closedSincePush) reopens the bead.
+			return false, nil
+		} // a ledger no other clone shares: given back as before
+	}
 	if err := e.giveBackShown(ctx, out.ID, h, cur, e.Run.ID, out.Reason, out.OpID, text, true); err != nil {
 		_, err = out.fail(err)
 		return true, err
@@ -1922,7 +1946,7 @@ func (e *Env) releaseDone(ctx context.Context, out *ReleaseOut, sha, text string
 			out.LedgerPending = true
 			w := "ledger display pending, and not recorded for bops sync to finish: "
 			if errors.Is(err, errClosedCleanup) {
-				w = "ledger cleanup pending: the display is published, but bops:landing may be left on a bead another clone closed meanwhile; check the bead: "
+				w = "ledger cleanup pending: the display is published, but a close another clone pushed meanwhile may have left bops:landing on the bead, or, a sweep's of an earlier landing, left this landing unjudged (reopen it with bd update <id> --status in_progress --add-label bops:landing); check the bead: "
 			}
 			out.Warnings = append(out.Warnings, w+lock.Scrub(err.Error()))
 			e.event("release", id, "ledger", "pending", sha, err)
@@ -1954,10 +1978,11 @@ func (e *Env) releaseDone(ctx context.Context, out *ReleaseOut, sha, text string
 	if h, ok := e.Lock.Journal.Entry(id); ok {
 		// The bead was read in progress before the push; a close another
 		// clone pushed, merged in by its retry pull or by another process
-		// on this ledger, would leave bops:landing on it.
-		if err := e.closedSincePush(ctx, id, h, e.Run.ID); err != nil {
+		// on this ledger, would leave bops:landing on it, or, a sweep's of
+		// an earlier landing, leave this landing unjudged.
+		if err := e.closedSincePush(ctx, id, h, e.Run.ID, &out.Warnings); err != nil {
 			out.LedgerPending = true
-			out.Warnings = append(out.Warnings, "ledger cleanup pending: the display is published, but whether another clone closed the bead meanwhile is not settled; bops sync from this checkout checks again and takes bops:landing off a closed bead: "+lock.Scrub(err.Error()))
+			out.Warnings = append(out.Warnings, "ledger cleanup pending: the display is published, but whether another clone closed the bead meanwhile is not settled; bops sync from this checkout checks again: it takes bops:landing off a bead closed by hand, or reopens one a sweep closed on an earlier landing: "+lock.Scrub(err.Error()))
 			e.event("release", id, "ledger", "pending", sha, err)
 			return out
 		}
@@ -2252,7 +2277,7 @@ func (e *Env) releaseDisplayAs(ctx context.Context, id, run, reason, text, op st
 	if e.Lock != nil && e.Lock.Journal != nil {
 		h, _ = e.Lock.Journal.Entry(id)
 	}
-	return e.closedSincePush(ctx, id, h, run)
+	return e.closedSincePush(ctx, id, h, run, nil)
 }
 
 // addReleasedComment writes the release event. The fixed-vocabulary line
@@ -2647,8 +2672,15 @@ func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold) (shown string, 
 		e.event("release", h.id, "ledger_check", "claim_unmatched", h.entry.SHA, nil)
 		return "", true, nil
 	}
+	run, op, text := e.owedDoneAs(h.id, h.entry, h.run, "", "")
+	if cur.Status == "closed" && !e.foreignClaim(cur, h.id, h.entry, run) {
+		// A sweep elsewhere closed it on an earlier landing: reopened, it
+		// gets the display as on a bead in progress.
+		if _, err := e.reopenUnjudged(ctx, h.id, cur, run, nil); err != nil {
+			return "", false, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", h.id, errDoneUnfinished, err)
+		}
+	}
 	if cur.Status != "in_progress" {
-		run, op, text := e.owedDoneAs(h.id, h.entry, h.run, "", "")
 		return cur.Status, false, e.giveBackShown(ctx, h.id, h.entry, cur, run, "done", op, text, true)
 	}
 	return cur.Status, false, e.writeOwedDoneAs(ctx, h.id, h.entry, h.run, "", "")
