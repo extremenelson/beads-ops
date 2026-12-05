@@ -374,6 +374,7 @@ Output:
       "actor": "string",
       "machine": "string?",
       "run": "string",
+      "generation": "int? (the held or landing claim ref's gen=: display only, never decides a state; omitted when the ref records none)",
       "age_minutes": "int?",
       "idle_minutes": "int?",
       "last_event_at": "string?",
@@ -670,6 +671,7 @@ Output:
   "unpublished": "int",
   "stranded_holds": "string[]",
   "lost_claims": "string[]",
+  "lost_claims_detail": "object[]? (one per lost_claims id: id, holder? {actor, run, age_minutes, generation?} from the claim ref now holding it, absent when no ref does; display only; omitted when nothing was lost)",
   "deferred": "string[]",
   "warnings": "string[]?"
 }
@@ -691,6 +693,7 @@ Output:
 {
   "mine": "string[]",
   "lost_claims": "string[]",
+  "lost_claims_detail": "object[]? (one per lost_claims id: id, generation? of the claim ref now holding it; sync's detail without the ref's free-text actor and run; display only; omitted when nothing was lost)",
   "stranded_holds": "string[]",
   "pending_releases": "string[]",
   "deferred": "string[]",

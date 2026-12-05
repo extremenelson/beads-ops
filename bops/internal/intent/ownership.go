@@ -53,6 +53,9 @@ type Holder struct {
 	// display, never compared to decide ownership. Omitted when unrecorded,
 	// as on a ref from an older bops or a ledger holder.
 	Generation int `json:"generation,omitempty"`
+	// gone marks a lost claim whose ref no longer exists (settleReleaseAs,
+	// doneOffProgress): there is no holder to name.
+	gone bool
 }
 
 func negative(outcome string) bool { return outcome == OutcomeLost || outcome == OutcomeRefused }
@@ -2401,6 +2404,21 @@ func (e *Env) addReleasedComment(ctx context.Context, id, ev, text string) error
 
 // ---------------------------------------------------------------- sync
 
+// LostClaim is one of sync's lost_claims_detail.
+type LostClaim struct {
+	ID string `json:"id"`
+	// Holder is who holds the bead now, from its claim ref, with the ref's
+	// generation, as a lost note, land or release reports it; nil when the
+	// ref is gone.
+	Holder *Holder `json:"holder,omitempty"`
+}
+
+// lost reports id in lost_claims, and in lost_claims_detail with holder.
+func (o *SyncOut) lost(id string, holder *Holder) {
+	o.LostClaims = append(o.LostClaims, id)
+	o.LostClaimsDetail = append(o.LostClaimsDetail, LostClaim{ID: id, Holder: holder})
+}
+
 // SyncOut is the `sync` output.
 type SyncOut struct {
 	Pulled      bool   `json:"pulled"`
@@ -2412,6 +2430,10 @@ type SyncOut struct {
 	StrandedHolds IDList `json:"stranded_holds"`
 	// LostClaims are beads this clone thought it held and no longer does.
 	LostClaims IDList `json:"lost_claims"`
+	// LostClaimsDetail has one entry per LostClaims id, in the same order,
+	// with the claim ref that superseded the hold as Holder (nil when no ref
+	// holds the bead). Display only; omitted when nothing was lost.
+	LostClaimsDetail []LostClaim `json:"lost_claims_detail,omitempty"`
 	// Deferred are holds this sync left unchecked: another bops process on
 	// this machine was working on them, or they changed while it ran. The
 	// next sync checks them (bops-yph).
@@ -3045,7 +3067,10 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 			out.pushFailed = errors.Is(err, errReleasePush)
 		}
 		if lost != nil {
-			out.LostClaims = append(out.LostClaims, h.id)
+			if lost.gone {
+				lost = nil // the ref is gone: no one holds the bead
+			}
+			out.lost(h.id, lost)
 		}
 		return false
 	}
@@ -3063,7 +3088,11 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 		return mine
 	}
 	if live != h.entry.SHA {
-		out.LostClaims = append(out.LostClaims, h.id)
+		var now *Holder
+		if found {
+			now = e.holder(&ref)
+		}
+		out.lost(h.id, now)
 		e.event(name, h.id, "ref_check", OutcomeLost, live, nil)
 		if err := e.Lock.Journal.Drop(h.id); err != nil {
 			out.Warnings = append(out.Warnings, h.id+": "+lock.Scrub(err.Error()))

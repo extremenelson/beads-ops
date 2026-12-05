@@ -95,6 +95,37 @@ func TestStatusListsEveryClaim(t *testing.T) {
 	}
 }
 
+// A ref row shows its claim's generation, which a takeover raises; a
+// ledger-only row has none.
+func TestStatusShowsTheClaimGeneration(t *testing.T) {
+	a, b, bd, _ := pair(t, "x-1")
+	bd.add("x-2")
+	mustClaim(t, a, "x-1")
+	n := bd.beads["x-2"]
+	n.Status, n.Assignee, n.Labels = "in_progress", "raw", []string{"run:RAW"}
+
+	gen := func() map[string]int {
+		t.Helper()
+		out, err := intent.Status(bg, a.env, intent.StatusOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		g := map[string]int{}
+		for _, c := range out.Claims {
+			g[c.ID] = c.Generation
+		}
+		return g
+	}
+	if g := gen(); len(g) != 2 || g["x-1"] != 1 || g["x-2"] != 0 {
+		t.Fatalf("generations = %v, want x-1 at 1 and the ledger-only x-2 listed with none", g)
+	}
+	later(b, 3*time.Hour)
+	mustForce(t, b, "x-1")
+	if g := gen(); g["x-1"] != 2 {
+		t.Errorf("generations = %v, want x-1 at 2 after the takeover", g)
+	}
+}
+
 func TestStatusFilters(t *testing.T) {
 	a, _, _ := staleWorld(t)
 	for _, tc := range []struct {

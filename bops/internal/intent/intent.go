@@ -475,7 +475,7 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string) (bo
 			e.event(cmd, id, "ref_check", OutcomeLost, live, nil)
 			holder := e.holder(ref)
 			if holder == nil {
-				holder = &Holder{}
+				holder = &Holder{gone: true}
 			}
 			return true, holder, nil
 		}
@@ -717,7 +717,7 @@ func (e *Env) doneOffProgress(ctx context.Context, id string, h runstate.Entry, 
 		e.event("release", id, "ref_delete", OutcomeLost, h.SHA, nil)
 		holder := e.holder(res.Holder)
 		if holder == nil {
-			holder = &Holder{}
+			holder = &Holder{gone: true}
 		}
 		return true, holder, nil
 	}
