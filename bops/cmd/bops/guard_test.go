@@ -79,14 +79,19 @@ func TestGuardHookDeniesRawClaims(t *testing.T) {
 		"bd update bops-1 --claim": "bops claim <id>, or bops claim --force <id>",
 		"bd reclaim":               "bops claim --force <id>",
 		"bd ready --claim --json":  "bops next, then bops claim <id>",
+		// a script fed to a shell on stdin
+		"bash <<'EOF'\nbd reclaim\nEOF":              "bops claim --force <id>",
+		"sh -s <<EOF\nbd update bops-1 --claim\nEOF": "bops claim <id>, or bops claim --force <id>",
 	} {
-		code, out, _ := runGuard(t, payload(t, "Bash", cmd, dir), "--hook-json")
-		var d denial
-		if err := json.Unmarshal([]byte(out), &d); err != nil {
-			t.Fatalf("%q: %v: %q", cmd, err, out)
-		}
-		if code != exitVerdict || d.H.Event != "PreToolUse" || d.H.Decision != "deny" || !strings.Contains(d.H.Reason, use) {
-			t.Errorf("%q: exit %d, %+v; want deny naming %q", cmd, code, d.H, use)
+		for _, tool := range []string{"Bash", "Monitor"} {
+			code, out, _ := runGuard(t, payload(t, tool, cmd, dir), "--hook-json")
+			var d denial
+			if err := json.Unmarshal([]byte(out), &d); err != nil {
+				t.Fatalf("%s %q: %v: %q", tool, cmd, err, out)
+			}
+			if code != exitVerdict || d.H.Event != "PreToolUse" || d.H.Decision != "deny" || !strings.Contains(d.H.Reason, use) {
+				t.Errorf("%s %q: exit %d, %+v; want deny naming %q", tool, cmd, code, d.H, use)
+			}
 		}
 	}
 }
@@ -102,7 +107,10 @@ func TestGuardHookAllows(t *testing.T) {
 		"bops claim":        payload(t, "Bash", "bops claim bops-1", on),
 		"other bd update":   payload(t, "Bash", "bd update bops-1 --status open", on),
 		"quoted":            payload(t, "Bash", "git commit -m 'never bd reclaim'", on),
-		"another tool":      payload(t, "Edit", "bd reclaim", on),
+		"no command":        `{"tool_name":"Edit","tool_input":{"file_path":"bd reclaim"},"cwd":"` + on + `"}`,
+		"command not text":  `{"tool_name":"Monitor","tool_input":{"command":["bd","reclaim"]},"cwd":"` + on + `"}`,
+		"no tool name":      `{"tool_input":{"command":"bd reclaim"},"cwd":"` + on + `"}`,
+		"heredoc as data":   payload(t, "Monitor", "cat <<'EOF'\nbd reclaim\nEOF", on),
 		"lock off: update":  payload(t, "Bash", "bd update bops-1 --claim", off),
 		"lock off: reclaim": payload(t, "Bash", "bd reclaim", off),
 		"no .beads":         payload(t, "Bash", "bd reclaim", notLedger),
@@ -199,7 +207,7 @@ func TestGeneratedGuardHook(t *testing.T) {
 				t.Fatal(err)
 			}
 			g := h.Hooks["PreToolUse"]
-			if len(h.Hooks) != 1 || len(g) != 1 || g[0].Matcher != "Bash" || len(g[0].Hooks) != 1 {
+			if len(h.Hooks) != 1 || len(g) != 1 || g[0].Matcher != "Bash|Monitor" || len(g[0].Hooks) != 1 {
 				t.Fatalf("guard-hooks.json = %s", f.Data)
 			}
 			hookCmd = g[0].Hooks[0].Command
@@ -214,10 +222,10 @@ func TestGeneratedGuardHook(t *testing.T) {
 		t.Fatalf("go build: %v\n%s", err, out)
 	}
 	dir := ledgerDir(t, "")
-	shell := func(path string) (int, string) {
+	shellTool := func(path, tool string) (int, string) {
 		c := exec.Command("/bin/sh", "-c", hookCmd)
 		c.Env = append(os.Environ(), "PATH="+path)
-		c.Stdin = strings.NewReader(payload(t, "Bash", "bd reclaim", dir))
+		c.Stdin = strings.NewReader(payload(t, tool, "bd reclaim", dir))
 		out, err := c.Output()
 		code := 0
 		if ee, ok := err.(*exec.ExitError); ok {
@@ -227,10 +235,12 @@ func TestGeneratedGuardHook(t *testing.T) {
 		}
 		return code, string(out)
 	}
-	if code, out := shell(binDir); code != 0 || !strings.Contains(out, `"permissionDecision":"deny"`) {
-		t.Errorf("with bops: exit %d, stdout %q; want a deny", code, out)
+	for _, tool := range []string{"Bash", "Monitor"} { // every tool the matcher names
+		if code, out := shellTool(binDir, tool); code != 0 || !strings.Contains(out, `"permissionDecision":"deny"`) {
+			t.Errorf("%s with bops: exit %d, stdout %q; want a deny", tool, code, out)
+		}
 	}
-	if code, out := shell(t.TempDir()); code != 0 || out != "" {
+	if code, out := shellTool(t.TempDir(), "Bash"); code != 0 || out != "" {
 		t.Errorf("without bops: exit %d, stdout %q; want 0 and nothing (fail open)", code, out)
 	}
 }

@@ -1,6 +1,11 @@
 package guard
 
-import "testing"
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
 
 func TestCheckRefusesRawClaims(t *testing.T) {
 	for cmd, want := range map[string]string{
@@ -132,5 +137,237 @@ func TestCheckTwoHeredocs(t *testing.T) {
 	}
 	if _, ok := Check("cat <<A <<B\nbd reclaim\nA\nbd reclaim\nB\necho done"); ok {
 		t.Fatal("a claim inside a heredoc body was refused")
+	}
+}
+
+// A heredoc or here-string on the stdin of a shell with no -c is the
+// script that shell runs; a script file operand (without -s) makes it data.
+func TestCheckReadsScriptsOnAShellsStdin(t *testing.T) {
+	for cmd, want := range map[string]string{
+		"bash <<EOF\nbd reclaim\nEOF":                             "bd reclaim",
+		"bash <<'EOF'\nbd reclaim\nEOF":                           "bd reclaim",
+		"sh -s <<EOF\nbd reclaim\nEOF":                            "bd reclaim",
+		"sh -s -- a b <<EOF\nbd update x --claim\nEOF":            "bd update --claim",
+		"bash -s arg <<EOF\nbd reclaim\nEOF":                      "bd reclaim",
+		"bash -x - <<EOF\nbd reclaim\nEOF":                        "bd reclaim",
+		"zsh <<-EOF\n\tbd ready --claim\n\tEOF":                   "bd ready --claim",
+		"bash 2>/dev/null <<EOF\nbd reclaim\nEOF":                 "bd reclaim",
+		"bash -o pipefail <<EOF\nbd reclaim\nEOF":                 "bd reclaim",
+		"/bin/bash --norc <<EOF\nset -e\ncd x && bd reclaim\nEOF": "bd reclaim",
+		"env FOO=1 bash <<EOF\nbd reclaim\nEOF":                   "bd reclaim",
+		"sudo -u me sh <<EOF\nbd reclaim\nEOF":                    "bd reclaim",
+		"0<<EOF bash\nbd reclaim\nEOF":                            "bd reclaim",
+		"bash <<A; echo done\nbd reclaim\nA":                      "bd reclaim",
+		"bash <<A | tee log\nbd reclaim\nA":                       "bd reclaim",
+		"cat <<EOF | sh\nbd reclaim\nEOF":                         "bd reclaim",
+		"cat - <<EOF |& bash -s\nbd reclaim\nEOF":                 "bd reclaim",
+		"bash <<<'bd reclaim'":                                    "bd reclaim",
+		"bash <<< \"bd update x --claim\"":                        "bd update --claim",
+		"bash <<OUT\nbash <<IN\nbd reclaim\nIN\nOUT":              "bd reclaim",
+		"cat <<A <<B | sh\necho hi\nA\nbd reclaim\nB":             "bd reclaim",
+		// an unquoted body is expanded first, whatever reads it
+		"cat <<EOF\nid: $(bd reclaim)\nEOF":         "bd reclaim",
+		"cat > f <<EOF\n`bd update x --claim`\nEOF": "bd update --claim",
+	} {
+		h, ok := Check(cmd)
+		if !ok || h.Matched != want {
+			t.Errorf("Check(%q) = %+v, %v; want %q", cmd, h, ok, want)
+		}
+	}
+	for _, cmd := range []string{
+		"bash -c 'cat' <<EOF\nbd reclaim\nEOF",
+		"bash script.sh <<EOF\nbd reclaim\nEOF",
+		"bash -- script.sh <<EOF\nbd reclaim\nEOF",
+		"bash --rcfile rc script.sh <<EOF\nbd reclaim\nEOF",
+		"bash 3<<EOF\nbd reclaim\nEOF",
+		"bash 3<<<'bd reclaim'",
+		"cat <<EOF\nbd reclaim\nEOF",
+		"cat <<'EOF'\n$(bd reclaim)\nEOF",
+		"cat <<EOF\n\\$(bd reclaim)\nEOF",
+		"cat f <<EOF | sh\nbd reclaim\nEOF",
+		"cat <<EOF || sh\nbd reclaim\nEOF",
+		"grep x <<EOF | sh\nbd reclaim\nEOF",
+		"xargs bash <<EOF\nbd reclaim\nEOF",
+		"bash <<EOF\necho bd reclaim\nEOF",
+		"bash <<EOF\nbd reclaim --help\nEOF",
+		"tee f <<EOF\nbd reclaim\nEOF\nbash f2",
+		"git commit -F - <<EOF\nrefuse bd reclaim\nEOF",
+		"bash <<<'echo bd reclaim'",
+	} {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+	}
+}
+
+// Nested shells on stdin stop at maxDepth, like sh -c.
+func TestCheckStdinDepthIsBounded(t *testing.T) {
+	nest := func(n int) string {
+		cmd := "bd reclaim"
+		for i := range n {
+			d := fmt.Sprintf("E%d", i)
+			cmd = "bash <<'" + d + "'\n" + cmd + "\n" + d
+		}
+		return cmd
+	}
+	if _, ok := Check(nest(maxDepth)); !ok {
+		t.Fatal("a script nested maxDepth deep was not read")
+	}
+	if _, ok := Check(nest(maxDepth + 1)); ok {
+		t.Fatal("a script nested past maxDepth was read")
+	}
+}
+
+// Nested shell heredocs in unquoted bodies must not take super-linear time:
+// the guard runs before every shell call (review finding).
+func TestCheckNestedHeredocsStayFast(t *testing.T) {
+	for name, cmd := range map[string]string{
+		"bash heredocs in substitutions": strings.Repeat("$(bash <<E\n", 200),
+		"substitution after delimiter":   strings.Repeat("bash <<E$(\n", 200),
+		"wide body":                      nestedBodies(20, strings.Repeat("x ", 50000)),
+	} {
+		start := time.Now()
+		Check(cmd)
+		if el := time.Since(start); el > 2*time.Second {
+			t.Errorf("%s: Check took %v", name, el)
+		}
+	}
+}
+
+func nestedBodies(levels int, s string) string {
+	for k := levels; k >= 1; k-- {
+		d := fmt.Sprintf("D%d", k)
+		s = "$(bash <<" + d + "\n" + s + "\n" + d + "\n)"
+	}
+	return s
+}
+
+// The cat-to-shell handoff follows the pipe, not the order commands were
+// read in; a here-string counts as stdin wherever it sits; and a cat whose
+// output goes to a file hands the next stage nothing (review findings).
+func TestCheckPipeHandoff(t *testing.T) {
+	for cmd, want := range map[string]string{
+		"cat <<EOF | sh -s -- \"$(pwd)\"\nbd reclaim\nEOF": "bd reclaim",
+		"cat <<EOF |\nbd reclaim\nEOF\nsh":                 "bd reclaim",
+		"cat <<<'bd reclaim' | sh":                         "bd reclaim",
+		"<<<'bd reclaim' bash":                             "bd reclaim",
+		"LC_ALL=C cat <<EOF | sh\nbd reclaim\nEOF":         "bd reclaim",
+		"x=\"$(cat <<EOF\nhi\nEOF)\"; bd reclaim":          "bd reclaim",
+	} {
+		h, ok := Check(cmd)
+		if !ok || h.Matched != want {
+			t.Errorf("Check(%q) = %+v, %v; want %q", cmd, h, ok, want)
+		}
+	}
+	for _, cmd := range []string{
+		"cat <<'EOF' | grep \"$(sh)\"\nbd reclaim\nEOF",
+		"cat <<EOF | tee x \"$(sh)\"\nbd reclaim\nEOF",
+		"cat >f.sh <<EOF | sh\nbd reclaim\nEOF",
+		"cat > f.sh <<EOF | sh\nbd reclaim\nEOF",
+		"bash -n <<EOF\nbd reclaim\nEOF",
+		"bash --help <<EOF\nbd reclaim\nEOF",
+		"bash --version <<EOF\nbd reclaim\nEOF",
+		// malformed input allows without panicking
+		"bash <<", "bash <<<", "bash 0<<<", "cat <<EOF\n`", "cat <<EOF\n$(",
+		"cat <<EOF\n$((1+2))\nEOF",
+	} {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+	}
+}
+
+// Second review pass: option clusters that take a value, -c options after
+// -c, sudo's shell, the last fd-0 redirect winning, quoted delimiters with
+// spaces, and a cut-off command when the work budget runs out.
+func TestCheckShellOptionsAndRedirects(t *testing.T) {
+	for cmd, want := range map[string]string{
+		"bash -euo pipefail <<EOF\nbd reclaim\nEOF":      "bd reclaim",
+		"bash -euxo pipefail <<EOF\nbd reclaim\nEOF":     "bd reclaim",
+		"bash -euo pipefail -c 'bd reclaim'":             "bd reclaim",
+		"bash -c -e 'bd reclaim'":                        "bd reclaim",
+		"sudo -s <<EOF\nbd reclaim\nEOF":                 "bd reclaim",
+		"sudo -i <<EOF\nbd reclaim\nEOF":                 "bd reclaim",
+		"sh <<<'true' <<EOF\nbd reclaim\nEOF":            "bd reclaim",
+		"cat <<'E F'\nhello\nE F\nbd reclaim":            "bd reclaim",
+		"cat <<\"E F\"\nhello\nE F\nbd update x --claim": "bd update --claim",
+	} {
+		h, ok := Check(cmd)
+		if !ok || h.Matched != want {
+			t.Errorf("Check(%q) = %+v, %v; want %q", cmd, h, ok, want)
+		}
+	}
+	for _, cmd := range []string{
+		"sh <<EOF <<<'true'\nbd reclaim\nEOF",
+		"cat -n <<EOF | sh\nbd reclaim\nEOF",
+		"cat -A <<EOF | sh\nbd reclaim\nEOF",
+		"sudo -s true <<EOF\nbd reclaim\nEOF",
+		"(cat <<EOF\nx\nEOF)\nbd show x",
+		"( cat <<EOF\nEOF)\nbd reclaim\nEOF\n)",
+	} {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+	}
+}
+
+// A command cut off where the work budget runs out is not read: the cut
+// could drop the --help that makes it harmless.
+func TestCheckBudgetExhaustionAllows(t *testing.T) {
+	const cmd = "bd reclaim --help"
+	for n := 0; n <= len(cmd); n++ {
+		b := &budget{left: n}
+		for _, c := range simpleCommands([]rune(cmd), b) {
+			if h, ok := checkWords(c.words, c.stdin, 0, b); ok {
+				t.Errorf("budget %d: cut-off %q refused (%+v)", n, c.words, h)
+			}
+		}
+	}
+}
+
+// Third review pass: a here-string glued to the program word, cat --, a
+// later file redirect replacing the heredoc, sudo -s with only redirects
+// after it, sudo options that take a value, an empty quoted delimiter, and
+// a budget cut inside a substitution.
+func TestCheckThirdPass(t *testing.T) {
+	for cmd, want := range map[string]string{
+		"sh<<<'bd reclaim'":                          "bd reclaim",
+		"cat<<<'bd reclaim'|sh":                      "bd reclaim",
+		"cat -- <<EOF | sh\nbd reclaim\nEOF":         "bd reclaim",
+		"sudo -s 2>/dev/null <<EOF\nbd reclaim\nEOF": "bd reclaim",
+		"sudo -s <<<'bd reclaim'":                    "bd reclaim",
+		"sudo -T 5 -s <<EOF\nbd reclaim\nEOF":        "bd reclaim",
+		"sudo -r role -s <<EOF\nbd reclaim\nEOF":     "bd reclaim",
+		"sh </dev/null <<EOF\nbd reclaim\nEOF":       "bd reclaim",
+		"cat <<'' > f\nx\n\nbd reclaim":              "bd reclaim",
+	} {
+		h, ok := Check(cmd)
+		if !ok || h.Matched != want {
+			t.Errorf("Check(%q) = %+v, %v; want %q", cmd, h, ok, want)
+		}
+	}
+	for _, cmd := range []string{
+		"sh <<'EOF' </dev/null\nbd reclaim\nEOF",
+		"sh <<'EOF' 0<in\nbd reclaim\nEOF",
+		"cat <<'' > f\nbd reclaim\n\necho done",
+		"cat -- f <<EOF | sh\nbd reclaim\nEOF",
+	} {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+	}
+	// A cut inside a substitution drops the enclosing command too.
+	for _, cmd := range []string{
+		"bd reclaim \"$(echo " + strings.Repeat("x", 100) + ")\" --help",
+		"bd reclaim \"`echo " + strings.Repeat("x", 100) + "`\" --help",
+	} {
+		for n := 0; n <= len(cmd); n++ {
+			b := &budget{left: n}
+			for _, c := range simpleCommands([]rune(cmd), b) {
+				if h, ok := checkWords(c.words, c.stdin, 0, b); ok {
+					t.Errorf("budget %d: cut-off %q refused (%+v)", n, c.words, h)
+				}
+			}
+		}
 	}
 }

@@ -104,15 +104,16 @@ func cmdGuard(m *manifest.Manifest, args []string, asJSON bool, stdin io.Reader,
 	return emit(m, "guard", asJSON, guardCheck(string(b), wd), nil, stdout, stderr)
 }
 
-// readHookPayload returns the Bash command and directory of a PreToolUse
-// payload, or false for anything else.
+// readHookPayload returns the shell command and directory of a PreToolUse
+// payload, or false for anything else. Any tool whose input has a string
+// command counts (Bash, Monitor): the hook's matcher picks the tools.
 func readHookPayload(r io.Reader) (cmd, cwd string, ok bool) {
 	b, err := io.ReadAll(io.LimitReader(r, guardMaxInput+1))
 	if err != nil || len(b) > guardMaxInput {
 		return "", "", false
 	}
 	var p hookPayload
-	if json.Unmarshal(b, &p) != nil || p.ToolName != "Bash" || p.ToolInput.Command == "" {
+	if json.Unmarshal(b, &p) != nil || p.ToolName == "" || p.ToolInput.Command == "" {
 		return "", "", false
 	}
 	if p.Cwd == "" {
@@ -122,7 +123,7 @@ func readHookPayload(r io.Reader) (cmd, cwd string, ok bool) {
 }
 
 // guardGitWait bounds the one git call guard makes, so a stuck git cannot
-// hold up the agent's Bash call; past it, guard uses dir as the root.
+// hold up the agent's shell call; past it, guard uses dir as the root.
 const guardGitWait = 2 * time.Second
 
 // guardRoot is worktreeRoot with a time limit. It also returns the main

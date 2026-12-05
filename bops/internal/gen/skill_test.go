@@ -306,7 +306,7 @@ func TestCCGuardHookIsOptIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := h.Hooks["PreToolUse"]
-	if len(h.Hooks) != 1 || len(g) != 1 || g[0].Matcher != "Bash" || len(g[0].Hooks) != 1 || g[0].Hooks[0].Command != "bops guard --hook-json || true" {
+	if len(h.Hooks) != 1 || len(g) != 1 || g[0].Matcher != "Bash|Monitor" || len(g[0].Hooks) != 1 || g[0].Hooks[0].Command != "bops guard --hook-json || true" {
 		t.Fatalf("guard-hooks.json hooks = %+v", h.Hooks)
 	}
 
