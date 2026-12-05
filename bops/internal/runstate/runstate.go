@@ -782,15 +782,27 @@ func (s *Store) SetResumeHeld(id, run string) error {
 }
 
 // SetReleasePending records whether a release of id waits on its ledger push.
-// Marking a bead no run here holds is an error: nothing would finish it.
+// Marking a release pending on a hold not given away also clears its
+// ledger_pending in the same write: the release's display is written whole
+// by then. Marking a bead no run here holds is an error: nothing would
+// finish it.
 func (s *Store) SetReleasePending(id string, pending bool) error {
+	return s.SetReleasePendingOf("", id, pending)
+}
+
+// SetReleasePendingOf is SetReleasePending on holder's hold of id only
+// (holderOf): "" is any run's, as SetReleasePending.
+func (s *Store) SetReleasePendingOf(holder, id string, pending bool) error {
 	found := false
 	err := s.update(func() {
-		r := s.holder(id)
+		r := s.holderOf(holder, id)
 		if e, ok := r.Held[id]; ok {
 			found = true
 			if pending && !e.Given() { // not a done release: drop a done release's write-ahead
 				e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = "", "", ""
+				// Its display is written whole: the claim's display, and the
+				// release's write-ahead (ledger pending), are owed no more.
+				e.LedgerPending = false
 			}
 			e.ReleasePending = pending
 			r.Held[id] = e

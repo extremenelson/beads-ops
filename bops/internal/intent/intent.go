@@ -83,6 +83,10 @@ type Env struct {
 	// pulls counts the ledger pulls this command made that succeeded, so a
 	// caller can tell whether a push's retry merged others' writes in (sweep).
 	pulls int
+	// lockedBeads are the beads whose lock this command holds now (lockBead),
+	// so a ledger push's check of pending releases (supersedeMootReleases)
+	// does not wait on a lock this process already holds.
+	lockedBeads map[string]bool
 }
 
 // HoldStore is the part of the clone's state that spans worktrees.
@@ -91,11 +95,12 @@ type HoldStore interface {
 	// Worktree is the root of the worktree this command runs in.
 	Worktree() string
 	SetLedgerPending(id string, pending bool) error
-	SetReleasePending(id string, pending bool) error
 	SetReleaseOwed(id, run, op string) error
-	// SetLedgerPendingOf, SetReleaseOwedOf and DropOf act on one run's hold
-	// of a bead only (by run id), leaving another run's of the same bead.
+	// SetLedgerPendingOf, SetReleasePendingOf, SetReleaseOwedOf and DropOf
+	// act on one run's hold of a bead only (by run id), leaving another
+	// run's of the same bead.
 	SetLedgerPendingOf(holder, id string, pending bool) error
+	SetReleasePendingOf(holder, id string, pending bool) error
 	SetReleaseOwedOf(holder, id, run, op string) error
 	DropOf(holder, id string) error
 	SetReleaseIntent(id, run, op string) error
@@ -177,7 +182,12 @@ func (e *Env) lockBead(ctx context.Context, cmd, id string, warnings *[]string, 
 		unlock()
 		return nil, err
 	}
+	if e.lockedBeads == nil {
+		e.lockedBeads = map[string]bool{}
+	}
+	e.lockedBeads[id] = true
 	return func() {
+		delete(e.lockedBeads, id)
 		// Logged while still held, so the line precedes the next holder's.
 		d := time.Since(held)
 		e.lockEvent(cmd, id, "released", &waited, &d)
@@ -466,6 +476,13 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string) (bo
 			return true, nil, nil
 		}
 		if ref == nil || ref.SHA != h.SHA {
+			// The release is moot, but its display is on this machine's
+			// ledger, where any later push would publish it over the new
+			// holder's: superseded first, and the hold, which is what finds
+			// it, kept if that fails.
+			if err := e.supersedeBeforeDrop(ctx, cmd, id, e.holdRun(id), h, ref); err != nil {
+				return false, nil, err
+			}
 			if err := e.Lock.Journal.Drop(id); err != nil {
 				return false, nil, err
 			}
@@ -1698,6 +1715,13 @@ func (e *Env) refreshRef(ctx context.Context, cmd, id, done string, warnings *[]
 	}
 	*warnings = append(*warnings, prefixed(id, res.Warnings)...)
 	if res.Outcome == lock.Lost {
+		// A release of this hold stopped part way may be on this machine's
+		// ledger, which only the hold finds: superseded by the new holder's
+		// display before the hold goes, or the hold kept for the next command.
+		if err := e.supersedeBeforeDrop(ctx, cmd, id, e.holdRun(id), entry, res.Holder); err != nil {
+			*warnings = append(*warnings, lock.Scrub(err.Error()))
+			return lost(e.holder(res.Holder))
+		}
 		if err := e.Lock.Journal.Drop(id); err != nil {
 			*warnings = append(*warnings, lock.Scrub(err.Error()))
 		}

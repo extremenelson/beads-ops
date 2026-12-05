@@ -405,6 +405,32 @@ func TestOneRunsHoldIsChangedBesideAnothersOfTheSameBead(t *testing.T) {
 	}
 
 	m := open(t, root, Read)
+	// A release's write-ahead and its whole display, on run b's hold only.
+	if err := m.SetLedgerPendingOf(runB, "x-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetLedgerPendingOf(runA, "x-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetReleasePendingOf(runB, "x-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetReleasePendingOf("nobody", "x-1", true); err == nil {
+		t.Error("SetReleasePendingOf a run that holds nothing: want an error")
+	}
+	holds := byRun()
+	if e := holds[runA]; !e.LedgerPending || e.ReleasePending {
+		t.Errorf("run a's hold = %+v; want only its own ledger_pending", e)
+	}
+	if e := holds[runB]; e.LedgerPending || !e.ReleasePending {
+		t.Errorf("run b's hold = %+v; want release pending, its write-ahead cleared", e)
+	}
+	if err := m.SetReleasePendingOf(runB, "x-1", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetLedgerPendingOf(runA, "x-1", false); err != nil {
+		t.Fatal(err)
+	}
 	if err := m.SetLedgerPendingOf(runB, "x-1", true); err != nil {
 		t.Fatal(err)
 	}
@@ -414,7 +440,7 @@ func TestOneRunsHoldIsChangedBesideAnothersOfTheSameBead(t *testing.T) {
 	if err := m.SetReleaseOwedOf("nobody", "x-1", "R", "op-1"); err == nil {
 		t.Error("SetReleaseOwedOf a run that holds nothing: want an error")
 	}
-	holds := byRun()
+	holds = byRun()
 	if e := holds[runA]; e.SHA != "aaa" || e.LedgerPending || e.ReleasePending {
 		t.Errorf("run a's hold = %+v; want it unchanged", e)
 	}
@@ -650,11 +676,14 @@ func TestReleasePendingPersistsAndConfirmClearsIt(t *testing.T) {
 	if err := s.Confirm("x-1", "aaa"); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.SetLedgerPending("x-1", true); err != nil { // a release's write-ahead
+		t.Fatal(err)
+	}
 	if err := s.SetReleasePending("x-1", true); err != nil {
 		t.Fatal(err)
 	}
-	if e, _ := open(t, root, Read).Entry("x-1"); !e.ReleasePending || e.SHA != "aaa" {
-		t.Fatalf("reopened entry = %+v", e)
+	if e, _ := open(t, root, Read).Entry("x-1"); !e.ReleasePending || e.LedgerPending || e.SHA != "aaa" {
+		t.Fatalf("reopened entry = %+v; want release pending, its display owed no more", e)
 	}
 	if err := s.SetReleasePending("x-none", true); err == nil {
 		t.Error("marked a bead no run holds release pending, which nothing would finish")
