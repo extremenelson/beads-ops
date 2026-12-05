@@ -93,6 +93,11 @@ type HoldStore interface {
 	SetLedgerPending(id string, pending bool) error
 	SetReleasePending(id string, pending bool) error
 	SetReleaseOwed(id, run, op string) error
+	// SetLedgerPendingOf, SetReleaseOwedOf and DropOf act on one run's hold
+	// of a bead only (by run id), leaving another run's of the same bead.
+	SetLedgerPendingOf(holder, id string, pending bool) error
+	SetReleaseOwedOf(holder, id, run, op string) error
+	DropOf(holder, id string) error
 	SetReleaseIntent(id, run, op string) error
 	SetResumeHeld(id, run string) error
 	// ClaimNonce is the claim id a claim's bops:claimed comment carries.
@@ -234,7 +239,11 @@ func (e *Env) finishReleaseOrWarn(ctx context.Context, cmd, id string, warnings 
 	if e.LockOff {
 		// No ref to settle against: the owed display is a ledger write here,
 		// and one that fails leaves the hold given, so the bead is not held.
-		err := e.finishGivenOff(ctx, cmd, id, "", "", warnings)
+		h, ok := e.givenHold(id)
+		if !ok {
+			return false, nil
+		}
+		_, err := e.finishGivenOff(ctx, cmd, h, "", "", warnings)
 		if err == nil || !errors.Is(err, errDoneUnfinished) {
 			return false, err
 		}
@@ -303,27 +312,30 @@ func (e *Env) holdsHere(id string) bool {
 // still owed, and returns an error (errDoneUnfinished). Nothing is pulled
 // or pushed here: note stays offline, and the display goes out with the
 // next push (a claim's own, or sync's), as any local ledger write does
-// under lock.mode none. The caller holds the bead's lock.
-func (e *Env) finishGivenOff(ctx context.Context, cmd, id, op, text string, warnings *[]string) error {
-	if !e.LockOff || e.Lock == nil {
-		return nil
+// under lock.mode none. h is the hold the caller found (cloneHoldFor for
+// release, givenHold for the others): that hold is finished and dropped,
+// and another run's hold of the same bead in this clone (a live sibling's
+// beside a stranded one) is left as it is, unless it is a given one and h's
+// display was written (dropGivenBeside). It reports whether it finished
+// h, which it does only for a given hold. The caller holds the bead's lock.
+func (e *Env) finishGivenOff(ctx context.Context, cmd string, h cloneHold, op, text string, warnings *[]string) (bool, error) {
+	if !e.LockOff || e.Lock == nil || h.id == "" || !h.entry.Given() {
+		return false, nil
 	}
-	var h cloneHold
-	for _, c := range e.allHolds() {
-		if c.id == id {
-			h = c
-			break
-		}
-	}
-	if h.id == "" || !h.entry.Given() {
-		return nil
-	}
+	id := h.id
 	shown, unmatched, err := e.writeOwedDoneOff(ctx, h, op, text)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err := e.Lock.Journal.Drop(id); err != nil {
-		return &lock.Error{Code: lock.CodeJournal, Err: err}
+	// Another run's given hold goes first: should this stop before h is
+	// dropped, h is finished again, its own display found written.
+	if shown != "" {
+		if _, err := e.dropGivenBeside(h); err != nil {
+			return false, &lock.Error{Code: lock.CodeJournal, Err: err}
+		}
+	}
+	if err := e.dropHold(h); err != nil {
+		return false, &lock.Error{Code: lock.CodeJournal, Err: err}
 	}
 	e.event(cmd, id, "release", "finished", h.entry.SHA, nil)
 	run, op, _ := e.owedDoneAs(id, h.entry, h.run, op, text) // the release written, as writeOwedDoneOff wrote it
@@ -339,7 +351,7 @@ func (e *Env) finishGivenOff(ctx context.Context, cmd, id, op, text string, warn
 		w = fmt.Sprintf("finished the release --reason done of %s by run %s (op %s) that lock.mode ref left owing its ledger display: the bead is %s, so it is given back with no bops:landing", id, ShowRun(run), op, lock.Scrub(shown))
 	}
 	*warnings = append(*warnings, w)
-	return nil
+	return true, nil
 }
 
 // finishRelease finishes a release of id whose ref delete never completed,
@@ -680,7 +692,7 @@ func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, cur *
 // another run took meanwhile returns that run as the holder.
 func (e *Env) doneOffProgress(ctx context.Context, id string, h runstate.Entry, cur *ledger.Issue, run, op, text string) (bool, *Holder, error) {
 	if !e.foreignClaim(cur, id, h, run) {
-		if err := e.giveBackShown(ctx, id, h, cur, run, "done", op, text, true); err != nil {
+		if err := e.giveBackShown(ctx, id, h, "", cur, run, "done", op, text, true); err != nil {
 			return false, nil, err
 		}
 	} else if e.Store != nil {
@@ -760,7 +772,7 @@ func (e *Env) doneOnClosedAs(ctx context.Context, id string, h runstate.Entry, c
 			return false, nil
 		}
 	}
-	return true, e.giveBackShown(ctx, id, h, cur, run, "done", op, text, comment)
+	return true, e.giveBackShown(ctx, id, h, "", cur, run, "done", op, text, comment)
 }
 
 // giveBackShown is the ledger write of a release on a bead not in progress
@@ -768,9 +780,11 @@ func (e *Env) doneOnClosedAs(ctx context.Context, id string, h runstate.Entry, c
 // comment, as run's release with reason under op, with text (left out
 // without comment), then the assignee and every run: label cleared and a
 // half-written bops:landing taken off, with no status change and no label
-// added. It clears ledger_pending and pushes nothing, nor drops the hold.
-// A failed write is an error (errDoneUnfinished for a done release).
-func (e *Env) giveBackShown(ctx context.Context, id string, h runstate.Entry, cur *ledger.Issue, run, reason, op, text string, comment bool) error {
+// added. It clears ledger_pending, on holder's hold of id when holder (a
+// run id) is set and on whichever run's otherwise, and pushes nothing, nor
+// drops the hold. A failed write is an error (errDoneUnfinished for a done
+// release).
+func (e *Env) giveBackShown(ctx context.Context, id string, h runstate.Entry, holder string, cur *ledger.Issue, run, reason, op, text string, comment bool) error {
 	var labels labelOps
 	for _, r := range cur.LabelsWithPrefix("run:") {
 		labels.remove = append(labels.remove, "run:"+r)
@@ -793,7 +807,7 @@ func (e *Env) giveBackShown(ctx context.Context, id string, h runstate.Entry, cu
 		return fmt.Errorf("the release --reason %s of %s is not on the ledger yet: %w: %w", reason, id, unfinished(reason), err)
 	}
 	if e.Store != nil {
-		if err := e.Store.SetLedgerPending(id, false); err != nil {
+		if err := e.Store.SetLedgerPendingOf(holder, id, false); err != nil {
 			return &lock.Error{Code: lock.CodeJournal, Err: err}
 		}
 	}
@@ -983,14 +997,16 @@ func (e *Env) writeOwedDone(ctx context.Context, id string, h runstate.Entry, op
 }
 
 // writeOwedDoneAs is writeOwedDone for a hold held by holder, the run whose
-// release it is when none was recorded; "" looks it up (holdRun).
+// release it is when none was recorded; "" looks it up (holdRun). It clears
+// ledger_pending on holder's hold of id when holder is set, and on whichever
+// run's otherwise.
 func (e *Env) writeOwedDoneAs(ctx context.Context, id string, h runstate.Entry, holder, op, text string) error {
 	run, op, text := e.owedDoneAs(id, h, holder, op, text)
 	if err := e.releaseDisplayAs(ctx, id, run, "done", text, op, false); err != nil {
 		return fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", id, errDoneUnfinished, err)
 	}
 	if e.Store != nil {
-		if err := e.Store.SetLedgerPending(id, false); err != nil {
+		if err := e.Store.SetLedgerPendingOf(holder, id, false); err != nil {
 			return &lock.Error{Code: lock.CodeJournal, Err: err}
 		}
 	}
