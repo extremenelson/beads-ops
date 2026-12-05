@@ -212,7 +212,7 @@ func pickBranch(branches []workBranch, id, here string) string {
 		}
 		rank := 2
 		switch {
-		case strings.HasSuffix(b.where, "(last fetch)"):
+		case strings.Contains(b.where, " (last fetch"): // deletedThere too
 			rank = 1
 		case strings.HasPrefix(b.where, "remote "):
 			rank = 0

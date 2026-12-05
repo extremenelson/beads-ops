@@ -309,7 +309,7 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 		d := doneAs(c, pins)
 		// When the claim was made, read once if a merged merge request
 		// asks, and judged by again after the takeover.
-		claimed := env.claimedAt(ctx, c)
+		since := mergedSince(env.claimedAt(ctx, c))
 		if !o.DryRun && !timeFor(ctx) {
 			skipRest(k, reapNoTime)
 			break
@@ -338,7 +338,7 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 		}
 		// A read the command's deadline cut short is no evidence of work:
 		// the claim and the rest are listed under skipped, to run again.
-		ev, cut := env.evidenceOrUnread(ctx, c.ID, &known, branches, true)
+		ev, cut := env.evidenceOrUnread(ctx, c.ID, &known, branches, true, nil)
 		if c.outsideBops() && !slices.Contains(only, c.ID) {
 			why := "no claim ref, and no run label bops could have written; its age is from the ledger only"
 			if c.Source != "ledger" {
@@ -347,14 +347,14 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 			ev = append(ev, "claimed outside bops ("+why+"): name it with --only to release it")
 		}
 		if len(ev) == 0 && !o.DryRun {
-			ev, cut = env.evidenceOrUnread(ctx, c.ID, nil, branches, true)
+			ev, cut = env.evidenceOrUnread(ctx, c.ID, nil, branches, true, nil)
 		}
 		if len(ev) == 0 && o.DryRun && !fs.timeFor(ctx) {
 			skipRest(k, "not reached: too little of the command's time left for a forge search; run reap again")
 			break
 		}
 		if len(ev) == 0 && !cut { // one forge call, only for a claim it may save
-			ev, cut = fs.evidence(ctx, c.ID, claimed)
+			ev, cut = fs.evidence(ctx, c.ID, since, false)
 			ev = withOverride(ev, fs.mergedOnly, c.ID, d.Run)
 		}
 		if cut {
@@ -386,9 +386,9 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 		if fs.s != nil && fs.unanswered == nil {
 			// Resolved now, on the command's clock, not under the bead lock:
 			// the search after the takeover judges by the same time.
-			claimed()
+			since()
 		}
-		if err := env.reapOne(ctx, c, &d, &out.Warnings, &fs, claimed); err != nil {
+		if err := env.reapOne(ctx, c, &d, &out.Warnings, &fs, since); err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", lock.ShowID(c.ID), err))
 		}
 		if d.Reason == ReapMoved {
@@ -713,19 +713,26 @@ func (f *forgeSearch) listing(ctx context.Context) (wait func() ([]forge.MR, err
 
 // evidence asks the forge for merge requests naming id, by a search and by
 // the run's one listing of its newest merge requests (listing), and lists
-// the ones not closed unmerged whose title or source branch carries it. With claimed
-// set, a merged one counts only if it merged after the claim was made
-// (claimed's answer, less claimSkew): one merged before is an earlier
-// claim's work, as on a reopened bead or an epic whose child merged, and
-// would keep the claim for good. Either time unknown counts it. The forge's
+// the ones not closed unmerged whose title or source branch carries it. With since
+// set, a merged one counts only if it merged no earlier than since's answer
+// (for reap, mergedSince of the claim; for gc, claimSkew after a closed
+// bead's last ledger change): one merged before is an earlier claim's work, as on a reopened
+// bead or an epic whose child merged, and would keep the claim for good.
+// Either time unknown counts it. The forge's
 // search matches titles and descriptions, so one that names id only in its
 // branch is found only by the listing: if it is among the newest
 // forge.SearchLimit. Both calls run at once on one clock. A search or listing that
 // fails or times out, or a search that hit its result limit, without such a
 // match is evidence too: an unanswered forge keeps the
 // claim. With no forge it finds nothing. cut is a search that failed because
-// ctx itself ended: no answer, and no reason to doubt the forge.
-func (f *forgeSearch) evidence(ctx context.Context, id string, claimed func() time.Time) (ev []string, cut bool) {
+// ctx itself ended: no answer, and no reason to doubt the forge. With exact
+// (gc, for a closed bead), a source branch or title counts only if it
+// carries id itself (namesWholeID): not a parent's id, as an epic's merge
+// requests are its other children's work, nor a child's, as a child's merge
+// request is not a closed epic's own; and a merged one only by its branch,
+// as a later follow-up's title may name the bead. Each would keep the ref
+// for good.
+func (f *forgeSearch) evidence(ctx context.Context, id string, since func() time.Time, exact bool) (ev []string, cut bool) {
 	f.mergedOnly = false
 	if f.s == nil {
 		return nil, false
@@ -759,11 +766,17 @@ func (f *forgeSearch) evidence(ctx context.Context, id string, claimed func() ti
 		if m.State == "closed" {
 			continue
 		}
-		if !BranchNamesBead(m.Branch, id) && !titleNamesBead(m.Title, id) {
+		branch, title := BranchNamesBead(m.Branch, id), titleNamesBead(m.Title, id)
+		if exact {
+			branch, title = namesWholeID(m.Branch, id), titleNamesOwn(m.Title, id)
+		}
+		if !branch && !title || exact && m.State == "merged" && !branch {
+			// A merged one a closed bead's title names alone may be a
+			// later follow-up or revert: it would keep the ref for good.
 			continue
 		}
-		if m.State == "merged" && claimed != nil {
-			if at := claimed(); !at.IsZero() && !m.MergedAt.IsZero() && m.MergedAt.Before(at.Add(-claimSkew)) {
+		if m.State == "merged" && since != nil {
+			if at := since(); !at.IsZero() && !m.MergedAt.IsZero() && m.MergedAt.Before(at) {
 				continue
 			}
 		}
@@ -801,6 +814,19 @@ func (f *forgeSearch) evidence(ctx context.Context, id string, claimed func() ti
 // merged and still count: the claim's time is the claimer's clock, the
 // merge's the forge's.
 const claimSkew = 10 * time.Minute
+
+// mergedSince is the earliest merge that counts as the work of a claim made
+// at claimed's answer: claimSkew before it, or zero (any) when that is
+// unknown.
+func mergedSince(claimed func() time.Time) func() time.Time {
+	return func() time.Time {
+		at := claimed()
+		if at.IsZero() {
+			return at
+		}
+		return at.Add(-claimSkew)
+	}
+}
 
 // withOverride adds to ev, the forge's evidence, how a person releases the
 // claim anyway when that evidence is merged merge requests only (mergedOnly):
@@ -931,6 +957,25 @@ func titleNamesBead(title, id string) bool {
 	}
 }
 
+// titleNamesOwn is titleNamesBead without a child's id: id followed by a dot
+// and a digit (x-7.1 for x-7) does not count.
+func titleNamesOwn(title, id string) bool {
+	t, i := strings.ToLower(title), strings.ToLower(id)
+	for from := 0; ; {
+		k := strings.Index(t[from:], i)
+		if k < 0 {
+			return false
+		}
+		k += from
+		end := k + len(i)
+		child := end+1 < len(t) && t[end] == '.' && t[end+1] >= '0' && t[end+1] <= '9'
+		if !alnumAt(t, k-1) && !alnumAt(t, end) && !child {
+			return true
+		}
+		from = k + 1
+	}
+}
+
 // alnumAt reports whether s has an ASCII letter or digit at k.
 func alnumAt(s string, k int) bool {
 	if k < 0 || k >= len(s) {
@@ -945,13 +990,13 @@ func alnumAt(s string, k int) bool {
 // comments Stale already decoded; what it lacks is read fresh. cut reports a
 // read that failed once ctx had ended: the deadline, not the ledger, stopped
 // it, so the caller can say to run again rather than keep the claim.
-func (e *Env) evidenceOrUnread(ctx context.Context, id string, known *StaleClaim, branches []workBranch, ownHold bool) (ev []string, cut bool) {
+func (e *Env) evidenceOrUnread(ctx context.Context, id string, known *StaleClaim, branches []workBranch, ownHold bool, past *closedFloor) (ev []string, cut bool) {
 	var cur *ledger.Issue
 	var comments []bdComment
 	if known != nil {
 		cur, comments = known.issue, known.comments
 	}
-	ev, err := e.workEvidence(ctx, id, cur, comments, branches, ownHold)
+	ev, err := e.workEvidence(ctx, id, cur, comments, branches, ownHold, past)
 	if err != nil {
 		return []string{"unread: " + lock.Scrub(err.Error())}, ctx.Err() != nil
 	}
@@ -971,7 +1016,7 @@ func (e *Env) evidenceOrUnread(ctx context.Context, id string, known *StaleClaim
 // fails the ref stays, marked release pending, and the next sync (or command
 // on the bead) from this clone pushes and then deletes it. So no machine sees
 // the ref gone while the remote ledger still shows the old holder.
-func (e *Env) reapOne(ctx context.Context, c StaleClaim, d *ReapDone, warnings *[]string, fs *forgeSearch, claimed func() time.Time) error {
+func (e *Env) reapOne(ctx context.Context, c StaleClaim, d *ReapDone, warnings *[]string, fs *forgeSearch, since func() time.Time) error {
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), takeoverClock)
 	defer cancel()
 	warn := func(ws []string) {
@@ -1032,15 +1077,15 @@ func (e *Env) reapOne(ctx context.Context, c StaleClaim, d *ReapDone, warnings *
 	}
 	// Here a read cut short by its clock keeps the claim held: the
 	// takeover is done, so the run cannot just skip it.
-	ev, _ := e.evidenceOrUnread(cctx, c.ID, nil, branches, false)
+	ev, _ := e.evidenceOrUnread(cctx, c.ID, nil, branches, false, nil)
 	if len(ev) == 0 {
 		// Under the bead lock, on its own clock: a merge request opened
 		// since the first search keeps the claim too.
-		// The claim judged is c's, not this run's takeover of it: claimed
-		// is the time the first search judged by. The listing is read
-		// again too: it may be minutes old.
+		// The claim judged is c's, not this run's takeover of it: since
+		// is the earliest merge the first search counted. The listing is
+		// read again too: it may be minutes old.
 		fs.fresh()
-		ev, _ = fs.evidence(context.WithoutCancel(ctx), c.ID, claimed)
+		ev, _ = fs.evidence(context.WithoutCancel(ctx), c.ID, since, false)
 	}
 	if len(ev) > 0 {
 		d.Outcome, d.Detail = OutcomeHeld, "taken over, then found work: "+strings.Join(ev, "; ")+held()
@@ -1105,8 +1150,14 @@ func orDash(s string) string {
 	return s
 }
 
+// deletedThere ends the where of a last-fetch branch its remote, listed
+// live, no longer has: deleted there since the fetch.
+const deletedThere = " (last fetch, deleted there since)"
+
 // workBranch is a name that may carry a bead id, and where it was seen.
-type workBranch struct{ name, where string }
+// sha is the commit a branch points at: none for a worktree's entries, nor
+// for the last fetch of a remote not listed live (listWorkBranches).
+type workBranch struct{ name, where, sha string }
 
 // workBranches lists branch names on the lock remote and on origin, this
 // clone's local branches, and for each worktree of this clone its branch and
@@ -1144,6 +1195,9 @@ func (e *Env) localWorkBranches(ctx context.Context) ([]workBranch, []error) {
 func (e *Env) listWorkBranches(ctx context.Context, partial, withRemotes bool) ([]workBranch, []error) {
 	var remote, local []workBranch
 	var errs []error
+	live := map[string]bool{}  // remotes whose ls-remote answered
+	heads := map[string]bool{} // remote NUL branch, as ls-remote listed it
+	var fetched []int          // local's last-fetch entries
 	listRemotes := func() bool {
 		remotes := []string{e.Lock.RemoteName()}
 		if remotes[0] != "origin" {
@@ -1191,29 +1245,36 @@ func (e *Env) listWorkBranches(ctx context.Context, partial, withRemotes bool) (
 				}
 				continue
 			}
+			live[r] = true
 			for _, line := range strings.Split(res.Stdout, "\n") {
 				if f := strings.Fields(line); len(f) == 2 {
-					remote = append(remote, workBranch{strings.TrimPrefix(f[1], "refs/heads/"), "remote " + r})
+					heads[r+"\x00"+strings.TrimPrefix(f[1], "refs/heads/")] = true
+					remote = append(remote, workBranch{strings.TrimPrefix(f[1], "refs/heads/"), "remote " + r, f[0]})
 				}
 			}
 		}
 		return true
 	}
 	listLocal := func() bool {
-		res, err := e.Lock.Git.Run(ctx, lock.Cmd{Args: []string{"for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"}})
+		res, err := e.Lock.Git.Run(ctx, lock.Cmd{Args: []string{"for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/remotes"}})
 		if err != nil {
 			errs = append(errs, fmt.Errorf("git for-each-ref: %w", err))
 			if !partial {
 				return false
 			}
 		} else {
-			for _, ref := range strings.Fields(res.Stdout) {
+			for _, line := range strings.Split(res.Stdout, "\n") {
+				sha, ref, ok := strings.Cut(strings.TrimSpace(line), " ")
+				if !ok {
+					continue
+				}
 				if name, ok := strings.CutPrefix(ref, "refs/heads/"); ok {
-					local = append(local, workBranch{name, "local"})
+					local = append(local, workBranch{name, "local", sha})
 				} else if rest, ok := strings.CutPrefix(ref, "refs/remotes/"); ok {
 					// Other remotes, such as a fork, as of their last fetch.
 					if r, name, ok := strings.Cut(rest, "/"); ok && name != "HEAD" {
-						local = append(local, workBranch{name, "remote " + r + " (last fetch)"})
+						local = append(local, workBranch{name, "remote " + r + " (last fetch)", sha})
+						fetched = append(fetched, len(local)-1)
 					}
 				}
 			}
@@ -1228,9 +1289,10 @@ func (e *Env) listWorkBranches(ctx context.Context, partial, withRemotes bool) (
 			switch {
 			case strings.HasPrefix(line, "worktree "):
 				path = strings.TrimPrefix(line, "worktree ")
-				local = append(local, workBranch{filepath.Base(path), "worktree directory " + path})
+				local = append(local, workBranch{filepath.Base(path), "worktree directory " + path, ""})
 			case strings.HasPrefix(line, "branch "):
-				local = append(local, workBranch{strings.TrimPrefix(line, "branch refs/heads/"), "worktree " + path})
+				// No sha: a worktree may hold uncommitted work on any commit.
+				local = append(local, workBranch{strings.TrimPrefix(line, "branch refs/heads/"), "worktree " + path, ""})
 			}
 		}
 		return true
@@ -1243,6 +1305,19 @@ func (e *Env) listWorkBranches(ctx context.Context, partial, withRemotes bool) (
 	} else if listRemotes() {
 		listLocal()
 	}
+	// A last fetch of a remote listed live is behind that listing, so its
+	// sha can only be older work, and one of a branch that listing lacks was
+	// deleted there since; another remote's may have moved on since, so it
+	// carries none.
+	for _, k := range fetched {
+		r := strings.TrimSuffix(strings.TrimPrefix(local[k].where, "remote "), " (last fetch)")
+		switch {
+		case !live[r]:
+			local[k].sha = ""
+		case !heads[r+"\x00"+local[k].name]:
+			local[k].where = "remote " + r + deletedThere
+		}
+	}
 	return append(remote, local...), errs
 }
 
@@ -1253,7 +1328,18 @@ func (e *Env) listWorkBranches(ctx context.Context, partial, withRemotes bool) (
 // ownHold counts this run's own hold too; after reap's own takeover it must
 // not, since that hold is the takeover. A nil cur or comments is read from
 // bd; a non-nil one is used as given.
-func (e *Env) workEvidence(ctx context.Context, id string, cur *ledger.Issue, comments []bdComment, branches []workBranch, ownHold bool) ([]string, error) {
+//
+// With past set (gc, for a closed bead), only what may be newer than
+// past.after, the bead's last ledger change, counts: the bead as read (its
+// labels, landed refs, notes, description and acceptance criteria) was all
+// written by then, so it is the closed bead's past work, and so is a comment
+// created no later. A branch counts only if it carries id itself
+// (namesWholeID: an epic's branch is its other children's work) and does not
+// point at a commit the bead landed, when past.run is among its landing runs
+// (landedAt), nor is a last fetch of a branch deleted on its remote since
+// (deletedThere). A comment of unknown time, a hold, a worktree (which may hold
+// uncommitted work) and any other branch still count.
+func (e *Env) workEvidence(ctx context.Context, id string, cur *ledger.Issue, comments []bdComment, branches []workBranch, ownHold bool, past *closedFloor) ([]string, error) {
 	var err error
 	if cur == nil {
 		if cur, err = e.show(ctx, id); err != nil {
@@ -1262,7 +1348,7 @@ func (e *Env) workEvidence(ctx context.Context, id string, cur *ledger.Issue, co
 	}
 	var ev []string
 	for _, l := range workLabels {
-		if cur.HasLabel(l) {
+		if cur.HasLabel(l) && past == nil {
 			ev = append(ev, "label "+l)
 		}
 	}
@@ -1271,9 +1357,11 @@ func (e *Env) workEvidence(ctx context.Context, id string, cur *ledger.Issue, co
 		return nil, err
 	}
 	for _, l := range landed {
-		if landRefKind(l.Ref) == refMR {
+		switch {
+		case past != nil:
+		case landRefKind(l.Ref) == refMR:
 			ev = append(ev, "mr "+l.Ref)
-		} else {
+		default:
 			ev = append(ev, "landed "+l.Ref)
 		}
 	}
@@ -1282,9 +1370,14 @@ func (e *Env) workEvidence(ctx context.Context, id string, cur *ledger.Issue, co
 			return nil, err
 		}
 	}
-	texts := []string{cur.Notes, cur.Description, cur.AcceptanceCriteria}
+	var texts []string
+	if past == nil {
+		texts = []string{cur.Notes, cur.Description, cur.AcceptanceCriteria}
+	}
 	for _, c := range comments {
-		texts = append(texts, c.Text)
+		if past == nil || c.CreatedAt.IsZero() || c.CreatedAt.After(past.after) {
+			texts = append(texts, c.Text)
+		}
 	}
 	for _, t := range texts {
 		for _, m := range mrRef.FindAllStringSubmatch(t, -1) {
@@ -1300,12 +1393,44 @@ func (e *Env) workEvidence(ctx context.Context, id string, cur *ledger.Issue, co
 		}
 	}
 	for _, b := range branches {
-		if BranchNamesBead(b.name, id) {
-			ev = append(ev, "branch "+b.name+" ("+b.where+")")
+		if past != nil && strings.HasSuffix(b.where, deletedThere) {
+			continue
 		}
+		switch {
+		case past == nil && BranchNamesBead(b.name, id):
+		case past != nil && namesWholeID(b.name, id) && !landedAt(landed, b.sha, past.run):
+		default:
+			continue
+		}
+		ev = append(ev, "branch "+b.name+" ("+b.where+")")
 	}
 	slices.Sort(ev)
 	return slices.Compact(ev), nil
+}
+
+// closedFloor is how gc reads a closed bead's work evidence (workEvidence's
+// past): after is the bead's last ledger change, run the ref's run.
+type closedFloor struct {
+	after time.Time
+	run   string
+}
+
+// landedAt reports whether sha, a branch's commit, is a landing of landed
+// that is past work for a ref of run: a recorded sha of at least 7
+// characters that is sha or a prefix of it (bops land records a full or
+// abbreviated sha), on a bead run itself landed. A run that never landed the
+// bead holds a newer claim (a reopened bead's), whose work may resume on a
+// landed commit, so none counts as past for it.
+func landedAt(landed []ledger.Landed, sha, run string) bool {
+	if sha == "" || run == "" || !slices.ContainsFunc(landed, func(l ledger.Landed) bool { return l.Run == run }) {
+		return false
+	}
+	for _, l := range landed {
+		if len(l.SHA) >= 7 && strings.HasPrefix(strings.ToLower(sha), strings.ToLower(l.SHA)) {
+			return true
+		}
+	}
+	return false
 }
 
 // BranchNamesBead reports whether a branch or directory name carries a bead

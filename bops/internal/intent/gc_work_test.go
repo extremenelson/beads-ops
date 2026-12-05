@@ -2,6 +2,7 @@ package intent_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -376,5 +377,182 @@ func TestGCKeepsRefsWhenTheListingFails(t *testing.T) {
 	}
 	if liveSHA(t, a, "x-orphan") == "" || liveSHA(t, a, "x-gone") == "" || !slices.Contains(out.Warnings, intent.GCForgeUnanswered) {
 		t.Errorf("refs or warning: %+v", out)
+	}
+}
+
+// closedWithPastWork makes x-orphan a closed bead whose 3h-old ref is newer
+// than its last ledger change (closed), so gc reads its work evidence, and
+// gives it only the evidence its own landing left before the close: a needs-
+// land label, a landed ref, the merge request in its notes and in a comment
+// made before the close, its branch at the landed commit, and on the forge
+// the merge request that merged it (a few minutes after the close, as a forge
+// whose clock runs ahead may stamp it).
+func closedWithPastWork(t *testing.T) (c, g *rig, bd *fakeBD, f *searchForge, closed time.Time) {
+	t.Helper()
+	_, c, g, bd = gcWorld(t)
+	n := bd.beads["x-orphan"]
+	closed = n.Updated
+	pushBranch(t, c, "work/x-orphan")
+	n.Status, n.Labels = "closed", []string{"needs-land"}
+	landAs(t, bd, git(t, c.dir, "rev-parse", "HEAD"), "C")
+	n.Notes = "MR: https://github.com/o/r/pull/3"
+	n.Comments = []string{"landed in PR #3"}
+	n.CommentTimes = []time.Time{closed.Add(-time.Hour)}
+	f = &searchForge{mrs: map[string][]forge.MR{"x-orphan": {{URL: "https://github.com/o/r/pull/3", Title: "x-orphan: the work", State: "merged", MergedAt: closed.Add(5 * time.Minute)}}}}
+	return c, g, bd, f, closed
+}
+
+// landAs records on x-orphan one landing of sha by run, as bops land does.
+func landAs(t *testing.T, bd *fakeBD, sha, run string) {
+	t.Helper()
+	bd.beads["x-orphan"].Metadata = json.RawMessage(`{"bops":{"landed":[{"ref":"https://github.com/o/r/pull/3","sha":"` + sha + `","run":"` + run + `","at":"t"}]}}`)
+}
+
+// A closed bead's own landing stays on the ledger and the forge for good: it
+// is no sign that the ref is a reopened claim, so it does not keep the ref.
+func TestGCDeletesAClosedBeadsRefWhoseOnlyWorkPredatesItsClose(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		add   func(t *testing.T, c *rig, bd *fakeBD, f *searchForge)
+		fetch bool                       // gc's clone has fetched origin since the landing
+		after func(t *testing.T, c *rig) // runs after the fetch
+	}{
+		{name: "full landed sha"},
+		{name: "landed branch fetched into the clone", fetch: true},
+		// Landed twice, by another run and then the ref's: the first
+		// landing's branch is the bead's past too.
+		{name: "an earlier run's landing", add: func(t *testing.T, c *rig, bd *fakeBD, _ *searchForge) {
+			sha := git(t, c.dir, "rev-parse", "HEAD")
+			bd.beads["x-orphan"].Metadata = json.RawMessage(`{"bops":{"landed":[{"ref":"https://github.com/o/r/pull/2","sha":"` + sha + `","run":"R1","at":"t"},{"ref":"https://github.com/o/r/pull/3","sha":"0123456789abcdef","run":"C","at":"t"}]}}`)
+		}},
+		// A later follow-up or revert may name the bead in its title.
+		{name: "a later merge request naming it only in its title", add: func(_ *testing.T, _ *rig, _ *fakeBD, f *searchForge) {
+			f.mrs["x-orphan"] = append(f.mrs["x-orphan"], forge.MR{URL: "https://github.com/o/r/pull/7", Title: "revert x-orphan", Branch: "revert-7", State: "merged", MergedAt: time.Now()})
+		}},
+		// A review fix pushed after land, fetched here, then the branch
+		// deleted on the forge: origin, listed live, is the truth.
+		{name: "a fetched branch since deleted", fetch: true, add: func(t *testing.T, c *rig, _ *fakeBD, _ *searchForge) {
+			pushBranch(t, c, "work/x-orphan")
+		}, after: func(t *testing.T, c *rig) {
+			git(t, c.dir, "push", "-q", "origin", ":refs/heads/work/x-orphan")
+		}},
+		{name: "a child's merge request", add: func(_ *testing.T, _ *rig, _ *fakeBD, f *searchForge) {
+			f.mrs["x-orphan"] = append(f.mrs["x-orphan"], forge.MR{URL: "https://github.com/o/r/pull/6", Title: "x-orphan.1: a child", Branch: "work/x-orphan.1", State: "open"})
+		}},
+		{name: "abbreviated landed sha", add: func(t *testing.T, c *rig, bd *fakeBD, _ *searchForge) {
+			landAs(t, bd, strings.ToUpper(git(t, c.dir, "rev-parse", "HEAD")[:7]), "C")
+		}},
+		// An epic's branch, or one naming the id's suffix alone, is not
+		// this bead's own work.
+		{name: "branch not naming the whole id", add: func(t *testing.T, c *rig, _ *fakeBD, f *searchForge) {
+			pushBranch(t, c, "fix/orphan")
+			f.mrs["x-orphan"] = append(f.mrs["x-orphan"], forge.MR{URL: "https://github.com/o/r/pull/5", Title: "fix", Branch: "fix/orphan", State: "open"})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, g, bd, f, _ := closedWithPastWork(t)
+			if tc.add != nil {
+				tc.add(t, c, bd, f)
+			}
+			if tc.fetch {
+				git(t, g.dir, "fetch", "-q", "origin")
+			}
+			if tc.after != nil {
+				tc.after(t, c)
+			}
+			out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}, Forge: f})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(out.Deleted) != 1 || out.Deleted[0].ID != "x-orphan" || out.Deleted[0].Why != intent.GCClosed || out.Negative() {
+				t.Fatalf("%+v", out)
+			}
+			if !slices.Contains(f.asked, "x-orphan") {
+				t.Errorf("the forge was not asked: %v", f.asked)
+			}
+			if liveSHA(t, c, "x-orphan") != "" {
+				t.Error("the ref survived gc")
+			}
+		})
+	}
+}
+
+// Work that may be newer than the close still keeps a closed bead's ref: it
+// may be a reopened bead's claim whose ledger write has not arrived.
+func TestGCKeepsAClosedBeadsRefWithWorkSinceItsClose(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		add        func(t *testing.T, c *rig, bd *fakeBD, f *searchForge, closed time.Time)
+		inG        func(t *testing.T, g *rig) // runs in gc's clone
+		holder     bool                       // gc runs from the clone that holds the ref
+	}{
+		// Another remote may have moved on since its last fetch.
+		{name: "a fork's last fetch at the landed commit", want: "remote fork (last fetch)", inG: func(t *testing.T, g *rig) {
+			git(t, g.dir, "remote", "add", "fork", git(t, g.dir, "remote", "get-url", "origin"))
+			git(t, g.dir, "fetch", "-q", "fork")
+		}},
+		// A worktree may hold uncommitted work on any commit.
+		{name: "a worktree on the landed branch", want: "worktree ", inG: func(t *testing.T, g *rig) {
+			git(t, g.dir, "fetch", "-q", "origin", "work/x-orphan:work/x-orphan")
+			git(t, g.dir, "worktree", "add", "-q", t.TempDir()+"/wt", "work/x-orphan")
+		}},
+		{name: "open merge request", want: "pull/4 (open", add: func(_ *testing.T, _ *rig, _ *fakeBD, f *searchForge, _ time.Time) {
+			f.mrs["x-orphan"] = append(f.mrs["x-orphan"], forge.MR{URL: "https://github.com/o/r/pull/4", Title: "x-orphan again", State: "open"})
+		}},
+		{name: "merged after the close", want: "pull/4 (merged", add: func(_ *testing.T, _ *rig, _ *fakeBD, f *searchForge, closed time.Time) {
+			f.mrs["x-orphan"] = append(f.mrs["x-orphan"], forge.MR{URL: "https://github.com/o/r/pull/4", Title: "again", Branch: "fix/x-orphan", State: "merged", MergedAt: closed.Add(time.Hour)})
+		}},
+		{name: "merge time unknown", want: "pull/4 (merged", add: func(_ *testing.T, _ *rig, _ *fakeBD, f *searchForge, _ time.Time) {
+			f.mrs["x-orphan"] = append(f.mrs["x-orphan"], forge.MR{URL: "https://github.com/o/r/pull/4", Title: "again", Branch: "fix/x-orphan", State: "merged"})
+		}},
+		{name: "new branch", want: "branch fix/x-orphan", add: func(t *testing.T, c *rig, _ *fakeBD, _ *searchForge, _ time.Time) {
+			pushBranch(t, c, "fix/x-orphan")
+		}},
+		{name: "landed branch moved on", want: "branch work/x-orphan", add: func(t *testing.T, c *rig, _ *fakeBD, _ *searchForge, _ time.Time) {
+			pushBranch(t, c, "work/x-orphan")
+		}},
+		{name: "comment since the close", want: "mr PR #4", add: func(_ *testing.T, _ *rig, bd *fakeBD, _ *searchForge, closed time.Time) {
+			n := bd.beads["x-orphan"]
+			n.Comments, n.CommentTimes = append(n.Comments, "reopened: PR #4"), append(n.CommentTimes, closed.Add(time.Hour))
+		}},
+		{name: "comment of unknown time", want: "mr PR #4", add: func(_ *testing.T, _ *rig, bd *fakeBD, _ *searchForge, _ time.Time) {
+			n := bd.beads["x-orphan"]
+			n.Comments, n.CommentTimes = []string{"reopened: PR #4"}, nil
+		}},
+		{name: "live hold", want: "held by run C", holder: true},
+		// Another run on the landed commit may be a reopened bead's claim.
+		{name: "another run's landed commit", want: "branch work/x-orphan", add: func(t *testing.T, c *rig, bd *fakeBD, _ *searchForge, _ time.Time) {
+			landAs(t, bd, git(t, c.dir, "rev-parse", "HEAD"), "other-run")
+		}},
+		{name: "landed sha too short to match", want: "branch work/x-orphan", add: func(t *testing.T, c *rig, bd *fakeBD, _ *searchForge, _ time.Time) {
+			landAs(t, bd, git(t, c.dir, "rev-parse", "HEAD")[:6], "C")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, g, bd, f, closed := closedWithPastWork(t)
+			if tc.add != nil {
+				tc.add(t, c, bd, f, closed)
+			}
+			if tc.inG != nil {
+				tc.inG(t, g)
+			}
+			env := g.env
+			if tc.holder {
+				env = c.env
+			}
+			out, err := intent.GC(bg, env, intent.GCOpts{Only: []string{"x-orphan"}, Forge: f})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d := gcKeptDetail(out, "x-orphan"); !strings.Contains(d, tc.want) || len(out.Deleted) != 0 {
+				t.Fatalf("kept detail = %q, want %q: %+v", d, tc.want, out)
+			}
+			if d := gcKeptDetail(out, "x-orphan"); strings.Contains(d, "pull/3") || strings.Contains(d, "needs-land") {
+				t.Errorf("the closed bead's own landing is listed as work: %q", d)
+			}
+			if liveSHA(t, c, "x-orphan") == "" {
+				t.Error("gc deleted a ref with work since the close")
+			}
+		})
 	}
 }
