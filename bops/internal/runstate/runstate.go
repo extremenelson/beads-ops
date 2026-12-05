@@ -34,6 +34,7 @@ type Run struct {
 	Actor     string    `json:"actor"`
 	StartedAt time.Time `json:"started_at"`
 	Held      Held      `json:"held,omitempty"` // the journal of this run's holds
+	unknown   string    // members this bops does not know, kept for its writes (unknown.go)
 }
 
 // Journal phases. A pushing entry has never been confirmed on the remote, so
@@ -61,8 +62,9 @@ type Entry struct {
 	// done marked owed (SetReleaseOwed), so whoever finishes its display
 	// writes it as that release: a run that released another run's stranded
 	// hold must find its own record when it repeats. They are additive: a
-	// bops without them ignores them and drops them on its next write, and a
-	// hold without them is finished as the hold's own run's release. On a
+	// bops without them ignores them, one from before unknown-field retention
+	// (unknown.go) drops them on its next write, and a hold without them is
+	// finished as the hold's own run's release. On a
 	// hold not given away they are a done release's write-ahead
 	// (SetReleaseIntent), recorded before its ref goes landing, so a release
 	// killed before it marked the hold is still finished as its own.
@@ -71,7 +73,8 @@ type Entry struct {
 	// ReleaseSHA is, with a done release's write-ahead, the hold's sha it was
 	// written over: the record is that release's only on the landing that
 	// replaced this sha (Confirm drops it on any later write). A bops before
-	// it drops the field on its next write, so a landing that bops writes
+	// it and before unknown-field retention drops the field on its next
+	// write (a later one keeps it unchanged), so a landing that bops writes
 	// later as the same run, over a write-ahead whose own landing never
 	// landed, is not taken for the recorded release. Additive, as
 	// release_run is; an owed hold's record (SetReleaseOwed) has none.
@@ -83,7 +86,8 @@ type Entry struct {
 	// ledger_pending, and survives a confirmed refresh of the hold (renew,
 	// note), which leaves the display owed, but not a write by another run of
 	// the clone (a takeover). Additive, as
-	// release_run is: a bops without it drops it, and the display it then
+	// release_run is: a bops without it, from before unknown-field
+	// retention, drops it, and the display it then
 	// writes only lacks the annotation.
 	Resumed string `json:"resumed,omitempty"`
 	// Claim is the claim id this hold's bops:claimed comment carries
@@ -93,9 +97,13 @@ type Entry struct {
 	// It goes with the hold, kept by a refresh or by another worktree
 	// settling the hold, and a confirmed write over a given hold (a new
 	// claim) clears it. Additive, as
-	// release_run is: a bops without it drops it, and the display that hold
+	// release_run is: a bops without it, from before unknown-field
+	// retention, drops it, and the display that hold
 	// owes is then never written over the claim shown.
 	Claim string `json:"claim,omitempty"`
+	// unknown is the members of the hold this bops does not know, kept as
+	// read and written back after its own (unknown.go).
+	unknown string
 }
 
 // Given reports whether the hold was released and waits only on its ledger
@@ -132,6 +140,12 @@ func (h *Held) UnmarshalJSON(b []byte) error {
 
 // stateVersion is written to state.json. A newer file is refused rather than
 // rewritten by a binary that would drop what it does not understand.
+// A field added to a run or a hold needs no bump only if its value stays right
+// when a bops that does not know it keeps it unchanged (unknown.go) through
+// every write that bops makes, a new claim over a given hold and a takeover
+// included, or a newer bops can tell it is stale (as release_sha ties
+// release_run to the sha it was written over). A field such a write would
+// have to clear, as a new claim clears claim, needs a bump.
 //
 // Version 3 adds no field: it marks a clone whose bops processes serialize
 // each bead (LockBead), so an older bops, which does not, refuses the file
@@ -194,6 +208,7 @@ type Hold struct {
 type state struct {
 	Version int             `json:"version"`
 	Runs    map[string]*Run `json:"runs"` // keyed by runKey
+	unknown string          // members this bops does not know, kept for its writes (unknown.go)
 }
 
 // runSep joins a worktree root and a run name in a state key. A worktree's
@@ -430,6 +445,11 @@ func (s *Store) load() (state, error) {
 	}
 	if st.Runs == nil {
 		st.Runs = map[string]*Run{}
+	}
+	for key, r := range st.Runs {
+		if r == nil { // a run written as null holds nothing: read it as absent
+			delete(st.Runs, key)
+		}
 	}
 	return st, nil
 }
