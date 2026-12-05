@@ -17,15 +17,15 @@ import (
 // 100-bead ledger); Prime is bd's own minimal text, capped.
 type SessionStartOut struct {
 	// Mine is what this worktree's run holds: resume these before new work.
-	Mine []string `json:"mine"`
+	Mine IDList `json:"mine"`
 	// LostClaims and StrandedHolds come from the sync (see SyncOut).
-	LostClaims    []string `json:"lost_claims"`
-	StrandedHolds []string `json:"stranded_holds"`
+	LostClaims    IDList `json:"lost_claims"`
+	StrandedHolds IDList `json:"stranded_holds"`
 	// PendingReleases are removed worktrees' holds already given back, whose
 	// ledger push or ref delete is unfinished, or whose ref is a done
 	// release's landing it never marked: run bops sync to finish them.
-	PendingReleases []string `json:"pending_releases"`
-	Deferred        []string `json:"deferred"`    // holds the sync left for the next one
+	PendingReleases IDList   `json:"pending_releases"`
+	Deferred        IDList   `json:"deferred"`    // holds the sync left for the next one
 	Stale           int      `json:"stale"`       // idle claims and orphans, all machines; reads no beads, so parked refs count as orphans
 	ReadyCount      int      `json:"ready_count"` // workable candidates for this run
 	Synced          bool     `json:"synced"`

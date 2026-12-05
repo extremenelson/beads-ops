@@ -1368,3 +1368,65 @@ func TestPushWarningsReachStderrWithoutAResult(t *testing.T) {
 		t.Errorf("stdout = %q", b)
 	}
 }
+
+// The id lists sweep, sync, session-start, deps and gates print are ledger or
+// ref text in the --only shape: an id that fails lock.ValidateID, with shell
+// metacharacters or a backslash, prints in lock.ShowID's form in every one,
+// and would_close_only keeps a valid <id>@<sha> entry as it is.
+func TestPrintKVShowsIDListsThroughShowID(t *testing.T) {
+	bad := "x;`id`|$(a)\\b"
+	shown := lock.ShowID(bad)
+	// x-2@abc1234 fails lock.ValidateID: only would_close_only takes <id>@<sha>.
+	list := intent.IDList{"x-1", bad, "x-2@abc1234"}
+	want := "x-1," + shown + "," + lock.ShowID("x-2@abc1234")
+	for _, c := range []struct {
+		out  any
+		keys []string
+	}{
+		{&intent.SweepOut{Closed: list, WouldClose: list, Pending: list, NeedsLead: list, Unknown: list},
+			[]string{"closed", "would_close", "pending", "needs_lead", "unknown"}},
+		{&intent.SyncOut{LostClaims: list, StrandedHolds: list, Deferred: list},
+			[]string{"lost_claims", "stranded_holds", "deferred"}},
+		{&intent.SessionStartOut{Mine: list, LostClaims: list, StrandedHolds: list, PendingReleases: list, Deferred: list},
+			[]string{"mine", "lost_claims", "stranded_holds", "pending_releases", "deferred"}},
+		{&intent.DepsOut{Blocks: list, BlockedBy: list, CriticalPath: list}, []string{"blocks", "blocked_by", "critical_path"}},
+		{&intent.GatesOut{BlockingDeps: list}, []string{"blocking_deps"}},
+		// An embedded result's lists are promoted to the top level, as JSON does.
+		{&struct{ *intent.SyncOut }{&intent.SyncOut{LostClaims: list}}, []string{"lost_claims"}},
+	} {
+		f, err := os.CreateTemp(t.TempDir(), "out")
+		if err != nil {
+			t.Fatal(err)
+		}
+		printKV(f, c.out)
+		b, _ := os.ReadFile(f.Name())
+		got := string(b)
+		for _, k := range c.keys {
+			if !strings.Contains(got, "\n"+k+"="+want+"\n") && !strings.HasPrefix(got, k+"="+want+"\n") {
+				t.Errorf("%T: missing %s=%s in:\n%s", c.out, k, want, got)
+			}
+		}
+		for _, raw := range []string{";", "`", "|", "$(", `\b`} {
+			if strings.Contains(got, raw) {
+				t.Errorf("%T: %q printed raw in:\n%s", c.out, raw, got)
+			}
+		}
+	}
+
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	printKV(f, &intent.SweepOut{WouldCloseOnly: intent.OnlyList{"x-1@abc1234", "x-2", bad + "@abc1234", "x-3@ab;c", bad}})
+	b, _ := os.ReadFile(f.Name())
+	wantOnly := "would_close_only=x-1@abc1234,x-2," + lock.ShowID(bad+"@abc1234") + "," + lock.ShowID("x-3@ab;c") + "," + shown + "\n"
+	if got := string(b); !strings.Contains(got, wantOnly) {
+		t.Errorf("missing %q in:\n%s", wantOnly, got)
+	}
+
+	// JSON keeps each id as it is.
+	j, _ := json.Marshal(&intent.SyncOut{LostClaims: list})
+	if !strings.Contains(string(j), `"lost_claims":["x-1","x;`) {
+		t.Errorf("json changed: %s", j)
+	}
+}

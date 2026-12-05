@@ -17,10 +17,10 @@ type DepsOpts struct {
 
 // DepsOut is the result of `bops deps <id>`.
 type DepsOut struct {
-	Blocks       []string `json:"blocks"`
-	BlockedBy    []string `json:"blocked_by"`
-	CriticalPath []string `json:"critical_path"`
-	Depth        int      `json:"depth"`
+	Blocks       IDList `json:"blocks"`
+	BlockedBy    IDList `json:"blocked_by"`
+	CriticalPath IDList `json:"critical_path"`
+	Depth        int    `json:"depth"`
 }
 
 // waitEdges are the dependency types that hold a bead out of bd ready.

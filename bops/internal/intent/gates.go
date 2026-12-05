@@ -19,8 +19,8 @@ type Gate struct {
 
 // GatesOut is the result of `bops gates <id>`.
 type GatesOut struct {
-	Gates        []Gate   `json:"gates"`
-	BlockingDeps []string `json:"blocking_deps"`
+	Gates        []Gate `json:"gates"`
+	BlockingDeps IDList `json:"blocking_deps"`
 }
 
 // Gates reports what stands between a bead and bd ready: every gate on it,

@@ -112,6 +112,29 @@ type InvalidID struct {
 	Seen []string `json:"seen"` // SeenRef, SeenLedger or both
 }
 
+// IDList is a result's list of bead ids, read from the ledger or from ref
+// names, so an entry may fail lock.ValidateID. JSON keeps each entry as it
+// is; the text output shows each through lock.ShowID, so the list, which has
+// the --only shape, never offers such an id to paste as a bare token.
+type IDList []string
+
+// OnlyList is a result's list of --only entries, each a bead id or
+// <id>@<sha>. JSON keeps each entry as it is; the text output shows each
+// through ShowOnlyEntry.
+type OnlyList []string
+
+// ShowOnlyEntry is one OnlyList entry as a terminal shows it: an <id>@<sha>
+// entry with a valid id and a lowercase hex sha as it is, anything else
+// through lock.ShowID (a valid id is itself, an invalid one escaped). Only an
+// OnlyList takes the <id>@<sha> form: in an IDList such an entry is an
+// invalid id, shown escaped.
+func ShowOnlyEntry(s string) string {
+	if id, sha, ok := strings.Cut(s, "@"); ok && lock.ValidateID(id) == nil && hexSHA.MatchString(sha) {
+		return s
+	}
+	return lock.ShowID(s)
+}
+
 // InvalidIDsMax is how many invalid ids of each kind (claim refs, in-progress
 // beads) invalid_ids lists and warns about, one warning each. Anyone with
 // push access can create claim refs, so a junk ref per bead could otherwise
