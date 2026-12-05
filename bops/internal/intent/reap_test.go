@@ -1915,3 +1915,129 @@ func TestReapDoesNotReadTheBeadsOfOrphanRefs(t *testing.T) {
 		}
 	}
 }
+
+// runIDAt is a run id as bops writes it, dated at.
+func runIDAt(at time.Time) string {
+	const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+	ms := at.UnixMilli()
+	var b [10]byte
+	for k := 9; k >= 0; k-- {
+		b[k] = alphabet[ms&31]
+		ms >>= 5
+	}
+	return string(b[:]) + "0000000000000000"
+}
+
+// A ledger-only claim with a real bops run and a ULID-shaped label dated in
+// the future (a hand-written run:7ZZZ..., or a clock far ahead) is reported,
+// pinned and taken over by the real run in either label order: by stale,
+// status and reap, in reap's only, in the takeover= and release note of a
+// real reap, and in claim --force's takeover= and a plain claim's refusal.
+// A bops:claimed comment naming a run outranks both, even an older run, with
+// a field added to the comment or not.
+func TestALedgerClaimIsJudgedByItsRealRunNotAFutureDatedLabel(t *testing.T) {
+	now := time.Now().UTC()
+	real, older := runIDAt(now.Add(-4*time.Hour)), runIDAt(now.Add(-5*time.Hour))
+	future := runIDAt(now.Add(10 * time.Hour)) // ahead of every clock below by more than the skew
+	const forged = "7ZZZZZZZZZZZZZZZZZZZZZZZZZ"
+	for _, tc := range []struct {
+		name     string
+		labels   []string
+		comments []string
+		run      string
+	}{
+		{"forged label", []string{"run:" + forged, "run:" + real}, nil, real},
+		{"clock far ahead", []string{"run:" + future, "run:" + real}, nil, real},
+		{"claimed real run", []string{"run:" + forged, "run:" + real}, []string{"bops:claimed run=" + real + " actor=someone machine=far"}, real},
+		{"claimed older run", []string{"run:" + forged, "run:" + real, "run:" + older}, []string{"bops:claimed run=" + older + " actor=someone machine=far"}, older},
+		{"claimed with a nonce", []string{"run:" + forged, "run:" + real, "run:" + older}, []string{"bops:claimed run=" + older + " nonce=n1 actor=someone machine=far"}, older},
+	} {
+		reversed := slices.Clone(tc.labels)
+		slices.Reverse(reversed)
+		for _, order := range [][]string{tc.labels, reversed} {
+			setup := func(n *bead) {
+				old := now.Add(-3 * time.Hour)
+				n.Status, n.Assignee, n.Labels, n.Updated = "in_progress", "someone", slices.Clone(order), old
+				n.Comments = slices.Clone(tc.comments)
+				n.CommentTimes = nil
+				for range tc.comments {
+					n.CommentTimes = append(n.CommentTimes, old)
+				}
+			}
+			_, b, bdB := reapWorld(t)
+			n := bdB.add("x-raw")
+			setup(n)
+
+			st, err := intent.Stale(bg, b.env, intent.StaleOpts{AllMachines: true})
+			if err != nil || len(st.Stale) != 1 || st.Stale[0].Run != tc.run {
+				t.Errorf("%s %q: stale %v, %+v; want run %s", tc.name, order, err, st, tc.run)
+			}
+			ss, err := intent.Status(bg, b.env, intent.StatusOpts{})
+			if c := statusByID(ss)["x-raw"]; err != nil || c.Run != tc.run {
+				t.Errorf("%s %q: status %v, %+v; want run %s", tc.name, order, err, c, tc.run)
+			}
+			rp, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true})
+			if err != nil || len(rp.WouldRelease) != 1 || rp.WouldRelease[0].Run != tc.run || rp.WouldRelease[0].Only != intent.OnlyEntry("x-raw", tc.run) {
+				t.Errorf("%s %q: reap preview %v, %+v; want run and only by %s", tc.name, order, err, rp, tc.run)
+			}
+			rp, err = intent.Reap(bg, b.env, intent.ReapOpts{})
+			if err != nil || reapIDs(rp.Released) != "x-raw" || rp.Released[0].Run != tc.run || n.Status != "open" {
+				t.Fatalf("%s %q: reap %v, %+v; ledger %+v", tc.name, order, err, rp, n)
+			}
+			if all := strings.Join(n.Comments, "\n"); !strings.Contains(all, "(run "+tc.run+")") || !strings.Contains(all, "takeover="+tc.run) ||
+				strings.Contains(all, "takeover="+forged) || strings.Contains(all, "takeover="+future) {
+				t.Errorf("%s %q: release note or takeover does not name run %s: %q", tc.name, order, tc.run, n.Comments)
+			}
+
+			// claim --force and a plain claim's refusal name the same run.
+			_, c, _, bdC := pair(t, "x-1")
+			m := bdC.beads["x-1"]
+			setup(m)
+			m.Assignee = "" // a refusal names the run only with no assignee
+			out, err := intent.Claim(bg, c.env, "x-1", false)
+			if err != nil || out.Outcome != intent.OutcomeRefused || !strings.Contains(out.Reason, "carries run:"+tc.run+";") {
+				t.Errorf("%s %q: plain claim %v, %+v; want a refusal naming run %s", tc.name, order, err, out, tc.run)
+			}
+			m.Assignee = "someone"
+			if p := mustForce(t, c, "x-1").Previous; p == nil || p.Run != tc.run {
+				t.Errorf("%s %q: claim --force previous = %+v, want run %s", tc.name, order, p, tc.run)
+			}
+			if all := strings.Join(m.Comments, "\n"); !strings.Contains(all, "takeover="+tc.run) {
+				t.Errorf("%s %q: claim --force takeover does not name run %s: %q", tc.name, order, tc.run, m.Comments)
+			}
+		}
+	}
+}
+
+// When the bead's comments cannot be read to choose its run, claim --force still takes a
+// ledger-only claim over by the run its labels alone give, the real bops run
+// and not a future-dated label, though a comment names an older run.
+func TestForceFallsBackToTheLabelsWhenCommentsCannotBeRead(t *testing.T) {
+	now := time.Now().UTC()
+	real, older := runIDAt(now.Add(-4*time.Hour)), runIDAt(now.Add(-5*time.Hour))
+	_, c, _, bd := pair(t, "x-1")
+	n := bd.beads["x-1"]
+	n.Assignee, n.Status, n.Updated = "someone", "in_progress", now.Add(-3*time.Hour)
+	n.Labels = []string{"run:7ZZZZZZZZZZZZZZZZZZZZZZZZZ", "run:" + older, "run:" + real}
+	n.Comments, n.CommentTimes = []string{"bops:claimed run=" + older + " actor=someone machine=far"}, []time.Time{now.Add(-3 * time.Hour)}
+	read := 0
+	bd.fail = func(args []string) error {
+		// The first read chooses the run; later ones (the claim's duplicate
+		// check) succeed, so the takeover's comment is written.
+		if len(args) > 1 && args[0] == "comments" && args[1] == "x-1" && (len(args) == 2 || args[2] == "--json") {
+			if read++; read == 1 {
+				return errors.New("comments unreadable")
+			}
+		}
+		return nil
+	}
+	if p := mustForce(t, c, "x-1").Previous; p == nil || p.Run != real {
+		t.Fatalf("previous = %+v, want run %s", p, real)
+	}
+	if read == 0 {
+		t.Fatal("claim --force never tried to read the comments")
+	}
+	if all := strings.Join(n.Comments, "\n"); !strings.Contains(all, "takeover="+real) {
+		t.Errorf("takeover does not name run %s: %q", real, n.Comments)
+	}
+}

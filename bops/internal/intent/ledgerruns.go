@@ -1,7 +1,9 @@
 package intent
 
 import (
+	"context"
 	"strings"
+	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/ledger"
 	"github.com/extremenelson/beads-ops/bops/internal/runstate"
@@ -13,43 +15,126 @@ import (
 // first one listed: the run they report, and whether it is this machine's,
 // is then the same in any label order.
 
+// ledgerRunSkew is how far ahead of this machine's clock a bops run's time
+// may be and still count as a run made on a clock near right: the machine
+// that claimed may run a little ahead, as gcSkew allows.
+const ledgerRunSkew = gcSkew
+
 // ledgerRuns is the one scan of a ledger-only claim's run: labels that the
 // run it is reported by, pinned by and taken over by, and whether a run of
-// it cannot be pinned, are read from: pin is the newest label that is a bops
-// run (see runstate.IsID; such runs sort lexically in time order), else the
-// lexically largest label validRun accepts, so a hand-written label such as
-// run:zzz beside a bops run does not take its place; largest is the
-// lexically largest of all (empty only when every one is), and bad whether
-// any fails validRun.
-func ledgerRuns(i *ledger.Issue) (pin, largest string, bad bool) {
-	var newest string // the newest bops run among the labels
-	for _, r := range i.LabelsWithPrefix("run:") {
+// it cannot be pinned, are read from. Of the labels validRun accepts, pin is
+// the one a bops:claimed comment names (the run of the newest such comment,
+// the lexically largest on a tie); else, with none named, the newest bops
+// run (see runstate.IsID; such runs sort lexically in time order) whose time
+// is not ahead of now by more than ledgerRunSkew; else the newest bops run;
+// else the lexically largest label. So neither a hand-written label such as
+// run:zzz nor a ULID-shaped one dated in the future (run:7ZZZ..., or a run
+// from a clock far ahead) takes the place of the bops run that claimed.
+// largest is the lexically largest of all the labels (empty only when every
+// one is), and bad whether any fails validRun. comments are the bead's (nil
+// when not read: the comment rule is then skipped); only their
+// bops:claimed lines are read, by their run= field, whatever other fields
+// they carry.
+func ledgerRuns(i *ledger.Issue, comments []bdComment, now time.Time) (pin, largest string, bad bool) {
+	labels := i.LabelsWithPrefix("run:")
+	var named, current, newest string // see above
+	var namedAt time.Time
+	claimed := claimedRuns(comments, labels)
+	for _, r := range labels {
 		largest = max(largest, r)
-		switch {
-		case !validRun(r):
+		if !validRun(r) {
 			bad = true
-		case runstate.IsID(r):
+			continue
+		}
+		if at, ok := claimed[r]; ok && (named == "" || at.After(namedAt) || at.Equal(namedAt) && r > named) {
+			named, namedAt = r, at
+		}
+		if t, ok := runstate.IDTime(r); ok {
 			newest = max(newest, r)
-		default:
+			if !t.After(now.Add(ledgerRunSkew)) {
+				current = max(current, r)
+			}
+		} else {
 			pin = max(pin, r)
 		}
 	}
-	if newest != "" {
+	switch {
+	case named != "":
+		pin = named
+	case current != "":
+		pin = current
+	case newest != "":
 		pin = newest
 	}
 	return pin, largest, bad
 }
 
+// claimedRuns maps each of runs that a bops:claimed comment names to when its
+// newest such comment was written. A comment's run is its run= field, read
+// as eventFields reads it, so a comment with fields added or reordered still
+// names its run.
+func claimedRuns(comments []bdComment, runs []string) map[string]time.Time {
+	if len(comments) == 0 || len(runs) < 2 {
+		return nil // one label is the pin whatever names it
+	}
+	want := make(map[string]bool, len(runs))
+	for _, r := range runs {
+		want[r] = true
+	}
+	out := map[string]time.Time{}
+	for _, c := range comments {
+		if !strings.HasPrefix(c.Text, evClaimed+" ") {
+			continue
+		}
+		kind, f := eventFields(c.Text)
+		r, ok := f["run"]
+		if kind != evClaimed || !ok || noRun(r) || !want[r] {
+			continue
+		}
+		if at, seen := out[r]; !seen || c.CreatedAt.After(at) {
+			out[r] = c.CreatedAt
+		}
+	}
+	return out
+}
+
 // ledgerRun is the run a ledger-only claim is reported, pinned and taken
-// over by: its pin, else the lexically largest of its run: labels (claim
-// --force accepts any of them, but not an empty one, as the run judged). It
-// is "" when the bead has no run: label, or only empty ones.
-func ledgerRun(i *ledger.Issue) string {
-	pin, largest, _ := ledgerRuns(i)
+// over by (see ledgerRuns): its pin, else the lexically largest of its run:
+// labels (claim --force accepts any of them, but not an empty one, as the
+// run judged). It is "" when the bead has no run: label, or only empty ones.
+func ledgerRun(i *ledger.Issue, comments []bdComment, now time.Time) string {
+	pin, largest, _ := ledgerRuns(i, comments, now)
 	if pin != "" {
 		return pin
 	}
 	return largest
+}
+
+// ledgerRunRead is ledgerRun for cur on this clock, reading its comments only
+// when they can change the answer: when more than one of its run: labels can
+// be pinned. Comments the show already read (CommentsRead) serve, with the
+// created_at it printed (a time that does not parse is zero, which ties);
+// else they are read. A read that fails leaves the comment rule out, so the
+// run is the one the labels alone give.
+func (e *Env) ledgerRunRead(ctx context.Context, cur *ledger.Issue) string {
+	var comments []bdComment
+	n := 0
+	for _, r := range cur.LabelsWithPrefix("run:") {
+		if validRun(r) {
+			n++
+		}
+	}
+	switch {
+	case n < 2:
+	case cur.CommentsRead:
+		for _, c := range cur.Comments {
+			at, _ := time.Parse(time.RFC3339Nano, c.CreatedAt)
+			comments = append(comments, bdComment{Text: c.Text, CreatedAt: at})
+		}
+	default:
+		comments, _ = e.comments(ctx, cur.ID) // only the run's choice rests on it; see above
+	}
+	return ledgerRun(cur, comments, e.now())
 }
 
 // anyRunMine reports whether any of runs is one of this clone's (see

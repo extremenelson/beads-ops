@@ -222,13 +222,13 @@ func (e *Env) show(ctx context.Context, id string) (*ledger.Issue, error) {
 
 // notClaimable returns why a plain claim must refuse this bead, or "". A set
 // assignee refuses even with no ref, because a raw bd assignment has no ref.
-func (e *Env) notClaimable(cur *ledger.Issue) string {
+func (e *Env) notClaimable(ctx context.Context, cur *ledger.Issue) string {
 	if cur.Assignee != "" {
 		return fmt.Sprintf("assigned to %q; if that claim is abandoned, use claim --force after it goes stale", cur.Assignee)
 	}
 	if runs := cur.LabelsWithPrefix("run:"); len(runs) > 0 {
 		// The run stale and reap report it by, the same in any label order.
-		return fmt.Sprintf("carries run:%s; if that claim is abandoned, use claim --force after it goes stale", ShowRun(ledgerRun(cur)))
+		return fmt.Sprintf("carries run:%s; if that claim is abandoned, use claim --force after it goes stale", ShowRun(e.ledgerRunRead(ctx, cur)))
 	}
 	if cur.Status != "open" && cur.Status != "ready" {
 		return "status is " + cur.Status
@@ -807,7 +807,7 @@ func claimLocked(ctx context.Context, env *Env, id string, force bool, from *str
 	if err != nil {
 		return nil, err
 	}
-	if why := env.notClaimable(cur); why != "" {
+	if why := env.notClaimable(ctx, cur); why != "" {
 		return env.refuseOrLose(ctx, id, why, out), nil
 	}
 	res, err := env.Lock.Acquire(ctx, id)
@@ -835,7 +835,7 @@ func claimLocked(ctx context.Context, env *Env, id string, force bool, from *str
 	} else if fresh, showErr := env.showWithComments(ctx, id); showErr != nil {
 		out.Warnings = append(out.Warnings, "ledger not re-read after the pull: "+lock.Scrub(showErr.Error()))
 	} else {
-		if why := env.notClaimable(fresh); why != "" {
+		if why := env.notClaimable(ctx, fresh); why != "" {
 			return env.giveBack(ctx, id, res.SHA, why, out)
 		}
 		cur = fresh
@@ -881,7 +881,7 @@ func claimLedger(ctx context.Context, env *Env, id string, out *ClaimOut) (*Clai
 	if err != nil {
 		return nil, err
 	}
-	if why := env.notClaimable(cur); why != "" {
+	if why := env.notClaimable(ctx, cur); why != "" {
 		out.Outcome, out.Reason = OutcomeRefused, why
 		env.event("claim", id, "precondition", OutcomeRefused, "", nil)
 		return out, nil
@@ -1306,7 +1306,13 @@ func claimForce(ctx context.Context, env *Env, id string, from *string) (*ClaimO
 			out.Outcome, out.Reason, out.moved = OutcomeRefused, "nothing to take over; use a plain claim", true
 			return out, nil
 		}
-		previous = ledgerRun(cur) // as stale and reap report it, in any label order
+		if from != nil && *from != "" && cur.HasLabel("run:"+*from) {
+			// The run judged still holds the claim and is the takeover's
+			// (below): its comments, read only to choose the run, are not.
+			previous = *from
+		} else {
+			previous = env.ledgerRunRead(ctx, cur) // as stale and reap report it, in any label order
+		}
 		age := now.Sub(cur.UpdatedAt)
 		prev.Actor, prev.Run, prev.AgeMinutes = cur.Assignee, previous, max(0, int(age.Minutes()))
 		if cur.UpdatedAt.IsZero() || cur.UpdatedAt.After(now) || age <= window {

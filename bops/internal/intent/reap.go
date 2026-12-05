@@ -436,9 +436,10 @@ func (c StaleClaim) outsideBops() bool {
 	return c.labelPin() == ""
 }
 
-// labelPin is the label a ledger-only claim is pinned by (see ledgerRuns):
-// its newest bops run, else the lexically largest of its run: labels that can
-// be pinned (see validRun), or "" when it has none, or has a ref.
+// labelPin is the label a ledger-only claim is pinned by (see ledgerRuns for
+// the order: the run a bops:claimed comment names, its newest bops run not
+// dated ahead of the clock, its newest bops run, its largest label that can be
+// pinned), or "" when it has none, or has a ref.
 func (c StaleClaim) labelPin() string {
 	pin, _, _ := c.runLabels()
 	return pin
@@ -459,12 +460,16 @@ func (c StaleClaim) unpinnable() bool {
 
 // runLabels is ledgerRuns for a ledger-only claim, which labelPin and
 // unpinnable read, so both see the labels Stale's Run was chosen from, in
-// any order. All are zero for a claim with a ref.
+// any order: Stale sets them (c.labels) with Run, once it has read the
+// claim's comments. All are zero for a claim with a ref.
 func (c StaleClaim) runLabels() (pin, largest string, bad bool) {
 	if c.Source != "ledger" || c.issue == nil {
 		return "", "", false
 	}
-	return ledgerRuns(c.issue)
+	if !c.labels.set { // a claim Stale did not judge: from what it carries
+		return ledgerRuns(c.issue, c.comments, time.Now().UTC())
+	}
+	return c.labels.pin, c.labels.largest, c.labels.bad
 }
 
 // parseOnly splits --only entries into bead ids, in order and once each, and

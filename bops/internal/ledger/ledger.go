@@ -56,6 +56,9 @@ type Issue struct {
 // Comment is one comment as `bd show --include-comments` lists it.
 type Comment struct {
 	Text string `json:"text"`
+	// CreatedAt is bd's created_at as it printed it, kept as text so a
+	// format this build cannot parse never fails the bead's decode.
+	CreatedAt string `json:"created_at,omitempty"`
 }
 
 // Landed is one entry of metadata.bops.landed (SPEC §3.3).

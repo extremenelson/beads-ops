@@ -1402,3 +1402,26 @@ func TestClaimNonceIsKeptWithItsHoldAndClearedByANewClaim(t *testing.T) {
 		t.Fatalf("a new claim kept the old claim id: %+v", e)
 	}
 }
+
+// IDTime reads back the millisecond NewID wrote into an id, and is not ok for
+// a string of another shape.
+func TestIDTimeReadsNewIDsTime(t *testing.T) {
+	before := time.Now().Truncate(time.Millisecond)
+	id := NewID()
+	after := time.Now()
+	got, ok := IDTime(id)
+	if !ok || got.Before(before) || got.After(after) {
+		t.Fatalf("IDTime(%q) = %v, %v; want between %v and %v", id, got, ok, before, after)
+	}
+	if got, ok := IDTime("00000000000000000000000000"); !ok || got.UnixMilli() != 0 {
+		t.Errorf("IDTime of the zero id = %v, %v", got, ok)
+	}
+	if got, ok := IDTime("7ZZZZZZZZZZZZZZZZZZZZZZZZZ"); !ok || got.UnixMilli() != 1<<48-1 {
+		t.Errorf("IDTime of the largest id = %v (%d ms), %v", got, got.UnixMilli(), ok)
+	}
+	for _, s := range []string{"", "zzz", "81M8G1K10KYXH1EB0J8MTVJ295", "01m8g1k10kyxh1eb0j8mtvj295"} {
+		if _, ok := IDTime(s); ok {
+			t.Errorf("IDTime(%q) ok", s)
+		}
+	}
+}

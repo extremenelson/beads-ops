@@ -1113,6 +1113,21 @@ func IsID(s string) bool {
 	return true
 }
 
+// IDTime is when an identifier as NewID writes it says it was made: the
+// 48-bit milliseconds since the Unix epoch its first ten characters encode.
+// ok is false when s is not such an id (see IsID). The time is the maker's
+// clock, or whatever a hand-written id claims.
+func IDTime(s string) (t time.Time, ok bool) {
+	if !IsID(s) {
+		return time.Time{}, false
+	}
+	var ms int64
+	for i := 0; i < 10; i++ {
+		ms = ms<<5 | int64(strings.IndexByte(idAlphabet, s[i]))
+	}
+	return time.UnixMilli(ms), true
+}
+
 // idAlphabet is the Crockford base32 alphabet NewID writes, in ascending
 // byte order.
 const idAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
