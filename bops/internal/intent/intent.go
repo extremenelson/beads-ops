@@ -2111,26 +2111,26 @@ func (e *Env) landedRecord(ctx context.Context, id, ref, sha string) (*ledger.La
 
 // SweepOut is the `sweep` output.
 type SweepOut struct {
-	DryRun     bool     `json:"dry_run"`
-	Closed     []string `json:"closed"`
-	WouldClose []string `json:"would_close"`
+	DryRun     bool   `json:"dry_run"`
+	Closed     IDList `json:"closed"`
+	WouldClose IDList `json:"would_close"`
 	// WouldCloseOnly is the --only entry for each would_close id, in the same
 	// order: id@sha, the latest landed sha the preview judged, so a real run
 	// closes the bead only through that landing; the bare id when that sha is
 	// not a lowercase hex commit id (ledger text, so not offered to a shell).
-	WouldCloseOnly []string `json:"would_close_only"`
+	WouldCloseOnly OnlyList `json:"would_close_only"`
 	// Pending lists landings sweep leaves this run: the merge request has not
 	// merged yet (no warning), or the bead changed since it was read (a
 	// warning says how; one that is no longer a landing stays until it is).
-	Pending []string `json:"pending"`
+	Pending IDList `json:"pending"`
 	// NeedsLead lists landings no merge request will merge (land --forge
 	// none: the latest landed ref is a commit or note: ref) that are
 	// released (the landed run's landing ref, or with no ref the
 	// bops:landing label). Sweep never closes them and a lead does, so a
 	// caller polling Pending for merges does not wait on them. One held, or
 	// claimed again since it landed, is under Pending with a warning.
-	NeedsLead []string `json:"needs_lead"`
-	Unknown   []string `json:"unknown"`
+	NeedsLead IDList   `json:"needs_lead"`
+	Unknown   IDList   `json:"unknown"`
 	Warnings  []string `json:"warnings,omitempty"`
 	// InvalidIDs lists the in-progress beads left out because their id is not
 	// a valid bead id, up to InvalidIDsMax of them, as stale, status, reap and

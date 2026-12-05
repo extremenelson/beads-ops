@@ -2306,13 +2306,13 @@ type SyncOut struct {
 	Unpublished int    `json:"unpublished"`
 	// StrandedHolds are beads held by a worktree that no longer exists. They
 	// are released from any worktree of this clone, or wait for claim --force.
-	StrandedHolds []string `json:"stranded_holds"`
+	StrandedHolds IDList `json:"stranded_holds"`
 	// LostClaims are beads this clone thought it held and no longer does.
-	LostClaims []string `json:"lost_claims"`
+	LostClaims IDList `json:"lost_claims"`
 	// Deferred are holds this sync left unchecked: another bops process on
 	// this machine was working on them, or they changed while it ran. The
 	// next sync checks them (bops-yph).
-	Deferred []string `json:"deferred"`
+	Deferred IDList `json:"deferred"`
 	// pushFailed is set once a pending release's ledger push failed in this
 	// sync, so the rest are not retried against a remote that just refused.
 	pushFailed bool

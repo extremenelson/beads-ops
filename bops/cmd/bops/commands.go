@@ -184,7 +184,9 @@ func emitHook(m *manifest.Manifest, cmd, event string, result any, err error, st
 // List items pass through cleanText, and a warning's lines are joined with
 // one space first, so multi-line command output stays on its key's line.
 // An id that is not a valid bead id prints as lock.ShowID shows it, so the
-// list, which has the --only shape, never offers it to paste. Reap's
+// list, which has the --only shape, never offers it to paste: an object's
+// id, each entry of an intent.IDList field, and each entry of an
+// intent.OnlyList field (intent.ShowOnlyEntry, keeping <id>@<sha>). Reap's
 // would_release and gc's would_delete list each entry's only (reap's pins
 // the holder) and leave out an entry without one: reapDetails and gcDetails
 // name it. extra are warnings the command added outside the result (a ledger
@@ -197,6 +199,7 @@ func printKV(w *os.File, v any, extra ...string) {
 	case *intent.GCOut:
 		onlyList = "would_delete"
 	}
+	idLists := idListKeys(v)
 	b, _ := json.Marshal(v)
 	var m map[string]any
 	_ = json.Unmarshal(b, &m)
@@ -237,6 +240,10 @@ func printKV(w *os.File, v any, extra ...string) {
 						continue
 					}
 				}
+				if s, ok := e.(string); ok && idLists[k] != nil {
+					parts = append(parts, idLists[k](s))
+					continue
+				}
 				text := fmt.Sprint(e)
 				if k == "warnings" { // free text, often git or bd stderr: its lines become one
 					text = flattenLines(text)
@@ -250,6 +257,48 @@ func printKV(w *os.File, v any, extra ...string) {
 			fmt.Fprintf(w, "%s=%s\n", k, cleanText(flattenLines(x)))
 		default:
 			fmt.Fprintf(w, "%s=%v\n", k, x)
+		}
+	}
+}
+
+// idListKeys maps the JSON key of each of v's intent.IDList and
+// intent.OnlyList fields to how the text output shows one entry; v is a
+// struct or a pointer to one, and an untagged embedded struct's fields count,
+// as encoding/json promotes them to the top level.
+func idListKeys(v any) map[string]func(string) string {
+	keys := map[string]func(string) string{}
+	addIDListKeys(reflect.TypeOf(v), keys)
+	return keys
+}
+
+func addIDListKeys(t reflect.Type, keys map[string]func(string) string) {
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == nil || t.Kind() != reflect.Struct {
+		return
+	}
+	for i := range t.NumField() {
+		f := t.Field(i)
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if name == "-" {
+			continue
+		}
+		if f.Anonymous && name == "" {
+			addIDListKeys(f.Type, keys)
+			continue
+		}
+		if !f.IsExported() {
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		switch f.Type {
+		case reflect.TypeFor[intent.IDList]():
+			keys[name] = lock.ShowID
+		case reflect.TypeFor[intent.OnlyList]():
+			keys[name] = intent.ShowOnlyEntry
 		}
 	}
 }

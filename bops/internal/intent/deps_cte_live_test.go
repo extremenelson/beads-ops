@@ -165,7 +165,7 @@ func TestLiveDepsCTEMatchesBD(t *testing.T) {
 		}
 	}
 	end, err := intent.Deps(ctx, env, chain[len(chain)-1], intent.DepsOpts{Engine: "cte", Path: true})
-	if err != nil || end.Depth != len(chain)-1 || !reflect.DeepEqual(end.CriticalPath, chain) {
+	if err != nil || end.Depth != len(chain)-1 || !reflect.DeepEqual([]string(end.CriticalPath), chain) {
 		t.Errorf("planted chain: depth %d, path %v, err %v", end.Depth, end.CriticalPath, err)
 	}
 
