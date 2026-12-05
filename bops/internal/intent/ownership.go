@@ -722,6 +722,13 @@ func claimOne(ctx context.Context, env *Env, id string, force bool) (*ClaimOut, 
 
 // claimLocked is claimOne once the bead's lock is held.
 func claimLocked(ctx context.Context, env *Env, id string, force bool, from *string, out *ClaimOut) (*ClaimOut, error) {
+	name := "claim"
+	if force {
+		name = "claim --force"
+	}
+	if err := env.finishGivenOff(ctx, name, id, &out.Warnings); err != nil {
+		return out.fail(err)
+	}
 	if _, err := env.finishRelease(ctx, "claim", id); err != nil {
 		return out.fail(err)
 	}
@@ -932,7 +939,7 @@ func (e *Env) refuseOrLose(ctx context.Context, id, why string, out *ClaimOut) *
 // got its reply.
 func (e *Env) alreadyHeld(ctx context.Context, id string, out *ClaimOut) (bool, error) {
 	entry, ok := e.Run.Held[id]
-	if !ok || (entry.Given() && !e.LockOff) { // a given hold is no claim (finishReleaseOrWarn)
+	if !ok || entry.Given() { // a given hold is no claim (finishReleaseOrWarn, finishGivenOff)
 		return false, nil
 	}
 	if e.LockOff { // no ref to settle against: the journal is the answer
@@ -2547,33 +2554,34 @@ func (e *Env) releaseAdvice(h cloneHold) string {
 // A release that was not a done one (its display written, its ledger_pending
 // left from its claim) shows neither, so it is not mistaken for one. Writing
 // it is finishDone's display write, as the release that marked the hold; the
-// sync's own push, when it makes one, carries it. A failure returns an
+// sync's own push, when it makes one, carries it. It returns the status the
+// display was written on ("" when none was owed). A failure returns an
 // error, and the caller keeps the hold for the next sync.
-func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold) error {
+func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold) (string, error) {
 	if !h.entry.LedgerPending || !h.entry.ReleasePending || h.entry.DeletePending {
-		return nil
+		return "", nil
 	}
 	cur, err := e.showWithComments(ctx, h.id)
 	if err != nil {
 		if beadMissing(err) {
 			e.event("release", h.id, "ledger_check", "not_owed", h.entry.SHA, nil)
-			return nil
+			return "", nil
 		}
-		return fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", h.id, errDoneUnfinished, err)
+		return "", fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", h.id, errDoneUnfinished, err)
 	}
 	owed, err := e.owesDoneOff(ctx, cur, h)
 	if err != nil {
-		return fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", h.id, errDoneUnfinished, err)
+		return "", fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", h.id, errDoneUnfinished, err)
 	}
 	if !owed {
 		e.event("release", h.id, "ledger_check", "not_owed", h.entry.SHA, nil)
-		return nil
+		return "", nil
 	}
 	if cur.Status != "in_progress" {
 		run, op, text := e.owedDoneAs(h.id, h.entry, h.run, "", "")
-		return e.giveBackShown(ctx, h.id, h.entry, cur, run, "done", op, text, true)
+		return cur.Status, e.giveBackShown(ctx, h.id, h.entry, cur, run, "done", op, text, true)
 	}
-	return e.writeOwedDoneAs(ctx, h.id, h.entry, h.run, "", "")
+	return cur.Status, e.writeOwedDoneAs(ctx, h.id, h.entry, h.run, "", "")
 }
 
 // owesDoneOff is writeOwedDoneOff's reading of the ledger. It reads the
@@ -2627,7 +2635,7 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 	mine := h.run == e.Run.ID // only this run's live holds are re-displayed and heartbeat (bops-yr2)
 	if e.LockOff {            // no ref to settle against, so no hold is lost here
 		if h.entry.Given() { // released under the lock, which is off now: only an owed display is left
-			if err := e.writeOwedDoneOff(ctx, h); err != nil {
+			if _, err := e.writeOwedDoneOff(ctx, h); err != nil {
 				out.Warnings = append(out.Warnings, h.id+": "+lock.Scrub(err.Error())+"; the next bops sync retries it, "+e.releaseAdvice(h))
 				return false // kept, so that sync retries the display
 			}
