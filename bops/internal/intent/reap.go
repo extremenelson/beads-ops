@@ -86,21 +86,27 @@ type ReapDone struct {
 	// may still pin another of its labels.
 	UnpinnableRun bool `json:"unpinnable_run,omitempty"`
 	// Reason, on skipped, says why reap left the claim: ReapNotReached
-	// (run reap again), ReapMoved or ReapNotStale (nothing left undone; a
+	// (run reap again), ReapListingFailed (fix the listing, then run reap
+	// again), ReapMoved or ReapNotStale (nothing left undone; a
 	// moved claim is for a fresh preview to judge).
 	Reason string `json:"reason,omitempty"`
 }
 
 // The reasons a skipped entry gives. A caller reruns reap for
-// ReapNotReached only; the others left nothing undone (--only named one
+// ReapNotReached, and for ReapListingFailed once the listing is fixed; the
+// others left nothing undone (--only named one
 // makes the run negative all the same, since the claim the preview showed
 // is gone). A moved claim may still be stale under its new holder, for a
 // fresh preview to judge.
 const (
 	// ReapNotReached is a claim reap did not get to: the command's time ran
-	// short, a branch listing after the first failed, or the deadline cut its
-	// evidence read or forge search short. Run reap again.
+	// short, or the deadline cut its evidence read or forge search short.
+	// Run reap again.
 	ReapNotReached = "not_reached"
+	// ReapListingFailed is a claim reap did not get to because a branch
+	// listing failed (the run also returns that error): fix what it names
+	// before running reap again, or it fails the same way.
+	ReapListingFailed = "listing_failed"
 	// ReapMoved is a claim that changed since it was judged: its takeover
 	// was refused or lost because it was released, taken over or refreshed
 	// by someone else, or --only <id>@<run> named a run that no longer
@@ -217,14 +223,16 @@ var mrRef = regexp.MustCompile(`(` + mrURL.String() +
 // keeps the claim with this run, reported under failed, rather than release
 // it. A claim is released with reason abandoned.
 //
-// If the ledger pull or the first branch listing fails, nothing is released;
-// a later listing failure stops the run and lists the rest under skipped. A
+// If the ledger pull or the first branch listing fails, nothing is released
+// (a failed first listing lists every picked claim under skipped); a later
+// listing failure stops the run and lists the rest under skipped. A
 // bead whose evidence cannot be read is kept, unless the command's deadline
 // cut the read short: then it and the rest are skipped, to run again. A
 // takeover refused because the claim was released, taken over or refreshed
 // since it was judged is skipped, and is negative only when --only named it.
-// Each skipped entry's Reason says which: not reached, to run again, or
-// moved or not stale, with nothing left undone.
+// Each skipped entry's Reason says which: not reached, to run again;
+// listing failed, to fix the listing and run again; or moved or not stale,
+// with nothing left undone.
 // Orphan refs (a ref with no claim on the ledger) and
 // landing refs are not stale claims and are left alone.
 func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
@@ -291,19 +299,30 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 			out.Warnings = append(out.Warnings, fs.warning(ReapForgeUnanswered, ReapForgeCannotSearch))
 		}
 	}()
-	branches, err := env.workBranches(ctx)
-	if err != nil {
-		return out, fmt.Errorf("reap: cannot list branches, so nothing was released: %w", err)
-	}
 	var failures []error
+	// skipRestAs lists the claims from k on under skipped, with why and
+	// reason.
+	skipRestAs := func(k int, why, reason string) {
+		for _, rest := range st.Stale[k:] {
+			s := doneAs(rest, pins)
+			s.Detail, s.Reason = why, reason
+			out.Skipped = append(out.Skipped, s)
+		}
+	}
 	// skipRest lists the claims from k on under skipped, not reached, with
 	// why.
 	skipRest := func(k int, why string) {
-		for _, rest := range st.Stale[k:] {
-			s := doneAs(rest, pins)
-			s.Detail, s.Reason = why, ReapNotReached
-			out.Skipped = append(out.Skipped, s)
+		skipRestAs(k, why, ReapNotReached)
+	}
+	branches, err := env.workBranches(ctx)
+	if err != nil {
+		// Every picked claim is listed, so an id --only named gets an entry.
+		if ctx.Err() != nil {
+			skipRest(0, reapNoTime)
+		} else {
+			skipRestAs(0, "branches could not be listed, so nothing was released; fix what the run's error names, then run reap again", ReapListingFailed)
 		}
+		return out, fmt.Errorf("reap: cannot list branches, so nothing was released: %w", err)
 	}
 	for k, c := range st.Stale {
 		d := doneAs(c, pins)
@@ -316,13 +335,12 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 		}
 		if !o.DryRun && k > 0 { // the first claim's listing is fresh
 			if branches, err = env.workBranches(ctx); err != nil {
-				why := "not reached: branches could not be listed again; run reap again"
 				if ctx.Err() != nil {
-					why = reapNoTime
+					skipRest(k, reapNoTime)
 				} else {
 					failures = append(failures, fmt.Errorf("reap: cannot list branches, so nothing more was released: %w", err))
+					skipRestAs(k, "branches could not be listed again; fix what the run's error names, then run reap again", ReapListingFailed)
 				}
-				skipRest(k, why)
 				break
 			}
 		}
