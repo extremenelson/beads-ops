@@ -201,6 +201,8 @@ func (w *gcWork) listing(ctx context.Context, e *Env) ([]workBranch, error) {
 // needs-land label, a merge request on the bead, a live hold of this clone, a
 // branch naming the bead, and, when none of those shows, the forge), since
 // the ref may be a live claim whose ledger display never reached this ledger.
+// For a closed bead only what may be newer than that change counts (see
+// gcCheckWork): its own landing, which stays for good, does not.
 // A ref whose bead shows work is kept, listed with the evidence. As in reap, a
 // forge search that fails or does not answer counts as evidence, and a read
 // that fails keeps the ref; a branch listing that fails lists the ref under
@@ -429,6 +431,16 @@ const gcNoTime = "not reached: the command's time ran out; run gc again"
 // preview with too little time left for a forge search lists the ref under
 // failed rather than keep it on a search the deadline cut short. An evidence
 // read that fails keeps the ref, as in reap, saying so.
+//
+// For a closed bead only evidence that may be newer than its close counts
+// (workEvidence's past, from the bead's last ledger change): a live hold, a
+// branch carrying the bead's own id that does not point at a commit the
+// ref's run landed, a comment created since, and on the forge an open merge
+// request or one merged more than claimSkew after that change, its branch
+// carrying the bead's own id or its title naming it. The closed bead's own landing (its landed
+// refs, merge requests named on it, the merge that closed it, its branch
+// left at the landed commit) stays on the ledger and the forge for good, and
+// would keep the ref on every run.
 func (e *Env) gcCheckWork(ctx context.Context, c *gcCandidate, w *gcWork, forge bool) (keep, unread string) {
 	branches, err := w.listing(ctx, e)
 	if err != nil {
@@ -442,12 +454,20 @@ func (e *Env) gcCheckWork(ctx context.Context, c *gcCandidate, w *gcWork, forge 
 	if c.cur == nil { // not on the ledger: only holds, branches and the forge can show work
 		known.issue, known.comments = &ledger.Issue{ID: c.ref.ID}, []bdComment{}
 	}
-	ev, cut := e.evidenceOrUnread(ctx, c.ref.ID, known, branches, true)
+	var past *closedFloor
+	var since func() time.Time
+	if c.why == GCClosed && c.cur != nil && !c.cur.UpdatedAt.IsZero() {
+		past = &closedFloor{after: c.cur.UpdatedAt, run: c.ref.Run}
+		// The merge that closed the bead may be stamped a little after the
+		// close by a forge whose clock runs ahead: only a later one counts.
+		since = func() time.Time { return past.after.Add(claimSkew) }
+	}
+	ev, cut := e.evidenceOrUnread(ctx, c.ref.ID, known, branches, true, past)
 	if len(ev) == 0 && !cut && forge {
 		if !w.fs.timeFor(ctx) {
 			return "", gcNoTime
 		}
-		ev, cut = w.fs.evidence(ctx, c.ref.ID, nil)
+		ev, cut = w.fs.evidence(ctx, c.ref.ID, since, past != nil)
 	}
 	switch {
 	case cut:

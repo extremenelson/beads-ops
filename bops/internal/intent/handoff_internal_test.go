@@ -22,23 +22,24 @@ func TestPickBranchRanks(t *testing.T) {
 		here string
 		want string
 	}{
-		{"remote over local", []workBranch{{"work/x-1", "local"}, {"feat/x-1", "remote origin"}}, "", "feat/x-1"},
-		{"suffix only is no match", []workBranch{{"fix-1", "remote origin"}, {"release/1.2", "remote origin"}}, "", ""},
-		{"whole id, local only", []workBranch{{"work/x-1", "local"}}, "", "work/x-1"},
-		{"this checkout's branch skipped locally", []workBranch{{"work/x-1", "local"}, {"work/x-1", "worktree /w/x-1"}}, "work/x-1", ""},
-		{"this checkout's branch on a remote", []workBranch{{"work/x-1", "local"}, {"work/x-1", "remote origin"}}, "work/x-1", "work/x-1"},
-		{"directory skipped", []workBranch{{"x-1", "worktree directory /w/x-1"}}, "", ""},
-		{"other bead", []workBranch{{"work/x-10", "remote origin"}}, "", ""},
-		{"child bead", []workBranch{{"work/x-1.2", "remote origin"}, {"x-1.3-foo", "local"}}, "", ""},
-		{"dotted suffix is the bead", []workBranch{{"work/x-1.wip", "local"}}, "", "work/x-1.wip"},
-		{"live remote over last fetch", []workBranch{{"old/x-1", "remote fork (last fetch)"}, {"work/x-1", "remote origin"}}, "", "work/x-1"},
-		{"last fetch over local", []workBranch{{"work/x-1", "local"}, {"old/x-1", "remote fork (last fetch)"}}, "", "old/x-1"},
+		{"remote over local", []workBranch{{"work/x-1", "local", ""}, {"feat/x-1", "remote origin", ""}}, "", "feat/x-1"},
+		{"suffix only is no match", []workBranch{{"fix-1", "remote origin", ""}, {"release/1.2", "remote origin", ""}}, "", ""},
+		{"whole id, local only", []workBranch{{"work/x-1", "local", ""}}, "", "work/x-1"},
+		{"this checkout's branch skipped locally", []workBranch{{"work/x-1", "local", ""}, {"work/x-1", "worktree /w/x-1", ""}}, "work/x-1", ""},
+		{"this checkout's branch on a remote", []workBranch{{"work/x-1", "local", ""}, {"work/x-1", "remote origin", ""}}, "work/x-1", "work/x-1"},
+		{"directory skipped", []workBranch{{"x-1", "worktree directory /w/x-1", ""}}, "", ""},
+		{"other bead", []workBranch{{"work/x-10", "remote origin", ""}}, "", ""},
+		{"child bead", []workBranch{{"work/x-1.2", "remote origin", ""}, {"x-1.3-foo", "local", ""}}, "", ""},
+		{"dotted suffix is the bead", []workBranch{{"work/x-1.wip", "local", ""}}, "", "work/x-1.wip"},
+		{"live remote over last fetch", []workBranch{{"old/x-1", "remote fork (last fetch)", ""}, {"work/x-1", "remote origin", ""}}, "", "work/x-1"},
+		{"deleted there below live", []workBranch{{"old/x-1", "remote origin" + deletedThere, ""}, {"work/x-1", "remote origin", ""}}, "", "work/x-1"},
+		{"last fetch over local", []workBranch{{"work/x-1", "local", ""}, {"old/x-1", "remote fork (last fetch)", ""}}, "", "old/x-1"},
 	} {
 		if got := pickBranch(c.in, "x-1", c.here); got != c.want {
 			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
 		}
 	}
-	if got := pickBranch([]workBranch{{"work/x-1", "remote origin"}}, "x-1.2", ""); got != "" {
+	if got := pickBranch([]workBranch{{"work/x-1", "remote origin", ""}}, "x-1.2", ""); got != "" {
 		t.Errorf("parent branch: got %q", got)
 	}
 }
@@ -147,7 +148,7 @@ func (g hangingRemotes) Run(ctx context.Context, c lock.Cmd) (lock.Output, error
 // partial list still holds them, with the remote's error. workBranches still
 // fails as a whole.
 func TestSomeWorkBranchesListsLocalBeforeAHangingRemote(t *testing.T) {
-	e := &Env{Lock: &lock.Lock{Git: hangingRemotes{refs: "refs/heads/work/x-1\nrefs/remotes/fork/old/x-1\n"}}}
+	e := &Env{Lock: &lock.Lock{Git: hangingRemotes{refs: "a1 refs/heads/work/x-1\nb2 refs/remotes/fork/old/x-1\n"}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	got, errs := e.someWorkBranches(ctx)
@@ -157,7 +158,7 @@ func TestSomeWorkBranchesListsLocalBeforeAHangingRemote(t *testing.T) {
 	if b := pickBranch(got, "x-1", ""); b != "old/x-1" {
 		t.Errorf("branch = %q from %v", b, got)
 	}
-	if !slices.Contains(got, workBranch{"work/x-1", "local"}) || !slices.Contains(got, workBranch{"main", "worktree /w/main"}) {
+	if !slices.Contains(got, workBranch{"work/x-1", "local", "a1"}) || !slices.Contains(got, workBranch{"main", "worktree /w/main", ""}) {
 		t.Errorf("branches = %v", got)
 	}
 	cctx, ccancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -171,7 +172,7 @@ func TestSomeWorkBranchesListsLocalBeforeAHangingRemote(t *testing.T) {
 // still read, so the taker's own branch is not given as the old holder's;
 // the warning says some branches were read.
 func TestPreviousBranchSkipsOwnBranchWhenARemoteHangs(t *testing.T) {
-	e := &Env{Lock: &lock.Lock{Git: hangingRemotes{refs: "refs/heads/work/x-1\n", head: "work/x-1"}}}
+	e := &Env{Lock: &lock.Lock{Git: hangingRemotes{refs: "a1 refs/heads/work/x-1\n", head: "work/x-1"}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	b, w := e.previousBranch(ctx, "x-1")
@@ -194,7 +195,7 @@ func TestSomeWorkBranchesAsksOriginWhileTheLockRemoteHangs(t *testing.T) {
 	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "ls-remote --heads locks") {
 		t.Errorf("errs = %v", errs)
 	}
-	if !slices.Contains(got, workBranch{"work/x-1", "remote origin"}) {
+	if !slices.Contains(got, workBranch{"work/x-1", "remote origin", "abc"}) {
 		t.Errorf("branches = %v", got)
 	}
 }
