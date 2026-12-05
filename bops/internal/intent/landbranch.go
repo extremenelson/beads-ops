@@ -69,7 +69,7 @@ func WarnBranch(ctx context.Context, env *Env, id string, out *LandOut) {
 	if slices.ContainsFunc(pushedNames(git, branch, remote, head), func(name string) bool { return BranchNamesBead(name, id) }) {
 		return
 	}
-	out.Warnings = append(out.Warnings, "branch "+branch+" does not carry "+id+", nor does its push destination or upstream: bops reap finds a claim's pushed work by the bead id in its branch name, so it may not see this branch's work until it lands")
+	out.Warnings = append(out.Warnings, "branch "+ShowBranch(branch)+" does not carry "+id+", nor does its push destination or upstream: bops reap finds a claim's pushed work by the bead id in its branch name, so it may not see this branch's work until it lands")
 	out.Next = "keep the bead id " + id + " verbatim in the branch name, never shortened or slugged, so bops reap can see the work before it lands; this landing stands"
 }
 

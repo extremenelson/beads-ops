@@ -71,6 +71,31 @@ func TestNextSkipsAClaimTheLedgerHasNotCaughtUpWith(t *testing.T) {
 	}
 }
 
+// next's W14 reason names the claim ref's actor, which anyone with push access
+// sets, in a form no shell acts on.
+func TestNextW14EscapesAShellActor(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	other := &lock.Lock{Git: a.git, Journal: newMemJournal(), Run: "R", Actor: "d;$(id)"}
+	if _, err := other.Acquire(bg, "x-1"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := intent.Next(bg, a.env, intent.NextOpts{N: 5, IncludeUnworkable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range out.Candidates {
+		if c.ID == "x-1" {
+			if why := strings.Join(c.WhyNot, ";"); !strings.Contains(why, `W14: claimed by invalid-actor:d\x3b\x24\x28id\x29`) {
+				t.Errorf("x-1 why_not = %v", c.WhyNot)
+			}
+			return
+		}
+	}
+	t.Fatalf("x-1 not listed: %+v", out.Candidates)
+}
+
 // A ref B saw at its last sync and A has since released no longer holds the
 // bead back: the fetch prunes it.
 func TestNextOffersABeadReleasedSinceTheLastSync(t *testing.T) {

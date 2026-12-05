@@ -1084,6 +1084,34 @@ func TestStatusTablePrintsEveryClaimWithoutControlBytes(t *testing.T) {
 	}
 }
 
+// status's HOLDER, MACHINE, RUN and BRANCH cells and claim --force's previous holder,
+// runs and branch are ref or ledger text: one holding shell metacharacters
+// prints escaped, a plain one as it is.
+func TestStatusAndPreviousEscapeShellHolderRunAndBranch(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	statusTable(f, &intent.StatusOut{Claims: []intent.StatusClaim{
+		{ID: "x-1", State: intent.StatusStale, Actor: "a;$(id)", Machine: "m&x", SameMachine: true, Run: "R|x", Branch: "work/x-1`id`"},
+		{ID: "x-2", State: intent.StatusStale, Actor: "Alex Nelson", Run: "R2", Branch: "work/x-2"},
+	}})
+	previousDetails(f, &intent.Previous{Actor: "it's & me", Run: "R;id", NoteRun: "N>x", Branch: "work/x-1$(id)"})
+	b, _ := os.ReadFile(f.Name())
+	got := string(b)
+	for _, want := range []string{`invalid-actor:a\x3b\x24\x28id\x29`, `invalid-run:R\x7cx`, `invalid-branch:work/x-1\x60id\x60`, `invalid-machine:m\x26x*`,
+		"Alex Nelson", "R2 ", "work/x-2",
+		`previous_holder=invalid-actor:it\x27s\x20\x26\x20me (run invalid-run:R\x3bid, idle 0m)`,
+		`previous_note_run=invalid-run:N\x3ex`, `previous_branch=invalid-branch:work/x-1\x24\x28id\x29`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %s in:\n%s", want, got)
+		}
+	}
+	if strings.ContainsAny(got, "$`|&'>") || strings.Contains(got, "a;") || strings.Contains(got, "R;") { // the legend has a ;
+		t.Errorf("shell metacharacter printed:\n%s", got)
+	}
+}
+
 // printKV's lists are cleaned: a ref-named id or a warning cannot forge a
 // line or hide text.
 func TestPrintKVCleansListItems(t *testing.T) {

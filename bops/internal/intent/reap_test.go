@@ -1570,6 +1570,37 @@ func TestReapSeesBranchesOnTheLockRemoteOriginAndForks(t *testing.T) {
 	}
 }
 
+// A branch name is remote text anyone with push access sets: reap's kept
+// evidence shows one holding shell metacharacters escaped.
+func TestReapKeptEvidenceEscapesABranchName(t *testing.T) {
+	a, b, _ := reapWorld(t, "x-sh")
+	pushBranch(t, a, "x-sh/;$(id)")
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev := keptEvidence(out)["x-sh"]; !strings.Contains(ev, `branch invalid-branch:x-sh/\x3b\x24\x28id\x29 (remote origin)`) || strings.Contains(ev, "$(") {
+		t.Fatalf("evidence = %q (%+v)", ev, out)
+	}
+}
+
+// A live hold's run in reap's kept evidence prints in a form no shell acts on.
+func TestReapKeptEvidenceEscapesAHoldRun(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-own")
+	b := client(t, remote, "B;id", bd)
+	later(b, 0)
+	mustClaim(t, b, "x-own")
+	later(b, 3*time.Hour)
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev := keptEvidence(out)["x-own"]; !strings.Contains(ev, `hold of run invalid-run:B\x3bid in live worktree`) || strings.Contains(ev, "run B;id") {
+		t.Fatalf("evidence = %q (%+v)", ev, out)
+	}
+}
+
 func TestReapPreviewIgnoresTheTimeBudget(t *testing.T) {
 	_, b, _ := reapWorld(t, "x-1", "x-2")
 	ctx, cancel := context.WithTimeout(bg, 30*time.Second)

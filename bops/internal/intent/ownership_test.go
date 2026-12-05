@@ -645,6 +645,35 @@ func TestPreconditionsRefuseBeforeAnyRef(t *testing.T) {
 	}
 }
 
+// A claim's refusal names the ledger assignee or ref holder, which anyone
+// with write access sets, in a form no shell acts on.
+func TestClaimRefusalsEscapeShellHolder(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1").Assignee = "a;$(id)"
+	n := bd.add("x-2")
+	n.Assignee, n.Labels, n.Updated = "b|c", []string{"run:OLD"}, time.Now()
+	bd.add("x-3")
+	a := client(t, remote, "A", bd)
+	other := &lock.Lock{Git: a.git, Journal: newMemJournal(), Run: "R;x", Actor: "d`id`"}
+	if _, err := other.Acquire(bg, "x-3"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id    string
+		force bool
+		want  string
+	}{
+		{"x-1", false, `assigned to invalid-actor:a\x3b\x24\x28id\x29;`},
+		{"x-2", true, `assigned to invalid-actor:b\x7cc with recent activity`},
+		{"x-3", true, `held by invalid-actor:d\x60id\x60 and not stale`},
+	} {
+		out, err := intent.Claim(bg, a.env, tc.id, tc.force)
+		if err != nil || out.Outcome != intent.OutcomeRefused || !strings.Contains(out.Reason, tc.want) || strings.ContainsAny(out.Reason, "$`|") {
+			t.Errorf("%s: reason %q, want %s (%v) %+v", tc.id, out.Reason, tc.want, err, out)
+		}
+	}
+}
+
 // A blocking label refuses a plain claim before any ref, as the repo asks;
 // --force, a person's takeover of a stale claim, does not read it (bops-yja).
 func TestClaimRefusesABlockingLabel(t *testing.T) {

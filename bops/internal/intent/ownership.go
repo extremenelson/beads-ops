@@ -227,7 +227,7 @@ func (e *Env) show(ctx context.Context, id string) (*ledger.Issue, error) {
 // assignee refuses even with no ref, because a raw bd assignment has no ref.
 func (e *Env) notClaimable(ctx context.Context, cur *ledger.Issue) string {
 	if cur.Assignee != "" {
-		return fmt.Sprintf("assigned to %q; if that claim is abandoned, use claim --force after it goes stale", cur.Assignee)
+		return fmt.Sprintf("assigned to %s; if that claim is abandoned, use claim --force after it goes stale", ShowActor(cur.Assignee))
 	}
 	if runs := cur.LabelsWithPrefix("run:"); len(runs) > 0 {
 		// The run stale and reap report it by, the same in any label order.
@@ -1173,9 +1173,9 @@ func resumeHoldSteps(id string) string {
 // the resume's ref stood, and only a fresh resume from another machine takes
 // the bead back. resumeRefusal only lets a held ref with a machine name
 // through; the name is ref text anyone with push access can write, so it is
-// quoted.
+// shown as ShowMachine shows it.
 func heldPutBackWarning(machine string) string {
-	return fmt.Sprintf("claim ref put back to machine %q's hold: if a bops command there checked that hold while this resume's ref stood (session-start, sync, note, renew, land, release or a claim of the bead), its journal may have dropped it, leaving the bead held by no run; once the conflict is resolved, run bops claim --resume again from this machine to take it", machine)
+	return fmt.Sprintf("claim ref put back to machine %s's hold: if a bops command there checked that hold while this resume's ref stood (session-start, sync, note, renew, land, release or a claim of the bead), its journal may have dropped it, leaving the bead held by no run; once the conflict is resolved, run bops claim --resume again from this machine to take it", orDash(ShowMachine(machine)))
 }
 
 // publishClaim writes the claim's display (one update, whose output is the
@@ -1305,7 +1305,7 @@ func claimForce(ctx context.Context, env *Env, id string, from *string) (*ClaimO
 			return env.refuseStale(out, fmt.Sprintf("the claim's time %s is ahead of this machine's clock; check both clocks", ref.At.Format(time.RFC3339)), 0)
 		case !ref.Stale(now, window):
 			out.moved = true
-			return env.refuseStale(out, fmt.Sprintf("held by %s and not stale; a person can wait or ask the holder to release it", ref.Actor), age)
+			return env.refuseStale(out, fmt.Sprintf("held by %s and not stale; a person can wait or ask the holder to release it", orDash(ShowActor(ref.Actor))), age)
 		}
 	} else {
 		runs := cur.LabelsWithPrefix("run:")
@@ -1324,7 +1324,7 @@ func claimForce(ctx context.Context, env *Env, id string, from *string) (*ClaimO
 		prev.Actor, prev.Run, prev.AgeMinutes = cur.Assignee, previous, max(0, int(age.Minutes()))
 		if cur.UpdatedAt.IsZero() || cur.UpdatedAt.After(now) || age <= window {
 			out.moved = !cur.UpdatedAt.IsZero() && !cur.UpdatedAt.After(now) // refreshed, not unreadable
-			return env.refuseStale(out, fmt.Sprintf("assigned to %q with recent activity; a person can wait or ask them to release it", cur.Assignee), age)
+			return env.refuseStale(out, fmt.Sprintf("assigned to %s with recent activity; a person can wait or ask them to release it", orDash(ShowActor(cur.Assignee))), age)
 		}
 	}
 	// A ledger claim may carry more than one run: label (one written by an
@@ -1481,15 +1481,15 @@ func resumeRefusal(ref *lock.Ref, actor, machine string) string {
 		return "the claim ref's state is unreadable; read it (PROCESS §12) before acting"
 	case ref.Actor != actor:
 		if ref.State == lock.StateHeld {
-			return fmt.Sprintf("held by %s; only that actor can resume it, from another machine", ref.Actor)
+			return fmt.Sprintf("held by %s; only that actor can resume it, from another machine", orDash(ShowActor(ref.Actor)))
 		}
-		return fmt.Sprintf("only %s can resume this bead", ref.Actor)
+		return fmt.Sprintf("only %s can resume this bead", orDash(ShowActor(ref.Actor)))
 	case ref.State == lock.StateLanding:
 		return ""
 	case ref.Machine == "":
-		return "held by run " + ref.Run + " on a machine its claim ref does not name (written by an older bops); release it on that machine, or wait and use claim --force"
+		return "held by run " + orDash(ShowRun(ref.Run)) + " on a machine its claim ref does not name (written by an older bops); release it on that machine, or wait and use claim --force"
 	case ref.Machine == machine:
-		return "held by run " + ref.Run + " on this machine; resume moves a bead between machines. Work in that worktree, or release it from there (a removed worktree's hold is listed under stranded_holds by bops sync)"
+		return "held by run " + orDash(ShowRun(ref.Run)) + " on this machine; resume moves a bead between machines. Work in that worktree, or release it from there (a removed worktree's hold is listed under stranded_holds by bops sync)"
 	}
 	return ""
 }
