@@ -862,9 +862,10 @@ func (e *Env) claimedAt(ctx context.Context, c StaleClaim) func() time.Time {
 
 // runClaimedAt is when run's current claim was made, from comments: its
 // earliest bops:claimed comment since its last bops:released one. A run that
-// claims again after its own release writes no second claimed comment
-// (addClaimComment keeps the first), so with none since, the release is the
-// claim's lower bound: the claim came after it. Zero when neither shows.
+// claims again after its own release wrote no second claimed comment before
+// claim ids (addClaimComment kept the first), so with none since, the
+// release is the claim's lower bound: the claim came after it. Zero when
+// neither shows.
 // Only a release whose ledger update came before its comment counts: a
 // release --reason done writes its comment first (finishDone), so one
 // stopped part way leaves the claim it released on the bead, its comment

@@ -86,6 +86,16 @@ type Entry struct {
 	// release_run is: a bops without it drops it, and the display it then
 	// writes only lacks the annotation.
 	Resumed string `json:"resumed,omitempty"`
+	// Claim is the claim id this hold's bops:claimed comment carries
+	// (claim=<id>, ClaimNonce): a lock-off sync writes a done release's owed
+	// display only while the bead's latest bops:claimed comment carries it,
+	// so a claim another clone made under the same run is never marked done.
+	// It goes with the hold, kept by a refresh or by another worktree
+	// settling the hold, and a confirmed write over a given hold (a new
+	// claim) clears it. Additive, as
+	// release_run is: a bops without it drops it, and the display that hold
+	// owes is then never written over the claim shown.
+	Claim string `json:"claim,omitempty"`
 }
 
 // Given reports whether the hold was released and waits only on its ledger
@@ -580,6 +590,9 @@ func (s *Store) Confirm(id, sha string) error {
 		// the sha it was recorded over: a write over any later sha is not
 		// its landing, and one with no sha recorded (a bops before
 		// release_sha, which drops it) is not tied to one.
+		if e.Given() {
+			e.Claim = "" // a new claim, which writes its own bops:claimed comment
+		}
 		if e.Given() || e.ReleaseSHA != e.SHA {
 			e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = "", "", ""
 		}
@@ -639,6 +652,41 @@ func (s *Store) SetLedgerPending(id string, pending bool) error {
 			r.Held[id] = e
 		}
 	})
+}
+
+// ClaimNonce returns the claim id of run's hold of id (Entry.Claim), first
+// recording a new one if the hold has none, so the claim's bops:claimed
+// comment carries it and a retry of that comment finds it again. "" when
+// run does not hold id in this clone: such a comment carries none.
+func (s *Store) ClaimNonce(id, run string) (string, error) {
+	if r := s.holder(id); r.ID != run {
+		return "", nil // not run's hold: nothing to record
+	} else if e, ok := r.Held[id]; !ok {
+		return "", nil
+	} else if e.Claim != "" {
+		return e.Claim, nil // recorded already: nothing to write
+	}
+	var nonce string
+	err := s.update(func() {
+		r := s.holder(id)
+		e, ok := r.Held[id]
+		if !ok || r.ID != run {
+			return
+		}
+		if e.Claim == "" {
+			e.Claim = newNonce()
+			r.Held[id] = e
+		}
+		nonce = e.Claim
+	})
+	return nonce, err
+}
+
+// newNonce is a short random claim id: 12 hex digits.
+func newNonce() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }
 
 // SetResumeHeld marks id's hold as a claim --resume that holds the bead

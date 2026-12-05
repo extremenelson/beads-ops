@@ -1350,3 +1350,55 @@ func TestIsIDAcceptsExactlyNewIDsShape(t *testing.T) {
 		t.Error("IsID refuses the bounds of the id range")
 	}
 }
+
+// A hold's claim id is recorded once and kept: a retry reads it back, a
+// refresh (renew, note), another worktree settling the hold and a release
+// owed keep it, so the owed
+// display can be matched to it. A confirmed write that starts a new claim
+// over a given hold clears it, and a bead not held gets none.
+func TestClaimNonceIsKeptWithItsHoldAndClearedByANewClaim(t *testing.T) {
+	root, _ := repo(t)
+	s := open(t, root, Read)
+	if n, err := s.ClaimNonce("x-1", s.Run().ID); err != nil || n != "" {
+		t.Fatalf("a bead not held got %q, %v", n, err)
+	}
+	if err := s.Confirm("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.ClaimNonce("x-1", "other-run"); err != nil || n != "" {
+		t.Fatalf("another run's claim got %q, %v", n, err)
+	}
+	first, err := s.ClaimNonce("x-1", s.Run().ID)
+	if err != nil || len(first) != 12 {
+		t.Fatalf("%q, %v", first, err)
+	}
+	if again, _ := s.ClaimNonce("x-1", s.Run().ID); again != first {
+		t.Fatalf("retry got %q, want %q", again, first)
+	}
+	if err := s.Confirm("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	// Another run of the clone settling the hold (sync adopting its landing
+	// push, say) writes into it and keeps its claim id.
+	t.Setenv("BOPS_RUN", "other")
+	other := open(t, root, Read)
+	t.Setenv("BOPS_RUN", "")
+	if err := other.Confirm("x-1", "bbc"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := other.ClaimNonce("x-1", other.Run().ID); err != nil || n != "" {
+		t.Fatalf("another run got the hold's claim id: %q, %v", n, err)
+	}
+	if err := s.SetReleaseOwed("x-1", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); e.Claim != first {
+		t.Fatalf("reopened entry = %+v; want claim %q", e, first)
+	}
+	if err := s.Confirm("x-1", "ccc"); err != nil { // a new claim over the given hold
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-1"); e.Claim != "" {
+		t.Fatalf("a new claim kept the old claim id: %+v", e)
+	}
+}

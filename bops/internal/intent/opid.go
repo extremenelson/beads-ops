@@ -24,6 +24,9 @@ import (
 // a bd argument (SPEC §1.7), so no spaces, quotes or shell characters.
 var opIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`)
 
+// evClaimed is the claim's event comment kind, which carries no op id.
+const evClaimed = "bops:claimed"
+
 // Event comment kinds that carry an op id.
 const (
 	evNote     = "bops:note"
