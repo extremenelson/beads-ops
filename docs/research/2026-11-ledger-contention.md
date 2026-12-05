@@ -808,13 +808,17 @@ pull and never reach the commit that would clear it. Does it?
   already committed A's rows, so a `bd dolt commit` before it would have
   met the same conflict; a committed same-cell edit stops the same way
   ([MULTI-DEV-PLAN §6](../MULTI-DEV-PLAN.md#6-conflicts-and-recovery)).
-- **So `pushLedger` needs no commit before a retry's pull.** A pull that
-  fails for another reason (a remote that cannot be reached, a store held by
-  another process) does not fail because of the working set, and the next
-  pull clears that set when it succeeds; the commit after it then prints
-  `Nothing to commit.`. A newer bd that stops committing inside its pull
-  would change this: re-run `dirty` (its log row shows the pull's commit)
-  under each policy before relying on another bd version.
+- **So on bd 1.3.4 `pushLedger` needed no commit before a retry's pull.**
+  A pull that fails for another reason (a remote that cannot be reached, a
+  store held by another process) does not fail because of the working set,
+  and the next pull clears that set when it succeeds; the commit after it
+  then prints `Nothing to commit.`. A newer bd that stops committing inside
+  its pull would change this, so `pushLedger` now commits before the pull
+  that follows a failed pull on any bd version
+  ([design, step 1a](../designs/ledger-push-contention.md)); on bd 1.3.4
+  that commit only does the pull's commit early. Re-run `dirty` (its log
+  row shows the pull's commit) under each policy to see whether another
+  bd's pull still commits.
 - **The pull's commit sweeps up the whole working set.** It commits every
   uncommitted row in the store, another process's included, under bd's
   generic message, even when the merge then stops on a conflict
