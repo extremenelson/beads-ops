@@ -188,9 +188,10 @@ func emitHook(m *manifest.Manifest, cmd, event string, result any, err error, st
 // id, each entry of an intent.IDList field, and each entry of an
 // intent.OnlyList field (intent.ShowOnlyEntry, keeping <id>@<sha>). Reap's
 // would_release and gc's would_delete list each entry's only (reap's pins
-// the holder) and leave out an entry without one: reapDetails and gcDetails
-// name it. extra are warnings the command added outside the result (a ledger
-// push's), listed after the result's own.
+// the holder), or, for a gc --ref-sha entry, its sha, and leave out an entry
+// with neither: reapDetails and gcDetails name it. extra are warnings the
+// command added outside the result (a ledger push's), listed after the
+// result's own.
 func printKV(w *os.File, v any, extra ...string) {
 	onlyList := ""
 	switch v.(type) {
@@ -227,12 +228,16 @@ func printKV(w *os.File, v any, extra ...string) {
 				if o, ok := e.(map[string]any); ok {
 					if id, ok := o["id"].(string); ok {
 						if k == onlyList {
-							if only, _ := o["only"].(string); only != "" {
+							only, _ := o["only"].(string)
+							if sha, _ := o["sha"].(string); only == "" && lock.FullSHA(sha) {
+								only = sha // a gc --ref-sha entry: its --ref-sha entry
+							}
+							if only != "" {
 								parts = append(parts, only)
 							}
 							continue
 						}
-						if k == "invalid_ids" && shownInvalidID(id) { // already lock.ShowID's form
+						if (k == "invalid_ids" || o["why"] == intent.GCInvalid) && shownInvalidID(id) { // already lock.ShowID's form
 							parts = append(parts, id)
 							continue
 						}
@@ -963,10 +968,11 @@ func cmdGC(ctx context.Context, m *manifest.Manifest, args []string, asJSON bool
 	fs := newFlagSet("gc", stderr)
 	dryRun := fs.Bool("dry-run", true, "report what would be deleted without deleting it")
 	only := fs.String("only", "", "comma-separated bead ids: act on these only")
+	refSHA := fs.String("ref-sha", "", "comma-separated shas: delete only the claim refs at these whose name is not a valid bead id")
 	fs.String("forge", "auto", "auto|github|gitlab|none")
 	fs.Bool("json", false, "")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: bops gc [--dry-run=false] [--only <id>,<id>] [--forge auto|github|gitlab|none]")
+		fmt.Fprintln(stderr, "usage: bops gc [--dry-run=false] [--only <id>,<id> | --ref-sha <sha>,<sha>] [--forge auto|github|gitlab|none]")
 		return exitUsage
 	}
 	ids, ok := onlyIDs(fs, *only)
@@ -975,6 +981,21 @@ func cmdGC(ctx context.Context, m *manifest.Manifest, args []string, asJSON bool
 		// must not widen into every ref.
 		fmt.Fprintln(stderr, "bops gc: --only names no bead ids")
 		return exitUsage
+	}
+	shas, ok := idsFlag(fs, "ref-sha", *refSHA)
+	if !ok {
+		fmt.Fprintln(stderr, "bops gc: --ref-sha names no shas")
+		return exitUsage
+	}
+	if len(ids) > 0 && len(shas) > 0 {
+		fmt.Fprintln(stderr, "bops gc: --only and --ref-sha cannot be combined")
+		return exitUsage
+	}
+	for _, sha := range shas {
+		if !lock.FullSHA(sha) {
+			fmt.Fprintln(stderr, "bops gc: --ref-sha "+oneLine(lock.ShowID(sha))+" is not a full object name in lowercase hex")
+			return exitUsage
+		}
 	}
 	cfg, err := loadConfig()
 	if err != nil {
@@ -990,7 +1011,7 @@ func cmdGC(ctx context.Context, m *manifest.Manifest, args []string, asJSON bool
 		return emit(m, "gc", asJSON, nil, err, stdout, stderr)
 	}
 	defer store.Close()
-	out, err := intent.GC(ctx, env, intent.GCOpts{DryRun: *dryRun, Only: ids, Forge: f})
+	out, err := intent.GC(ctx, env, intent.GCOpts{DryRun: *dryRun, Only: ids, RefSHAs: shas, Forge: f})
 	code := emit(m, "gc", asJSON, out, err, stdout, stderr)
 	if !asJSON && out != nil {
 		gcDetails(stdout, out)
@@ -1037,11 +1058,21 @@ func gcDetails(w io.Writer, out *intent.GCOut) {
 				what += ", run " + intent.ShowRun(g.Run) + " by " + orDashText(intent.ShowActor(g.Actor))
 			}
 			what = cleanText(what)
-			if list.paste && intent.OnlyEntry(g.ID, "") == "" {
+			switch {
+			case g.Why == intent.GCInvalid && list.paste:
+				// its name is shown escaped; its sha is what names it
+				what += "; sha " + g.SHA + ", which --ref-sha names"
+			case g.Why == intent.GCInvalid:
+				what += "; sha " + g.SHA
+			case list.paste && intent.OnlyEntry(g.ID, "") == "":
 				// in a form no shell or --only takes as an id
 				what = strings.TrimPrefix(what+"; not a valid bead id, so --only cannot name it", "; ")
 			}
-			line := fmt.Sprintf("%s %s", list.name, lock.ShowID(g.ID))
+			shownID := lock.ShowID(g.ID)
+			if g.Why == intent.GCInvalid && shownInvalidID(g.ID) {
+				shownID = g.ID // a --ref-sha entry's id is already lock.ShowID's form
+			}
+			line := fmt.Sprintf("%s %s", list.name, shownID)
 			if what != "" {
 				line += " (" + what + ")"
 			}
@@ -1049,6 +1080,13 @@ func gcDetails(w io.Writer, out *intent.GCOut) {
 				line += ": " + textLine(g.Detail)
 			}
 			fmt.Fprintln(w, line)
+		}
+	}
+	for _, x := range out.InvalidIDs {
+		// listed already, or failed, where the sha read may be stale
+		listed := slices.ContainsFunc(slices.Concat(out.WouldDelete, out.Failed), func(g intent.GCRef) bool { return g.Why == intent.GCInvalid && g.ID == x.ID })
+		if lock.FullSHA(x.SHA) && shownInvalidID(x.ID) && !listed {
+			fmt.Fprintf(w, "invalid ref %s (sha %s): not a valid bead id, so gc never judges it; preview its delete with bops gc --ref-sha %s\n", x.ID, x.SHA, x.SHA)
 		}
 	}
 }

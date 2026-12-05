@@ -359,6 +359,79 @@ func (l *Lock) Delete(ctx context.Context, id, expected string) (*Result, error)
 	return res, nil
 }
 
+// DeleteInvalid removes the claim ref named name, a name ValidateID refuses
+// (git allows ; $ ` | ( ) ' in ref names), succeeding only if it is still at
+// expected: a full object name, as Seen read it. It is the only lock call
+// that takes such a name, and only from a ref name Seen listed. The name
+// reaches git as part of one argument, never through a shell, and no hold
+// or journal entry is written: no bops run holds such a ref. Outcome Gone
+// when it is deleted, or already gone from the remote; Lost when the lease
+// refused it as the remote's ref is at another sha; a push a server hook or rule refused, or
+// one with no answer, is an error naming git's reason.
+func (l *Lock) DeleteInvalid(ctx context.Context, name, expected string) (*Result, error) {
+	if isID(name) {
+		return nil, &Error{Code: CodeBadID, Err: fmt.Errorf("%s is a valid bead id: its ref is not one DeleteInvalid deletes", name)}
+	}
+	if !fullSHA.MatchString(expected) {
+		return nil, &Error{Code: CodeBadID, Err: fmt.Errorf("%s is not a full object name", ShowID(expected))}
+	}
+	ref := claimsRoot + name
+	st, out, pushErr := l.push(ctx, ref, "", expected)
+	refused := func(out Output, err error) error {
+		if err == nil {
+			err = errors.New("the remote refused the delete")
+		}
+		// git and a forge's hook quote the ref, whose name is text anyone
+		// with push access sets: it is shown as ShowID shows it, and the
+		// porcelain status line, where git puts a hook's or rule's reason,
+		// is kept with the rest.
+		out.Stderr = strings.TrimSpace(out.Stderr + "\n" + porcelainLine(out.Stdout, ref))
+		out.Stderr = strings.ReplaceAll(out.Stderr, name, ShowID(name)) // one pass: the ref holds the name
+		return l.failure(out, err)
+	}
+	switch {
+	case st == rejected && !hookRejected(out.Stdout):
+		// The lease failed: moved (Lost), already deleted by someone else,
+		// which is what was asked for (Gone), or still at expected, which
+		// no lease explains (git's reason).
+		ls, err := l.Git.Run(ctx, Cmd{Args: []string{"ls-remote", l.remote(), ref}})
+		if err != nil {
+			return nil, refused(ls, err)
+		}
+		for _, line := range strings.Split(ls.Stdout, "\n") {
+			if sha, r, ok := strings.Cut(line, "\t"); ok && r == ref {
+				if sha == expected {
+					return nil, refused(out, pushErr)
+				}
+				return &Result{Outcome: Lost}, nil
+			}
+		}
+	case st != pushed: // no status, or a hook or protected-ref rule refused it: git's reason, not a lost lease
+		return nil, refused(out, pushErr)
+	}
+	res := &Result{Outcome: Gone}
+	if _, err := l.Git.Run(ctx, Cmd{Args: []string{"update-ref", "-d", seenRoot + name}}); err != nil {
+		res.Warnings = append(res.Warnings, "local seen copy not removed: "+Scrub(err.Error()))
+	}
+	return res, nil
+}
+
+// porcelainLine is git's --porcelain status line for ref, or "".
+func porcelainLine(stdout, ref string) string {
+	for _, line := range strings.Split(stdout, "\n") {
+		if f := strings.Split(line, "\t"); len(f) >= 3 && strings.HasSuffix(f[1], ":"+ref) {
+			return line
+		}
+	}
+	return ""
+}
+
+// fullSHA is a full object name: SHA-1 or SHA-256, lowercase hex.
+var fullSHA = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
+
+// FullSHA reports whether s is a full object name in lowercase hex.
+func FullSHA(s string) bool { return fullSHA.MatchString(s) }
+
 // BusyError is what a command reports when another bops process on this
 // machine is working on the same bead: ref_contention, to retry when it ends.
 func BusyError(id string) error {

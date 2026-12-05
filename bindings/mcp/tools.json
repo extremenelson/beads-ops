@@ -199,7 +199,7 @@
     {
       "name": "gc",
       "title": "bops gc",
-      "description": "Delete claim refs nothing needs. Runs `bops gc --json` and returns its JSON document; exit 3 (a negative verdict, ok:false) is a result, not an error. Preview only here: it changes neither the ledger nor the claim refs, and dry-run false is refused; hand a person the `bops gc --dry-run=false --only <only>,... (each would_delete entry's only; skip an entry without one)` command to run.",
+      "description": "Delete claim refs nothing needs. Runs `bops gc --json` and returns its JSON document; exit 3 (a negative verdict, ok:false) is a result, not an error. Preview only here: it changes neither the ledger nor the claim refs, and dry-run false is refused; hand a person the `bops gc --dry-run=false --only <only>,... (each would_delete entry's only; skip an entry without one), or, after a --ref-sha preview, --ref-sha <sha>,... (each would_delete entry's sha)` command to run.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -225,6 +225,10 @@
           },
           "only": {
             "description": "Comma-separated bead ids, normally the ones a preview listed under would_delete: act on these only. Each would_delete entry's only is the entry to pass; none when the id, read from a ref name, is not a valid bead id. One whose ref is no longer one gc deletes is listed under skipped; one with no ref and nothing gc takes off is a warning (failed when the beads carrying bops:landing could not be listed); an empty list is a usage error.",
+            "type": "string"
+          },
+          "ref-sha": {
+            "description": "Comma-separated full shas, as invalid_ids lists them: delete only the claim refs at these whose name is not a valid bead id (why invalid_id), each by a lease on its sha, judging nothing else and reading no ledger. Such a ref's name is never passed to bd, the forge or a shell, and a valid bead id's ref at the same sha is never touched; a sha at no such ref is a warning. A preview's would_delete lists each entry's sha, its id in the invalid-id: form, never raw; the real run deletes such refs at the sha as its fetch finds them. A remote that refuses the delete (a hook, a protected-ref rule) lists it under failed with git's reason. Not with --only; not a full lowercase sha, or an empty list, is a usage error.",
             "type": "string"
           }
         },

@@ -14,7 +14,7 @@ A claim is a git ref on `origin`, safe across machines; raw `bd update --claim` 
 ## The loop
 
 1. **Orient.** Run `bd list --status in_progress --json`. Work the bead the person named; otherwise unfinished work comes first. A bead assigned to your name may be another session's (agents share names): read `bd comments <id>`; ask if unsure. `bops:landing` means waiting on its PR.
-2. **Choose.** Run `bops next`. Take the first unless you have reason not to; it never claims. `bd show <id>` gives its acceptance criteria.
+2. **Choose.** Run `bops next`. Usually take the first; it never claims. `bd show <id>` gives its acceptance criteria.
 3. **Make a worktree, then claim inside it.** Your run identity belongs to the worktree. `<id>` is the bead id verbatim, never shortened or slugged: `bops reap` finds work by it.
    ```bash
    bd worktree create .worktrees/<id> --branch work/<id>
@@ -22,7 +22,7 @@ A claim is a git ref on `origin`, safe across machines; raw `bd update --claim` 
    bops claim <id>
    ```
    If `bd worktree create` refuses, use `git worktree add .worktrees/<id> -b work/<id>`. On `lost` or `refused`, run `git worktree remove .worktrees/<id>` and choose again: `next_candidate` names one. `held`: this run already has it; carry on. Never `--force` a claim: a takeover (only after `stale_minutes` idle, `.bops.json`, default 120) is a person's call.
-4. **Work.** Run `bops` commands from inside the worktree until step 7. Put the bead id in commit titles.
+4. **Work.** Run `bops` from inside the worktree until step 7. Put the bead id in commit titles.
 5. **Note your progress.** Run `bops note` at each milestone, **at least once an hour during long turns**, and before you stop. After `stale_minutes` with no note, other machines count the claim abandoned. `note` refreshes the claim and works offline:
    ```bash
    bops note <id> <<'EOF'
@@ -90,7 +90,7 @@ Exit codes: **0** done, or a read's verdict; **1** could not run: remote or ledg
 | `bops stale [--all-machines] [--older-than]` | read | Claims nobody is working |
 | `bops status [--mine] [--older-than] [--stale]` | read | Every claim on every machine |
 | `bops reap [--forge] [--older-than] [--only]` | preview | Release stale claims that hold no work |
-| `bops gc [--forge] [--only]` | preview | Delete claim refs nothing needs |
+| `bops gc [--forge] [--only] [--ref-sha]` | preview | Delete claim refs nothing needs |
 | `bops lint <id> [--strict]` | read | Is this bead workable? |
 | `bops sync [--no-push]` | write | Pull, heartbeat, push — with the one retry |
 | `bops doctor` | read | Can the claim lock work against its remote (lock.remote, default origin)? |

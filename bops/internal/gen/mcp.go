@@ -89,7 +89,7 @@ func MCPTools(m *manifest.Manifest, enableWrites bool) []MCPTool {
 // each carry its --only value as only, <id>@<run> to pin the holder the
 // entry showed (so a claim taken over since is skipped, not released), or
 // the bare id when no run of it can be pinned; gc's would_delete entries carry
-// the id as only. Neither offers an id that is not a valid bead id. sweep's
+// the id as only, or, after a --ref-sha preview, the sha. Neither offers an id that is not a valid bead id. sweep's
 // would_close_only entries are <id>@<sha>, pinning the landing the preview
 // judged (so a bead landed again since is left pending, not closed), or the
 // bare id when its landed sha is not a hex commit id: sweep lists an id that
@@ -100,7 +100,7 @@ func RealRun(c *manifest.Command) string {
 	case c.Name == "reap":
 		return run + " --only <only>,... (each would_release entry's only: <id>@<run>, or the bare id when no run of it can be pinned; skip an entry without one)"
 	case c.Name == "gc":
-		return run + " --only <only>,... (each would_delete entry's only; skip an entry without one)"
+		return run + " --only <only>,... (each would_delete entry's only; skip an entry without one), or, after a --ref-sha preview, --ref-sha <sha>,... (each would_delete entry's sha)"
 	case c.Name == "sweep":
 		return run + " --only <only>,... (the would_close_only entries: <id>@<sha>, pinning the landing shown)"
 	case c.Args["only"].Type != "":

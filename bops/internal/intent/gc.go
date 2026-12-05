@@ -32,6 +32,12 @@ type GCOpts struct {
 	// ForgeClock bounds one forge search, and the listing beside it; zero
 	// means 20 s.
 	ForgeClock time.Duration
+	// RefSHAs, when set, limits gc to the claim refs whose name is not a
+	// valid bead id and that are at one of these full object names (as
+	// invalid_ids lists them): gc deletes only those (why invalid_id), by a
+	// lease on the sha, and judges nothing else. Such a ref's name never goes
+	// to bd, the forge or a shell. It cannot be combined with Only.
+	RefSHAs []string
 }
 
 // GCForgeUnanswered is warned once when a forge search fails: every ref it was
@@ -50,6 +56,9 @@ const (
 	// GCReopened is a done release's landing ref whose bead, closed by hand
 	// and reopened, is open again without bops:landing: no landing shows it.
 	GCReopened = "reopened"
+	// GCInvalid is a claim ref whose name is not a valid bead id, which gc
+	// deletes only when --ref-sha names its sha.
+	GCInvalid = "invalid_id"
 	// GCLanded is a done release's bops:landing left on a bead that is no
 	// longer in progress (closed by hand, or by another clone's sweep, and
 	// maybe reopened): gc takes the label off, and deletes the landing ref
@@ -80,9 +89,14 @@ type GCRef struct {
 	RunLabel string `json:"run_label,omitempty"`
 	Assignee string `json:"assignee,omitempty"`
 	// Only is the --only entry naming this ref, set on would_delete entries:
-	// the id. gc never judges a ref whose name is not a valid bead id (see
-	// validRefs), so it is empty only as OnlyEntry's fallback.
+	// the id. It is empty on a --ref-sha entry (why invalid_id), whose SHA
+	// names it instead, and otherwise only as OnlyEntry's fallback.
 	Only string `json:"only,omitempty"`
+	// SHA is the ref's object name on a --ref-sha entry (why invalid_id):
+	// the --ref-sha entry naming it, as its id cannot be one. Such an
+	// entry's ID is the ref name as lock.ShowID shows it, never raw, as in
+	// invalid_ids: the raw name is ref text anyone with push access sets.
+	SHA string `json:"sha,omitempty"`
 }
 
 // GCOut is the `gc` output.
@@ -231,6 +245,9 @@ func GC(ctx context.Context, env *Env, o GCOpts) (*GCOut, error) {
 		Failed: []GCRef{}, Skipped: []GCRef{}, Warnings: []string{}, InvalidIDs: []InvalidID{}}
 	if env.LockOff || env.Lock == nil {
 		return out, fmt.Errorf("%w: gc needs the claim lock (lock.mode is none)", ErrPrecondition)
+	}
+	if len(o.RefSHAs) > 0 {
+		return gcInvalidRefs(ctx, env, o, out)
 	}
 	var only []string
 	for _, id := range o.Only {
@@ -385,6 +402,110 @@ func GC(ctx context.Context, env *Env, o GCOpts) (*GCOut, error) {
 		}
 	}
 	sort.Slice(out.Kept, func(a, b int) bool { return out.Kept[a].ID < out.Kept[b].ID })
+	return out, errors.Join(failures...)
+}
+
+// gcInvalidRefs is GC with RefSHAs: it deletes the claim refs whose name is
+// not a valid bead id at those shas, after the same ledger-free part of a
+// real run's refresh (the ref fetch), each by a lease on its sha. The real
+// run deletes the invalid refs at the sha as its fetch finds them, which may
+// differ from what the preview, read from the last fetch, listed: every one
+// is such a ref, which no bops run holds. A sha at
+// no such ref is a warning, as after a rerun, naming a valid bead id's ref at
+// it, which --ref-sha never deletes. invalid_ids lists the invalid refs left
+// once it is done.
+func gcInvalidRefs(ctx context.Context, env *Env, o GCOpts, out *GCOut) (*GCOut, error) {
+	if len(o.Only) > 0 {
+		return out, fmt.Errorf("%w: --ref-sha and --only cannot be combined", ErrPrecondition)
+	}
+	var shas []string
+	for _, sha := range o.RefSHAs {
+		if !lock.FullSHA(sha) {
+			return out, &lock.Error{Code: lock.CodeBadID, Err: fmt.Errorf("--ref-sha %s is not a full object name in lowercase hex", lock.ShowID(sha))}
+		}
+		if !slices.Contains(shas, sha) {
+			shas = append(shas, sha)
+		}
+	}
+	if !o.DryRun {
+		if err := env.Lock.Fetch(ctx); err != nil {
+			return out, fmt.Errorf("gc: claim refs could not be fetched, so nothing was deleted: %w", err)
+		}
+	}
+	seen, err := env.Lock.Seen(ctx)
+	if err != nil {
+		return out, err
+	}
+	gone := map[string]bool{} // ref names, unique on the remote
+	var failures []error
+	down := false // the remote failed every request: start no more deletes
+	for _, sha := range shas {
+		var hits []lock.Ref
+		valid := ""
+		for _, r := range seen {
+			switch {
+			case r.SHA != sha:
+			case lock.ValidateID(r.ID) == nil:
+				valid = r.ID
+			default:
+				hits = append(hits, r)
+			}
+		}
+		if len(hits) == 0 {
+			w := "--ref-sha " + sha + ": no claim ref whose name is not a valid bead id is at this sha, so nothing to delete"
+			if o.DryRun {
+				w += " (as of the last fetch of the claim refs; the real run fetches first)"
+			}
+			if valid != "" {
+				w += "; the claim ref of " + valid + " is, and --ref-sha never deletes a valid bead id's ref (gc --only judges it)"
+			}
+			out.Warnings = append(out.Warnings, w)
+			continue
+		}
+		sort.Slice(hits, func(a, b int) bool { return hits[a].ID < hits[b].ID })
+		for _, r := range hits {
+			g := env.gcRef(&gcCandidate{why: GCInvalid}, r, "")
+			g.ID, g.SHA = lock.ShowID(r.ID), sha
+			if o.DryRun {
+				out.WouldDelete = append(out.WouldDelete, g)
+				continue
+			}
+			if down {
+				g.Detail = "not reached: the lock remote is unreachable or refused this machine; run gc again once it answers"
+				out.Failed = append(out.Failed, g)
+				continue
+			}
+			if ctx.Err() != nil { // each delete runs on its own clock: stop starting them
+				g.Detail = gcNoTime
+				out.Failed = append(out.Failed, g)
+				continue
+			}
+			dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), gcDeleteClock)
+			res, err := env.Lock.DeleteInvalid(dctx, r.ID, sha)
+			dcancel()
+			switch {
+			case err != nil:
+				g.Detail = "delete: " + lock.Scrub(err.Error())
+				env.event("gc", lock.ShowID(r.ID), "ref_delete", OutcomeUnreachable, sha, err)
+				failures = append(failures, fmt.Errorf("%s: %w", lock.ShowID(r.ID), err))
+				out.Failed = append(out.Failed, g)
+				down = lock.RemoteDown(lock.CodeOf(err))
+			case res.Outcome != lock.Gone:
+				g.Detail = "the ref moved to another sha since gc read it; run gc --dry-run again"
+				env.event("gc", lock.ShowID(r.ID), "ref_delete", OutcomeLost, sha, nil)
+				out.Failed = append(out.Failed, g)
+			default:
+				out.Warnings = append(out.Warnings, prefixed(lock.ShowID(r.ID), res.Warnings)...)
+				env.event("gc", lock.ShowID(r.ID), "ref_delete", "deleted", sha, nil)
+				out.Deleted = append(out.Deleted, g)
+				gone[r.ID] = true
+			}
+		}
+	}
+	left := slices.DeleteFunc(slices.Clone(seen), func(r lock.Ref) bool { return gone[r.ID] })
+	invalid := newCappedInvalidSet()
+	validRefs(left, &out.Warnings, invalid)
+	out.InvalidIDs, out.InvalidIDsTotal = invalid.list(), invalid.total()
 	return out, errors.Join(failures...)
 }
 
