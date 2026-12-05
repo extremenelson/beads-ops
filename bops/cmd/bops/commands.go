@@ -151,9 +151,10 @@ func (u untilDone) Read(p []byte) (int, error) {
 // out, which a signal looks like from inside.
 const interruptWarning = "stopped early by a signal (SIGINT or SIGTERM): what it did not reach, including anything a warning puts down to the command's time running out, was cut short by the signal; run the command again"
 
-// pushWarnings are added to this command's document by its ledger pushes:
-// the Env newEnv makes passes them here (Env.PushWarn), at most one per
-// command. run resets it for each command.
+// pushWarnings are added to this command's document by its ledger pushes
+// (at most one auto-commit warning per command) and by a release finished
+// without a result of its own that reopened a bead: the Env newEnv makes
+// passes them here (Env.PushWarn). run resets it for each command.
 var pushWarnings []string
 
 // emitHook writes a SessionStart document as Claude Code hook output: the

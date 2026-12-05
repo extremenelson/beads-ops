@@ -41,6 +41,7 @@ type bead struct {
 	Heartbeat        *time.Time
 	Title            string
 	Started          *time.Time
+	CloseReason      string // set by close --reason, as bd's close_reason
 }
 
 type fakeBD struct {
@@ -280,6 +281,10 @@ func (b *fakeBD) Run(_ context.Context, args ...string) ([]byte, error) {
 		return []byte(`[]`), nil
 	case "close":
 		b.beads[args[1]].Status = "closed"
+		b.beads[args[1]].CloseReason = ""
+		if k := slices.Index(args, "--reason"); k > 0 {
+			b.beads[args[1]].CloseReason = args[k+1]
+		}
 		return nil, nil
 	}
 	return nil, fmt.Errorf("fakeBD: unhandled %v", args)
@@ -311,6 +316,9 @@ func (b *fakeBD) issue(id string, n *bead) map[string]any {
 	}
 	if n.Started != nil {
 		out["started_at"] = n.Started.Format(time.RFC3339)
+	}
+	if n.CloseReason != "" {
+		out["close_reason"] = n.CloseReason
 	}
 	return out
 }

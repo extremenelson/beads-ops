@@ -19,6 +19,7 @@ type Issue struct {
 	Description        string          `json:"description,omitempty"`
 	AcceptanceCriteria string          `json:"acceptance_criteria,omitempty"`
 	Status             string          `json:"status"`
+	CloseReason        string          `json:"close_reason,omitempty"`
 	Priority           int             `json:"priority"`
 	IssueType          string          `json:"issue_type"`
 	Assignee           string          `json:"assignee,omitempty"`
