@@ -279,12 +279,17 @@ func (e *Env) ledgerHolder(cur *ledger.Issue) *Holder {
 // first only when the try before it reached its push or failed at its pull:
 // after a failed commit nothing was pushed, so there is no rejection to
 // resolve, and the retry goes straight back to the commit rather than ask
-// for a pull over the same dirty working set. A retry after a failed pull
-// pulls again rather than commit first: measured on bd 1.3.4 under each
-// dolt.auto-commit policy, its pull commits the working set itself before
-// it merges, so uncommitted rows did not make a pull fail, except a
-// same-cell merge conflict, which ends the retries anyway (see
-// docs/research/2026-11-ledger-contention.md).
+// for a pull over the same dirty working set. A retry after a pull that
+// failed without a merge conflict commits before it pulls again, on any bd
+// version. bd 1.3.4's pull commits the working set itself before it merges
+// (measured under each dolt.auto-commit policy, see
+// docs/research/2026-11-ledger-contention.md), so there that commit prints
+// "Nothing to commit." or does the pull's commit early; but a bd whose pull
+// stopped doing so could refuse every retry's pull over a dirty working set
+// that only a commit clears. A failed commit there is that try's error,
+// naming the pull's failure too, and the next try commits before its pull
+// again. The commit after a pull that went through still runs: an
+// auto-merge leaves rows uncommitted.
 //
 // A pull that stops on a merge conflict needing a person ends the retries at
 // once, and a later pushLedger in the same command returns that error
@@ -312,20 +317,34 @@ func (e *Env) pushLedgerTries(ctx context.Context, tries *int) error {
 		return e.ledgerConflict
 	}
 	var err error
-	pull := false // the first try publishes what the command's own pull left
+	pull := false         // the first try publishes what the command's own pull left
+	commitFirst := false  // the last try's pull failed: commit before pulling again
+	var pullFailure error // that pull's error
 	for try := 0; try < maxPushTries; try++ {
 		*tries = try + 1
 		if try > 0 {
 			e.sleepFor(time.Duration(try) * 500 * time.Millisecond)
 		}
 		if pull {
+			if commitFirst {
+				if _, commitErr := withLockRetry(ctx, e, "dolt", "commit"); commitErr != nil {
+					// Keep the pull's failure too: it is why this commit ran.
+					err = fmt.Errorf("commit the ledger's working set before pulling it again: %w (after the pull failed: %w)", commitErr, pullFailure)
+					if ctx.Err() != nil {
+						break
+					}
+					continue
+				}
+			}
 			if _, pullErr := e.doltPull(ctx); pullErr != nil {
 				err = pullErr
 				if ctx.Err() != nil || isLedgerConflict(pullErr) {
 					break
 				}
+				commitFirst, pullFailure = true, pullErr
 				continue
 			}
+			commitFirst = false
 		}
 		if _, commitErr := withLockRetry(ctx, e, "dolt", "commit"); commitErr != nil {
 			err = fmt.Errorf("commit the ledger's working set before pushing it: %w", commitErr)

@@ -1052,6 +1052,180 @@ func TestPushTriesStopWhenAPullFailsAfterTheDeadline(t *testing.T) {
 	}
 }
 
+// A retry after a pull that failed without a merge conflict commits before
+// it pulls again, so a bd whose pull refuses a dirty working set (bd 1.3.4's
+// commits it itself) still reaches its push.
+func TestARetryAfterAFailedPullCommitsBeforeItPulls(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	bd.calls = nil
+	// Another process writes after this try's commit, and its push is
+	// rejected; this bd's pull then refuses until a commit clears the rows.
+	dirty, rejected := false, false
+	bd.fail = func(args []string) error {
+		switch strings.Join(args, " ") {
+		case "dolt push":
+			if !rejected {
+				rejected, dirty = true, true
+				return errors.New("non-fast-forward")
+			}
+		case "dolt pull":
+			if dirty {
+				return errors.New("bd dolt pull: exit status 1: cannot merge with uncommitted changes")
+			}
+		case "dolt commit":
+			dirty = false
+		}
+		return nil
+	}
+	if out, err := intent.Sync(bg, a.env, false); err != nil || !out.Pushed {
+		t.Fatalf("the retry must commit and then pull: %+v, %v", out, err)
+	}
+	pulls := 0
+	for i, c := range bd.calls {
+		if strings.Join(c, " ") != "dolt pull" {
+			continue
+		}
+		if pulls++; pulls < 3 { // sync's own, then the retry's that failed
+			continue
+		}
+		if strings.Join(bd.calls[i-1], " ") != "dolt commit" {
+			t.Errorf("pull %d (call %d) after a failed pull not preceded by bd dolt commit: %v", pulls, i, bd.calls[max(0, i-3):i+1])
+		}
+	}
+	if pulls != 3 || bd.count("dolt push") != 2 {
+		t.Errorf("pulls=%d pushes=%d, want 3 and 2: %v", pulls, bd.count("dolt push"), bd.calls)
+	}
+	committedBeforeEachPush(t, bd)
+
+	// A clean working set's commit ("Nothing to commit.", exit 0) costs
+	// nothing: a pull that fails for another reason is just retried.
+	bd.calls = nil
+	n := 0
+	bd.fail = func(args []string) error {
+		switch strings.Join(args, " ") {
+		case "dolt push":
+			if bd.count("dolt push") == 1 {
+				return errors.New("non-fast-forward")
+			}
+		case "dolt pull":
+			if n++; n == 2 { // the first retry's pull
+				return errors.New("bd dolt pull: exit status 1: remote unreachable")
+			}
+		}
+		return nil
+	}
+	if out, err := intent.Sync(bg, a.env, false); err != nil || !out.Pushed {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	want := "dolt pull|dolt commit|dolt push|dolt pull|dolt commit|dolt pull|dolt commit|dolt push"
+	var got []string
+	for _, c := range bd.calls {
+		if c[0] == "dolt" && (c[1] == "pull" || c[1] == "commit" || c[1] == "push") {
+			got = append(got, strings.Join(c, " "))
+		}
+	}
+	if strings.Join(got, "|") != want {
+		t.Errorf("calls = %q, want %q", got, want)
+	}
+
+	// A commit before the pull that fails is that try's error, and the next
+	// try commits before its pull again; a failed pull is not blamed later.
+	bd.calls = nil
+	n = 0
+	bd.fail = func(args []string) error {
+		switch strings.Join(args, " ") {
+		case "dolt push":
+			if bd.count("dolt push") == 1 {
+				return errors.New("non-fast-forward")
+			}
+		case "dolt pull":
+			if n++; n == 2 {
+				return errors.New("bd dolt pull: exit status 1: remote unreachable")
+			}
+		case "dolt commit":
+			if bd.count("dolt commit") == 2 {
+				return errors.New("bd dolt commit: exit status 1: commit refused")
+			}
+		}
+		return nil
+	}
+	if out, err := intent.Sync(bg, a.env, false); err != nil || !out.Pushed {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	got = nil
+	for _, c := range bd.calls {
+		if c[0] == "dolt" && (c[1] == "pull" || c[1] == "commit" || c[1] == "push") {
+			got = append(got, strings.Join(c, " "))
+		}
+	}
+	want = "dolt pull|dolt commit|dolt push|dolt pull|dolt commit|dolt commit|dolt pull|dolt commit|dolt push"
+	if strings.Join(got, "|") != want {
+		t.Errorf("calls = %q, want %q", got, want)
+	}
+
+	// Every try fails its commit before the pull: the error says so.
+	bd.calls = nil
+	n = 0
+	bd.fail = func(args []string) error {
+		switch strings.Join(args, " ") {
+		case "dolt push":
+			return errors.New("non-fast-forward")
+		case "dolt pull":
+			if n++; n == 2 {
+				return errors.New("bd dolt pull: exit status 1: remote unreachable")
+			}
+		case "dolt commit":
+			if bd.count("dolt commit") > 1 {
+				return errors.New("bd dolt commit: exit status 1: commit refused")
+			}
+		}
+		return nil
+	}
+	_, err := intent.Sync(bg, a.env, false)
+	if err == nil || !strings.Contains(err.Error(), "before pulling") || !strings.Contains(err.Error(), "commit refused") ||
+		!strings.Contains(err.Error(), "remote unreachable") {
+		t.Errorf("want the pre-pull commit's error and the pull failure before it: %v", err)
+	}
+}
+
+// A commit before a pull that fails once the command's context is done ends
+// the push tries there, without another pull.
+func TestACommitBeforeAPullStopsAfterTheDeadline(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	bd.calls = nil
+	n := 0
+	bd.fail = func(args []string) error {
+		switch strings.Join(args, " ") {
+		case "dolt push":
+			return errors.New("non-fast-forward")
+		case "dolt pull":
+			if n++; n == 2 { // the first retry's pull
+				return errors.New("bd dolt pull: exit status 1: remote unreachable")
+			}
+		case "dolt commit":
+			if bd.count("dolt commit") == 2 {
+				cancel()
+				return context.Canceled
+			}
+		}
+		return nil
+	}
+	if _, err := intent.Sync(ctx, a.env, false); err == nil {
+		t.Fatal("want an error")
+	}
+	if bd.count("dolt pull") != 2 || bd.count("dolt commit") != 2 { // sync's own pull, then one retry's
+		t.Errorf("pulls=%d commits=%d, want 2 each: %v", bd.count("dolt pull"), bd.count("dolt commit"), bd.calls)
+	}
+}
+
 // rejectPushes makes bd's dolt push fail non-fast-forward the first n times,
 // as it does when another machine published between this one's pull and push.
 func rejectPushes(bd *fakeBD, n int) {
