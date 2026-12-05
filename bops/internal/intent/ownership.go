@@ -777,7 +777,7 @@ func claimLocked(ctx context.Context, env *Env, id string, force bool, from *str
 	if force {
 		name = "claim --force"
 	}
-	if err := env.finishGivenOff(ctx, name, id, &out.Warnings); err != nil {
+	if err := env.finishGivenOff(ctx, name, id, "", "", &out.Warnings); err != nil {
 		return out.fail(err)
 	}
 	if _, err := env.finishRelease(ctx, "claim", id); err != nil {
@@ -1634,6 +1634,20 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string, 
 	if err != nil {
 		return out.fail(err)
 	}
+	if h, ok := env.holdFor(id); ok && h.Given() && env.LockOff && env.Lock != nil {
+		out.Warnings = append(out.Warnings, lock.OffWarning)
+		// A release lock.mode ref left unfinished is finished as that
+		// release, as under the lock (settleReleaseAs, with this release's
+		// op and text when it is the releasing run's): its owed display
+		// written over the claim its hold made only (finishGivenOff), and a
+		// write that fails keeps the hold. Writing this release's own
+		// display regardless would skip that check, and drop the hold even
+		// when the write failed.
+		if err := env.finishGivenOff(ctx, "release", id, sop, stext, &out.Warnings); err != nil {
+			return out.fail(err)
+		}
+		finished = true
+	}
 	if env.releaseSettled(ctx, out, text, finished, lost) {
 		return out, nil
 	}
@@ -2404,14 +2418,18 @@ func syncAs(ctx context.Context, env *Env, o syncOpts) (*SyncOut, error) {
 	// than the ref it is checked against (bops-yph).
 	holds := env.allHolds()
 	var stranded []cloneHold // another run's, listed once the refs are read
+	settled := holds         // what a failed pull warns about: the holds whose owed display this sync, or for session-start a later bops sync, writes
 	if ownOnly {
 		mine := holds[:0:0]
+		settled = nil
 		for _, h := range holds {
 			switch {
 			case h.run == env.Run.ID:
 				mine = append(mine, h)
+				settled = append(settled, h)
 			case h.stranded && h.entry.Given(): // a release, not a claim: bops sync finishes it
 				out.pendingReleases = append(out.pendingReleases, h.id)
+				settled = append(settled, h)
 			case h.stranded:
 				stranded = append(stranded, h)
 			}
@@ -2450,6 +2468,9 @@ func syncAs(ctx context.Context, env *Env, o syncOpts) (*SyncOut, error) {
 		// unreachable remote) would most likely fail the delete too.
 		if isLedgerConflict(err) {
 			env.settleDeletes(ctx, name, holds, refs, o.pullReserve, out)
+		}
+		if env.LockOff {
+			env.warnOwedDoneOff(ctx, settled, o.pullReserve, out)
 		}
 		return out, err
 	} else {
@@ -2523,6 +2544,56 @@ func (e *Env) settleDeletes(ctx context.Context, name string, holds []cloneHold,
 	}
 	for _, h := range due {
 		e.syncHeld(ctx, name, h, refs, false, out)
+	}
+}
+
+// warnOwedDoneOff warns, under lock.mode none, for each given hold whose
+// release --reason done still owes its ledger display (writeOwedDoneOff)
+// when sync's pull failed. Sync writes that display only after a successful
+// pull, so its write is not made over a ledger this clone has not caught up
+// with, but with the lock off the ledger is the only lock, and until it is
+// written the ledger keeps showing the dead claim: each warning names the
+// bead and the bops release that finishes it without waiting. Only a
+// display this machine's ledger shows owed (owesDoneOff, read locally) is
+// warned about: a release that was not a done one has the same journal
+// flags, and a claim shown that the hold did not make (unmatched) must not
+// be marked done. A bead that cannot be read, or not before half of reserve
+// is left of ctx's time (session-start keeps the reserve to report, as
+// settleDeletes does; its pull already stopped at the whole of it), is named
+// without that advice, and without calling the release a done one: only the
+// ledger tells a done release from another. Nothing is written or dropped here, and the
+// holds are as sync read them, with no bead lock: the advised release takes
+// the lock and reads the ledger again (finishGivenOff), so a warning for a
+// hold another process finished meanwhile misleads no write.
+func (e *Env) warnOwedDoneOff(ctx context.Context, holds []cloneHold, reserve time.Duration, out *SyncOut) {
+	if dl, ok := ctx.Deadline(); ok && reserve > 0 {
+		// Half the reserve: a pull that ran out of time ended at the whole
+		// one, and these reads are local.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, dl.Add(-reserve/2))
+		defer cancel()
+	}
+	for _, h := range holds {
+		if !h.entry.LedgerPending || !h.entry.ReleasePending || h.entry.DeletePending {
+			continue
+		}
+		run, _ := e.owedDoneBy(h.id, h.entry, h.run)
+		owes, err := owedNone, ctx.Err()
+		var cur *ledger.Issue
+		if err == nil {
+			if cur, err = e.showWithComments(ctx, h.id); err != nil && beadMissing(err) {
+				continue
+			}
+		}
+		if err == nil {
+			owes, err = e.owesDoneOff(ctx, cur, h)
+		}
+		switch {
+		case err != nil:
+			out.Warnings = append(out.Warnings, fmt.Sprintf("%s: the release of %s by run %s that lock.mode ref left given away may still owe its ledger display (a release --reason done does), and sync writes that only after a successful pull; this machine's ledger could not be read to tell: %s; the next bops sync whose pull succeeds writes it if it is owed", h.id, h.id, ShowRun(run), lock.Scrub(err.Error())))
+		case owes == owedDisplay:
+			out.Warnings = append(out.Warnings, fmt.Sprintf("%s: the release --reason done of %s by run %s that lock.mode ref left owing its ledger display is not written: sync writes it only after a successful pull, so the ledger still shows the claim; the next bops sync whose pull succeeds writes it, %s", h.id, h.id, ShowRun(run), e.releaseAdvice(h)))
+		}
 	}
 }
 
@@ -2647,8 +2718,10 @@ func (e *Env) releaseAdvice(h cloneHold) string {
 // sync's own push, when it makes one, carries it. It returns the status the
 // display was written on ("" when none was owed or the claim was
 // unmatched). A failure returns an error, and the caller keeps the hold for
-// the next sync.
-func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold) (shown string, unmatched bool, err error) {
+// the next sync. op and text are a release's own, as finishDone takes them
+// (owedDoneAs): used only when that release is the releasing run's; ""
+// otherwise.
+func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold, op, text string) (shown string, unmatched bool, err error) {
 	if !h.entry.LedgerPending || !h.entry.ReleasePending || h.entry.DeletePending {
 		return "", false, nil
 	}
@@ -2672,7 +2745,17 @@ func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold) (shown string, 
 		e.event("release", h.id, "ledger_check", "claim_unmatched", h.entry.SHA, nil)
 		return "", true, nil
 	}
-	run, op, text := e.owedDoneAs(h.id, h.entry, h.run, "", "")
+	given := op
+	run, op, text := e.owedDoneAs(h.id, h.entry, h.run, op, text)
+	if given != "" && op != h.entry.ReleaseOp && e.Store != nil {
+		// Write-ahead: the display goes under this release's own op, so the
+		// hold records it first, and a check after a crash in between finds
+		// the display written whole rather than write it again (owesDoneOff).
+		if err := e.Store.SetReleaseOwed(h.id, run, op); err != nil {
+			return "", false, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", h.id, errDoneUnfinished, &lock.Error{Code: lock.CodeJournal, Err: err})
+		}
+		h.entry.ReleaseRun, h.entry.ReleaseOp = run, op
+	}
 	if cur.Status == "closed" && !e.foreignClaim(cur, h.id, h.entry, run) {
 		// A sweep elsewhere closed it on an earlier landing: reopened, it
 		// gets the display as on a bead in progress.
@@ -2683,7 +2766,7 @@ func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold) (shown string, 
 	if cur.Status != "in_progress" {
 		return cur.Status, false, e.giveBackShown(ctx, h.id, h.entry, cur, run, "done", op, text, true)
 	}
-	return cur.Status, false, e.writeOwedDoneAs(ctx, h.id, h.entry, h.run, "", "")
+	return cur.Status, false, e.writeOwedDoneAs(ctx, h.id, h.entry, h.run, op, text)
 }
 
 // unmatchedWarning says a given hold's owed done display was not written
@@ -2757,7 +2840,7 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 	mine := h.run == e.Run.ID // only this run's live holds are re-displayed and heartbeat (bops-yr2)
 	if e.LockOff {            // no ref to settle against, so no hold is lost here
 		if h.entry.Given() { // released under the lock, which is off now: only an owed display is left
-			_, unmatched, err := e.writeOwedDoneOff(ctx, h)
+			_, unmatched, err := e.writeOwedDoneOff(ctx, h, "", "")
 			if err != nil {
 				out.Warnings = append(out.Warnings, h.id+": "+lock.Scrub(err.Error())+"; the next bops sync retries it, "+e.releaseAdvice(h))
 				return false // kept, so that sync retries the display

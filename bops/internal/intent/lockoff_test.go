@@ -823,15 +823,21 @@ func TestLockOffSyncKeptHoldOfAnotherRunNamesItsRelease(t *testing.T) {
 			git(t, dir, "worktree", "remove", "--force", wt)
 			warned("or bops release x-1 --reason done, run from any worktree of this clone, gives it back")
 			bd.fail = nil
+			// Run A finishes SIB's release as SIB's, as under the lock: it
+			// gives the bead back and answers that the earlier release is done.
 			out, err := intent.Release(bg, r.env, "x-1", "done")
-			if err != nil || out.Outcome != intent.OutcomeReleased {
+			if err != nil || out.Outcome != intent.OutcomeRefused || !strings.Contains(out.Detail, "had not finished") {
 				t.Fatalf("release of the stranded hold: %+v, %v", out, err)
 			}
 			if _, ok := r.store.Entry("x-1"); ok {
 				t.Error("hold kept")
 			}
-			if b := bd.beads["x-1"]; b.Assignee != "" || slices.Contains(b.Labels, "run:SIB") {
+			b := bd.beads["x-1"]
+			if b.Assignee != "" || slices.Contains(b.Labels, "run:SIB") {
 				t.Errorf("ledger = %+v; want the claim taken off", b)
+			}
+			if !slices.ContainsFunc(b.Comments, func(c string) bool { return strings.HasPrefix(c, "bops:released run=SIB reason=done op=") }) {
+				t.Errorf("comments = %q; want the display written as SIB's release", b.Comments)
 			}
 		})
 	}
@@ -1084,6 +1090,572 @@ func TestLockOffSyncKeepsAnOwedReleaseWhoseShowFails(t *testing.T) {
 	}
 	if r.bd.wrote("x-1") {
 		t.Errorf("wrote the ledger: %v", r.bd.calls)
+	}
+}
+
+// failPull makes bd dolt pull fail with msg on a ledger with a Dolt remote.
+func failPull(bd *fakeBD, msg string) {
+	bd.remotes = `[{"name":"origin","url":"git+https://example.com/ledger.git"}]`
+	bd.fail = func(args []string) error {
+		if args[0] == "dolt" && args[1] == "pull" {
+			return errors.New(msg)
+		}
+		return nil
+	}
+}
+
+// owedDoneWarning reports whether warnings carry the per-hold warning a
+// failed lock-off pull gives a hold of x-1 whose done display is owed,
+// naming the bead and the release that gives it back.
+func owedDoneWarning(warnings []string) bool {
+	return slices.ContainsFunc(warnings, func(w string) bool {
+		return strings.HasPrefix(w, "x-1: the release --reason done of x-1 by run A ") &&
+			strings.Contains(w, "only after a successful pull, so the ledger still shows the claim") &&
+			strings.HasSuffix(w, "or bops release x-1 --reason done gives it back")
+	})
+}
+
+// With the lock off, sync writes an owed done display only after a pull
+// that succeeds. One that fails, stuck on a conflict or not, writes
+// nothing and keeps the hold, and warns for that hold, naming the bead and
+// the release that gives it back, as the ledger, the only lock, still shows
+// the claim. The next sync whose pull succeeds writes the display.
+func TestLockOffSyncWhosePullFailsWarnsPerOwedRelease(t *testing.T) {
+	for _, tc := range []struct{ name, msg string }{
+		{"unreachable", "bd dolt pull: exit status 1: unreachable"},
+		{"ledger conflict", "Error: merge origin/main: merge conflicts in issues require operator resolution; merge aborted and working set restored"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := owedDoneOff(t)
+			live := r.bd.add("x-2")
+			live.Assignee, live.Status, live.Labels = "tester", "in_progress", []string{"run:A"}
+			if err := r.store.Confirm("x-2", "0123456789abcdef0123456789abcdef01234567"); err != nil {
+				t.Fatal(err)
+			}
+			failPull(r.bd, tc.msg)
+
+			out, err := intent.Sync(bg, r.env, false)
+			if err == nil {
+				t.Fatalf("%+v: want the failed pull", out)
+			}
+			if !owedDoneWarning(out.Warnings) {
+				t.Errorf("warnings = %v, want x-1 named with its release", out.Warnings)
+			}
+			if slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.HasPrefix(w, "x-2: ") }) {
+				t.Errorf("warnings = %v: a live claim owes no display", out.Warnings)
+			}
+			if r.bd.wrote("x-1") {
+				t.Errorf("wrote the ledger: %v", r.bd.calls)
+			}
+			if e, ok := r.store.Entry("x-1"); !ok || !e.LedgerPending || !e.ReleasePending {
+				t.Fatalf("hold = %+v, %v; want it kept, display owed", e, ok)
+			}
+
+			r.bd.fail = nil
+			// A new command, so no conflict is carried over from the last one.
+			env := &intent.Env{BD: r.bd, Run: r.store.Run(), Store: r.store, Sleep: func(time.Duration) {}, LockOff: true,
+				Lock: &lock.Lock{Git: &noGit{t: t}, Journal: r.store, Run: "A", Actor: "tester"}}
+			out, err = intent.Sync(bg, env, false)
+			if err != nil || owedDoneWarning(out.Warnings) {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			if b := r.bd.beads["x-1"]; slices.Contains(b.Labels, "run:A") || !slices.Contains(b.Labels, "bops:landing") {
+				t.Errorf("ledger = %+v", b)
+			}
+			if _, ok := r.store.Entry("x-1"); ok {
+				t.Error("hold not dropped")
+			}
+		})
+	}
+}
+
+// Session-start's sync warns for its own owed release on a failed pull too,
+// and a live claim, which owes no display, is not warned about.
+func TestLockOffSessionStartWhosePullFailsWarnsPerOwedRelease(t *testing.T) {
+	r := owedDoneOff(t)
+	live := r.bd.add("x-2")
+	live.Assignee, live.Status, live.Labels = "tester", "in_progress", []string{"run:A"}
+	if err := r.store.Confirm("x-2", "0123456789abcdef0123456789abcdef01234567"); err != nil {
+		t.Fatal(err)
+	}
+	failPull(r.bd, "bd dolt pull: exit status 1: unreachable")
+
+	out, err := intent.SessionStart(bg, r.env)
+	if err == nil || out.Synced {
+		t.Fatalf("%+v, %v: want the failed sync", out, err)
+	}
+	if !owedDoneWarning(out.Warnings) {
+		t.Errorf("warnings = %v, want x-1 named with its release", out.Warnings)
+	}
+	if slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.HasPrefix(w, "x-2: ") }) {
+		t.Errorf("warnings = %v: a live claim owes no display", out.Warnings)
+	}
+	if r.bd.wrote("x-1") {
+		t.Errorf("wrote the ledger: %v", r.bd.calls)
+	}
+}
+
+// A failed pull warns only for a display this machine's ledger shows owed,
+// read locally as a sync that pulled would read it: every case a sync
+// finds owing nothing (TestLockOffSyncWritesNoDisplayTheLedgerNoLongerOwes)
+// gets no warning, a release that was not a done one included, though its
+// journal flags are a done one's; so does a claim shown that the hold did
+// not make (unmatched), which must not be marked done; and so does a live
+// claim. Nothing is written and no hold dropped: that waits for the pull.
+func TestLockOffSyncWhosePullFailsWarnsOnlyForADisplayOwed(t *testing.T) {
+	for name, set := range map[string]func(r *offRig){
+		"another run": func(r *offRig) { r.bd.beads["x-1"].Labels = []string{"run:B"} },
+		"written": func(r *offRig) {
+			if err := r.store.SetReleaseOwed("x-1", "A", "op-1"); err != nil {
+				t.Fatal(err)
+			}
+			b := r.bd.beads["x-1"]
+			b.Assignee, b.Labels = "", []string{"bops:landing"}
+			b.Comments = []string{"bops:released run=A reason=done op=op-1"}
+		},
+		"not a done release": func(r *offRig) {
+			b := r.bd.beads["x-1"]
+			b.Assignee, b.Status, b.Labels = "", "blocked", nil
+		},
+		"delete pending": func(r *offRig) {
+			if err := r.store.IntendDelete("x-1"); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"unmatched": func(r *offRig) {
+			b := r.bd.beads["x-1"]
+			b.Comments = append(b.Comments, "bops:claimed run=A actor=tester machine=box2 claim=ffffffffffff")
+		},
+		"no such bead": func(r *offRig) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := owedDoneOff(t)
+			set(r)
+			before, _ := r.store.Entry("x-1")
+			failPull(r.bd, "bd dolt pull: exit status 1: unreachable")
+			if name == "no such bead" {
+				r.bd.fail = func(args []string) error {
+					switch {
+					case args[0] == "dolt" && args[1] == "pull":
+						return errors.New("bd dolt pull: exit status 1: unreachable")
+					case args[0] == "show":
+						return errors.New("bd show x-1: no issues found matching the provided IDs")
+					}
+					return nil
+				}
+			}
+			for _, cmd := range []string{"sync", "session-start"} {
+				var warnings []string
+				var err error
+				if cmd == "sync" {
+					var out *intent.SyncOut
+					out, err = intent.Sync(bg, r.env, false)
+					warnings = out.Warnings
+				} else {
+					var out *intent.SessionStartOut
+					out, err = intent.SessionStart(bg, r.env)
+					warnings = out.Warnings
+				}
+				if err == nil {
+					t.Fatalf("%s: want the failed pull", cmd)
+				}
+				noBeadWarning(t, warnings)
+			}
+			if r.bd.wrote("x-1") {
+				t.Errorf("wrote the ledger: %v", r.bd.calls)
+			}
+			if e, ok := r.store.Entry("x-1"); !ok || e != before {
+				t.Errorf("hold = %+v, %v; want it kept as it was", e, ok)
+			}
+		})
+	}
+}
+
+// A bead whose show fails for another reason after a failed pull is named
+// without the release advice: whether its display is owed is not known.
+func TestLockOffSyncWhosePullFailsNamesAnUnreadableBeadWithoutAdvice(t *testing.T) {
+	r := owedDoneOff(t)
+	r.bd.remotes = `[{"name":"origin","url":"git+https://example.com/ledger.git"}]`
+	r.bd.fail = func(args []string) error {
+		switch {
+		case args[0] == "dolt" && args[1] == "pull":
+			return errors.New("bd dolt pull: exit status 1: unreachable")
+		case args[0] == "show":
+			return errors.New("bd: database is locked")
+		}
+		return nil
+	}
+	unread := func(warnings []string) bool {
+		return slices.ContainsFunc(warnings, func(w string) bool {
+			return strings.HasPrefix(w, "x-1: the release of x-1 by run A that lock.mode ref left given away may still owe its ledger display") &&
+				strings.Contains(w, "could not be read to tell: bd: database is locked") &&
+				!strings.Contains(w, "bops release")
+		})
+	}
+	out, err := intent.Sync(bg, r.env, false)
+	if err == nil || !unread(out.Warnings) {
+		t.Errorf("sync: %v, %v", out.Warnings, err)
+	}
+	ss, err := intent.SessionStart(bg, r.env)
+	if err == nil || !unread(ss.Warnings) {
+		t.Errorf("session-start: %v, %v", ss.Warnings, err)
+	}
+	if e, ok := r.store.Entry("x-1"); !ok || !e.LedgerPending {
+		t.Errorf("hold = %+v, %v; want it kept, display owed", e, ok)
+	}
+}
+
+// A display only part written (bops:landing on, the claim off, no
+// bops:released comment of the release) is owed as one not written, so a
+// failed pull warns for it with the release advice.
+func TestLockOffSyncWhosePullFailsWarnsForADisplayPartWritten(t *testing.T) {
+	r := owedDoneOff(t)
+	b := r.bd.beads["x-1"]
+	b.Assignee, b.Labels = "", []string{"bops:landing"}
+	failPull(r.bd, "bd dolt pull: exit status 1: unreachable")
+	out, err := intent.Sync(bg, r.env, false)
+	if err == nil || !owedDoneWarning(out.Warnings) {
+		t.Errorf("sync: %v, %v; want x-1 named with its release", out.Warnings, err)
+	}
+	ss, err := intent.SessionStart(bg, r.env)
+	if err == nil || !owedDoneWarning(ss.Warnings) {
+		t.Errorf("session-start: %v, %v; want x-1 named with its release", ss.Warnings, err)
+	}
+	if r.bd.wrote("x-1") {
+		t.Errorf("wrote the ledger: %v", r.bd.calls)
+	}
+}
+
+// The reads that tell whether a display is owed stop pullReserve before the
+// deadline, as session-start keeps that time to report: with none left, each
+// hold is named without the release advice and the ledger is not read.
+func TestLockOffSessionStartWhosePullFailsKeepsItsReserve(t *testing.T) {
+	r := owedDoneOff(t)
+	failPull(r.bd, "bd dolt pull: exit status 1: unreachable")
+	r.env.PullReserve = time.Hour
+	ctx, cancel := context.WithTimeout(bg, time.Minute)
+	defer cancel()
+	out, err := intent.SessionStart(ctx, r.env)
+	if err == nil {
+		t.Fatalf("%+v: want the failed sync", out)
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool {
+		return strings.HasPrefix(w, "x-1: the release of x-1 by run A that lock.mode ref left given away may still owe its ledger display") &&
+			strings.Contains(w, "could not be read to tell") && !strings.Contains(w, "bops release")
+	}) {
+		t.Errorf("warnings = %v", out.Warnings)
+	}
+	// Between the pull and session-start's report (its stale read lists the
+	// beads in progress first), sync reads nothing.
+	pulled := slices.IndexFunc(r.bd.calls, func(c []string) bool { return c[0] == "dolt" && c[1] == "pull" })
+	report := slices.IndexFunc(r.bd.calls, func(c []string) bool { return c[0] == "list" })
+	if pulled < 0 || report < pulled {
+		t.Fatalf("calls %v", r.bd.calls)
+	}
+	for _, c := range r.bd.calls[pulled+1 : report] {
+		t.Errorf("read the ledger with no time left: bd %v", c)
+	}
+}
+
+// Under lock.mode ref a failed pull adds no such warning: the claim ref,
+// not the ledger, holds the bead there, and its landing is already pushed.
+func TestRefModeSyncWhosePullFailsDoesNotWarnPerOwedRelease(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	markLanded(bd.beads["x-1"])
+	if err := a.store.SetReleaseOwed("x-1", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	bd.fail = func(args []string) error {
+		if args[0] == "dolt" && args[1] == "pull" {
+			return errors.New("bd dolt pull: exit status 1: unreachable")
+		}
+		return nil
+	}
+	out, err := intent.Sync(bg, a.env, false)
+	if err == nil || !strings.Contains(err.Error(), "unreachable") {
+		t.Fatalf("%+v, %v; want the failed pull", out, err)
+	}
+	if slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.Contains(w, "lock.mode ref left owing") }) {
+		t.Errorf("warnings = %v", out.Warnings)
+	}
+}
+
+// A lock-off release of a given hold finishes that release, as under the
+// lock: run as the releasing run it answers released, as a replay; a
+// display write that fails keeps the hold, still owed, and fails the
+// release rather than dropping the hold with the display unwritten.
+func TestLockOffReleaseOfAGivenHoldFinishesThatRelease(t *testing.T) {
+	r := owedDoneOff(t)
+	r.bd.fail = func(args []string) error {
+		if args[0] == "update" {
+			return errors.New("bd: database is locked")
+		}
+		return nil
+	}
+	out, err := intent.Release(bg, r.env, "x-1", "done")
+	if err == nil {
+		t.Fatalf("%+v: want the failed display write", out)
+	}
+	if e, ok := r.store.Entry("x-1"); !ok || !e.LedgerPending || !e.ReleasePending {
+		t.Fatalf("hold = %+v, %v; want it kept, display owed", e, ok)
+	}
+
+	r.bd.fail = nil
+	out, err = intent.Release(bg, r.env, "x-1", "done")
+	if err != nil || out.Outcome != intent.OutcomeReleased {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	finishedRelease(t, out.Warnings, "A", "marked bops:landing")
+	saysLockOff(t, out.Warnings)
+	if _, ok := r.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	b := r.bd.beads["x-1"]
+	if slices.Contains(b.Labels, "run:A") || !slices.Contains(b.Labels, "bops:landing") {
+		t.Errorf("ledger = %+v", b)
+	}
+	n := 0
+	for _, c := range b.Comments {
+		if strings.HasPrefix(c, "bops:released ") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("comments = %q; want one bops:released", b.Comments)
+	}
+}
+
+// A lock-off release of a given hold that owes no display writes nothing
+// and drops the hold, as sync would, answering that the earlier release is
+// done; one whose bead cannot be read fails and keeps it, still owed.
+func TestLockOffReleaseOfAGivenHoldThatOwesNothing(t *testing.T) {
+	for name, set := range map[string]func(r *offRig){
+		"another run": func(r *offRig) { r.bd.beads["x-1"].Labels = []string{"run:B"} },
+		"written": func(r *offRig) {
+			if err := r.store.SetReleaseOwed("x-1", "A", "op-1"); err != nil {
+				t.Fatal(err)
+			}
+			b := r.bd.beads["x-1"]
+			b.Assignee, b.Labels = "", []string{"bops:landing"}
+			b.Comments = []string{"bops:released run=A reason=done op=op-1"}
+		},
+		"not a done release": func(r *offRig) {
+			b := r.bd.beads["x-1"]
+			b.Assignee, b.Status, b.Labels = "", "blocked", nil
+		},
+		"delete pending": func(r *offRig) {
+			if err := r.store.IntendDelete("x-1"); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"no such bead": func(r *offRig) {
+			r.bd.fail = func(args []string) error {
+				if args[0] == "show" {
+					return errors.New("bd show x-1: no issues found matching the provided IDs")
+				}
+				return nil
+			}
+		},
+		"unreadable": func(r *offRig) {
+			r.bd.fail = func(args []string) error {
+				if args[0] == "show" {
+					return errors.New("bd: database is locked")
+				}
+				return nil
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := owedDoneOff(t)
+			set(r)
+			out, err := intent.Release(bg, r.env, "x-1", "done")
+			if r.bd.wrote("x-1") {
+				t.Errorf("wrote the ledger: %v", r.bd.calls)
+			}
+			_, kept := r.store.Entry("x-1")
+			if name == "unreadable" {
+				if err == nil || !kept {
+					t.Errorf("%+v, %v, kept %v; want a failed release and the hold kept", out, err, kept)
+				}
+				return
+			}
+			if err != nil || out.Outcome != intent.OutcomeRefused || !strings.Contains(out.Detail, "had not finished") || kept {
+				t.Errorf("%+v, %v, kept %v", out, err, kept)
+			}
+		})
+	}
+}
+
+// A release lock.mode ref left owed whose own op was another (it carried
+// text) is finished under the advised release's op when that release is the
+// releasing run's, as under the lock, so it answers released, not refused.
+func TestLockOffReleaseFinishesAnOwedReleaseUnderItsOwnOp(t *testing.T) {
+	r := owedDoneOff(t)
+	if err := r.store.SetReleaseOwed("x-1", "A", "d-textop"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := intent.Release(bg, r.env, "x-1", "done")
+	if err != nil || out.Outcome != intent.OutcomeReleased {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	b := r.bd.beads["x-1"]
+	if !slices.ContainsFunc(b.Comments, func(c string) bool { return c == "bops:released run=A reason=done op="+out.OpID }) {
+		t.Errorf("comments = %q; want the display under op %s", b.Comments, out.OpID)
+	}
+	if _, ok := r.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
+
+// A release of a given hold for another reason finishes the earlier done
+// release, under the op it recorded, and is refused: it never writes its
+// own reason over a bead that release landed.
+func TestLockOffReleaseForAnotherReasonFinishesTheDoneRelease(t *testing.T) {
+	r := owedDoneOff(t)
+	if err := r.store.SetReleaseOwed("x-1", "A", "d-earlier"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := intent.Release(bg, r.env, "x-1", "scope")
+	if err != nil || out.Outcome != intent.OutcomeRefused || !strings.Contains(out.Detail, "had not finished") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	b := r.bd.beads["x-1"]
+	if !slices.Contains(b.Comments, "bops:released run=A reason=done op=d-earlier") ||
+		slices.ContainsFunc(b.Comments, func(c string) bool { return strings.Contains(c, "reason=scope") }) {
+		t.Errorf("comments = %q; want the done release's display only", b.Comments)
+	}
+	if _, ok := r.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
+
+// The releasing run's release carries its text into the display it writes,
+// under its own op. Its op is recorded on the hold before the write, so a
+// write cut short leaves the hold owed under that op, and the display a
+// later sync writes, or finds written, is that release's.
+func TestLockOffReleaseWritesItsTextUnderItsOp(t *testing.T) {
+	r := owedDoneOff(t)
+	r.bd.fail = func(args []string) error {
+		if args[0] == "comments" && len(args) > 1 && args[1] == "add" {
+			return errors.New("bd: database is locked")
+		}
+		return nil
+	}
+	out, err := intent.ReleaseWithText(bg, r.env, "x-1", "done", "shipped")
+	if err == nil {
+		t.Fatalf("%+v: want the failed comment write", out)
+	}
+	if e, ok := r.store.Entry("x-1"); !ok || e.ReleaseOp != out.OpID || e.ReleaseRun != "A" || !e.LedgerPending {
+		t.Fatalf("hold = %+v, %v; want it kept, owed under op %s", e, ok, out.OpID)
+	}
+
+	r.bd.fail = nil
+	out, err = intent.ReleaseWithText(bg, r.env, "x-1", "done", "shipped")
+	if err != nil || out.Outcome != intent.OutcomeReleased {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	b := r.bd.beads["x-1"]
+	if !slices.Contains(b.Comments, "bops:released run=A reason=done op="+out.OpID+"\nshipped") {
+		t.Errorf("comments = %q; want the text under op %s", b.Comments, out.OpID)
+	}
+}
+
+// The display a lock-off release finishes on a bead closed by hand, parked,
+// or part written is the one sync would write: closed or parked, given back
+// with no bops:landing; part written, completed once.
+func TestLockOffReleaseFinishesAnOwedDisplayOnAnyBead(t *testing.T) {
+	for name, set := range map[string]func(b *bead){
+		"closed":       func(b *bead) { b.Status = "closed" },
+		"parked":       func(b *bead) { b.Status = "blocked" },
+		"part written": func(b *bead) { b.Assignee, b.Labels = "", []string{"bops:landing"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := owedDoneOff(t)
+			b := r.bd.beads["x-1"]
+			set(b)
+			out, err := intent.Release(bg, r.env, "x-1", "done")
+			if err != nil || out.Outcome != intent.OutcomeReleased {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			if _, ok := r.store.Entry("x-1"); ok {
+				t.Error("hold kept")
+			}
+			n := 0
+			for _, c := range b.Comments {
+				if strings.HasPrefix(c, "bops:released run=A reason=done op="+out.OpID) {
+					n++
+				}
+			}
+			landing := slices.Contains(b.Labels, "bops:landing")
+			if b.Assignee != "" || slices.Contains(b.Labels, "run:A") || n != 1 || landing != (name == "part written") {
+				t.Errorf("ledger = %+v, %d released comments", b, n)
+			}
+			if name == "closed" {
+				closedReleased(t, b, "A")
+			}
+		})
+	}
+}
+
+// On a failed pull the advice is the one a failed display write gives
+// (releaseAdvice): a sibling worktree's live hold is named with its worktree,
+// and session-start, which settles only its own run's holds, says nothing of
+// it. Once that worktree is removed (a stranded hold) session-start would
+// leave it to bops sync, so both warn, naming any worktree of the clone.
+func TestLockOffSyncWhosePullFailsNamesAnotherRunsRelease(t *testing.T) {
+	bd := newBD()
+	n := bd.add("x-1")
+	n.Assignee, n.Status, n.Labels = "tester", "in_progress", []string{"run:SIB"}
+	markLanded(n)
+	r := lockOffRig(t, "A", bd)
+	dir := filepath.Join(t.TempDir(), "main")
+	git(t, filepath.Dir(dir), "init", "-q", dir)
+	git(t, dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init")
+	wt := filepath.Join(t.TempDir(), "wt")
+	git(t, dir, "worktree", "add", "-q", wt, "-b", "wt")
+	t.Setenv("BOPS_RUN", "")
+	sib := openStore(t, wt, "SIB")
+	if err := sib.Confirm("x-1", "0123456789abcdef0123456789abcdef01234567"); err != nil {
+		t.Fatal(err)
+	}
+	ownClaim(t, sib, n, "SIB")
+	if err := sib.SetReleaseOwed("x-1", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	sib.Close()
+	s := openStore(t, dir, "A")
+	r.env.Store, r.env.Run, r.env.Lock.Journal, r.store = s, s.Run(), s, s
+	failPull(bd, "bd dolt pull: exit status 1: unreachable")
+	warns := func(warnings []string, want string) bool {
+		return slices.ContainsFunc(warnings, func(w string) bool {
+			return strings.HasPrefix(w, "x-1: the release --reason done of x-1 by run SIB ") && strings.HasSuffix(w, want)
+		})
+	}
+	real, err := filepath.EvalSymlinks(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inWorktree := "or BOPS_RUN= bops release x-1 --reason done, run in the worktree \"" + real + "\", gives it back"
+	if out, err := intent.Sync(bg, r.env, false); err == nil || !warns(out.Warnings, inWorktree) {
+		t.Errorf("sync: %q, %v; want a failed pull and a warning ending %q", out.Warnings, err, inWorktree)
+	}
+	if out, err := intent.SessionStart(bg, r.env); err == nil || warns(out.Warnings, "") {
+		t.Errorf("session-start: %q, %v; another run's live hold is not its to settle", out.Warnings, err)
+	}
+
+	git(t, dir, "worktree", "remove", "--force", wt)
+	anyWorktree := "or bops release x-1 --reason done, run from any worktree of this clone, gives it back"
+	if out, err := intent.Sync(bg, r.env, false); err == nil || !warns(out.Warnings, anyWorktree) {
+		t.Errorf("sync: %q, %v; want a warning ending %q", out.Warnings, err, anyWorktree)
+	}
+	if out, err := intent.SessionStart(bg, r.env); err == nil || !warns(out.Warnings, anyWorktree) {
+		t.Errorf("session-start: %q, %v; want a warning ending %q", out.Warnings, err, anyWorktree)
+	}
+	if bd.wrote("x-1") {
+		t.Errorf("wrote the ledger: %v", bd.calls)
 	}
 }
 
@@ -1521,6 +2093,15 @@ func TestLockOffClaimAndNoteLeaveAnotherClonesClaimUnderTheSameRun(t *testing.T)
 	r := owedDoneOff(t)
 	b := otherCloneClaims(r, other)
 	n := len(b.Comments)
+	rel, err := intent.Release(bg, r.env, "x-1", "done")
+	if err != nil || rel.Outcome == intent.OutcomeReleased {
+		t.Fatalf("release: %+v, %v", rel, err)
+	}
+	leftAlone(t, r, b, n, rel.Warnings)
+
+	r = owedDoneOff(t)
+	b = otherCloneClaims(r, other)
+	n = len(b.Comments)
 	out, err := intent.Note(bg, r.env, "x-1", "more work")
 	if err != nil || out.Outcome != intent.OutcomeRefused {
 		t.Fatalf("note: %+v, %v", out, err)

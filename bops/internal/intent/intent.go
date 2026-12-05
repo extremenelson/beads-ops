@@ -234,7 +234,7 @@ func (e *Env) finishReleaseOrWarn(ctx context.Context, cmd, id string, warnings 
 	if e.LockOff {
 		// No ref to settle against: the owed display is a ledger write here,
 		// and one that fails leaves the hold given, so the bead is not held.
-		err := e.finishGivenOff(ctx, cmd, id, warnings)
+		err := e.finishGivenOff(ctx, cmd, id, "", "", warnings)
 		if err == nil || !errors.Is(err, errDoneUnfinished) {
 			return false, err
 		}
@@ -287,7 +287,7 @@ func (e *Env) holdsHere(id string) bool {
 
 // finishGivenOff finishes, under lock.mode none, a release of id that
 // lock.mode ref left given away in this clone's journal (Given), before
-// claim, note or land acts on the bead: with the lock off the ledger is
+// claim, note, land or release acts on the bead: with the lock off the ledger is
 // the only lock, so a release --reason done whose display is still owed
 // (ledger_pending) is finished as lock-off sync finishes it
 // (writeOwedDoneOff), and the hold dropped. Treating the hold as held
@@ -295,12 +295,16 @@ func (e *Env) holdsHere(id string) bool {
 // next sync would then write the old display over the reworked bead. A
 // given hold that owes nothing is only dropped. Either way a warning names
 // the release finished, and the command then goes on as for a bead this
-// run does not hold: a claim claims afresh. A failed write keeps the hold,
+// run does not hold: a claim claims afresh; a release answers as one that
+// found an earlier release unfinished does (releaseSettled: released, a
+// replay, from the releasing run's own op, otherwise refused), op and text
+// being its own (owedDoneAs uses them only when it is the releasing run's;
+// the other callers pass ""). A failed write keeps the hold,
 // still owed, and returns an error (errDoneUnfinished). Nothing is pulled
 // or pushed here: note stays offline, and the display goes out with the
 // next push (a claim's own, or sync's), as any local ledger write does
 // under lock.mode none. The caller holds the bead's lock.
-func (e *Env) finishGivenOff(ctx context.Context, cmd, id string, warnings *[]string) error {
+func (e *Env) finishGivenOff(ctx context.Context, cmd, id, op, text string, warnings *[]string) error {
 	if !e.LockOff || e.Lock == nil {
 		return nil
 	}
@@ -314,7 +318,7 @@ func (e *Env) finishGivenOff(ctx context.Context, cmd, id string, warnings *[]st
 	if h.id == "" || !h.entry.Given() {
 		return nil
 	}
-	shown, unmatched, err := e.writeOwedDoneOff(ctx, h)
+	shown, unmatched, err := e.writeOwedDoneOff(ctx, h, op, text)
 	if err != nil {
 		return err
 	}
@@ -322,7 +326,7 @@ func (e *Env) finishGivenOff(ctx context.Context, cmd, id string, warnings *[]st
 		return &lock.Error{Code: lock.CodeJournal, Err: err}
 	}
 	e.event(cmd, id, "release", "finished", h.entry.SHA, nil)
-	run, op := e.owedDoneBy(id, h.entry, h.run) // the release that gave the hold away
+	run, op, _ := e.owedDoneAs(id, h.entry, h.run, op, text) // the release written, as writeOwedDoneOff wrote it
 	var w string
 	switch {
 	case unmatched:
