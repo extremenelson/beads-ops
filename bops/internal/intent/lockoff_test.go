@@ -1132,3 +1132,313 @@ func TestLegacyHoldDoneReleaseOfAnOpenBeadWritesTheDisplay(t *testing.T) {
 		t.Error("hold kept")
 	}
 }
+
+// finishedRelease reports whether warnings name the release of run
+// finished first.
+func finishedRelease(t *testing.T, warnings []string, run, want string) {
+	t.Helper()
+	if !slices.ContainsFunc(warnings, func(w string) bool {
+		return strings.HasPrefix(w, "finished the release") && strings.Contains(w, "of x-1 by run "+run+" ") && strings.Contains(w, want)
+	}) {
+		t.Errorf("warnings %v do not name the finished release (%q)", warnings, want)
+	}
+}
+
+// A claim of a bead whose done release display is still owed (carried over
+// from lock.mode ref) writes that display first, finishing the old release,
+// then claims afresh: the bead is landing now, so the claim is refused, and
+// the warning says how to rework it. A sync after it owes nothing.
+func TestLockOffClaimFinishesAnOwedReleaseFirst(t *testing.T) {
+	r := owedDoneOff(t)
+
+	out, err := intent.Claim(bg, r.env, "x-1", false)
+	if err != nil || out.Outcome != intent.OutcomeRefused || !strings.Contains(out.Reason, "in_progress") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	finishedRelease(t, out.Warnings, "A", "bd label remove x-1 bops:landing")
+	b := r.bd.beads["x-1"]
+	if b.Assignee != "" || slices.Contains(b.Labels, "run:A") || !slices.Contains(b.Labels, "bops:landing") {
+		t.Errorf("ledger = %+v", b)
+	}
+	if !slices.ContainsFunc(b.Comments, func(c string) bool { return strings.HasPrefix(c, "bops:released run=A reason=done op=") }) {
+		t.Errorf("comments = %v", b.Comments)
+	}
+	if _, ok := r.store.Entry("x-1"); ok {
+		t.Error("hold not dropped")
+	}
+
+	r.bd.calls = nil
+	if out, err := intent.Sync(bg, r.env, false); err != nil {
+		t.Fatalf("sync: %+v, %v", out, err)
+	}
+	if r.bd.wrote("x-1") {
+		t.Errorf("sync wrote the ledger: %v", r.bd.calls)
+	}
+}
+
+// The case the old answer broke: a person reopened the bead to rework it,
+// and the run claims it again. The claim finishes the old release (given
+// back with no bops:landing on a bead not in progress), then claims afresh;
+// the next sync leaves the reworked bead's claim alone.
+func TestLockOffClaimOfAReopenedBeadFinishesTheOldReleaseThenClaims(t *testing.T) {
+	r := owedDoneOff(t)
+	r.bd.beads["x-1"].Status = "open"
+
+	out, err := intent.Claim(bg, r.env, "x-1", false)
+	if err != nil || out.Outcome != intent.OutcomeClaimed {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	finishedRelease(t, out.Warnings, "A", "the bead is open, so it is given back with no bops:landing")
+	b := r.bd.beads["x-1"]
+	if !slices.ContainsFunc(b.Comments, func(c string) bool { return strings.HasPrefix(c, "bops:released run=A reason=done op=") }) {
+		t.Errorf("comments = %v", b.Comments)
+	}
+	if e, ok := r.store.Entry("x-1"); !ok || e.Given() || e.LedgerPending {
+		t.Fatalf("hold = %+v, %v; want a fresh claim", e, ok)
+	}
+
+	if out, err := intent.Sync(bg, r.env, false); err != nil {
+		t.Fatalf("sync: %+v, %v", out, err)
+	}
+	if b.Assignee != "tester" || b.Status != "in_progress" || !slices.Contains(b.Labels, "run:A") || slices.Contains(b.Labels, "bops:landing") {
+		t.Errorf("ledger after sync = %+v", b)
+	}
+	if _, ok := r.store.Entry("x-1"); !ok {
+		t.Error("sync dropped the fresh claim")
+	}
+}
+
+// A display write that fails fails the claim and keeps the hold, still
+// owed, for the next command or sync; nothing is claimed over it.
+func TestLockOffClaimFailsWhenTheOwedDisplayFails(t *testing.T) {
+	r := owedDoneOff(t)
+	r.bd.fail = func(args []string) error {
+		if args[0] == "update" {
+			return errors.New("bd: database is locked")
+		}
+		return nil
+	}
+
+	out, err := intent.Claim(bg, r.env, "x-1", false)
+	if err == nil || out.Outcome != intent.OutcomeError {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if e, ok := r.store.Entry("x-1"); !ok || !e.LedgerPending || !e.ReleasePending {
+		t.Fatalf("hold = %+v, %v; want it kept, display owed", e, ok)
+	}
+	if r.bd.count("update x-1 --claim") != 0 {
+		t.Errorf("claimed over the owed display: %v", r.bd.calls)
+	}
+}
+
+// A given hold that owes no display is only dropped, and the claim goes on.
+func TestLockOffClaimDropsAGivenHoldThatOwesNothing(t *testing.T) {
+	r := owedDoneOff(t)
+	if err := r.store.SetLedgerPending("x-1", false); err != nil {
+		t.Fatal(err)
+	}
+	b := r.bd.beads["x-1"]
+	b.Assignee, b.Status, b.Labels = "", "open", nil
+
+	out, err := intent.Claim(bg, r.env, "x-1", false)
+	if err != nil || out.Outcome != intent.OutcomeClaimed {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	finishedRelease(t, out.Warnings, "A", "so nothing is written")
+	if slices.ContainsFunc(b.Comments, func(c string) bool { return strings.HasPrefix(c, "bops:released") }) {
+		t.Errorf("comments = %v", b.Comments)
+	}
+}
+
+// note finishes the owed release first too, and the bead is then not held.
+func TestLockOffNoteFinishesAnOwedReleaseFirst(t *testing.T) {
+	r := owedDoneOff(t)
+
+	out, err := intent.Note(bg, r.env, "x-1", "more work")
+	if err != nil || out.Outcome != intent.OutcomeRefused || !strings.Contains(out.Reason, "not held") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	finishedRelease(t, out.Warnings, "A", "bops:landing")
+	b := r.bd.beads["x-1"]
+	if slices.Contains(b.Labels, "run:A") || !slices.Contains(b.Labels, "bops:landing") {
+		t.Errorf("ledger = %+v", b)
+	}
+	if slices.ContainsFunc(b.Comments, func(c string) bool { return strings.Contains(c, "more work") }) {
+		t.Errorf("noted on a released bead: %v", b.Comments)
+	}
+	if _, ok := r.store.Entry("x-1"); ok {
+		t.Error("hold not dropped")
+	}
+}
+
+// A note whose finish fails warns ledger_pending and is refused: the hold
+// stays given, still owed, and is no claim.
+func TestLockOffNoteWhoseOwedDisplayFailsIsNotHeld(t *testing.T) {
+	r := owedDoneOff(t)
+	r.bd.fail = func(args []string) error {
+		if args[0] == "update" {
+			return errors.New("bd: database is locked")
+		}
+		return nil
+	}
+
+	out, err := intent.Note(bg, r.env, "x-1", "more work")
+	if err != nil || out.Outcome != intent.OutcomeRefused {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool {
+		return strings.HasPrefix(w, "ledger_pending: ") && strings.HasSuffix(w, "bops sync from this checkout finishes it")
+	}) {
+		t.Errorf("warnings = %v", out.Warnings)
+	}
+	if e, ok := r.store.Entry("x-1"); !ok || !e.LedgerPending || !e.ReleasePending {
+		t.Fatalf("hold = %+v, %v; want it kept, display owed", e, ok)
+	}
+	if slices.ContainsFunc(r.bd.beads["x-1"].Comments, func(c string) bool { return strings.Contains(c, "more work") }) {
+		t.Errorf("noted on a released bead: %v", r.bd.beads["x-1"].Comments)
+	}
+}
+
+// land finishes the owed release first too, and does not land a bead this
+// run no longer holds.
+func TestLockOffLandFinishesAnOwedReleaseFirst(t *testing.T) {
+	r := owedDoneOff(t)
+
+	land, err := intent.Land(bg, r.env, "x-1", intent.LandOpts{Ref: refMerged, SHA: sha})
+	if err != nil || land.Outcome != intent.OutcomeRefused || land.Reason != "x-1 is not held by this run" {
+		t.Fatalf("land: %+v, %v", land, err)
+	}
+	finishedRelease(t, land.Warnings, "A", "bops:landing")
+	if n := r.bd.beads["x-1"]; n.Metadata != nil {
+		t.Errorf("land wrote metadata %s", n.Metadata)
+	}
+	if _, ok := r.store.Entry("x-1"); ok {
+		t.Error("hold not dropped")
+	}
+}
+
+// A land whose finish fails warns ledger_pending and is refused, its hold
+// kept, still owed.
+func TestLockOffLandWhoseOwedDisplayFailsIsNotHeld(t *testing.T) {
+	r := owedDoneOff(t)
+	r.bd.fail = func(args []string) error {
+		if args[0] == "update" {
+			return errors.New("bd: database is locked")
+		}
+		return nil
+	}
+
+	land, err := intent.Land(bg, r.env, "x-1", intent.LandOpts{Ref: refMerged, SHA: sha})
+	if err != nil || land.Outcome != intent.OutcomeRefused || land.Reason != "x-1 is not held by this run" {
+		t.Fatalf("land: %+v, %v", land, err)
+	}
+	if !slices.ContainsFunc(land.Warnings, func(w string) bool { return strings.HasPrefix(w, "ledger_pending: ") }) {
+		t.Errorf("warnings = %v", land.Warnings)
+	}
+	if e, ok := r.store.Entry("x-1"); !ok || !e.LedgerPending || !e.ReleasePending {
+		t.Fatalf("hold = %+v, %v; want it kept, display owed", e, ok)
+	}
+	if n := r.bd.beads["x-1"]; n.Metadata != nil {
+		t.Errorf("land wrote metadata %s", n.Metadata)
+	}
+}
+
+// claim --resume finishes the owed release first too, then is refused as
+// any resume is with the lock off; a failed finish warns and is refused,
+// its hold kept.
+func TestLockOffResumeFinishesAnOwedReleaseFirst(t *testing.T) {
+	r := owedDoneOff(t)
+	out, err := intent.ClaimResume(bg, r.env, "x-1")
+	if err != nil || out.Outcome != intent.OutcomeRefused || !strings.Contains(out.Reason, "claim --resume needs the claim ref") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	finishedRelease(t, out.Warnings, "A", "bops:landing")
+	if _, ok := r.store.Entry("x-1"); ok {
+		t.Error("hold not dropped")
+	}
+
+	r = owedDoneOff(t)
+	r.bd.fail = func(args []string) error {
+		if args[0] == "update" {
+			return errors.New("bd: database is locked")
+		}
+		return nil
+	}
+	out, err = intent.ClaimResume(bg, r.env, "x-1")
+	if err != nil || out.Outcome != intent.OutcomeRefused {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.HasPrefix(w, "ledger_pending: ") }) {
+		t.Errorf("warnings = %v", out.Warnings)
+	}
+	if e, ok := r.store.Entry("x-1"); !ok || !e.LedgerPending || !e.ReleasePending {
+		t.Fatalf("hold = %+v, %v; want it kept, display owed", e, ok)
+	}
+}
+
+// A given hold another run of this clone left (a sibling worktree's) is
+// finished the same way, as that run's release, and the claim then goes on.
+func TestLockOffClaimFinishesAnotherRunsOwedRelease(t *testing.T) {
+	bd := newBD()
+	n := bd.add("x-1")
+	n.Assignee, n.Status, n.Labels = "tester", "open", []string{"run:SIB"}
+	r := lockOffRig(t, "A", bd) // its bareRemote isolates the state the stores below share
+	dir := filepath.Join(t.TempDir(), "main")
+	git(t, filepath.Dir(dir), "init", "-q", dir)
+	git(t, dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init")
+	wt := filepath.Join(t.TempDir(), "wt")
+	git(t, dir, "worktree", "add", "-q", wt, "-b", "wt")
+	sib := openStore(t, wt, "SIB")
+	if err := sib.Confirm("x-1", "0123456789abcdef0123456789abcdef01234567"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sib.SetReleaseOwed("x-1", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	sib.Close()
+	s := openStore(t, dir, "A")
+	r.env.Store, r.env.Run, r.env.Lock.Journal, r.store = s, s.Run(), s, s
+
+	out, err := intent.Claim(bg, r.env, "x-1", false)
+	if err != nil || out.Outcome != intent.OutcomeClaimed {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	finishedRelease(t, out.Warnings, "SIB", "given back with no bops:landing")
+	if !slices.ContainsFunc(n.Comments, func(c string) bool { return strings.HasPrefix(c, "bops:released run=SIB reason=done op=") }) {
+		t.Errorf("comments = %v", n.Comments)
+	}
+	if slices.Contains(n.Labels, "run:SIB") || !slices.Contains(n.Labels, "run:A") {
+		t.Errorf("ledger = %+v", n)
+	}
+	for _, h := range s.Holds() {
+		if h.ID == "x-1" && h.Run == "SIB" {
+			t.Errorf("SIB's hold kept: %+v", h)
+		}
+	}
+}
+
+// The finish neither pulls nor pushes: note stays offline, and a claim
+// refused after it leaves the display for the next push. A claim --force
+// is refused too, the warning saying how to rework the bead.
+func TestLockOffFinishLeavesThePushToTheNextOne(t *testing.T) {
+	r := owedDoneOff(t)
+	r.bd.remotes = `[{"name":"origin","url":"git+https://example.com/ledger.git"}]`
+	out, err := intent.Note(bg, r.env, "x-1", "more work")
+	if err != nil || out.Outcome != intent.OutcomeRefused {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	finishedRelease(t, out.Warnings, "A", "bops:landing")
+	if r.bd.count("dolt push") != 0 || r.bd.count("dolt pull") != 0 {
+		t.Errorf("note went to the remote: %v", r.bd.calls)
+	}
+
+	r = owedDoneOff(t)
+	claim, err := intent.Claim(bg, r.env, "x-1", true)
+	if err != nil || claim.Outcome == intent.OutcomeClaimed {
+		t.Fatalf("%+v, %v", claim, err)
+	}
+	finishedRelease(t, claim.Warnings, "A", "bd label remove x-1 bops:landing")
+	if b := r.bd.beads["x-1"]; !slices.Contains(b.Labels, "bops:landing") || b.Assignee != "" {
+		t.Errorf("ledger = %+v", b)
+	}
+}

@@ -200,7 +200,11 @@ var errRefUnread = errors.New("claim ref not read")
 // note, land and claim --resume go on without it (finishReleaseOrWarn).
 var errDoneUnfinished = errors.New("release --reason done not finished")
 
-// finishReleaseOrWarn is finishRelease for note, land and claim --resume. A
+// finishReleaseOrWarn is finishRelease for note, land and claim --resume.
+// Under lock.mode none there is no ref to settle against: a given hold is
+// finished here instead (finishGivenOff), its owed display written and the
+// hold dropped, and one whose write fails is the ledger_pending warning
+// below, its hold kept given, so the bead is not held. Under lock.mode ref, a
 // pending release --reason done that cannot be finished is a ledger_pending
 // warning, not a failure: the claim ref decides who holds the bead, and the
 // next sync finishes the release. Its hold stays given away (Given), so note
@@ -221,6 +225,17 @@ var errDoneUnfinished = errors.New("release --reason done not finished")
 // puts the ref back and fails at its pull. Sync and release still fail on
 // it, as does any other failure here. It reports whether it warned.
 func (e *Env) finishReleaseOrWarn(ctx context.Context, cmd, id string, warnings *[]string, resume bool) (bool, error) {
+	if e.LockOff {
+		// No ref to settle against: the owed display is a ledger write here,
+		// and one that fails leaves the hold given, so the bead is not held.
+		err := e.finishGivenOff(ctx, cmd, id, warnings)
+		if err == nil || !errors.Is(err, errDoneUnfinished) {
+			return false, err
+		}
+		*warnings = append(*warnings, "ledger_pending: "+lock.Scrub(err.Error())+"; bops sync from this checkout finishes it")
+		e.event(cmd, id, "release", "ledger_pending", "", err)
+		return true, nil
+	}
 	_, err := e.finishRelease(ctx, cmd, id)
 	if err == nil || !errors.Is(err, errDoneUnfinished) {
 		return false, err
@@ -261,7 +276,58 @@ func (e *Env) supersedeRelease(id string) error {
 // or ref delete, which finishReleaseOrWarn may leave behind.
 func (e *Env) holdsHere(id string) bool {
 	h, ok := e.Run.Held[id]
-	return ok && (e.LockOff || !h.Given()) // with no lock, nothing settles a given hold
+	return ok && !h.Given()
+}
+
+// finishGivenOff finishes, under lock.mode none, a release of id that
+// lock.mode ref left given away in this clone's journal (Given), before
+// claim, note or land acts on the bead: with the lock off the ledger is
+// the only lock, so a release --reason done whose display is still owed
+// (ledger_pending) is finished as lock-off sync finishes it
+// (writeOwedDoneOff), and the hold dropped. Treating the hold as held
+// instead would let a claim answer held and note and land go on, and the
+// next sync would then write the old display over the reworked bead. A
+// given hold that owes nothing is only dropped. Either way a warning names
+// the release finished, and the command then goes on as for a bead this
+// run does not hold: a claim claims afresh. A failed write keeps the hold,
+// still owed, and returns an error (errDoneUnfinished). Nothing is pulled
+// or pushed here: note stays offline, and the display goes out with the
+// next push (a claim's own, or sync's), as any local ledger write does
+// under lock.mode none. The caller holds the bead's lock.
+func (e *Env) finishGivenOff(ctx context.Context, cmd, id string, warnings *[]string) error {
+	if !e.LockOff || e.Lock == nil {
+		return nil
+	}
+	var h cloneHold
+	for _, c := range e.allHolds() {
+		if c.id == id {
+			h = c
+			break
+		}
+	}
+	if h.id == "" || !h.entry.Given() {
+		return nil
+	}
+	shown, err := e.writeOwedDoneOff(ctx, h)
+	if err != nil {
+		return err
+	}
+	if err := e.Lock.Journal.Drop(id); err != nil {
+		return &lock.Error{Code: lock.CodeJournal, Err: err}
+	}
+	e.event(cmd, id, "release", "finished", h.entry.SHA, nil)
+	run, op := e.owedDoneBy(id, h.entry, h.run) // the release that gave the hold away
+	var w string
+	switch shown {
+	case "":
+		w = fmt.Sprintf("finished the release of %s by run %s that lock.mode ref left pending; the ledger no longer shows its claim (its display written already, or another run's claim shown), so nothing is written, and its hold is dropped", id, ShowRun(run))
+	case "in_progress":
+		w = fmt.Sprintf("finished the release --reason done of %s by run %s (op %s) that lock.mode ref left owing its ledger display: the bead is marked bops:landing for sweep; to rework it, run `bd label remove %s bops:landing` and `bd update %s --status open`, then claim it", id, ShowRun(run), op, id, id)
+	default: // a status a person set, so shown as any ledger text is
+		w = fmt.Sprintf("finished the release --reason done of %s by run %s (op %s) that lock.mode ref left owing its ledger display: the bead is %s, so it is given back with no bops:landing", id, ShowRun(run), op, lock.Scrub(shown))
+	}
+	*warnings = append(*warnings, w)
+	return nil
 }
 
 // finishRelease finishes a release of id whose ref delete never completed,
