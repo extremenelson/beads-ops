@@ -164,12 +164,66 @@ func sshRemote(remote string) bool {
 	if i := strings.Index(remote, "://"); i >= 0 {
 		return strings.Contains(remote[:i], "ssh")
 	}
-	return strings.Contains(remote, "@")
+	_, _, ok := scpRemote(remote)
+	return ok
 }
 
-// sshHost resolves an ssh host alias (git@github-work:o/r.git) to the host
-// ssh connects to, from the hostname line of ssh -G, so the forge and its
-// API host are the real ones. github.com and gitlab.com are kept as they are,
+// scpRemote splits an scp-style remote ([user@]host:path, or with a
+// bracketed host [user@host:port]:path or user@[host:port]:path) as git reads
+// one: not a URL (scheme://) or a remote helper (transport::address), with a
+// colon and no slash before the first one. A single letter before that colon
+// is a Windows drive (C:/repo), not a host. A bracket closes at its first ]
+// and must be followed by the colon. The host is what follows the last @
+// before the path; from a bracketed one, as git's get_host_and_port does, an
+// empty port or one below 65536 is dropped (an IPv6 address keeps its colons,
+// and names no forge). A host with a backslash is not one.
+func scpRemote(remote string) (host, path string, ok bool) {
+	if strings.Contains(remote, "://") {
+		return "", "", false
+	}
+	colon := strings.Index(remote, ":")
+	if colon < 0 || strings.Contains(remote[:colon], "/") || (colon == 1 && isLetter(remote[0])) {
+		return "", "", false
+	}
+	// git looks for @[ past the first colon too (user:pw@[host]:path); here
+	// only up to the first slash, so a path's text is never taken for a host.
+	head := remote
+	if i := strings.IndexByte(remote, '/'); i >= 0 {
+		head = remote[:i]
+	}
+	open := strings.Index(head, "@[") + 1 // the [, else 0
+	bracketed := open > 0 || remote[0] == '['
+	if bracketed {
+		end := strings.IndexByte(remote[open:], ']') + open
+		if end < open || !strings.HasPrefix(remote[end+1:], ":") {
+			return "", "", false
+		}
+		host, path = remote[:open]+remote[open+1:end], remote[end+2:]
+	} else {
+		if strings.HasPrefix(remote[colon:], "::") {
+			return "", "", false
+		}
+		host, path = remote[:colon], remote[colon+1:]
+	}
+	if at := strings.LastIndex(host, "@"); at >= 0 {
+		host = host[at+1:]
+	}
+	if h, port, cut := strings.Cut(host, ":"); bracketed && cut {
+		if n, err := strconv.Atoi(port); port == "" || err == nil && n >= 0 && n < 65536 {
+			host = h
+		}
+	}
+	if host == "" || strings.Contains(host, `\`) {
+		return "", "", false
+	}
+	return host, path, true
+}
+
+func isLetter(c byte) bool { return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' }
+
+// sshHost resolves an ssh host alias (git@github-work:o/r.git, or
+// github-work:o/r.git) to the host ssh connects to, from the hostname line of
+// ssh -G, so the forge and its API host are the real ones. github.com and gitlab.com are kept as they are,
 // and their ssh-over-443 hosts (ssh.github.com, altssh.gitlab.com) map back
 // to them: neither serves the API. When ssh -G fails, takes over
 // sshClock, or answers nothing usable, host is kept.
@@ -213,7 +267,8 @@ func orDefault(s, def string) string {
 
 // remoteRepo extracts the host and the repository path (owner/name, or
 // group/sub/project, without .git) from https://, ssh:// and scp-style
-// remotes. A local path has neither; a path with an unsafe segment is "".
+// remotes, with or without a user. A local path has neither; a path with an
+// unsafe segment is "".
 func remoteRepo(remote string) (host, repo string) {
 	var path string
 	if strings.Contains(remote, "://") {
@@ -222,12 +277,8 @@ func remoteRepo(remote string) (host, repo string) {
 			return "", ""
 		}
 		host, path = u.Hostname(), u.Path
-	} else if at := strings.Index(remote, "@"); at >= 0 {
-		colon := strings.Index(remote[at:], ":")
-		if colon <= 0 {
-			return "", ""
-		}
-		host, path = remote[at+1:at+colon], remote[at+colon+1:]
+	} else if h, p, ok := scpRemote(remote); ok {
+		host, path = h, p
 	} else {
 		return "", ""
 	}
