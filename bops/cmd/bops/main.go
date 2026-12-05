@@ -83,7 +83,7 @@ func run(args []string, stdout, stderr *os.File) int {
 func runIn(root context.Context, args []string, stdout, stderr *os.File) int {
 	m, err := manifest.Parse(bops.ManifestJSON)
 	if err != nil {
-		fmt.Fprintln(stderr, "bops: embedded manifest invalid:", err)
+		fmt.Fprintln(stderr, "bops: embedded manifest invalid:", errLine(err))
 		return exitCantRun
 	}
 	if len(args) == 0 {
@@ -114,7 +114,7 @@ func runIn(root context.Context, args []string, stdout, stderr *os.File) int {
 		} else if warn != "" {
 			gateWarnings = []string{warn}
 			if !wantJSON {
-				fmt.Fprintln(stderr, "warning:", warn)
+				fmt.Fprintln(stderr, "warning:", oneLine(warn))
 			}
 		}
 	}
@@ -264,9 +264,10 @@ func cmdVersion(ctx context.Context, m *manifest.Manifest, asJSON bool, stdout, 
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(out)
 	} else {
-		fmt.Fprintf(stdout, "bops=%s\ncontract=%d\nbd=%s\nbackend=%s\nrevision=%s\nmodified=%t\nrevision_time=%s\n", out.Bops, out.Contract, out.Bd, out.Backend, out.Revision, out.Modified, out.RevisionTime)
+		line := textLine // bd and backend are bd's own output: one line each
+		fmt.Fprintf(stdout, "bops=%s\ncontract=%d\nbd=%s\nbackend=%s\nrevision=%s\nmodified=%t\nrevision_time=%s\n", line(out.Bops), out.Contract, line(out.Bd), line(out.Backend), line(out.Revision), out.Modified, line(out.RevisionTime))
 		if out.Warning != "" {
-			fmt.Fprintln(stderr, "warning:", out.Warning)
+			fmt.Fprintln(stderr, "warning:", oneLine(out.Warning))
 		}
 	}
 	return exitVerdict
@@ -304,7 +305,7 @@ func cmdGen(m *manifest.Manifest, rest []string, stdout, stderr *os.File) int {
 	if target == "cc" || target == "codex" {
 		cfg, err := loadConfig()
 		if err != nil {
-			fmt.Fprintln(stderr, "bops gen:", err)
+			fmt.Fprintln(stderr, "bops gen:", errLine(err))
 			return exitCantRun
 		}
 		o := gen.Options{Branch: cfg.BranchPattern}
@@ -316,7 +317,7 @@ func cmdGen(m *manifest.Manifest, rest []string, stdout, stderr *os.File) int {
 	}
 	files, err := g(m)
 	if err != nil {
-		fmt.Fprintln(stderr, "bops gen:", err)
+		fmt.Fprintln(stderr, "bops gen:", errLine(err))
 		return exitCantRun
 	}
 	if out == "" {
@@ -330,11 +331,11 @@ func cmdGen(m *manifest.Manifest, rest []string, stdout, stderr *os.File) int {
 	for _, f := range files {
 		p := filepath.Join(out, filepath.FromSlash(f.Path))
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			fmt.Fprintln(stderr, "bops gen:", err)
+			fmt.Fprintln(stderr, "bops gen:", errLine(err))
 			return exitCantRun
 		}
 		if err := os.WriteFile(p, f.Data, 0o644); err != nil {
-			fmt.Fprintln(stderr, "bops gen:", err)
+			fmt.Fprintln(stderr, "bops gen:", errLine(err))
 			return exitCantRun
 		}
 		fmt.Fprintln(stdout, p)

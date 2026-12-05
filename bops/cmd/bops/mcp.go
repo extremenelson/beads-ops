@@ -51,14 +51,14 @@ func cmdServeMCP(ctx context.Context, m *manifest.Manifest, rest []string, stdin
 	}
 	self, err := os.Executable()
 	if err != nil {
-		fmt.Fprintln(stderr, "bops serve-mcp:", err)
+		fmt.Fprintln(stderr, "bops serve-mcp:", errLine(err))
 		return exitCantRun
 	}
 	var tools []mcp.Tool
 	for _, t := range gen.MCPTools(m, writes) {
 		b, err := json.Marshal(t)
 		if err != nil {
-			fmt.Fprintln(stderr, "bops serve-mcp:", err)
+			fmt.Fprintln(stderr, "bops serve-mcp:", errLine(err))
 			return exitCantRun
 		}
 		tools = append(tools, mcp.Tool{Name: t.Name, JSON: b})
@@ -75,7 +75,7 @@ func cmdServeMCP(ctx context.Context, m *manifest.Manifest, rest []string, stdin
 		},
 	}
 	if err := s.Serve(ctx, stdin, stdout); err != nil && ctx.Err() == nil {
-		fmt.Fprintln(stderr, "bops serve-mcp:", err)
+		fmt.Fprintln(stderr, "bops serve-mcp:", errLine(err))
 		return exitCantRun
 	}
 	return exitVerdict

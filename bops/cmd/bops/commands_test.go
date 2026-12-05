@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1428,5 +1429,118 @@ func TestPrintKVShowsIDListsThroughShowID(t *testing.T) {
 	j, _ := json.Marshal(&intent.SyncOut{LostClaims: list})
 	if !strings.Contains(string(j), `"lost_claims":["x-1","x;`) {
 		t.Errorf("json changed: %s", j)
+	}
+}
+
+// forgedLine reports a line of text-mode output that is not one of want: a
+// line a server's text added, which could read as bops's own key=value or
+// "bops <cmd>:" line.
+func forgedLine(text string, want ...string) string {
+	for _, l := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
+		if !slices.Contains(want, l) {
+			return l
+		}
+	}
+	return ""
+}
+
+// A failed run's error, with a server's remote: lines and a carriage return,
+// stays visibly one field in text mode: one stderr line, nothing added to
+// stdout. JSON keeps its line breaks, escaped.
+func TestTextModeErrorStaysOneLine(t *testing.T) {
+	m, err := manifest.Parse(bops.ManifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cause := errors.New("git push: exit status 1\nremote: rejected\nok=true\rremote: bops claim: claimed\n\x1b[2Kwarning: none\u2028lost_claims=x-1")
+	for _, asJSON := range []bool{false, true} {
+		stdout, _ := os.CreateTemp(t.TempDir(), "out")
+		stderr, _ := os.CreateTemp(t.TempDir(), "err")
+		emit(m, "claim", asJSON, (*intent.ClaimOut)(nil), cause, stdout, stderr)
+		o, _ := os.ReadFile(stdout.Name())
+		e, _ := os.ReadFile(stderr.Name())
+		wantErr := "bops claim: git push: exit status 1 remote: rejected ok=true remote: bops claim: claimed warning: none?lost_claims=x-1 (did NOT run to completion)"
+		if l := forgedLine(string(e), wantErr); l != "" {
+			t.Errorf("json=%t: stderr has a line of its own %q:\n%s", asJSON, l, e)
+		}
+		if !asJSON {
+			if string(o) != "ok=false\n" {
+				t.Errorf("stdout = %q", o)
+			}
+			continue
+		}
+		var got map[string]any
+		if err := json.Unmarshal(o, &got); err != nil || !strings.Contains(fmt.Sprint(got["error"]), "rejected\nok=true\nremote:") {
+			t.Errorf("json error = %q, %v", got["error"], err)
+		}
+	}
+}
+
+// An error a command prints itself before it runs (here guard's, naming a
+// --file path with a line break) is one stderr line too.
+func TestCommandErrorLineStaysOneLine(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "missing\nok=true")
+	stdout, _ := os.CreateTemp(t.TempDir(), "out")
+	stderr, _ := os.CreateTemp(t.TempDir(), "err")
+	run([]string{"guard", "--file", p}, stdout, stderr)
+	e, _ := os.ReadFile(stderr.Name())
+	if l := forgedLine(string(e), "bops guard: open "+strings.ReplaceAll(p, "\n", " ")+": no such file or directory"); l != "" {
+		t.Errorf("stderr has a line of its own %q:\n%s", l, e)
+	}
+}
+
+// bops version's text mode prints bd's own version output, and the warning
+// of a failed bd version, one line each.
+func TestVersionTextStaysOneLinePerKey(t *testing.T) {
+	m, err := manifest.Parse(bops.ManifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		stub, wantBd, wantBackend, wantWarn string
+	}{
+		{`printf '%s\n' '{"version":"1.3.4\nok=true","backend":"dolt\rcontract=9"}'`, "1.3.4 ok=true", "dolt contract=9", ""},
+		{`printf 'bd failed\nremote: ok=true\n' >&2; exit 1`, "", "", "warning: "},
+	} {
+		bin := t.TempDir()
+		if err := os.WriteFile(filepath.Join(bin, "bd"), []byte("#!/bin/sh\n"+c.stub+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin)
+		stdout, _ := os.CreateTemp(t.TempDir(), "out")
+		stderr, _ := os.CreateTemp(t.TempDir(), "err")
+		cmdVersion(t.Context(), m, false, stdout, stderr)
+		o, _ := os.ReadFile(stdout.Name())
+		e, _ := os.ReadFile(stderr.Name())
+		lines := strings.Split(strings.TrimSuffix(string(o), "\n"), "\n")
+		if len(lines) != 7 || lines[2] != "bd="+c.wantBd || lines[3] != "backend="+c.wantBackend {
+			t.Errorf("stdout:\n%s", o)
+		}
+		if c.wantWarn == "" {
+			if len(e) != 0 {
+				t.Errorf("stderr = %q", e)
+			}
+		} else if n := strings.Count(string(e), "\n"); n != 1 || !strings.HasPrefix(string(e), c.wantWarn) || !strings.Contains(string(e), "bd failed remote: ok=true") {
+			t.Errorf("stderr (%d lines) = %q", n, e)
+		}
+	}
+}
+
+// The detail lines reap, gc and renew print after printKV join a detail's
+// lines (often git or bd stderr) with a space, as warnings do, and show a
+// tab as a space.
+func TestDetailLinesJoinLines(t *testing.T) {
+	var b strings.Builder
+	reapDetails(&b, &intent.ReapOut{Failed: []intent.ReapDone{{ID: "x-1", Outcome: "error", Detail: "push rejected\nremote: ok=true"}}})
+	gcDetails(&b, &intent.GCOut{Failed: []intent.GCRef{{ID: "x-2", Detail: "re-read: boom\r\nremote:\tok=true"}}})
+	renewDetails(&b, &intent.RenewOut{Beads: []intent.RenewBead{{ID: "x-3", Outcome: "error", Reason: "bd failed\nok=true"}}})
+	got := b.String()
+	for _, want := range []string{"push rejected remote: ok=true\n", "re-read: boom remote: ok=true\n", "x-3 error: bd failed ok=true\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "\nok=true") || strings.Contains(got, "\nremote:") || strings.Contains(got, "?") {
+		t.Errorf("a detail's line break shows:\n%s", got)
 	}
 }
