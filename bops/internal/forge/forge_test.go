@@ -214,6 +214,44 @@ func TestRemoteRepo(t *testing.T) {
 		{"https://github.com/o/r%20x", "github.com", ""},
 		{"/srv/git/r.git", "", ""},
 		{"file:///srv/git/r.git", "", ""},
+		// scp-style with no user, as git reads it: no slash before the
+		// first colon, and more than one letter before it.
+		{"github-work:o/r.git", "github-work", "o/r"},
+		{"gitlab.example.com:g/sub/p.git", "gitlab.example.com", "g/sub/p"},
+		{"a@b@github.com:o/r.git", "github.com", "o/r"},
+		{"[git@github.com:22]:o/r.git", "github.com", "o/r"},
+		{"[github.com]:o/r.git", "github.com", "o/r"},
+		{"git@[github.com:22]:o/r.git", "github.com", "o/r"},
+		// git drops a bracketed host's port only when empty or below 65536.
+		{"[github.com:x]:o/r.git", "github.com:x", "o/r"},
+		{"[github.com:65535]:o/r.git", "github.com", "o/r"},
+		{"[github.com:65536]:o/r.git", "github.com:65536", "o/r"},
+		{"[github.com:-1]:o/r.git", "github.com:-1", "o/r"},
+		{"user:pw@[github.com:22]:o/r.git", "github.com", "o/r"},
+		{"host:o/@[x]:y", "host", ""},
+		{"[git@github-work:]:o/r.git", "github-work", "o/r"},
+		{"a[b@[github.com:22]:o/r.git", "github.com", "o/r"},
+		// A bracket closes at its first ], which the colon must follow.
+		{"[github.com]x:o/r.git", "", ""},
+		{"[github.com]x]:o/r.git", "", ""},
+		{"[fe80::1]:o/r.git", "fe80::1", "o/r"},
+		{"[git@fe80::1]:o/r.git", "fe80::1", "o/r"},
+		// A remote helper, and a backslash path, are not scp-style.
+		{"hg::https://github.com/o/r", "", ""},
+		{"github::o/r", "", ""},
+		{`\\github-srv\s:o/r`, "", ""},
+		{"gh:o", "gh", ""},
+		// Local paths: a Windows drive, a slash before the colon, no colon.
+		{"C:/src/r.git", "", ""},
+		{`C:\src\r.git`, "", ""},
+		{"c:o/r", "", ""},
+		{"./host:o/r.git", "", ""},
+		{"/srv/a@host:o/r", "", ""},
+		{"../r.git", "", ""},
+		{"r.git", "", ""},
+		{":o/r", "", ""},
+		{"git@:o/r", "", ""},
+		{"[github.com:o/r", "", ""},
 	} {
 		if h, r := remoteRepo(tc.remote); h != tc.host || r != tc.repo {
 			t.Errorf("remoteRepo(%q) = %q, %q; want %q, %q", tc.remote, h, r, tc.host, tc.repo)
@@ -312,6 +350,10 @@ func TestSelectResolvesSSHHostAliases(t *testing.T) {
 		{"git@GitHub.com:o/r.git", "hostname ssh.github.com\n", "github", "github.com", false},
 		// ssh over port 443 maps back to the API host.
 		{"git@github-work:o/r.git", "hostname ssh.github.com\nport 443\n", "github", "github.com", true},
+		// An scp-style remote with no user resolves as one with a user.
+		{"github-work:o/r.git", "hostname github.com\n", "github", "github.com", true},
+		{"work:o/r.git", "hostname gitlab.example.com\n", "gitlab", "", true},
+		{"github.com:o/r.git", "hostname ssh.github.com\n", "github", "github.com", false},
 	} {
 		alias, _ := remoteRepo(tc.remote)
 		s := &stub{out: map[string]string{"git remote get-url origin": tc.remote + "\n"}}
@@ -336,15 +378,44 @@ func TestSelectResolvesSSHHostAliases(t *testing.T) {
 	}
 }
 
-// An alias that is not a plain host name is never handed to ssh.
+// An alias that is not a plain host name is never handed to ssh, and a local
+// path is not an ssh remote at all.
 func TestSelectNeverAsksSSHAboutAnOption(t *testing.T) {
-	s := &stub{out: map[string]string{"git remote get-url origin": "git@-oProxyCommand=x:o/r.git\n"}}
-	if _, err := Select(context.Background(), "auto", "origin", s.run); err != nil {
-		t.Fatal(err)
+	for _, remote := range []string{"git@-oProxyCommand=x:o/r.git", "-oProxyCommand=x:o/r.git", "/srv/a@github-work:o/r", "C:/src/github/r.git", "[fe80::1]:o/r.git", "github::o/r"} {
+		s := &stub{out: map[string]string{"git remote get-url origin": remote + "\n"}}
+		f, err := Select(context.Background(), "auto", "origin", s.run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range s.calls {
+			if strings.HasPrefix(c, "ssh ") {
+				t.Errorf("%s: ssh asked: %v", remote, s.calls)
+			}
+		}
+		if strings.HasPrefix(remote, "/") || strings.HasPrefix(remote, "C:") || strings.Contains(remote, "::") {
+			if f.Name() != "none" {
+				t.Errorf("%s: forge %s, want none", remote, f.Name())
+			}
+		}
 	}
-	for _, c := range s.calls {
-		if strings.HasPrefix(c, "ssh ") {
-			t.Errorf("ssh asked: %v", s.calls)
+}
+
+func TestSSHRemote(t *testing.T) {
+	for remote, want := range map[string]bool{
+		"git@github.com:o/r.git":     true,
+		"github-work:o/r.git":        true,
+		"ssh://git@host/o/r":         true,
+		"git+ssh://host/o/r":         true,
+		"https://git@github.com/o/r": false,
+		"/srv/a@host:o/r":            false,
+		"/srv/git/r.git":             false,
+		"C:/src/r.git":               false,
+		"r.git":                      false,
+		"hg::/srv/r":                 false,
+		"[fe80::1]:o/r":              true,
+	} {
+		if got := sshRemote(remote); got != want {
+			t.Errorf("sshRemote(%q) = %v, want %v", remote, got, want)
 		}
 	}
 }
