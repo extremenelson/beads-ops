@@ -1363,7 +1363,9 @@ func TestClaimResumeWhoseResumeMarkFailsStillOwesTheDisplay(t *testing.T) {
 	if _, err := intent.Sync(bg, c.env, false); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(bd.beads["x-1"].Comments, "bops:claimed run=B actor=tester machine="+c.env.Run.Machine) {
+	if !slices.ContainsFunc(bd.beads["x-1"].Comments, func(t string) bool {
+		return strings.HasPrefix(t, "bops:claimed run=B actor=tester machine="+c.env.Run.Machine+" claim=") && !strings.Contains(t, "resumed=")
+	}) {
 		t.Errorf("comments = %q", bd.beads["x-1"].Comments)
 	}
 }

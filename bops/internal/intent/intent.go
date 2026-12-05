@@ -94,6 +94,8 @@ type HoldStore interface {
 	SetReleaseOwed(id, run, op string) error
 	SetReleaseIntent(id, run, op string) error
 	SetResumeHeld(id, run string) error
+	// ClaimNonce is the claim id a claim's bops:claimed comment carries.
+	ClaimNonce(id, run string) (string, error)
 	Log(ev runstate.Event)
 	// LockBead, Refresh and Matches serialize work on one bead among the
 	// bops processes sharing this clone (bops-yph).
@@ -311,7 +313,7 @@ func (e *Env) finishGivenOff(ctx context.Context, cmd, id string, warnings *[]st
 	if h.id == "" || !h.entry.Given() {
 		return nil
 	}
-	shown, err := e.writeOwedDoneOff(ctx, h)
+	shown, unmatched, err := e.writeOwedDoneOff(ctx, h)
 	if err != nil {
 		return err
 	}
@@ -321,10 +323,12 @@ func (e *Env) finishGivenOff(ctx context.Context, cmd, id string, warnings *[]st
 	e.event(cmd, id, "release", "finished", h.entry.SHA, nil)
 	run, op := e.owedDoneBy(id, h.entry, h.run) // the release that gave the hold away
 	var w string
-	switch shown {
-	case "":
+	switch {
+	case unmatched:
+		w = unmatchedWarning(id, run)
+	case shown == "":
 		w = fmt.Sprintf("finished the release of %s by run %s that lock.mode ref left pending; the ledger no longer shows its claim (its display written already, or another run's claim shown), so nothing is written, and its hold is dropped", id, ShowRun(run))
-	case "in_progress":
+	case shown == "in_progress":
 		w = fmt.Sprintf("finished the release --reason done of %s by run %s (op %s) that lock.mode ref left owing its ledger display: the bead is marked bops:landing for sweep; to rework it, run `bd label remove %s bops:landing` and `bd update %s --status open`, then claim it", id, ShowRun(run), op, id, id)
 	default: // a status a person set, so shown as any ledger text is
 		w = fmt.Sprintf("finished the release --reason done of %s by run %s (op %s) that lock.mode ref left owing its ledger display: the bead is %s, so it is given back with no bops:landing", id, ShowRun(run), op, lock.Scrub(shown))

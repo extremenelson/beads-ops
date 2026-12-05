@@ -660,10 +660,22 @@ func owedDoneOff(t *testing.T) *offRig {
 	if err := r.store.Confirm("x-1", "0123456789abcdef0123456789abcdef01234567"); err != nil {
 		t.Fatal(err)
 	}
+	ownClaim(t, r.store, n, "A")
 	if err := r.store.SetReleaseOwed("x-1", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	return r
+}
+
+// ownClaim records the claim id of run's hold of x-1 and the bops:claimed
+// comment carrying it, as the claim that took the hold wrote it.
+func ownClaim(t *testing.T, s *runstate.Store, n *bead, run string) {
+	t.Helper()
+	nonce, err := s.ClaimNonce("x-1", run)
+	if err != nil || nonce == "" {
+		t.Fatalf("claim id %q, %v", nonce, err)
+	}
+	n.Comments = append(n.Comments, "bops:claimed run="+run+" actor=tester machine=box claim="+nonce)
 }
 
 // The ledger is the only lock with the lock off: sync writes the owed
@@ -757,6 +769,7 @@ func TestLockOffSyncKeptHoldOfAnotherRunNamesItsRelease(t *testing.T) {
 			if err := sib.Confirm("x-1", "0123456789abcdef0123456789abcdef01234567"); err != nil {
 				t.Fatal(err)
 			}
+			ownClaim(t, sib, n, "SIB")
 			if err := sib.SetReleaseOwed("x-1", "", ""); err != nil {
 				t.Fatal(err)
 			}
@@ -1392,6 +1405,7 @@ func TestLockOffClaimFinishesAnotherRunsOwedRelease(t *testing.T) {
 	if err := sib.Confirm("x-1", "0123456789abcdef0123456789abcdef01234567"); err != nil {
 		t.Fatal(err)
 	}
+	ownClaim(t, sib, n, "SIB")
 	if err := sib.SetReleaseOwed("x-1", "", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -1440,5 +1454,179 @@ func TestLockOffFinishLeavesThePushToTheNextOne(t *testing.T) {
 	finishedRelease(t, claim.Warnings, "A", "bd label remove x-1 bops:landing")
 	if b := r.bd.beads["x-1"]; !slices.Contains(b.Labels, "bops:landing") || b.Assignee != "" {
 		t.Errorf("ledger = %+v", b)
+	}
+}
+
+// otherCloneClaims makes the ledger show a claim another clone made under
+// this hold's run (its run state copied, run id and all): the run label is
+// the same, and the newest bops:claimed comment carries another claim id,
+// or, from a bops before claim ids, none.
+func otherCloneClaims(r *offRig, comment string) *bead {
+	b := r.bd.beads["x-1"]
+	b.Assignee, b.Status, b.Labels = "tester", "in_progress", []string{"run:A"}
+	b.Comments = append(b.Comments, "bops:released run=A reason=done op=d-0000000000000001", comment)
+	return b
+}
+
+// leftAlone checks the other clone's claim is as it was: nothing marked
+// landing or released over it, and this clone's hold dropped with the
+// unmatched warning.
+func leftAlone(t *testing.T, r *offRig, b *bead, comments int, warnings []string) {
+	t.Helper()
+	if b.Assignee != "tester" || b.Status != "in_progress" || !slices.Contains(b.Labels, "run:A") || slices.Contains(b.Labels, "bops:landing") {
+		t.Errorf("ledger = %+v", b)
+	}
+	if len(b.Comments) != comments {
+		t.Errorf("comments = %v", b.Comments)
+	}
+	if _, ok := r.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	if !slices.ContainsFunc(warnings, func(w string) bool {
+		return strings.Contains(w, "x-1 by run A that lock.mode ref left owing its ledger display was not written") && strings.Contains(w, "bops claim --force x-1")
+	}) {
+		t.Errorf("warnings %v do not say the display was not written", warnings)
+	}
+}
+
+// A second clone claimed the bead under the same run, so the newest
+// bops:claimed comment carries its claim id, not this hold's: sync drops
+// the hold with a warning and writes nothing over that claim.
+func TestLockOffSyncLeavesAnotherClonesClaimUnderTheSameRun(t *testing.T) {
+	for name, comment := range map[string]string{
+		"another claim id":         "bops:claimed run=A actor=tester machine=box2 claim=ffffffffffff",
+		"no claim id (older bops)": "bops:claimed run=A actor=tester machine=box2",
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := owedDoneOff(t)
+			b := otherCloneClaims(r, comment)
+			n := len(b.Comments)
+			r.bd.calls = nil
+			out, err := intent.Sync(bg, r.env, false)
+			if err != nil {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			if r.bd.wrote("x-1") {
+				t.Errorf("sync wrote the ledger: %v", r.bd.calls)
+			}
+			leftAlone(t, r, b, n, out.Warnings)
+		})
+	}
+}
+
+// claim and note finish the given hold the same way: the other clone's
+// claim is left alone, and neither command writes as this run over it.
+func TestLockOffClaimAndNoteLeaveAnotherClonesClaimUnderTheSameRun(t *testing.T) {
+	const other = "bops:claimed run=A actor=tester machine=box2 claim=ffffffffffff"
+	r := owedDoneOff(t)
+	b := otherCloneClaims(r, other)
+	n := len(b.Comments)
+	out, err := intent.Note(bg, r.env, "x-1", "more work")
+	if err != nil || out.Outcome != intent.OutcomeRefused {
+		t.Fatalf("note: %+v, %v", out, err)
+	}
+	leftAlone(t, r, b, n, out.Warnings)
+
+	r = owedDoneOff(t)
+	b = otherCloneClaims(r, other)
+	n = len(b.Comments)
+	claim, err := intent.Claim(bg, r.env, "x-1", false)
+	if err != nil || claim.Outcome == intent.OutcomeClaimed {
+		t.Fatalf("claim: %+v, %v", claim, err)
+	}
+	leftAlone(t, r, b, n, claim.Warnings)
+}
+
+// A hold with no claim id (taken by a bops before claim ids) matches no
+// comment, even one the same clone wrote: its display is not written.
+func TestLockOffHoldWithNoClaimIDWritesNoDisplay(t *testing.T) {
+	bd := newBD()
+	n := bd.add("x-1")
+	n.Assignee, n.Status, n.Labels = "tester", "in_progress", []string{"run:A"}
+	n.Comments = []string{"bops:claimed run=A actor=tester machine=box"}
+	r := lockOffRig(t, "A", bd)
+	if err := r.store.Confirm("x-1", "0123456789abcdef0123456789abcdef01234567"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.store.SetReleaseOwed("x-1", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	out, err := intent.Sync(bg, r.env, false)
+	if err != nil {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	leftAlone(t, r, n, 1, out.Warnings)
+}
+
+// The hold's own claim, later comments by other runs' notes aside, is
+// still finished: only bops:claimed comments are compared.
+func TestLockOffSyncFinishesTheHoldsOwnClaimPastOtherComments(t *testing.T) {
+	r := owedDoneOff(t)
+	b := r.bd.beads["x-1"]
+	b.Comments = append(b.Comments, "bops:note run=A op=d-0000000000000002\nwork")
+	if _, err := intent.Sync(bg, r.env, false); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(b.Labels, "bops:landing") || slices.Contains(b.Labels, "run:A") {
+		t.Errorf("ledger = %+v", b)
+	}
+}
+
+// A claim's comment carries the hold's claim id; a retry writes no second
+// one, and a fresh claim by the same run after a release writes its own.
+func TestLockOffClaimCommentCarriesTheHoldsClaimID(t *testing.T) {
+	bd := newBD()
+	b := bd.add("x-1")
+	r := lockOffRig(t, "A", bd)
+	if out, err := intent.Claim(bg, r.env, "x-1", false); err != nil || out.Outcome != intent.OutcomeClaimed {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	e, _ := r.store.Entry("x-1")
+	if e.Claim == "" || len(b.Comments) != 1 || b.Comments[0] != "bops:claimed run=A actor=tester machine=box claim="+e.Claim {
+		t.Fatalf("hold %+v, comments %v", e, b.Comments)
+	}
+	if _, err := intent.Sync(bg, r.env, false); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Comments) != 1 {
+		t.Errorf("a retry wrote another: %v", b.Comments)
+	}
+	if out, err := intent.Release(bg, r.env, "x-1", "scope"); err != nil || out.Outcome != intent.OutcomeReleased {
+		t.Fatalf("release: %+v, %v", out, err)
+	}
+	b.Labels = slices.DeleteFunc(b.Labels, func(l string) bool { return l == "bops:hold" })
+	if out, err := intent.Claim(bg, r.env, "x-1", false); err != nil || out.Outcome != intent.OutcomeClaimed {
+		t.Fatalf("re-claim: %+v, %v", out, err)
+	}
+	again, _ := r.store.Entry("x-1")
+	if again.Claim == "" || again.Claim == e.Claim || b.Comments[len(b.Comments)-1] != "bops:claimed run=A actor=tester machine=box claim="+again.Claim {
+		t.Errorf("hold %+v, comments %v", again, b.Comments)
+	}
+}
+
+// failNonce is a store that cannot record a claim id.
+type failNonce struct{ intent.HoldStore }
+
+func (failNonce) ClaimNonce(string, string) (string, error) { return "", errors.New("disk full") }
+
+// A claim id that cannot be recorded writes no bops:claimed comment: one
+// with no id could never be matched to the hold. The lock-off claim stands,
+// warning that its display is incomplete.
+func TestClaimWritesNoCommentWhenItsClaimIDIsNotRecorded(t *testing.T) {
+	bd := newBD()
+	b := bd.add("x-1")
+	r := lockOffRig(t, "A", bd)
+	r.env.Store = failNonce{r.env.Store}
+	out, err := intent.Claim(bg, r.env, "x-1", false)
+	if err != nil || out.Outcome != intent.OutcomeClaimed {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool {
+		return strings.HasPrefix(w, "ledger display incomplete: ") && strings.Contains(w, "disk full")
+	}) {
+		t.Errorf("warnings = %v", out.Warnings)
+	}
+	if bd.count("comments add") != 0 || len(b.Comments) != 0 {
+		t.Errorf("comments = %v", b.Comments)
 	}
 }

@@ -556,10 +556,21 @@ func (e *Env) showWithComments(ctx context.Context, id string) (*ledger.Issue, e
 }
 
 // addClaimComment writes run's bops:claimed comment unless cur already has
-// one, so a retry adds no second. It reads the comments only when cur was
+// one, so a retry adds no second. When this clone holds the bead for run, the
+// comment carries the hold's claim id (claim=<id>, Entry.Claim) and only one
+// carrying that id counts as written: a claim after an earlier one of the
+// same run writes its own, which is what a lock-off owed done display is
+// matched against (claimMatches). It reads the comments only when cur was
 // shown without them.
 func (e *Env) addClaimComment(ctx context.Context, cur *ledger.Issue, actor, run, extra string) error {
 	id := cur.ID
+	var nonce string
+	if e.Store != nil {
+		var err error
+		if nonce, err = e.Store.ClaimNonce(id, run); err != nil {
+			return &lock.Error{Code: lock.CodeJournal, Err: err}
+		}
+	}
 	var texts []string
 	if cur.CommentsRead {
 		for _, c := range cur.Comments {
@@ -580,12 +591,52 @@ func (e *Env) addClaimComment(ctx context.Context, cur *ledger.Issue, actor, run
 	}
 	prefix := "bops:claimed run=" + run + " "
 	for _, t := range texts {
-		if strings.HasPrefix(t, prefix) {
+		if strings.HasPrefix(t, prefix) && (nonce == "" || claimID(t) == nonce) {
 			return nil
 		}
 	}
+	if nonce != "" {
+		extra = " claim=" + nonce + extra
+	}
 	_, err := e.BD.Run(ctx, "comments", "add", id, fmt.Sprintf("bops:claimed run=%s actor=%s machine=%s%s", run, actor, e.Run.Machine, extra))
 	return err
+}
+
+// claimID is the claim=<id> of a bops:claimed comment's first line; "" for
+// none (a comment bops wrote before claim ids, or any other comment). The
+// last such field counts: actor= comes before it and is free text.
+func claimID(text string) string {
+	if !strings.HasPrefix(text, evClaimed+" ") {
+		return ""
+	}
+	first, _, _ := strings.Cut(text, "\n")
+	id := ""
+	for _, f := range strings.Fields(first) {
+		if v, ok := strings.CutPrefix(f, "claim="); ok {
+			id = v
+		}
+	}
+	return id
+}
+
+// claimMatches reports whether the newest bops:claimed comment among texts
+// (in the order bd lists them, oldest first) carries the claim id nonce:
+// whether the claim the ledger shows last is the one that hold made. Never
+// for a hold with no id (a bops before claim ids recorded none) or a newest
+// comment with none: a claim bops cannot match is never marked done. Limits:
+// bd orders comments by their creation time, which is each machine's own
+// clock, so a clock far behind can list another clone's newer claim first;
+// and a run state copied while it holds the bead copies the claim id too.
+func claimMatches(texts []string, nonce string) bool {
+	if nonce == "" {
+		return false
+	}
+	for k := len(texts) - 1; k >= 0; k-- {
+		if strings.HasPrefix(texts[k], evClaimed+" ") {
+			return claimID(texts[k]) == nonce
+		}
+	}
+	return false
 }
 
 // --------------------------------------------------------------- claim
@@ -2552,55 +2603,82 @@ func (e *Env) releaseAdvice(h cloneHold) string {
 // reading in-progress beads only, would never take off. A bead bd says does
 // not exist owes nothing, and another run's claim is never overwritten.
 // A release that was not a done one (its display written, its ledger_pending
-// left from its claim) shows neither, so it is not mistaken for one. Writing
+// left from its claim) shows neither, so it is not mistaken for one. A
+// claim still shown is the hold's own only while the bead's newest
+// bops:claimed comment carries the hold's claim id (claimMatches): the same
+// run's label can be another clone's claim (its state copied, run id and
+// all), and a display written over that would mark live work done. One that
+// does not carry it, a hold with no id (taken by a bops before claim ids)
+// or a newest comment with none is unmatched: nothing is written, the
+// caller drops the hold with a warning (unmatchedWarning), and the claim
+// shown is left to its holder or to stale and reap. Writing
 // it is finishDone's display write, as the release that marked the hold; the
 // sync's own push, when it makes one, carries it. It returns the status the
-// display was written on ("" when none was owed). A failure returns an
-// error, and the caller keeps the hold for the next sync.
-func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold) (string, error) {
+// display was written on ("" when none was owed or the claim was
+// unmatched). A failure returns an error, and the caller keeps the hold for
+// the next sync.
+func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold) (shown string, unmatched bool, err error) {
 	if !h.entry.LedgerPending || !h.entry.ReleasePending || h.entry.DeletePending {
-		return "", nil
+		return "", false, nil
 	}
 	cur, err := e.showWithComments(ctx, h.id)
 	if err != nil {
 		if beadMissing(err) {
 			e.event("release", h.id, "ledger_check", "not_owed", h.entry.SHA, nil)
-			return "", nil
+			return "", false, nil
 		}
-		return "", fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", h.id, errDoneUnfinished, err)
+		return "", false, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", h.id, errDoneUnfinished, err)
 	}
-	owed, err := e.owesDoneOff(ctx, cur, h)
+	owes, err := e.owesDoneOff(ctx, cur, h)
 	if err != nil {
-		return "", fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", h.id, errDoneUnfinished, err)
+		return "", false, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", h.id, errDoneUnfinished, err)
 	}
-	if !owed {
+	switch owes {
+	case owedNone:
 		e.event("release", h.id, "ledger_check", "not_owed", h.entry.SHA, nil)
-		return "", nil
+		return "", false, nil
+	case owedUnmatched:
+		e.event("release", h.id, "ledger_check", "claim_unmatched", h.entry.SHA, nil)
+		return "", true, nil
 	}
 	if cur.Status != "in_progress" {
 		run, op, text := e.owedDoneAs(h.id, h.entry, h.run, "", "")
-		return cur.Status, e.giveBackShown(ctx, h.id, h.entry, cur, run, "done", op, text, true)
+		return cur.Status, false, e.giveBackShown(ctx, h.id, h.entry, cur, run, "done", op, text, true)
 	}
-	return cur.Status, e.writeOwedDoneAs(ctx, h.id, h.entry, h.run, "", "")
+	return cur.Status, false, e.writeOwedDoneAs(ctx, h.id, h.entry, h.run, "", "")
 }
+
+// unmatchedWarning says a given hold's owed done display was not written
+// because the claim the ledger shows is not the one the hold made
+// (writeOwedDoneOff), and how to give that claim back if it is the
+// release's after all.
+func unmatchedWarning(id, run string) string {
+	return fmt.Sprintf("the release --reason done of %s by run %s that lock.mode ref left owing its ledger display was not written: the bead's newest bops:claimed comment does not carry the claim id this clone's hold recorded (another clone's claim under the same run, or a claim bops made before claim ids), so its hold is dropped and the claim shown is left alone; if no one is working on it, `bops claim --force %s` takes it once it is stale", id, ShowRun(run), id)
+}
+
+// owed is what owesDoneOff finds a given hold owes.
+type owed int
+
+const (
+	owedNone      owed = iota // nothing: another run's claim shown, or the display written whole
+	owedDisplay               // its display, over the hold's own claim or the part written
+	owedUnmatched             // nothing: the claim shown is not the one the hold made
+)
 
 // owesDoneOff is writeOwedDoneOff's reading of the ledger. It reads the
 // comments only when cur was shown without them.
-func (e *Env) owesDoneOff(ctx context.Context, cur *ledger.Issue, h cloneHold) (bool, error) {
+func (e *Env) owesDoneOff(ctx context.Context, cur *ledger.Issue, h cloneHold) (owed, error) {
 	if h.run == "" {
-		return false, nil
+		return owedNone, nil
 	}
 	runs := cur.LabelsWithPrefix("run:")
 	for _, r := range runs {
 		if r != h.run {
-			return false, nil // another run's claim, or one bops cannot tell from it
+			return owedNone, nil // another run's claim, or one bops cannot tell from it
 		}
 	}
-	if len(runs) > 0 {
-		return true, nil // the claim is still shown
-	}
-	if !cur.HasLabel("bops:landing") {
-		return false, nil // giveBackShown writes its comment first, so leaves the claim shown
+	if len(runs) == 0 && !cur.HasLabel("bops:landing") {
+		return owedNone, nil // giveBackShown writes its comment first, so leaves the claim shown
 	}
 	var texts []string
 	if cur.CommentsRead {
@@ -2610,20 +2688,26 @@ func (e *Env) owesDoneOff(ctx context.Context, cur *ledger.Issue, h cloneHold) (
 	} else {
 		comments, err := e.comments(ctx, h.id)
 		if err != nil {
-			return false, err
+			return owedNone, err
 		}
 		for _, c := range comments {
 			texts = append(texts, c.Text)
 		}
 	}
+	if len(runs) > 0 { // the claim is still shown: owed only over the hold's own
+		if !claimMatches(texts, h.entry.Claim) {
+			return owedUnmatched, nil
+		}
+		return owedDisplay, nil
+	}
 	run, op := e.owedDoneBy(h.id, h.entry, h.run)
 	ev := fmt.Sprintf("%s run=%s reason=done op=%s", evReleased, run, op)
 	for _, t := range texts {
 		if first, _, _ := strings.Cut(t, "\n"); first == ev {
-			return false, nil // written whole
+			return owedNone, nil // written whole
 		}
 	}
-	return true, nil // the update landed and the comment did not
+	return owedDisplay, nil // the update landed and the comment did not
 }
 
 // syncHold settles one hold and reports whether it is still live here. The
@@ -2635,9 +2719,14 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 	mine := h.run == e.Run.ID // only this run's live holds are re-displayed and heartbeat (bops-yr2)
 	if e.LockOff {            // no ref to settle against, so no hold is lost here
 		if h.entry.Given() { // released under the lock, which is off now: only an owed display is left
-			if _, err := e.writeOwedDoneOff(ctx, h); err != nil {
+			_, unmatched, err := e.writeOwedDoneOff(ctx, h)
+			if err != nil {
 				out.Warnings = append(out.Warnings, h.id+": "+lock.Scrub(err.Error())+"; the next bops sync retries it, "+e.releaseAdvice(h))
 				return false // kept, so that sync retries the display
+			}
+			if unmatched {
+				run, _ := e.owedDoneBy(h.id, h.entry, h.run)
+				out.Warnings = append(out.Warnings, unmatchedWarning(h.id, run))
 			}
 			if err := e.Lock.Journal.Drop(h.id); err != nil {
 				out.Warnings = append(out.Warnings, h.id+": "+lock.Scrub(err.Error()))

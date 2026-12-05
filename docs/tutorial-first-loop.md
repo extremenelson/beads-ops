@@ -226,7 +226,7 @@ bd comments demo-iq1 --json | jq -r '.[].text'
 ```
 
 ```
-bops:claimed run=01M7AWMGT9QKRY2YVF4YWA0VKZ actor=alice machine=laptop
+bops:claimed run=01M7AWMGT9QKRY2YVF4YWA0VKZ actor=alice machine=laptop claim=5c1e0a9f3b72
 bops:note run=01M7AWMGT9QKRY2YVF4YWA0VKZ op=d-3f9a1c0e7b2d4a6f
 COMPLETED: flag parsed
 
