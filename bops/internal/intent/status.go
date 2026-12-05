@@ -231,7 +231,7 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 		c := StatusClaim{ID: id, Source: "ledger"}
 		if i := w.i; i != nil {
 			c.Title, c.Actor, c.Touches = i.Title, i.Assignee, touches(i)
-			c.Run = ledgerRun(i) // as stale and reap report it, in any label order
+			c.Run = ledgerRun(i, nil, now) // as stale and reap report it, in any label order; set again with the comments below
 		} else if b := w.bead; b != nil {
 			c.Title, c.Touches = b.Title, touches(b)
 		}
@@ -268,6 +268,9 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 				out.Warnings = append(out.Warnings, "comments not read for "+c.ID+": "+lock.Scrub(err.Error()))
 			}
 			failed = append(failed, c.ID)
+		}
+		if !w.hasRef && i != nil && len(i.LabelsWithPrefix("run:")) > 0 {
+			c.Run = ledgerRun(i, cs, now) // with a bops:claimed comment's run first, as stale and reap
 		}
 		state, lastEvent := w.judge(cs, read, now, cutoff)
 		c.State = state

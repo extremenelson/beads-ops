@@ -366,14 +366,16 @@ func TestStaleJudgesSameMachineFromAnyRunLabelInEitherOrder(t *testing.T) {
 		run      string // the run all three report
 	}{
 		{"this clone's run", []string{"run:A", "run:ZZZ"}, nil, true, "ZZZ"},
-		{"claimed on this machine", []string{"run:RAW", "run:ZZZ"}, []string{"bops:claimed run=RAW actor=bob machine=box"}, true, "ZZZ"},
-		{"claimed elsewhere", []string{"run:FAR", "run:ZZZ"}, []string{"bops:claimed run=FAR actor=bob machine=far"}, false, "ZZZ"},
+		// The run a bops:claimed comment names is the run, before the
+		// lexically larger label.
+		{"claimed on this machine", []string{"run:RAW", "run:ZZZ"}, []string{"bops:claimed run=RAW actor=bob machine=box"}, true, "RAW"},
+		{"claimed elsewhere", []string{"run:FAR", "run:ZZZ"}, []string{"bops:claimed run=FAR actor=bob machine=far"}, false, "FAR"},
 		{"empty label beside this clone's run", []string{"run:", "run:A"}, nil, true, "A"},
 		// The largest label is not shell-safe: the pin, not it, is the run.
 		{"unsafe largest label", []string{"run:A", "run:a;b"}, nil, true, "A"},
 		// A note by the run not reported: last_note_minutes must not follow
 		// the label bd lists first.
-		{"note by another label", []string{"run:FAR", "run:ZZZ"}, []string{"bops:claimed run=FAR actor=bob machine=box", "bops:note run=FAR\nNEXT: x"}, true, "ZZZ"},
+		{"note by another label", []string{"run:FAR", "run:ZZZ"}, []string{"bops:claimed run=ZZZ actor=bob machine=box", "bops:note run=FAR\nNEXT: x"}, true, "ZZZ"},
 		// A bops run (a ULID, which starts with a digit) outranks a
 		// letter-leading label lexically larger than it, and the newest of
 		// two bops runs is the run; with no bops run, the largest label is.

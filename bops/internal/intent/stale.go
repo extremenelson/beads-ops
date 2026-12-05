@@ -48,6 +48,11 @@ type StaleClaim struct {
 	// them again.
 	issue    *ledger.Issue
 	comments []bdComment
+	// labels is ledgerRuns for a ledger-only claim, from those comments.
+	labels struct {
+		pin, largest string
+		bad, set     bool
+	}
 }
 
 // Orphan is a held claim ref with no matching claim on the ledger.
@@ -224,7 +229,7 @@ func Stale(ctx context.Context, env *Env, o StaleOpts) (*StaleOut, error) {
 		claimed[i.ID] = i
 		c := StaleClaim{ID: i.ID, Actor: i.Assignee, issue: i}
 		if len(runs) > 0 {
-			c.Run = ledgerRun(i) // the same in any label order
+			c.Run = ledgerRun(i, nil, now) // the same in any label order; a ledger-only claim's is set again below, with its comments
 		}
 		var comments []bdComment
 		if r, ok := refs[i.ID]; ok {
@@ -241,6 +246,13 @@ func Stale(ctx context.Context, env *Env, o StaleOpts) (*StaleOut, error) {
 				return nil, err
 			}
 			c.LastEventAt = ledgerActivity(i, comments)
+			if len(runs) > 0 {
+				// With the comments read, the run a bops:claimed comment
+				// names comes first (see ledgerRuns).
+				c.labels.pin, c.labels.largest, c.labels.bad = ledgerRuns(i, comments, now)
+				c.labels.set = true
+				c.Run = ledgerRun(i, comments, now)
+			}
 		}
 		if c.LastEventAt.After(cutoff) {
 			continue
