@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	bops "github.com/extremenelson/beads-ops/bops"
@@ -32,9 +34,53 @@ const (
 	exitNegative = 3
 )
 
-func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "guard" {
+		// A hook on every Bash call: local, fails open, nothing to stop
+		// gently, so a signal ends it at once as before.
+		os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	}
+	ctx, stop := interruptible(os.Stderr)
+	code := runIn(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
+}
 
+// interruptible returns a context the first SIGINT or SIGTERM cancels. Every
+// git and bd call runs under it through proc.Stop, so it gets SIGTERM and can
+// clean up (git removes the ref *.lock files it holds) rather than run on
+// orphaned, past the deadline that died with bops. The command then reports
+// what it got done. A section that finishes a write once started runs
+// detached from this context, under its own deadline.
+//
+// It is signal.NotifyContext with one change: the signals' default action
+// is restored before the context is cancelled, not after, so a second
+// signal, however soon, ends bops at once.
+func interruptible(stderr *os.File) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		select {
+		case <-sig:
+			signal.Stop(sig)
+			if isTerminal(stderr) {
+				fmt.Fprintln(stderr, "bops: stopping; interrupt again to end it at once")
+			}
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, func() { signal.Stop(sig); cancel() }
+}
+
+// run runs one command with no signal handling, as tests call it.
 func run(args []string, stdout, stderr *os.File) int {
+	return runIn(context.Background(), args, stdout, stderr)
+}
+
+// runIn runs one command under root, which a signal cancels.
+func runIn(root context.Context, args []string, stdout, stderr *os.File) int {
 	m, err := manifest.Parse(bops.ManifestJSON)
 	if err != nil {
 		fmt.Fprintln(stderr, "bops: embedded manifest invalid:", err)
@@ -51,9 +97,10 @@ func run(args []string, stdout, stderr *os.File) int {
 			wantJSON = true
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), budget(name))
+	ctx, cancel := context.WithTimeout(root, budget(name))
 	defer cancel()
 	gateWarnings, pushWarnings = nil, nil
+	signalled = root
 	commandName = name
 	if name == "guard" { // a hook on every Bash call: no gate, no network, fails open
 		return cmdGuard(m, rest, wantJSON, os.Stdin, isTerminal(os.Stdin), stdout, stderr)
@@ -90,7 +137,7 @@ func run(args []string, stdout, stderr *os.File) int {
 	case "gen":
 		return cmdGen(m, rest, stdout, stderr)
 	case "serve-mcp":
-		return cmdServeMCP(m, rest, os.Stdin, stdout, stderr)
+		return cmdServeMCP(root, m, rest, os.Stdin, stdout, stderr)
 	case "help", "-h", "--help":
 		usage(stdout, m)
 		return exitVerdict

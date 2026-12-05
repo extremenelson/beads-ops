@@ -51,10 +51,14 @@ func emit(m *manifest.Manifest, cmd string, asJSON bool, result any, err error, 
 		_ = enc.Encode(merged)
 	} else {
 		fmt.Fprintf(stdout, "ok=%t\n", env.OK)
+		extra := slices.Clone(pushWarnings)
+		if interrupted() {
+			extra = append(extra, interruptWarning)
+		}
 		if result != nil && !reflect.ValueOf(result).IsNil() {
-			printKV(stdout, result, pushWarnings...)
+			printKV(stdout, result, extra...)
 		} else {
-			for _, w := range pushWarnings {
+			for _, w := range extra {
 				fmt.Fprintln(stderr, "warning:", cleanText(flattenLines(w)))
 			}
 		}
@@ -92,7 +96,11 @@ func document(env envelope, result any) map[string]any {
 		rb, _ := json.Marshal(result)
 		_ = json.Unmarshal(rb, &merged)
 	}
-	if extra := append(slices.Clone(gateWarnings), pushWarnings...); len(extra) > 0 {
+	extra := append(slices.Clone(gateWarnings), pushWarnings...)
+	if interrupted() {
+		extra = append(extra, interruptWarning)
+	}
+	if len(extra) > 0 {
 		ws, _ := merged["warnings"].([]any)
 		for _, w := range extra {
 			ws = append(ws, w)
@@ -101,6 +109,47 @@ func document(env envelope, result any) map[string]any {
 	}
 	return merged
 }
+
+// signalled is done once a signal has asked this command to stop. runIn sets
+// it for each command; unlike a command's ctx it has no deadline.
+var signalled = context.Background()
+
+// interrupted reports whether a signal has asked this command to stop.
+var interrupted = func() bool { return signalled.Err() != nil }
+
+// stdinUntilSignal is os.Stdin, except that a read ends with the signal's
+// error once a signal asks the command to stop, so a command reading a pipe
+// that never closes still stops.
+func stdinUntilSignal() io.Reader { return untilDone{signalled, os.Stdin} }
+
+type untilDone struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (u untilDone) Read(p []byte) (int, error) {
+	if err := u.ctx.Err(); err != nil {
+		return 0, err
+	}
+	type result struct {
+		n   int
+		err error
+	}
+	buf := make([]byte, len(p))
+	got := make(chan result, 1)
+	go func() { n, err := u.r.Read(buf); got <- result{n, err} }()
+	select {
+	case <-u.ctx.Done():
+		return 0, u.ctx.Err()
+	case x := <-got:
+		return copy(p, buf[:x.n]), x.err
+	}
+}
+
+// interruptWarning ends the document of a command a signal cut short. The
+// command's own warnings put what it did not reach down to its time running
+// out, which a signal looks like from inside.
+const interruptWarning = "stopped early by a signal (SIGINT or SIGTERM): what it did not reach, including anything a warning puts down to the command's time running out, was cut short by the signal; run the command again"
 
 // pushWarnings are added to this command's document by its ledger pushes:
 // the Env newEnv makes passes them here (Env.PushWarn), at most one per
@@ -401,9 +450,12 @@ func cmdNote(ctx context.Context, m *manifest.Manifest, args []string, asJSON bo
 		fmt.Fprintln(stderr, "usage: bops note <id> [--file <path>] [--op-id <id>]   (text from stdin or --file)")
 		return exitUsage
 	}
-	text, err := noteText(*file, os.Stdin, isTerminal(os.Stdin))
+	text, err := noteText(*file, stdinUntilSignal(), isTerminal(os.Stdin))
 	if err != nil {
-		fmt.Fprintln(stderr, "bops note:", err)
+		fmt.Fprintln(stderr, "bops note:", lock.Scrub(err.Error()))
+		if interrupted() {
+			return exitCantRun
+		}
 		return exitUsage
 	}
 	env, store, err := newEnv(runstate.Read)
@@ -551,9 +603,12 @@ func cmdRelease(ctx context.Context, m *manifest.Manifest, args []string, asJSON
 		fmt.Fprintln(stderr, "usage: bops release <id> --reason "+strings.Join(intent.ReleaseReasons, "|")+" [--file <path> | --file -] [--op-id <id>]")
 		return exitUsage
 	}
-	text, err := releaseText(*file, os.Stdin)
+	text, err := releaseText(*file, stdinUntilSignal())
 	if err != nil {
-		fmt.Fprintln(stderr, "bops release:", err)
+		fmt.Fprintln(stderr, "bops release:", lock.Scrub(err.Error()))
+		if interrupted() {
+			return exitCantRun
+		}
 		return exitUsage
 	}
 	if *file != "" && strings.TrimSpace(text) == "" {

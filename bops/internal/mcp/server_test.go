@@ -1,11 +1,15 @@
 package mcp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"strings"
 	"testing"
+	"time"
 )
 
 // session runs the server over the given request lines and returns each
@@ -149,5 +153,32 @@ func TestPaginationEvictsTheOldest(t *testing.T) {
 func TestSplitKeepsCharactersWhole(t *testing.T) {
 	if got := strings.Join(split("€€€", 4), "|"); got != "€|€|€" {
 		t.Errorf("split = %q", got)
+	}
+}
+
+// A done ctx ends Serve while it waits for a request, as when serve-mcp is
+// sent SIGTERM with no call in progress; it does not wait for input to end.
+func TestServeEndsWhenCtxIsDoneWhileIdle(t *testing.T) {
+	r, w := io.Pipe()
+	defer w.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	outR, outW := io.Pipe()
+	go func() { done <- echoServer(0).Serve(ctx, r, outW) }()
+	if _, err := io.WriteString(w, `{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bufio.NewReader(outR).ReadBytes('\n'); err != nil { // answered: now waiting for the next
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond) // past the check between requests, into the wait
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("Serve = %v; want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve kept waiting for input after ctx was done")
 	}
 }
