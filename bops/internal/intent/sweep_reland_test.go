@@ -437,3 +437,68 @@ func TestSweepRechecksNothingOnALedgerConflict(t *testing.T) {
 		t.Errorf("%+v, status %s; want no re-check", out, bd.beads["x-1"].Status)
 	}
 }
+
+// A bead landed again with no merge request (a commit or note: ref) while
+// sweep's push retried is listed under needs_lead, not pending, while it is a
+// landing: one sweep reopened, or one the merge left in progress labelled
+// bops:landing. No merge request will merge it, and a later sweep lists it
+// there too. One in progress without the label (claimed again) or in another
+// status (blocked, say) is no landing now and stays pending; a merge request
+// landing stays pending as before.
+func TestSweepRelandedNoMergeRequestLandingNeedsALead(t *testing.T) {
+	for _, ref := range []string{"note:rotated-key", "0123456789abcdef0123456789abcdef01234567", relandRef} {
+		for _, status := range []string{"closed", "in_progress+label", "in_progress", "blocked"} {
+			a, bd := landed(t)
+			rejectFirstPush(bd, func() {
+				appendLanding(t, bd.beads["x-1"], ref, relandSHA, "B")
+				switch status {
+				case "in_progress+label":
+					bd.beads["x-1"].Status = "in_progress"
+					bd.beads["x-1"].Labels = append(bd.beads["x-1"].Labels, "bops:landing")
+				case "in_progress", "blocked":
+					bd.beads["x-1"].Status = status
+				}
+			})
+			out, err := intent.Sweep(bg, a.env, mergedForge{}, false)
+			if err != nil || len(out.Closed) != 0 {
+				t.Fatalf("%s %s: %+v, %v", ref, status, out, err)
+			}
+			lead := ref != relandRef && (status == "closed" || status == "in_progress+label")
+			want, other := out.Pending, out.NeedsLead
+			if lead {
+				want, other = out.NeedsLead, out.Pending
+			}
+			if !slices.Equal(want, []string{"x-1"}) || len(other) != 0 {
+				t.Errorf("%s %s: pending %v, needs_lead %v", ref, status, out.Pending, out.NeedsLead)
+			}
+			if lead && !hasWarning(out.Warnings, "x-1 landed with no merge request", "a lead closes it with bd close") {
+				t.Errorf("%s %s: warnings %q lack the lead's close", ref, status, out.Warnings)
+			}
+			if reopens := bd.count("update x-1 --status in_progress"); (reopens == 1) != (status == "closed") {
+				t.Errorf("%s %s: %d reopens", ref, status, reopens)
+			}
+			if !lead {
+				continue
+			}
+			again, err := intent.Sweep(bg, a.env, mergedForge{}, true)
+			if err != nil || !slices.Equal(again.NeedsLead, []string{"x-1"}) || len(again.Pending) != 0 {
+				t.Fatalf("%s %s: second sweep: %+v, %v", ref, status, again, err)
+			}
+		}
+	}
+}
+
+// A bead held again by another run when sweep reopens it (its run: label
+// shows the claim, so bops:landing is not put back) is being worked on: with
+// a no merge request landing it is listed under pending, not needs_lead.
+func TestSweepReopenedHeldNoMergeRequestLandingIsPending(t *testing.T) {
+	a, bd := landed(t)
+	rejectFirstPush(bd, func() {
+		appendLanding(t, bd.beads["x-1"], "note:rotated-key", relandSHA, "B")
+		bd.beads["x-1"].Labels = append(bd.beads["x-1"].Labels, "run:B")
+	})
+	out, err := intent.Sweep(bg, a.env, mergedForge{}, false)
+	if err != nil || !slices.Equal(out.Pending, []string{"x-1"}) || len(out.NeedsLead) != 0 || bd.beads["x-1"].Status != "in_progress" {
+		t.Fatalf("%+v, %v, status %s", out, err, bd.beads["x-1"].Status)
+	}
+}

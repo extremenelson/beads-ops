@@ -47,4 +47,5 @@ skill (`.claude/skills/bops/SKILL.md`) and [PROCESS.md](PROCESS.md).
   ledger export (PROCESS §8). `/bead-loop --cleanup` does not close beads here: it closes
   with plain `bd close`, which leaves the bead's claim ref behind (PROCESS §12).
   Epics and beads with no pull request are closed by a lead with
-  `bd close <id> --reason "…"`.
+  `bd close <id> --reason "…"`; `bops sweep` lists a released one under
+  `needs_lead`, not `pending`, so do not wait on those.

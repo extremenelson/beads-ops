@@ -765,9 +765,10 @@ func TestSweepOnlyPinnedClosedAlreadySaysThePinWasNotChecked(t *testing.T) {
 	}
 }
 
-// A landing with no merge request (land --forge none) is pending with a
-// warning, never asked of the forge; a ref of no kind land writes (a hand edit,
-// say) is unknown, as the forge would answer, not taken for one.
+// A landing with no merge request (land --forge none) is listed under
+// needs_lead with a warning, never under pending (which a caller polls for
+// merges) and never asked of the forge; a ref of no kind land writes (a hand
+// edit, say) is unknown, as the forge would answer, not taken for one.
 func TestSweepNeverAsksTheForgeAboutALandingWithNoMergeRequest(t *testing.T) {
 	list := "[" + landedBead("x-note", `["bops:landing"]`, "note:rotated-key") + "," +
 		landedBead("x-commit", `["bops:landing"]`, "0123456789abcdef0123456789abcdef01234567") + "," +
@@ -778,7 +779,7 @@ func TestSweepNeverAsksTheForgeAboutALandingWithNoMergeRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(out.Pending, ",") != "x-note,x-commit" || strings.Join(out.Unknown, ",") != "x-odd" || len(out.WouldClose) != 0 {
+	if strings.Join(out.NeedsLead, ",") != "x-note,x-commit" || len(out.Pending) != 0 || strings.Join(out.Unknown, ",") != "x-odd" || len(out.WouldClose) != 0 {
 		t.Fatalf("%+v", out)
 	}
 	if f.calls != 1 {
@@ -786,5 +787,75 @@ func TestSweepNeverAsksTheForgeAboutALandingWithNoMergeRequest(t *testing.T) {
 	}
 	if w := strings.Join(out.Warnings, ";"); strings.Count(w, "a lead closes it with bd close, then bops gc") != 2 {
 		t.Errorf("warnings = %v", out.Warnings)
+	}
+}
+
+// needs_lead sits beside pending, not in it: with an unmerged PR landing and
+// a merged one in the same run, pending holds the unmerged PR only, and the
+// JSON carries needs_lead as a list even when it is empty.
+func TestSweepNeedsLeadIsApartFromPending(t *testing.T) {
+	b, f := sweepFixture()
+	const listCmd = "list --status in_progress --limit 0 --json"
+	b.Responses[listCmd] = []byte(strings.TrimSuffix(string(b.Responses[listCmd]), "]") + "," + landedBead("x-note", `["bops:landing"]`, "note:rotated-key") + "]")
+	out, err := intent.Sweep(context.Background(), sweepEnv(t, b), f, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(out.Pending, []string{"x-open", "x-held"}) || !slices.Equal(out.NeedsLead, []string{"x-note"}) || !slices.Equal(out.WouldClose, []string{"x-merged"}) {
+		t.Fatalf("%+v", out)
+	}
+	b2, f2 := sweepFixture()
+	empty, err := intent.Sweep(context.Background(), sweepEnv(t, b2), f2, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(empty)
+	if !strings.Contains(string(raw), `"needs_lead":[]`) {
+		t.Errorf("needs_lead not an empty list: %s", raw)
+	}
+}
+
+// A bead --only named whose latest landing has no merge request is listed
+// under needs_lead, never closed, and leaves a real run negative, as an
+// unclosed named bead under pending does; the forge is never asked about it.
+func TestSweepOnlyNamedNeedsLeadIsNegative(t *testing.T) {
+	for _, ref := range []string{"0123456789abcdef0123456789abcdef01234567", "note:rotated-key"} {
+		for _, dry := range []bool{true, false} {
+			b := &bdx.Fake{Responses: map[string][]byte{
+				"dolt pull": []byte(``),
+				"list --status in_progress --limit 0 --json": []byte("[" + landedBead("x-1", `["bops:landing"]`, ref) + "]"),
+			}}
+			f := &fakeForge{merged: map[string]forge.Merged{}}
+			out, err := intent.SweepOnly(context.Background(), sweepEnv(t, b), f, dry, []string{"x-1"})
+			if err != nil {
+				t.Fatalf("%s dry=%v: %v", ref, dry, err)
+			}
+			if !slices.Equal(out.NeedsLead, []string{"x-1"}) || len(out.Pending)+len(out.Unknown)+len(out.Closed)+len(out.WouldClose) != 0 {
+				t.Errorf("%s dry=%v: %+v", ref, dry, out)
+			}
+			if out.Negative() == dry {
+				t.Errorf("%s dry=%v: negative %v; want negative only for a real run", ref, dry, out.Negative())
+			}
+			if f.calls != 0 || len(closeCalls(b)) != 0 {
+				t.Errorf("%s dry=%v: forge calls %d, closes %v", ref, dry, f.calls, closeCalls(b))
+			}
+		}
+	}
+}
+
+// A no merge request landing that is not labelled bops:landing (held before
+// its release, or claimed again since it landed) is being worked on: it is
+// listed under pending with a warning, never under needs_lead for a lead to
+// close.
+func TestSweepNoMergeRequestLandingStillHeldIsPending(t *testing.T) {
+	list := "[" + landedBead("x-held", `["run:ACTIVE"]`, "note:rotated-key") + "]"
+	b := &bdx.Fake{Responses: map[string][]byte{"list --status in_progress --limit 0 --json": []byte(list)}}
+	f := &fakeForge{merged: map[string]forge.Merged{}}
+	out, err := intent.Sweep(context.Background(), sweepEnv(t, b), f, true)
+	if err != nil || !slices.Equal(out.Pending, []string{"x-held"}) || len(out.NeedsLead) != 0 || f.calls != 0 {
+		t.Fatalf("%+v, %v (forge calls %d)", out, err, f.calls)
+	}
+	if w := strings.Join(out.Warnings, ";"); !strings.Contains(w, "x-held landed with no merge request") || !strings.Contains(w, "is held, or claimed again since") {
+		t.Errorf("warnings = %q", out.Warnings)
 	}
 }
