@@ -948,7 +948,7 @@ func TestClaimResumeOnAStuckLedgerPutsAHeldRefBack(t *testing.T) {
 	if _, ok := a.env.Lock.Journal.Entry("x-1"); ok {
 		t.Error("A still journals the resume")
 	}
-	if !slices.ContainsFunc(out.Warnings, func(w string) bool { return isHeldPutBack(w) && strings.Contains(w, `machine "far"'s hold`) }) {
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool { return isHeldPutBack(w) && strings.Contains(w, `machine far's hold`) }) {
 		t.Errorf("no warning that far's hold may be gone: %v", out.Warnings)
 	}
 }

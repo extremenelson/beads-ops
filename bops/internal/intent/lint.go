@@ -208,10 +208,10 @@ func isStale(i *ledger.Issue, env LintEnv) bool {
 func describeClaim(i *ledger.Issue) string {
 	parts := []string{}
 	if i.Assignee != "" {
-		parts = append(parts, "assignee="+i.Assignee)
+		parts = append(parts, "assignee="+ShowActor(i.Assignee))
 	}
 	for _, r := range i.LabelsWithPrefix("run:") {
-		parts = append(parts, "run="+r)
+		parts = append(parts, "run="+orDash(ShowRun(r)))
 	}
 	return strings.Join(parts, " ")
 }

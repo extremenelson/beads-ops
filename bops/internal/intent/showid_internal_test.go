@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/extremenelson/beads-ops/bops/internal/ledger"
 	"github.com/extremenelson/beads-ops/bops/internal/lock"
 )
 
@@ -85,5 +86,79 @@ func TestShowRunAndActor(t *testing.T) {
 	}
 	if got := ShowRun("invalid-run:abc"); got != `invalid-run:invalid-run\x3aabc` {
 		t.Errorf("run mimicking the escaped form shown as %s", got)
+	}
+}
+
+// ShowBranch leaves a plain branch name as it is and escapes one holding a
+// character a shell acts on, or that mimics the escaped form.
+func TestShowBranch(t *testing.T) {
+	for name, want := range map[string]string{
+		"work/x-1":           "work/x-1",
+		"fix/a_b.c+d@e":      "fix/a_b.c+d@e",
+		"":                   "",
+		"x-1;$(id)":          `invalid-branch:x-1\x3b\x24\x28id\x29`,
+		"x-1`id`|&<>'\"!#*~": `invalid-branch:x-1\x60id\x60\x7c\x26\x3c\x3e\x27\x22\x21\x23\x2a\x7e`,
+		"x-1\u202e":          `invalid-branch:x-1\xe2\x80\xae`,
+		"invalid-branch:x":   `invalid-branch:invalid-branch\x3ax`,
+		"-x":                 "invalid-branch:-x", // read as an option
+	} {
+		if got := ShowBranch(name); got != want {
+			t.Errorf("ShowBranch(%q) = %s, want %s", name, got, want)
+		}
+	}
+	if b := strings.Repeat("a", 128); ShowBranch(b) != b {
+		t.Errorf("128-byte branch altered")
+	}
+	if got := ShowBranch(strings.Repeat("a", 129)); !strings.HasPrefix(got, "invalid-branch:") {
+		t.Errorf("129-byte branch shown as %s", got)
+	}
+	for name, want := range map[string]string{
+		"box-1.example_net": "box-1.example_net",
+		"":                  "",
+		"box;$(id)":         `invalid-machine:box\x3b\x24\x28id\x29`,
+		"a/b@c":             `invalid-machine:a\x2fb\x40c`,
+		"-box":              "invalid-machine:-box",
+	} {
+		if got := ShowMachine(name); got != want {
+			t.Errorf("ShowMachine(%q) = %s, want %s", name, got, want)
+		}
+	}
+}
+
+// resume's refusals name the ref's actor and run in a form no shell acts on.
+func TestResumeRefusalEscapesShellHolder(t *testing.T) {
+	for _, tc := range []struct {
+		ref  lock.Ref
+		want string
+	}{
+		{lock.Ref{Message: lock.Message{State: lock.StateHeld, Actor: "a;$(id)"}}, `held by invalid-actor:a\x3b\x24\x28id\x29;`},
+		{lock.Ref{Message: lock.Message{State: lock.StateLanding, Actor: "a|b"}}, `only invalid-actor:a\x7cb can resume`},
+		{lock.Ref{Message: lock.Message{State: lock.StateHeld, Actor: "me", Run: "R`id`"}}, `held by run invalid-run:R\x60id\x60 on a machine`},
+		{lock.Ref{Message: lock.Message{State: lock.StateHeld, Actor: "me", Run: "R&x", Machine: "m"}}, `held by run invalid-run:R\x26x on this machine`},
+	} {
+		if got := resumeRefusal(&tc.ref, "me", "m"); !strings.Contains(got, tc.want) {
+			t.Errorf("resumeRefusal(%+v) = %q, want %s", tc.ref, got, tc.want)
+		}
+	}
+}
+
+// claim --resume's put-back warning names the ref's machine, and W06 the
+// ledger's assignee and run labels, in a form no shell acts on.
+func TestPutBackWarningAndW06EscapeShellText(t *testing.T) {
+	if got := heldPutBackWarning("far;$(id)"); !strings.Contains(got, `machine invalid-machine:far\x3b\x24\x28id\x29's hold`) || strings.Contains(got, "$(") {
+		t.Errorf("put-back warning = %q", got)
+	}
+	if got := heldPutBackWarning(""); !strings.Contains(got, "machine -'s hold") {
+		t.Errorf("put-back warning, no machine = %q", got)
+	}
+	r := Lint(&ledger.Issue{ID: "x-1", Status: "open", AcceptanceCriteria: "ac", Assignee: "a;$(id)", Labels: []string{"run:R`id`"}}, LintEnv{})
+	var w06 string
+	for _, f := range r.Fails {
+		if f.ID == "W06" {
+			w06 = f.Rule
+		}
+	}
+	if !strings.Contains(w06, `assignee=invalid-actor:a\x3b\x24\x28id\x29 run=invalid-run:R\x60id\x60`) || strings.ContainsAny(w06, "$`") {
+		t.Errorf("W06 = %q (fails %+v)", w06, r.Fails)
 	}
 }

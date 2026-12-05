@@ -148,7 +148,7 @@ git worktree add -q ../bops-demo-wt2
   "id": "demo-iq1",
   "ok": false,
   "outcome": "refused",
-  "reason": "assigned to \"alice\"; if that claim is abandoned, use claim --force after it goes stale",
+  "reason": "assigned to alice; if that claim is abandoned, use claim --force after it goes stale",
   "run": "01M7AWN7KFQ2VGPH01RF0HBSNK",
   …
 }

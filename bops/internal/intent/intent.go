@@ -1334,7 +1334,7 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 		}
 		if r, ok := claims[i.ID]; ok && r.Run != env.Run.ID {
 			c.Workable = false
-			c.WhyNot = append(c.WhyNot, fmt.Sprintf("W14: claimed by %s", r.Actor))
+			c.WhyNot = append(c.WhyNot, fmt.Sprintf("W14: claimed by %s", orDash(ShowActor(r.Actor))))
 		}
 		if pendingNamed[i.ID] {
 			c.Workable = false

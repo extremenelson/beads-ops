@@ -669,6 +669,27 @@ func TestGCPreviewKeepsARefThisCloneHolds(t *testing.T) {
 	}
 }
 
+// gc's keep reason for a ref this clone holds names the holding run in a
+// form no shell acts on.
+func TestGCKeepReasonEscapesAHoldRun(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-closed")
+	a := client(t, remote, "A;id", bd)
+	now := time.Now().UTC()
+	a.env.Lock.Now = func() time.Time { return now.Add(-30 * time.Minute) }
+	mustClaim(t, a, "x-closed")
+	n := bd.beads["x-closed"]
+	n.Status, n.Updated = "closed", now
+	out, err := intent.GC(bg, a.env, intent.GCOpts{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := slices.IndexFunc(out.Kept, func(x intent.GCRef) bool { return x.ID == "x-closed" })
+	if k < 0 || !strings.Contains(out.Kept[k].Detail, `held by run invalid-run:A\x3bid of this clone`) || strings.Contains(out.Kept[k].Detail, "A;id") {
+		t.Errorf("kept = %+v", out.Kept)
+	}
+}
+
 // A bead another bops process here is working on waits for the next gc: the
 // run is negative, not an error, and the ref stays.
 func TestGCLeavesABusyBeadForTheNextRun(t *testing.T) {

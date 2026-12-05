@@ -675,7 +675,7 @@ func (e *Env) oldHeld(r lock.Ref) bool {
 func (e *Env) heldHere(id string) string {
 	for _, h := range e.holds() {
 		if h.ID == id {
-			return "held by run " + h.Run + " of this clone: release it or run bops sync from that checkout"
+			return "held by run " + orDash(ShowRun(h.Run)) + " of this clone: release it or run bops sync from that checkout"
 		}
 	}
 	return ""

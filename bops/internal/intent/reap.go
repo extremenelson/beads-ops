@@ -588,6 +588,36 @@ func actorRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r)
 }
 
+// ShowBranch is a branch name (one listed on a remote anyone with push access
+// can name, or one inferred from the ledger) as a terminal line shows it: the
+// name itself when it is "" or plain, at most 128 bytes of A-Z a-z 0-9 . _ - /
+// + @ not starting - or invalid-, else as lock.ShowText shows it,
+// invalid-branch: and the name with every byte outside that set escaped. Git
+// takes ; $ ` | & ( ) < > ' " ! # * in a branch name, so a pasted name could
+// run a command; one starting - would be read as an option.
+func ShowBranch(name string) string {
+	return showName("invalid-branch", name, branchRune)
+}
+
+// ShowMachine is a claim ref's machine (this host's name as bops writes it,
+// but ref text anyone with push access can set) as ShowBranch shows a branch,
+// plain with A-Z a-z 0-9 . _ - only, else invalid-machine: and the escaped
+// name.
+func ShowMachine(name string) string {
+	return showName("invalid-machine", name, hostRune)
+}
+
+func showName(kind, name string, safe func(rune) bool) string {
+	ok := len(name) <= 128 && !strings.HasPrefix(name, "-") && !strings.HasPrefix(name, "invalid-") && !strings.ContainsFunc(name, func(r rune) bool { return !safe(r) })
+	return lock.ShowText(kind, name, ok, safe)
+}
+
+func branchRune(r rune) bool { return hostRune(r) || r == '/' || r == '+' || r == '@' }
+
+func hostRune(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-'
+}
+
 // OnlyEntry is the --only entry naming claim id held by run: id@run when run
 // can be pinned, else the bare id. For reap a bare id releases whoever holds
 // the claim then; gc passes no run and deletes the ref. The id is ledger or
@@ -1389,7 +1419,7 @@ func (e *Env) workEvidence(ctx context.Context, id string, cur *ledger.Issue, co
 		for _, h := range e.Store.Holds() {
 			if h.ID == id && !h.Stranded && (ownHold || e.Run == nil || h.Run != e.Run.ID) {
 
-				ev = append(ev, "hold of run "+h.Run+" in live worktree "+h.Worktree)
+				ev = append(ev, "hold of run "+orDash(ShowRun(h.Run))+" in live worktree "+h.Worktree)
 			}
 		}
 	}
@@ -1403,7 +1433,7 @@ func (e *Env) workEvidence(ctx context.Context, id string, cur *ledger.Issue, co
 		default:
 			continue
 		}
-		ev = append(ev, "branch "+b.name+" ("+b.where+")")
+		ev = append(ev, "branch "+ShowBranch(b.name)+" ("+b.where+")")
 	}
 	slices.Sort(ev)
 	return slices.Compact(ev), nil

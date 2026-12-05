@@ -95,6 +95,7 @@ func TestWarnBranchFlagsABranchReapCannotSee(t *testing.T) {
 		{"run together with the slug", "x-1", "feat/loginx1", true},
 		{"a name beginning heads/", "x-1", "heads/login", true},
 		{"not the remote's default branch", "x-1", "trunk-2", true},
+		{"shell text, shown escaped", "x-1", "work/a;$(id)", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := noteEnv(nil)
@@ -156,7 +157,7 @@ func check(t *testing.T, env *intent.Env, id, branch string, warn bool) {
 		}
 		return
 	}
-	if len(out.Warnings) != 1 || !strings.Contains(out.Warnings[0], "branch "+branch+" does not carry "+id) || !strings.Contains(out.Warnings[0], "bops reap") {
+	if len(out.Warnings) != 1 || !strings.Contains(out.Warnings[0], "branch "+intent.ShowBranch(branch)+" does not carry "+id) || strings.Contains(out.Warnings[0], "$(") || !strings.Contains(out.Warnings[0], "bops reap") {
 		t.Errorf("warnings = %q", out.Warnings)
 	}
 	if !strings.Contains(out.Next, "keep the bead id "+id+" verbatim in the branch name") {
