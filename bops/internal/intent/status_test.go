@@ -129,7 +129,8 @@ func TestStatusShowsAParkedClaimAsParked(t *testing.T) {
 		{"blocked", "tester", []string{"run:C"}, intent.StatusParked},
 		{"deferred", "tester", []string{"run:C"}, intent.StatusParked},
 		{"blocked", "", []string{"run:C"}, intent.StatusParked}, // by its run label alone
-		{"deferred", "tester", nil, intent.StatusParked},        // by its assignee alone
+		{"blocked", "tester", nil, intent.StatusOrphan},         // the actor as assignee alone is no parked claim
+		{"deferred", "tester", nil, intent.StatusOrphan},
 		{"blocked", "someone", []string{"run:Z"}, intent.StatusOrphan},
 		{"open", "", nil, intent.StatusOrphan},
 		{"open", "tester", []string{"run:C"}, intent.StatusOrphan}, // only blocked or deferred is parked

@@ -61,8 +61,9 @@ type Orphan struct {
 }
 
 // Parked is a held claim ref, as old as an orphan, whose bead is outside the
-// in-progress list but still carries the ref's claim (its run: label or
-// assignee): a held bead a person parked as blocked or deferred. It is still
+// in-progress list but still carries the ref's run: label: a held bead a
+// person parked as blocked or deferred (its actor as assignee alone does not
+// count). It is still
 // held, released by its holder, so gc keeps its ref (see parkedClaim).
 type Parked struct {
 	ID          string    `json:"id"`
@@ -190,8 +191,9 @@ func (s *invalidSet) total() int { return len(s.at) + len(s.past) }
 // PR and is neither stale nor an orphan. A ref whose `at` is unreadable or in
 // the future is never stale, matching claim --force. An old held ref with no
 // in-progress claim is read with bd show: one whose blocked or deferred bead
-// still carries its claim is listed under parked, not orphans, as gc keeps
-// it (see parkedRef); one whose bead is open, say, is an orphan. A ref
+// still carries the ref's run: label is listed under parked, not orphans, as
+// gc keeps it (see parkedRef); one whose bead is open, say, or carries only
+// the ref's actor as assignee, is an orphan. A ref
 // whose bead is in progress is never read: it is not parked.
 //
 // A claim or ref whose id is not a valid bead id is left out, with a warning,
@@ -281,7 +283,7 @@ func Stale(ctx context.Context, env *Env, o StaleOpts) (*StaleOut, error) {
 		if r.State != lock.StateHeld || r.At.IsZero() || r.At.After(cutoff) {
 			continue // a young orphan is usually a claim whose ledger write is still pending
 		}
-		if i := claimed[r.ID]; i != nil && (i.HasLabel("run:"+r.Run) || i.Assignee == r.Actor) {
+		if i := claimed[r.ID]; i != nil && holdsClaim(i, r) {
 			continue
 		}
 		orphan := Orphan{ID: r.ID, Run: r.Run, Actor: r.Actor, At: r.At,

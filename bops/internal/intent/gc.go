@@ -73,6 +73,12 @@ type GCRef struct {
 	// Label is bops:landing when gc takes that label off the bead too (or
 	// would). An entry with no State has no claim ref: only the label goes.
 	Label string `json:"label,omitempty"`
+	// RunLabel is the ref's run: label and Assignee the ref's actor when gc
+	// takes them off an orphan's bead that is not in progress (or would): the
+	// claim display the dead run left, which would make a plain claim refuse
+	// the bead once the ref is gone.
+	RunLabel string `json:"run_label,omitempty"`
+	Assignee string `json:"assignee,omitempty"`
 	// Only is the --only entry naming this ref, set on would_delete entries:
 	// the id. gc never judges a ref whose name is not a valid bead id (see
 	// validRefs), so it is empty only as OnlyEntry's fallback.
@@ -120,6 +126,10 @@ type gcCandidate struct {
 	// noRef is a bead carrying bops:landing with no claim ref: ref is not a
 	// real ref, only the id and the run of its last done release.
 	noRef bool
+	// runLabel and assignee are the ref's claim display gc takes off an
+	// orphan's bead that is not in progress once the ref is deleted (see
+	// orphanDisplay): its run: label, and its actor as assignee.
+	runLabel, assignee string
 }
 
 // gcWork is what gc's work-evidence checks share across refs: the branch
@@ -146,9 +156,10 @@ func (w *gcWork) listing(ctx context.Context, e *Env) ([]workBranch, error) {
 // whose bead shows no claim by that run or actor; a bead missing from the
 // ledger counts). Landing refs of beads still in progress are sweep's, and are
 // left alone, as is every ref whose bead is in progress with a matching
-// claim, or blocked or deferred with it (a parked claim, see parkedClaim). An
-// open bead that still carries an old ref's claim is not parked: its ref is
-// an orphan, kept while the bead changed within stale_minutes (its holder's
+// claim, or blocked or deferred with the ref's run: label (a parked claim,
+// see parkedClaim). An open bead that still carries an old ref's claim, or a
+// blocked or deferred one carrying only the ref's actor as assignee, is not
+// parked: its ref is an orphan, kept while the bead changed within stale_minutes (its holder's
 // sync may yet show it in progress) or its updated_at is unreadable or
 // ahead of this clock.
 //
@@ -190,6 +201,15 @@ func (w *gcWork) listing(ctx context.Context, e *Env) ([]workBranch, error) {
 // that fails keeps the ref; a branch listing that fails lists the ref under
 // failed. The real run reads the evidence again under the bead's lock, with
 // a fresh branch listing, before the delete.
+//
+// An orphan's bead that is not in progress may still carry the dead run's
+// claim display (its run: label, its actor as assignee), which would make a
+// plain claim refuse it once the ref is gone and which no listing shows. Once
+// the ref is deleted, gc takes that run: label off and clears the assignee
+// when it is the ref's actor, under the bead's lock after reading the bead
+// again (gcUnclaim); a bead claimed meanwhile, or assigned to someone else,
+// keeps it. The preview lists both (run_label, assignee), and the real run
+// pushes the ledger once, as for bops:landing.
 //
 // With DryRun false it pulls the ledger first and refetches the refs, deleting
 // nothing if either fails. Each ref is then deleted under the bead's lock,
@@ -313,6 +333,7 @@ func GC(ctx context.Context, env *Env, o GCOpts) (*GCOut, error) {
 	for k, c := range cands {
 		g := env.gcRef(&c, c.ref, c.note)
 		if o.DryRun {
+			g.RunLabel, g.Assignee = c.runLabel, c.assignee
 			g.Only = OnlyEntry(g.ID, "")
 			out.WouldDelete = append(out.WouldDelete, g)
 			continue
@@ -342,13 +363,13 @@ func GC(ctx context.Context, env *Env, o GCOpts) (*GCOut, error) {
 			out.Deleted = append(out.Deleted, g)
 		}
 	}
-	if !o.DryRun && slices.ContainsFunc(out.Deleted, func(g GCRef) bool { return g.Label != "" }) {
+	if !o.DryRun && slices.ContainsFunc(out.Deleted, func(g GCRef) bool { return g.Label != "" || g.RunLabel != "" || g.Assignee != "" }) {
 		// On its own clock, as the deletes: the labels are off already.
 		pctx, pcancel := context.WithTimeout(context.WithoutCancel(ctx), gcDeleteClock)
 		err := env.pushLedger(pctx)
 		pcancel()
 		if err != nil {
-			failures = append(failures, fmt.Errorf("bops:landing is off on this machine's ledger, but the ledger push failed (bops sync pushes it): %w", err))
+			failures = append(failures, fmt.Errorf("the labels and assignees gc took off are off on this machine's ledger only, as the ledger push failed (bops sync pushes it): %w", err))
 		}
 	}
 	sort.Slice(out.Kept, func(a, b int) bool { return out.Kept[a].ID < out.Kept[b].ID })
@@ -550,7 +571,7 @@ func (e *Env) gcVerdict(cur *ledger.Issue, r lock.Ref, orphan bool) (*gcCandidat
 	}
 	switch {
 	case parkedClaim(cur, r):
-		return nil, "the bead is " + cur.Status + " but still carries this ref's claim (its run label or assignee): a parked claim, released by its holder"
+		return nil, "the bead is " + cur.Status + " but still carries this ref's run label: a parked claim, released by its holder"
 	case cur.Status == "in_progress" && holdsClaim(cur, r):
 		return nil, "" // claimed since stale read the ledger
 	case holdsClaim(cur, r) && (cur.UpdatedAt.IsZero() || cur.UpdatedAt.After(e.now().Add(gcSkew))):
@@ -562,7 +583,28 @@ func (e *Env) gcVerdict(cur *ledger.Issue, r lock.Ref, orphan bool) (*gcCandidat
 		// allows for a holder whose clock runs behind.
 		return nil, "the bead is " + cur.Status + " and still carries this ref's claim (its run label or assignee), and changed within stale_minutes: its holder's sync may show it in progress again; gc judges it once the bead has been quiet that long"
 	}
-	return &gcCandidate{ref: r, why: GCOrphan, work: true, cur: cur}, ""
+	c := &gcCandidate{ref: r, why: GCOrphan, work: true, cur: cur}
+	c.runLabel, c.assignee = orphanDisplay(cur, r)
+	return c, ""
+}
+
+// orphanDisplay returns what of ref r's claim display gc takes off cur, an
+// orphan's bead, with the ref: r's run: label, and r's actor when that is the
+// assignee, with or without the label: once r is gone, nothing holds the
+// bead for that actor, and a plain claim would refuse it. A bead in progress
+// is left alone (its display, if it matched r, would have kept the ref), and
+// so is an assignee who is someone else.
+func orphanDisplay(cur *ledger.Issue, r lock.Ref) (runLabel, assignee string) {
+	if cur == nil || cur.Status == "in_progress" {
+		return "", ""
+	}
+	if r.Run != "" && cur.HasLabel("run:"+r.Run) {
+		runLabel = "run:" + r.Run
+	}
+	if r.Actor != "" && cur.Assignee == r.Actor {
+		assignee = r.Actor
+	}
+	return runLabel, assignee
 }
 
 // gcDoneShown reads the comments of the bead of r, a landing ref gcVerdict
@@ -593,7 +635,7 @@ func (e *Env) gcDoneShown(ctx context.Context, r lock.Ref) (string, error) {
 // holdsClaim reports whether cur carries ref r's claim: r's run: label, or
 // r's actor as its assignee.
 func holdsClaim(cur *ledger.Issue, r lock.Ref) bool {
-	return cur.HasLabel("run:"+r.Run) || (cur.Assignee != "" && cur.Assignee == r.Actor)
+	return (r.Run != "" && cur.HasLabel("run:"+r.Run)) || (cur.Assignee != "" && cur.Assignee == r.Actor)
 }
 
 // parkedStatus reports whether status is one a person parks a held bead
@@ -604,14 +646,16 @@ func parkedStatus(status string) bool {
 }
 
 // parkedClaim reports whether cur, blocked or deferred, still carries ref
-// r's claim: a held bead a person parked. It is still held, released by its
-// holder, though it is outside the in-progress list stale and status read
+// r's run: label: a held bead a person parked. It is still held, released by
+// its holder, though it is outside the in-progress list stale and status read
 // claims from. gc keeps its ref, and stale and status list it as parked, not
-// as an orphan, by this one rule. A bead in any other status (open, say,
-// after a plain bd close and reopen) is not parked: its old ref is an orphan,
-// which gc deletes only after its work-evidence checks.
+// as an orphan, by this one rule. Only the run: label counts: the ref's actor
+// as assignee alone does not show that the run that wrote the ref still
+// holds the bead, so such a bead is an orphan like one in any other status
+// (open, say, after a plain bd close and reopen), which gc deletes only after
+// its work-evidence checks, clearing that assignee with it (orphanDisplay).
 func parkedClaim(cur *ledger.Issue, r lock.Ref) bool {
-	return parkedStatus(cur.Status) && holdsClaim(cur, r)
+	return parkedStatus(cur.Status) && r.Run != "" && cur.HasLabel("run:"+r.Run)
 }
 
 // bdNoIssue is bd's --json error for an id with no bead (bd 1.3.x and the
@@ -728,7 +772,61 @@ func (e *Env) gcOne(ctx context.Context, c gcCandidate, g *GCRef, warnings *[]st
 		}
 		g.Label = labelLanding
 	}
+	if again.runLabel != "" || again.assignee != "" {
+		run, who, err := e.gcUnclaim(dctx, id, c.ref)
+		if err != nil && run == "" && who == "" { // the read failed: name what the read under the lock found
+			run, who = again.runLabel, again.assignee
+		}
+		g.RunLabel, g.Assignee = run, who
+		if err != nil {
+			// The ref is gone, so no later gc finds the bead: the entry names
+			// what stayed (run_label, assignee) for a person to clear.
+			g.Detail = "the ref is deleted, but the claim display its run_label and assignee name stayed on the bead, and no later gc will find it: take them off by hand with bd update (PROCESS.md, List what is stuck): " + lock.Scrub(err.Error())
+			return gcLost, err
+		}
+	}
 	return gcDeleted, nil
+}
+
+// gcUnclaim takes the claim display of ref r, whose orphan ref gc deleted,
+// off its bead on this machine's ledger: r's run: label, and the assignee
+// when it is r's actor (orphanDisplay). Still under the bead's lock, it reads
+// the bead once more first, since the re-check and the delete take time and
+// a plain bd claim takes no bops lock: a bead claimed meanwhile (in progress)
+// or assigned to someone else keeps its display, and a bead deleted since
+// needs nothing. It returns what it took off; when the write fails, what it
+// meant to; when the read fails, nothing, and gcOne names what its own read
+// under the lock found. GC pushes the ledger once its
+// deletes are done. A plain bd claim between that read and the write, by the
+// same actor on this clone, would lose its assignee (not its run: label): a
+// window of one bd call, accepted as gc's lease does not cover the ledger.
+func (e *Env) gcUnclaim(ctx context.Context, id string, r lock.Ref) (runLabel, assignee string, err error) {
+	cur, err := e.show(ctx, id)
+	switch {
+	case err != nil && beadMissing(err): // deleted since: nothing left to clear
+		e.event("gc", id, "unclaim", eventDeferred, r.SHA, nil)
+		return "", "", nil
+	case err != nil:
+		return "", "", err
+	}
+	runLabel, assignee = orphanDisplay(cur, r)
+	if runLabel == "" && assignee == "" {
+		e.event("gc", id, "unclaim", eventDeferred, r.SHA, nil)
+		return "", "", nil
+	}
+	args := []string{"update", id}
+	if assignee != "" {
+		args = append(args, "--assignee", "")
+	}
+	if runLabel != "" {
+		args = append(args, "--remove-label", csvField(runLabel))
+	}
+	if _, err := e.BD.Run(ctx, args...); err != nil {
+		e.event("gc", id, "unclaim", "failed", r.SHA, err)
+		return runLabel, assignee, err
+	}
+	e.event("gc", id, "unclaim", "cleared", r.SHA, nil)
+	return runLabel, assignee, nil
 }
 
 // gcUnlabel takes bops:landing off bead id on this machine's ledger; GC

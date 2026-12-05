@@ -508,9 +508,9 @@ Agents: preview only. The MCP tool is served read-only, without `--enable-writes
 
 Preconditions: the claim lock is on (lock.mode is not none); a Dolt remote on the lock remote's repository (not with --dry-run).
 
-Never: delete the ref of an orphan, or of a closed bead whose ref is newer than its last ledger change, when the bead shows work as reap reads it (needs-land, a merge request on the bead, a live hold of this clone, a branch naming the bead, or a merge request the forge finds); it is listed under kept with what was found, and the check is repeated under the bead lock on a fresh branch listing before the delete (a real run asks the forge only then, once per ref), delete such a ref when the forge search fails, takes longer than 20 s, or returns a full page without a match (kept as forge unanswered; a failed or timed-out search also warns, naming --forge none; a lock remote URL naming no repository the forge can search is kept as forge cannot search, warning to fix the URL), when its evidence cannot be read (kept, saying so), or when the branches cannot be listed (listed under failed), delete a ref whose bead is not closed and carries a claim by the ref's run or actor (in progress, or parked blocked or deferred; a parked one is listed under kept), or the orphan ref of a bead in another status that carries that claim and changed within stale_minutes (plus 15 minutes of skew) or whose updated_at is unreadable or ahead of this clock (listed under kept), or a landing ref of a bead in progress (sweep's), delete the landing ref of a bead neither closed nor in progress and without bops:landing (closed by hand and reopened: why reopened) unless the bead's comments show the ref's run's release --reason done, written no earlier than the ref less 15 minutes; one without it is listed under kept, as its landing's ledger write may be pending, and one whose comments cannot be read under failed, take bops:landing off a bead in progress (sweep's), or off one that is not unless its comments show the release --reason done that wrote it: with a landing ref, the ref's run's, written no earlier than the ref less 15 minutes (why landed, or closed for a closed bead; without it the ref and the label are kept, but a closed bead's ref is deleted all the same, its label taken off only when the bead's last bops:released is a done one, as for no claim ref); with no claim ref, the bead's last bops:released (why landed, state empty; one whose last is another reason is listed under kept), delete an orphan younger than stale_minutes, or a closed bead's ref younger than stale_minutes written later than 15 minutes before the bead's last ledger change (a claim whose ledger write may be pending, allowing for clock skew); the latter is listed under kept, delete anything when the ledger pull or the ref fetch fails, delete a ref a hold of this clone names, or whose bead changed since gc read it (re-read from the ledger as pulled, under the bead lock; listed under kept), delete a ref re-taken since gc read it (the delete leases the sha it read; listed under failed), wait for a bead another bops process on this machine is working on (listed under failed), delete or keep a ref whose bead could not be read, or that the command's time ran out before judging (listed under failed), write the ledger but to take bops:landing off, re-checked under the bead lock (bead, comments and, with no ref, the claim ref on the remote), and pushed once after the deletes (a failed push is the run's error; bops sync publishes it).
+Never: delete the ref of an orphan, or of a closed bead whose ref is newer than its last ledger change, when the bead shows work as reap reads it (needs-land, a merge request on the bead, a live hold of this clone, a branch naming the bead, or a merge request the forge finds); it is listed under kept with what was found, and the check is repeated under the bead lock on a fresh branch listing before the delete (a real run asks the forge only then, once per ref), delete such a ref when the forge search fails, takes longer than 20 s, or returns a full page without a match (kept as forge unanswered; a failed or timed-out search also warns, naming --forge none; a lock remote URL naming no repository the forge can search is kept as forge cannot search, warning to fix the URL), when its evidence cannot be read (kept, saying so), or when the branches cannot be listed (listed under failed), delete a ref whose bead is not closed and is in progress with a claim by the ref's run or actor, or parked blocked or deferred with the ref's run: label (the actor as assignee alone is no parked claim; a parked one is listed under kept), or the orphan ref of a bead in another status that carries the run's label or the actor as assignee and changed within stale_minutes (plus 15 minutes of skew) or whose updated_at is unreadable or ahead of this clock (listed under kept), or a landing ref of a bead in progress (sweep's), delete the landing ref of a bead neither closed nor in progress and without bops:landing (closed by hand and reopened: why reopened) unless the bead's comments show the ref's run's release --reason done, written no earlier than the ref less 15 minutes; one without it is listed under kept, as its landing's ledger write may be pending, and one whose comments cannot be read under failed, take bops:landing off a bead in progress (sweep's), or off one that is not unless its comments show the release --reason done that wrote it: with a landing ref, the ref's run's, written no earlier than the ref less 15 minutes (why landed, or closed for a closed bead; without it the ref and the label are kept, but a closed bead's ref is deleted all the same, its label taken off only when the bead's last bops:released is a done one, as for no claim ref); with no claim ref, the bead's last bops:released (why landed, state empty; one whose last is another reason is listed under kept), delete an orphan younger than stale_minutes, or a closed bead's ref younger than stale_minutes written later than 15 minutes before the bead's last ledger change (a claim whose ledger write may be pending, allowing for clock skew); the latter is listed under kept, delete anything when the ledger pull or the ref fetch fails, delete a ref a hold of this clone names, or whose bead changed since gc read it (re-read from the ledger as pulled, under the bead lock; listed under kept), delete a ref re-taken since gc read it (the delete leases the sha it read; listed under failed), wait for a bead another bops process on this machine is working on (listed under failed), delete or keep a ref whose bead could not be read, or that the command's time ran out before judging (listed under failed), write the ledger but to take bops:landing off, re-checked under the bead lock (bead, comments and, with no ref, the claim ref on the remote), or, once an orphan's ref is deleted, to take the ref's run: label off its bead and clear an assignee equal to the ref's actor, only while the bead, read again under the bead lock, is not in progress (one claimed meanwhile, or assigned to someone else, keeps its display; a write that fails lists it under failed); pushed once after the deletes (a failed push is the run's error; bops sync publishes it).
 
-Wraps: `bd dolt pull (not with --dry-run)`, `git fetch --prune refs/bops/claims/* (not with --dry-run; stale's copy otherwise)`, `stale --all-machines`, `bd show <id> --json (each ref's bead; again under the bead lock)`, `bd comments <id> --json (a reopened bead's landing ref, or a bead with bops:landing: the done release; again under the bead lock)`, `bd list --label bops:landing --all --limit 0 --json (beads carrying the label with no claim ref)`, `git ls-remote (a bead with bops:landing and no claim ref: none written since, under the bead lock)`, `git ls-remote --heads, git for-each-ref, git worktree list --porcelain and bd comments <id> --json (reap's work evidence, for an orphan or a closed bead whose ref is newer than its last ledger change; again under the bead lock)`, `forge search for <id> in titles and descriptions, as reap's, for such a ref with no other evidence (a preview before judging it; a real run under the bead lock only)`, `forge listing of the newest 100 merge requests, as reap's, beside such a search: once per preview; in a real run, with each search under the bead lock`, `git push (lease): delete the ref`, `bd label remove <id> bops:landing; bd dolt commit; bd dolt push (once, after the deletes)`.
+Wraps: `bd dolt pull (not with --dry-run)`, `git fetch --prune refs/bops/claims/* (not with --dry-run; stale's copy otherwise)`, `stale --all-machines`, `bd show <id> --json (each ref's bead; again under the bead lock)`, `bd comments <id> --json (a reopened bead's landing ref, or a bead with bops:landing: the done release; again under the bead lock)`, `bd list --label bops:landing --all --limit 0 --json (beads carrying the label with no claim ref)`, `git ls-remote (a bead with bops:landing and no claim ref: none written since, under the bead lock)`, `git ls-remote --heads, git for-each-ref, git worktree list --porcelain and bd comments <id> --json (reap's work evidence, for an orphan or a closed bead whose ref is newer than its last ledger change; again under the bead lock)`, `forge search for <id> in titles and descriptions, as reap's, for such a ref with no other evidence (a preview before judging it; a real run under the bead lock only)`, `forge listing of the newest 100 merge requests, as reap's, beside such a search: once per preview; in a real run, with each search under the bead lock`, `git push (lease): delete the ref`, `bd label remove <id> bops:landing; bd update <id> --assignee '' --remove-label run:<run> (an orphan's bead, after bd show <id> --json under the bead lock); bd dolt commit; bd dolt push (once, after the deletes)`.
 
 Output:
 
@@ -527,7 +527,9 @@ Output:
       "age_minutes": "int",
       "same_machine": "bool",
       "detail": "string?",
-      "label": "string? (bops:landing when gc takes that label off the bead too)"
+      "label": "string? (bops:landing when gc takes that label off the bead too)",
+      "run_label": "string? (the ref's run: label, when gc takes it off an orphan's bead that is not in progress)",
+      "assignee": "string? (the ref's actor, when gc clears it as an orphan's bead's assignee)"
     }
   ],
   "would_delete": [
@@ -541,6 +543,8 @@ Output:
       "same_machine": "bool",
       "detail": "string?",
       "label": "string? (bops:landing when gc takes that label off the bead too)",
+      "run_label": "string? (the ref's run: label, when gc takes it off an orphan's bead that is not in progress)",
+      "assignee": "string? (the ref's actor, when gc clears it as an orphan's bead's assignee)",
       "only": "string?"
     }
   ],
@@ -554,7 +558,9 @@ Output:
       "age_minutes": "int",
       "same_machine": "bool",
       "detail": "string?",
-      "label": "string? (bops:landing when gc takes that label off the bead too)"
+      "label": "string? (bops:landing when gc takes that label off the bead too)",
+      "run_label": "string? (the ref's run: label, when gc takes it off an orphan's bead that is not in progress)",
+      "assignee": "string? (the ref's actor, when gc clears it as an orphan's bead's assignee)"
     }
   ],
   "failed": [
@@ -567,7 +573,9 @@ Output:
       "age_minutes": "int",
       "same_machine": "bool",
       "detail": "string?",
-      "label": "string? (bops:landing when gc takes that label off the bead too)"
+      "label": "string? (bops:landing when gc takes that label off the bead too)",
+      "run_label": "string? (the ref's run: label, when gc takes it off an orphan's bead that is not in progress)",
+      "assignee": "string? (the ref's actor, when gc clears it as an orphan's bead's assignee)"
     }
   ],
   "skipped": [
@@ -580,7 +588,9 @@ Output:
       "age_minutes": "int",
       "same_machine": "bool",
       "detail": "string?",
-      "label": "string? (bops:landing when gc takes that label off the bead too)"
+      "label": "string? (bops:landing when gc takes that label off the bead too)",
+      "run_label": "string? (the ref's run: label, when gc takes it off an orphan's bead that is not in progress)",
+      "assignee": "string? (the ref's actor, when gc clears it as an orphan's bead's assignee)"
     }
   ],
   "warnings": "string[]",

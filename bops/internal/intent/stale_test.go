@@ -144,8 +144,8 @@ func TestStaleListsIdleClaimsWithTheirMachine(t *testing.T) {
 	}
 }
 
-// A held bead a person parked as blocked or deferred keeps its claim (run:
-// label or assignee) and its ref, so its old ref is listed under parked, not
+// A held bead a person parked as blocked or deferred keeps its claim (its
+// run: label) and its ref, so its old ref is listed under parked, not
 // under orphans, matching gc, which keeps it. A bead outside the in-progress
 // list without the ref's claim (x-orphan as staleWorld leaves it) or with
 // another run's claim, or a closed one, is still an orphan.
@@ -157,8 +157,9 @@ func TestStaleListsAParkedClaimAsParkedNotAnOrphan(t *testing.T) {
 	}{
 		{"blocked", "tester", []string{"run:C"}, true},
 		{"deferred", "tester", []string{"run:C"}, true},
-		{"blocked", "", []string{"run:C"}, true},         // by its run label alone
-		{"deferred", "tester", nil, true},                // by its assignee alone
+		{"blocked", "", []string{"run:C"}, true}, // by its run label alone
+		{"blocked", "tester", nil, false},        // the actor as assignee alone is no parked claim
+		{"deferred", "tester", nil, false},
 		{"blocked", "someone", []string{"run:Z"}, false}, // another claim's display
 		{"closed", "tester", []string{"run:C"}, false},   // gc deletes a closed bead's ref
 		{"open", "", nil, false},
