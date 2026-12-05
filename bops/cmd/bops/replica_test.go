@@ -17,6 +17,7 @@ import (
 
 	"github.com/extremenelson/beads-ops/bops/internal/bdx"
 	"github.com/extremenelson/beads-ops/bops/internal/ledger"
+	"github.com/extremenelson/beads-ops/bops/internal/runstate"
 )
 
 // The two-replica suite runs the built binary and the real bd against one bare
@@ -948,4 +949,132 @@ exec "$SUITE_BD" "$@"
 	if !slices.Contains(v.Labels, "from-a") || !slices.Contains(v.Labels, "from-b") {
 		t.Errorf("a fresh clone must see both labels: %+v", v)
 	}
+}
+
+// A claim whose local display write fails still holds the bead by its ref,
+// with ledger_pending set on the hold; the next sync must show the bead with
+// comments, write the display and the one bops:claimed comment it owes, and
+// clear the flag. The failure is injected at the claim's own `bd update`.
+func TestReplicaClaimDisplayFailureThenSyncRepairs(t *testing.T) {
+	a, b := replicas(t, "actor-a", "actor-b")
+	id := beads(t, a, b, 1)[0]
+	realBD, err := exec.LookPath("bd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The stub reads its paths and the bead id from the environment, so no
+	// value is pasted into shell source. A global flag placed first cannot
+	// slip the update past it.
+	stubs, marks := t.TempDir(), t.TempDir()
+	flag, updates := filepath.Join(marks, "fail"), filepath.Join(marks, "updates")
+	script := `#!/bin/sh
+case " $* " in *" update $SUITE_ID "*)
+  echo update >> "$SUITE_UPDATES"
+  if [ -e "$SUITE_FAIL" ]; then echo injected >&2; exit 1; fi;;
+esac
+exec "$SUITE_BD" "$@"
+`
+	if err := os.WriteFile(filepath.Join(stubs, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(flag, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.path = stubs
+	a.extra = []string{"SUITE_BD=" + realBD, "SUITE_ID=" + id, "SUITE_FAIL=" + flag, "SUITE_UPDATES=" + updates}
+
+	x := a.bops("claim", id)
+	run := x.str("run")
+	if x.outcome() != "claimed" || x.Out["ledger_pending"] != true || x.Exit != 0 || run == "" {
+		t.Fatalf("a claim whose display write fails must hold the bead with ledger_pending: %d %s %s", x.Exit, x.Raw, x.Err)
+	}
+	if _, err := os.Stat(updates); err != nil {
+		t.Fatalf("the failure was not injected at the claim's update: %v", err)
+	}
+	if !a.refExists(id) {
+		t.Fatal("the claim ref must exist")
+	}
+	if e, ok := a.hold(id); !ok || !e.LedgerPending {
+		t.Fatalf("the hold must record ledger_pending: %+v %v", e, ok)
+	}
+	if v := a.show(id); v.Assignee != "" || countPrefix(v.Labels, "run:") != 0 {
+		t.Fatalf("the failed write must leave no display: %+v", v)
+	}
+	if n := a.claimedComments(id, run); n != 0 {
+		t.Fatalf("the failed claim wrote %d bops:claimed comments", n)
+	}
+
+	if err := os.Remove(flag); err != nil {
+		t.Fatal(err)
+	}
+	if y := a.bops("sync"); y.Exit != 0 || y.Out["pushed"] != true {
+		t.Fatalf("sync: %d %s %s", y.Exit, y.Raw, y.Err)
+	}
+	if v := a.show(id); v.Status != "in_progress" || v.Assignee != "actor-a" || countPrefix(v.Labels, "run:") != 1 {
+		t.Errorf("display after sync: %+v", v)
+	}
+	if n := a.claimedComments(id, run); n != 1 {
+		t.Errorf("sync must write the owed claim comment once: %d", n)
+	}
+	if e, ok := a.hold(id); !ok || e.LedgerPending {
+		t.Errorf("sync must keep the hold and clear ledger_pending: %+v %v", e, ok)
+	}
+	b.must("bd", "dolt", "pull")
+	if v := b.show(id); v.Status != "in_progress" || v.Assignee != "actor-a" || countPrefix(v.Labels, "run:") != 1 {
+		t.Errorf("the repaired display was not published: %+v", v)
+	}
+	if n := b.claimedComments(id, run); n != 1 {
+		t.Errorf("the other replica must see one claim comment: %d", n)
+	}
+
+	// A second sync has nothing owed: no second comment.
+	if y := a.bops("sync"); y.Exit != 0 {
+		t.Fatalf("second sync: %d %s %s", y.Exit, y.Raw, y.Err)
+	}
+	if n := a.claimedComments(id, run); n != 1 {
+		t.Errorf("a second sync must not add a claim comment: %d", n)
+	}
+}
+
+// claimedComments counts the bead's bops:claimed comments naming run.
+func (r *replica) claimedComments(id, run string) int {
+	r.t.Helper()
+	var comments []ledger.Comment
+	if err := json.Unmarshal([]byte(r.must("bd", "comments", id, "--json")), &comments); err != nil {
+		r.t.Fatalf("comments %s: %v", id, err)
+	}
+	n := 0
+	for _, c := range comments {
+		if strings.HasPrefix(c.Text, "bops:claimed run="+run+" ") {
+			n++
+		}
+	}
+	return n
+}
+
+// hold reads id's hold from this replica's run state, from any run.
+func (r *replica) hold(id string) (runstate.Entry, bool) {
+	r.t.Helper()
+	files, err := filepath.Glob(filepath.Join(r.state, "bops", "*", "state.json"))
+	if err != nil || len(files) != 1 {
+		r.t.Fatalf("state files under %s: %v %v", r.state, files, err)
+	}
+	b, err := os.ReadFile(files[0])
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	var st struct {
+		Runs map[string]struct {
+			Held runstate.Held `json:"held"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(b, &st); err != nil {
+		r.t.Fatalf("%s: %v", files[0], err)
+	}
+	for _, run := range st.Runs {
+		if e, ok := run.Held[id]; ok {
+			return e, true
+		}
+	}
+	return runstate.Entry{}, false
 }
