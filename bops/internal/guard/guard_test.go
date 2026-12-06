@@ -3,13 +3,28 @@ package guard
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/extremenelson/beads-ops/bops"
+	"github.com/extremenelson/beads-ops/bops/internal/manifest"
 )
 
 func TestCheckRefusesRawClaims(t *testing.T) {
 	for cmd, want := range map[string]string{
-		"bd update bops-1 --claim":                      "bd update --claim",
+		"bd update bops-1 --claim":                "bd update --claim",
+		"bd update x $'--claim\\x00'":             "bd update --claim", // a NUL ends the argument
+		"bd $'\\562eclaim'":                       "bd reclaim",        // \562 keeps one byte: r
+		"cat <<$'EOF'\nx\nEOF\nbd reclaim":        "bd reclaim",        // the delimiter is EOF
+		"cat <<$\"EOF\"\nx\nEOF\nbd reclaim":      "bd reclaim",
+		"cat <<$'E\\x4fF'\nx\nEOF\nbd reclaim":    "bd reclaim", // the delimiter is decoded: EOF
+		"cat <<$'EOF\\0junk'\nx\nEOF\nbd reclaim": "bd reclaim", // a NUL ends it
+		// \c never reads past the closing quote, which bash finds first
+		"echo $'\\c'; bd reclaim":                       "bd reclaim",
+		"echo $'\\c\\\\'; bd reclaim":                   "bd reclaim",
+		"echo $'\\c\\''; bd reclaim":                    "bd reclaim",
+		"cat <<$'\\c'\nx\n\\c\nEOF\nbd reclaim":         "bd reclaim",
 		"bd update --claim bops-1":                      "bd update --claim",
 		"bd update bops-1 --claim=true --json":          "bd update --claim",
 		"bd --actor me update bops-1 --claim":           "bd update --claim",
@@ -97,7 +112,7 @@ func TestCheckAllowsEverythingElse(t *testing.T) {
 	for _, cmd := range []string{
 		"",
 		"bops claim x",
-		"bops claim --force x",
+		"bops claim --resume x",
 		"bd update x --status open",
 		"bd update x --claim=false",
 		"bd ready --json",
@@ -225,6 +240,7 @@ func TestCheckNestedHeredocsStayFast(t *testing.T) {
 		"bash heredocs in substitutions": strings.Repeat("$(bash <<E\n", 200),
 		"substitution after delimiter":   strings.Repeat("bash <<E$(\n", 200),
 		"wide body":                      nestedBodies(20, strings.Repeat("x ", 50000)),
+		"one word of $'' quotes":         "bops claim " + strings.Repeat("x$''", 250000),
 	} {
 		start := time.Now()
 		Check(cmd)
@@ -390,6 +406,9 @@ func TestCheckRefusesRealReapAndGC(t *testing.T) {
 		"bops reap --dry-run=no":                           "bops reap --dry-run=false", // a usage error, but not a preview
 		"bops reap --dry-run=$DRY":                         "bops reap --dry-run=false", // may be a preview at run time: refused, fail-closed
 		"bops gc --dry-run=\"$DRY\"":                       "bops gc --dry-run=false",
+		"bops reap $'--dry-run=false'":                     "bops reap --dry-run=false",
+		"bops reap -- x --dry-run=false":                   "bops reap --dry-run=false", // -- makes only x an operand (a usage error): refused
+		"bops gc -- x --dry-run=false":                     "bops gc --dry-run=false",
 		"bops reap --ref-sha --dry-run=false":              "bops reap --dry-run=false", // reap has no --ref-sha: a parse error, not a preview
 		"bops reap --older-than 3h --dry-run=false":        "bops reap --dry-run=false",
 		"bops reap --only b-1@01ABC,b-2 --dry-run=false":   "bops reap --dry-run=false",
@@ -458,11 +477,24 @@ func TestCheckRefusesRealReapAndGC(t *testing.T) {
 }
 
 // No refusal hands an agent a takeover of its own: claim --force, or a real
-// reap or gc, is a person's (PROCESS §12).
+// reap or gc, is a person's (PROCESS §12). A person-only argument's hint
+// names it only as what a person runs.
 func TestCheckHintsSteerNoTakeover(t *testing.T) {
-	for _, h := range []Hit{updateClaim, readyClaim, reclaim, realReap, realGC} {
-		if strings.Contains(h.Use, "--force") {
-			t.Errorf("%s: Use %q names claim --force", h.Matched, h.Use)
+	hits := []Hit{updateClaim, readyClaim, reclaim}
+	for name, c := range bopsCommands() {
+		if c.realRun != nil {
+			hits = append(hits, *c.realRun)
+		}
+		for _, an := range c.personOnly {
+			hits = append(hits, personOnlyHit(name, an, c.idArg))
+		}
+	}
+	if len(hits) < 6 { // reap, gc and claim --force
+		t.Fatalf("%d hits, want the manifest's reap, gc and claim --force too", len(hits))
+	}
+	for _, h := range hits {
+		if strings.Contains(h.Use, "--force") && !strings.Contains(h.Use, "a person") {
+			t.Errorf("%s: Use %q names claim --force for the agent", h.Matched, h.Use)
 		}
 		if strings.Contains(h.Use, "--dry-run=false") && !strings.Contains(h.Use, "hand a person") {
 			t.Errorf("%s: Use %q names a real run for the agent", h.Matched, h.Use)
@@ -470,6 +502,133 @@ func TestCheckHintsSteerNoTakeover(t *testing.T) {
 		if h.Why == "" || h.Use == "" {
 			t.Errorf("%+v: empty reason or hint", h)
 		}
+	}
+}
+
+// An argument the manifest marks agents "none" (claim --force) is a
+// person's (PROCESS §12): every spelling that sets it is refused, with the
+// person-runs-it reason, and one that leaves it false is allowed, as is
+// claim --resume (bops itself refuses resuming another actor's landing).
+func TestCheckRefusesPersonOnlyArgs(t *testing.T) {
+	for _, cmd := range []string{
+		"bops claim b-1 --force",
+		"bops claim --force b-1",
+		"bops claim b-1 --force=true",
+		"bops claim b-1 -force",
+		"bops claim b-1 -force=true",
+		"bops claim b-1 --force=1",
+		"bops claim b-1 --force=T",
+		"bops claim b-1 --force=TRUE",
+		"bops claim b-1 --force=$F",            // may be false at run time: refused, fail-closed
+		"bops claim b-1 --force=yes",           // a usage error, but not an unforced claim
+		"bops claim b-1 --force false",         // the flag package reads --force=true and an operand
+		"bops claim --force false",             // a forced claim of the bead \"false\"
+		"bops claim b-1 --force=false --force", // the last one wins
+		"bops claim b-1 --json --force",
+		"bops claim -- b-1 --force", // claim reads flags after an operand, -- included
+		"/usr/local/bin/bops claim b-1 --force",
+		"cd /repo && bops claim b-1 --force",
+		"bash -c 'bops claim b-1 --force'",
+		"eval bops claim b-1 --force",
+		"bash <<'EOF'\nbops claim b-1 --force\nEOF",
+		"echo $(bops claim b-1 --force)",
+		"go run ./cmd/bops claim b-1 --force",
+		"stdbuf -o0 bops claim b-1 --force",
+		// ANSI-C and locale quoting, decoded as the shell does
+		"bops claim b-1 $'--force'",
+		"bops claim b-1 $\"--force\"",
+		"bops claim b-1 --force$''",
+		"bops claim b-1 $'-'-force",
+		"bops $'claim' b-1 --force",
+		"bops claim b-1 $'\\x2d-force'",
+		"bops claim b-1 $'\\055-force'",
+		"bops claim b-1 $'\\u002d-force'",
+		"bops claim b-1 $'\\U0000002d-force'",
+		"bops claim b-1 $'\\55-force'",
+		"bops claim b-1 $'\\455-force'", // bash keeps one byte of an octal escape: \455 is -
+		"bops claim b-1 $'--force",      // never closes: read to the end
+		"bops claim b-1 $'--force\\0'",  // a NUL ends the argument
+		"bops claim b-1 $'--force\\x00junk'",
+		"bops claim b-1 $'--force\\u0000'",
+		"bops claim b-1 $'--force\\c@'",
+	} {
+		h, ok := Check(cmd)
+		if !ok || h.Matched != "bops claim --force" {
+			t.Errorf("Check(%q) = %+v, %v; want bops claim --force", cmd, h, ok)
+			continue
+		}
+		if !strings.Contains(h.Why, "is a person's to run, not an agent's") || !strings.Contains(h.Why, "PROCESS §12") || h.Use != "tell a person; they run bops claim <id> --force" {
+			t.Errorf("Check(%q) = %+v: want the person-runs-it rule", cmd, h)
+		}
+	}
+	for _, cmd := range []string{
+		"bops claim b-1",
+		"bops claim b-1 --force=false",
+		"bops claim b-1 -force=false",
+		"bops claim b-1 --force=0",
+		"bops claim b-1 --force=f",
+		"bops claim b-1 --force=F",
+		"bops claim b-1 --force=FALSE",
+		"bops claim b-1 --force --force=false", // the last one wins
+		"bops claim b-1 --resume",
+		"bops claim b-1 --resume=true",
+		"bops claim --next",
+		"bops claim b-1 --force --help",
+		"bops claim -h --force b-1",
+		"bops claim -- --force", // a claim of the bead \"--force\"
+		"bops claim b-1 --forced",
+		"bops claim b-1 $'--force=false'",
+		"bops claim b-1 \\$'--force'", // an escaped $: the word is $--force
+		"bops claim b-1 \\$\"--force\"",
+		"bops claim b-1 $'\\q--force'", // not an escape: \q--force
+		"bops claim b-1 $'\\cM--force'",
+		"bops claim b-1 $'--force\\x3dfalse'",
+		"echo $'bops claim b-1 --force'",
+		"bops release b-1 --force",
+		"bops note b-1 --force",
+		"echo bops claim b-1 --force",
+		"git commit -m 'refuse bops claim --force'",
+		"bops note b-1 <<'EOF'\nNEXT: a person runs bops claim b-1 --force\nEOF",
+	} {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+	}
+}
+
+// The person-only arguments and the preview-only commands are read from
+// the manifest, so one marked later is refused with no change to the guard.
+func TestCheckReadsTheManifest(t *testing.T) {
+	m, err := manifest.Parse(bops.ManifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, ok := m.Lookup("release")
+	if !ok {
+		t.Fatal("no release command")
+	}
+	rel.Args["wipe"] = manifest.Arg{Type: "bool", Default: false, Agents: "none"}
+	stale, ok := m.Lookup("stale")
+	if !ok {
+		t.Fatal("no stale command")
+	}
+	stale.Agents = "preview"
+	stale.Args["dry-run"] = manifest.Arg{Type: "bool", Default: true}
+	old := bopsCommands
+	bopsCommands = sync.OnceValue(func() map[string]bopsCmd { return commandsOf(m) })
+	t.Cleanup(func() { bopsCommands = old })
+
+	if h, ok := Check("bops release b-1 --wipe=true"); !ok || h.Matched != "bops release --wipe" || h.Use != "tell a person; they run bops release <id> --wipe" {
+		t.Errorf("release --wipe = %+v, %v; want refused as a person's", h, ok)
+	}
+	if h, ok := Check("bops stale --dry-run=false"); !ok || h.Matched != "bops stale --dry-run=false" || h.Preview != "stale" {
+		t.Errorf("stale --dry-run=false = %+v, %v; want refused as a real run", h, ok)
+	}
+	if h, ok := Check("bops sweep --dry-run=false"); ok {
+		t.Errorf("sweep --dry-run=false = %+v; want allowed (its real run may be a scheduled job's)", h)
+	}
+	if h, ok := Check("bops stale --older-than --dry-run=false"); ok { // --older-than's value, from the manifest
+		t.Errorf("stale --older-than --dry-run=false = %+v; want allowed", h)
 	}
 }
 

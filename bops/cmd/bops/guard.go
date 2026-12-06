@@ -19,7 +19,8 @@ import (
 )
 
 // GuardOut is the `guard` output: whether the command holds a raw bd claim
-// that the claim lock refuses, or a real reap or gc, a person's to run.
+// that the claim lock refuses, or a real reap or gc or a person-only
+// argument (claim --force), a person's to run.
 type GuardOut struct {
 	Refused  bool     `json:"refused"`
 	Matched  string   `json:"matched"`
@@ -41,7 +42,8 @@ type hookPayload struct {
 }
 
 // cmdGuard checks a shell command for bd update --claim, bd ready --claim,
-// bd reclaim and bops reap or gc --dry-run=false. It reads the command as
+// bd reclaim, bops reap or gc --dry-run=false and an argument the manifest
+// leaves to a person (claim --force). It reads the command as
 // text, or with --hook-json Claude Code's PreToolUse payload, and refuses
 // them while the repo's claim lock is on (reap and gc need it on anyway).
 // It fails open: whatever stops it from deciding (unreadable input or
@@ -165,8 +167,8 @@ func hasBeads(dir string) bool {
 	return err == nil && fi.IsDir()
 }
 
-// guardInspect is guard.Inspect; a test swaps in one that panics.
-var guardInspect = guard.Inspect
+// guardInspect is guard.InspectManifest; a test swaps in one that panics.
+var guardInspect = guard.InspectManifest
 
 // guardBugPrefix starts the warning for a bug in the guard.
 const guardBugPrefix = "guard bug (please report it): "
@@ -185,12 +187,13 @@ func guardBug(b *guard.Bug, v any) string {
 	return guardBugPrefix + "reading `" + textLine(b.Command) + "` panicked (" + textLine(b.Panic) + "), so that command, and any script it runs, was not checked (the rest of the line was)"
 }
 
-// guardCheck refuses a raw claim, or a real reap or gc, in cmd when the
-// worktree holding dir is a beads ledger (it, or its main checkout, has
-// .beads) whose claim lock is on. Anything else allows: no .beads (not a
-// ledger, so bd would not claim here and reap and gc fail anyway), lock.mode
-// none (where reap and gc refuse to run), or a config it cannot load, the
-// last two with a warning. A guard bug it recovered from is a warning too;
+// guardCheck refuses a raw claim, a real reap or gc, or a person-only
+// argument in cmd when the worktree holding dir is a beads ledger (it, or
+// its main checkout, has .beads) whose claim lock is on. Anything else
+// allows: no .beads (not a ledger, so bd would not claim here and reap and
+// gc fail anyway), lock.mode none (where reap and gc refuse to run, and
+// the guard refuses nothing), or a config it cannot load, the last two
+// with a warning. A guard bug it recovered from is a warning too;
 // a panic outside the per-command recovery allows the command.
 func guardCheck(m *manifest.Manifest, cmd, dir string) (out *GuardOut) {
 	out = &GuardOut{Warnings: []string{}}
@@ -200,7 +203,7 @@ func guardCheck(m *manifest.Manifest, cmd, dir string) (out *GuardOut) {
 			out.Warnings = append(out.Warnings, guardBug(nil, r))
 		}
 	}()
-	res := guardInspect(cmd)
+	res := guardInspect(m, cmd)
 	for i := range res.Bugs {
 		out.Warnings = append(out.Warnings, guardBug(&res.Bugs[i], nil))
 	}
@@ -224,9 +227,12 @@ func guardCheck(m *manifest.Manifest, cmd, dir string) (out *GuardOut) {
 		return out
 	}
 	if cfg.LockOff() {
-		if hit.Preview != "" {
+		switch {
+		case hit.Preview != "":
 			out.Warnings = append(out.Warnings, "lock.mode is none, so the command is allowed: bops "+hit.Preview+" refuses to run without the claim lock")
-		} else {
+		case hit.Arg != "":
+			out.Warnings = append(out.Warnings, "lock.mode is none, so the command is allowed: the guard refuses only while the claim lock is on, and --"+hit.Arg+" is still a person's (PROCESS §12)")
+		default:
 			out.Warnings = append(out.Warnings, lock.OffWarning)
 		}
 		return out

@@ -132,7 +132,7 @@ func Docs(m *manifest.Manifest) ([]byte, error) {
 		}
 		for _, an := range c.ArgNames() {
 			if c.Args[an].PersonOnly() {
-				fmt.Fprintf(&b, "Agents: `--%s` is a person's, at the CLI. The MCP tool does not take it and refuses `%s: true`, and the generated skills do not list it (instructions only: an agent with a shell can still type it).\n\n", an, an)
+				fmt.Fprintf(&b, "Agents: `--%s` is a person's, at the CLI. The MCP tool does not take it and refuses `%s: true`, and the generated skills do not list it. In Claude Code the opt-in guard hook refuses an agent's `--%s` (any value but false) while the claim lock is on; elsewhere an agent with a shell can still type it.\n\n", an, an, an)
 			}
 		}
 		if len(c.Preconditions) > 0 {

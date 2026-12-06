@@ -539,6 +539,17 @@ func TestManifestArgsMatchFlags(t *testing.T) {
 				if f.Name != "json" {
 					got[f.Name] = true
 				}
+				// bops guard reads which flags take a value from the
+				// manifest (every non-bool arg), so the types must agree.
+				for name, a := range c.Args {
+					if a.Flag(name) != f.Name {
+						continue
+					}
+					bf, ok := f.Value.(interface{ IsBoolFlag() bool })
+					if isBool := ok && bf.IsBoolFlag(); isBool != (a.Type == "bool") {
+						t.Errorf("%s: --%s is bool %v in the command, but the manifest types it %q", c.Name, f.Name, isBool, a.Type)
+					}
+				}
 			})
 		}
 		for name := range want {
