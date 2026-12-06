@@ -1,19 +1,22 @@
 // Package guard finds, in a shell command, raw bd claims (`bd update
 // --claim`, `bd ready --claim` and `bd reclaim`), which ignore the bops claim
-// lock, and real runs of `bops reap` and `bops gc` (`--dry-run=false`), which
-// PROCESS §12 leaves to a person: an agent only previews them. On a ledger
+// lock, and what PROCESS §12 leaves to a person: real runs of `bops reap`
+// and `bops gc` (`--dry-run=false`), which an agent only previews, and any
+// argument commands.json marks agents "none" (`bops claim --force`). On a ledger
 // whose lock is on, `bops guard` refuses each before the harness runs the
 // command (SPEC.md §8).
 //
 // It reads the command the way a shell splits it into simple commands, well
-// enough for what an agent types: quotes, escapes, `;`, `&&`, `||`, `|`,
-// subshells, command substitution, arithmetic expansion, leading
-// assignments and wrappers such as env, command and timeout, `sh -c` and
-// eval. A heredoc or here-string body is data, except where a shell runs it:
-// a body on the stdin of a shell with no -c (`bash <<EOF`, `sh -s <<EOF`,
-// `cat <<EOF | sh`, `sudo -s <<EOF`) is read as a script, and command
-// substitutions in an unquoted heredoc body are read wherever it is. It does
-// not expand variables or aliases, or read sourced scripts, script files, a
+// enough for what an agent types: quotes ($'...' and $"..." too), escapes,
+// `;`, `&&`, `||`, `|`, subshells, command substitution, arithmetic
+// expansion, leading assignments and wrappers such as env, command and
+// timeout, `sh -c` and eval. A heredoc or here-string body is data, except
+// where a shell runs it: a body on the stdin of a shell with no -c (`bash
+// <<EOF`, `sh -s <<EOF`, `cat <<EOF | sh`, `sudo -s <<EOF`) is read as a
+// script, and command substitutions in an unquoted heredoc body are read
+// wherever it is. It does
+// not expand variables, aliases or brace lists, or read sourced scripts,
+// script files, a program that runs bops itself (the Clojure binding), a
 // script a substitution builds (`bash -c "$(cat <<EOF ...)"`, `(cat <<EOF)
 // | sh`), one another program pipes in (`echo ... | sh`) or a heredoc on a
 // group (`{ sh; } <<EOF`), so a claim or real run spelled through one is not
@@ -25,40 +28,44 @@
 package guard
 
 import (
+	"bytes"
 	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"unicode"
+
+	"github.com/extremenelson/beads-ops/bops"
+	"github.com/extremenelson/beads-ops/bops/internal/manifest"
 )
 
-// Hit is a raw claim, or a real reap or gc, the command would run.
+// Hit is a raw claim, a real reap or gc, or a person-only argument (claim
+// --force) the command would run.
 type Hit struct {
-	Matched string // bd update --claim | bd ready --claim | bd reclaim | bops reap --dry-run=false | bops gc --dry-run=false
+	Matched string // bd update --claim | bd ready --claim | bd reclaim | bops reap --dry-run=false | bops gc --dry-run=false | bops claim --force (an agents "none" argument)
 	Why     string // why it is refused, after the matched command
 	Use     string // what to run instead
 	Preview string // reap or gc: the preview-only command whose real run this is
+	Arg     string // claim --force: the person-only argument (agents "none")
 }
 
-const (
-	ignoresLock = "ignores the bops claim lock (it claims on this replica only)"
-	personsRun  = "is a person's to run, not an agent's: agents only preview reap and gc (PROCESS §12)"
-)
+const ignoresLock = "ignores the bops claim lock (it claims on this replica only)"
 
 // No Use hands an agent a takeover (claim --force, a real reap or gc): each
-// is a person's decision (PROCESS §12).
+// is a person's decision (PROCESS §12). The bops hits come from the
+// manifest (commandsOf); for a real run, bops guard spells out the command
+// to hand over (gen.RealRun), as the MCP refusal does.
 var (
-	updateClaim = Hit{"bd update --claim", ignoresLock, "bops claim <id>; a claim someone else holds, even a stale one, is a person's to take over", ""}
-	readyClaim  = Hit{"bd ready --claim", ignoresLock, "bops next, then bops claim <id>", ""}
-	reclaim     = Hit{"bd reclaim", ignoresLock, "bops stale or bops reap (a preview) to list idle claims, and leave releasing them to a person", ""}
-	// bops guard spells out the real-run command to hand over from the
-	// manifest (gen.RealRun), as the MCP refusal does.
-	realReap = Hit{"bops reap --dry-run=false", personsRun, "bops reap (a preview), then hand a person the real-run command it lists", "reap"}
-	realGC   = Hit{"bops gc --dry-run=false", personsRun, "bops gc (a preview), then hand a person the real-run command it lists", "gc"}
+	updateClaim = Hit{"bd update --claim", ignoresLock, "bops claim <id>; a claim someone else holds, even a stale one, is a person's to take over", "", ""}
+	readyClaim  = Hit{"bd ready --claim", ignoresLock, "bops next, then bops claim <id>", "", ""}
+	reclaim     = Hit{"bd reclaim", ignoresLock, "bops stale or bops reap (a preview) to list idle claims, and leave releasing them to a person", "", ""}
 )
 
-// Check returns the first raw claim, or real reap or gc, in cmd, or false
-// when it has none. It drops the guard bugs Inspect reports; bops guard
-// calls Inspect.
+// Check returns the first raw claim, real reap or gc, or person-only
+// argument in cmd, or false when it has none. It drops the guard bugs
+// Inspect reports; bops guard calls InspectManifest.
 func Check(cmd string) (Hit, bool) {
 	r := Inspect(cmd)
 	return r.Hit, r.Found
@@ -102,7 +109,17 @@ const (
 // commands counts as no hit for that text (the whole line, or one script),
 // since its commands are not known.
 func Inspect(cmd string) Result {
-	b := &budget{left: max(minWork, workPerByte*len(cmd))}
+	return inspect(cmd, bopsCommands())
+}
+
+// InspectManifest is Inspect, reading the bops rules from m (the manifest
+// the caller already parsed) rather than the embedded one.
+func InspectManifest(m *manifest.Manifest, cmd string) Result {
+	return inspect(cmd, commandsOf(m))
+}
+
+func inspect(cmd string, cmds map[string]bopsCmd) Result {
+	b := &budget{left: max(minWork, workPerByte*len(cmd)), cmds: cmds}
 	h, ok := check([]rune(cmd), 0, b)
 	return Result{Hit: h, Found: ok, Bugs: b.bugs}
 }
@@ -118,11 +135,12 @@ const (
 	minWork     = 1 << 16
 )
 
-// budget is one Inspect call's state: the work it has left, and the guard
-// bugs it recovered from.
+// budget is one Inspect call's state: the work it has left, the guard bugs
+// it recovered from, and the bops rules it reads commands by.
 type budget struct {
 	left int
 	bugs []Bug
+	cmds map[string]bopsCmd // the bops rules, from the manifest
 }
 
 // bugQuote caps how much of a command, or of a panic's text, a Bug quotes,
@@ -384,7 +402,7 @@ func checkWords(w []string, stdin []rune, depth int, b *budget) (Hit, bool) {
 		}
 		if prog == "go" { // go run ./cmd/bops reap ..., go -C bops run ./cmd/bops ...
 			if args, ok := goRunBops(w[i+1:]); ok {
-				return checkBops(args)
+				return checkBops(args, b.cmds)
 			}
 			return Hit{}, false
 		}
@@ -392,7 +410,7 @@ func checkWords(w []string, stdin []rune, depth int, b *budget) (Hit, bool) {
 		case "bd":
 			return checkBD(w[i+1:])
 		case "bops":
-			return checkBops(w[i+1:])
+			return checkBops(w[i+1:], b.cmds)
 		}
 		return Hit{}, false
 	}
@@ -516,7 +534,7 @@ var goRunValued = map[string]bool{"-C": true, "-o": true, "-p": true, "-asmflags
 // command, it returns the arguments go run passes it. The package counts
 // when its last path element, any @version dropped, is bops, or when it is
 // . or .go files, whose directory is not known: checkBops then still needs
-// reap or gc as the first argument.
+// a bops command as the first argument.
 func goRunBops(args []string) ([]string, bool) {
 	for len(args) > 0 { // -C dir, -C=dir, --C dir, --C=dir
 		c := strings.TrimPrefix(strings.TrimPrefix(args[0], "-"), "-")
@@ -562,44 +580,114 @@ func goRunBops(args []string) ([]string, bool) {
 	return nil, false
 }
 
-// bopsValued are, per command, the flags of bops reap and gc that take a
-// value, which the flag package reads from the next word when it has no =.
-// A flag the command does not define fails its parse, so it is not one.
-var bopsValued = map[string]map[string]bool{
-	"reap": {"older-than": true, "only": true, "forge": true},
-	"gc":   {"only": true, "ref-sha": true, "forge": true},
+// bopsCmd is what checkBops needs to know of one bops command, read from
+// the manifest (commands.json), so an argument or command marked later is
+// covered without a change here.
+type bopsCmd struct {
+	valued     map[string]bool // flags that take a value: every non-bool argument with a flag
+	personOnly []string        // arguments marked agents "none", sorted (all bools, as the manifest requires)
+	idArg      bool            // the command takes a bead id
+	realRun    *Hit            // agents "preview": its real run is refused, unless excluded
 }
 
-// checkBops reads bops's arguments: a real run of reap or gc is a hit. The
-// subcommand is the first word (bops has no global flags). The flags are
-// read as Go's flag package reads them, the last --dry-run winning. It
-// differs in three ways, each refusing more, never a literal preview: it
-// reads on past an operand (a usage error); any --dry-run= value but a true
-// one (strconv.ParseBool) is a real run, as the MCP tool reads it, so an
-// unexpanded variable (--dry-run=$DRY), which may be a preview at run time,
-// is refused; and --dry-run followed by a false word (`--dry-run false`,
-// which the flag package reads as --dry-run=true and an operand, a usage
-// error) is a real run, since it is one in intent. The min_bops gate
-// (gateKind) reads the same values but no precedence: any false --dry-run
-// makes it a write. A call asking for help runs nothing.
-func checkBops(args []string) (Hit, bool) {
+// realRunAllowed are the preview-only commands whose real run the guard
+// does not refuse: sweep's may be a scheduled job's or orchestrator's, at
+// the CLI (PROCESS §12).
+var realRunAllowed = map[string]bool{"sweep": true}
+
+// bopsCommands reads the embedded manifest once, for Check and Inspect;
+// bops guard passes the manifest it already parsed (InspectManifest). The
+// binary refuses to run with an invalid one, so this cannot fail where it
+// matters; if it did, no bops command would be a hit (the guard fails open).
+var bopsCommands = sync.OnceValue(func() map[string]bopsCmd {
+	m, err := manifest.Parse(bops.ManifestJSON)
+	if err != nil {
+		return nil
+	}
+	return commandsOf(m)
+})
+
+// commandsOf builds checkBops's table from m.
+func commandsOf(m *manifest.Manifest) map[string]bopsCmd {
+	out := map[string]bopsCmd{}
+	for i := range m.Commands {
+		c := &m.Commands[i]
+		bc := bopsCmd{valued: map[string]bool{}}
+		for _, an := range c.ArgNames() {
+			a := c.Args[an]
+			if an == "id" {
+				bc.idArg = true
+			}
+			if f := a.Flag(an); f != "" && a.Type != "bool" {
+				bc.valued[f] = true
+			}
+			if a.PersonOnly() {
+				bc.personOnly = append(bc.personOnly, an)
+			}
+		}
+		if c.PreviewOnly() && !realRunAllowed[c.Name] {
+			bc.realRun = &Hit{
+				Matched: "bops " + c.Name + " --dry-run=false",
+				Why:     "is a person's to run, not an agent's: agents only preview " + c.Name + " (PROCESS §12)",
+				Use:     "bops " + c.Name + " (a preview), then hand a person the real-run command it lists",
+				Preview: c.Name,
+			}
+		}
+		out[c.Name] = bc
+	}
+	return out
+}
+
+// personOnlyHit is the refusal of an agent passing argument an of command
+// name, which the manifest leaves to a person (agents "none").
+func personOnlyHit(name, an string, idArg bool) Hit {
+	run := "bops " + name
+	if idArg {
+		run += " <id>"
+	}
+	return Hit{
+		Matched: "bops " + name + " --" + an,
+		Why:     "is a person's to run, not an agent's: agents never pass --" + an + " (PROCESS §12)",
+		Use:     "tell a person; they run " + run + " --" + an,
+		Arg:     an,
+	}
+}
+
+// checkBops reads bops's arguments. Two things are hits, both a person's
+// to run (PROCESS §12): an argument the manifest marks agents "none" (claim
+// --force) set true, and a real run of a command it marks agents "preview"
+// (reap, gc; not sweep, see realRunAllowed). The subcommand is the first
+// word (bops has no global flags). The flags are read as Go's flag package
+// reads them, the last of each winning, with the manifest saying which
+// take a value. It differs in ways that each refuse more, never a literal
+// preview or an unforced claim: it reads on past an operand (a usage error
+// for reap and gc; claim reads flags after its id); `--` makes only the
+// next word an operand, as claim's parse does (for reap and gc the rest is
+// a usage error); any value but one strconv.ParseBool reads (true for
+// --dry-run, false for a person-only flag) counts, as the MCP tool reads
+// it, so an unexpanded variable (--dry-run=$DRY, --force=$F), which may be
+// harmless at run time, is refused; --dry-run followed by a false word
+// (`--dry-run false`, which the flag package reads as --dry-run=true and an
+// operand, a usage error) is a real run, since it is one in intent; and a
+// person-only flag followed by a false word (`--force false`) is set, as
+// the flag package reads it. The min_bops gate (gateKind) reads the same
+// values but no precedence: any false --dry-run makes it a write. A call
+// asking for help runs nothing.
+func checkBops(args []string, cmds map[string]bopsCmd) (Hit, bool) {
 	if len(args) == 0 {
 		return Hit{}, false
 	}
-	var hit Hit
-	switch args[0] {
-	case "reap":
-		hit = realReap
-	case "gc":
-		hit = realGC
-	default:
+	c, ok := cmds[args[0]]
+	if !ok {
 		return Hit{}, false
 	}
 	real := false
+	set := map[string]bool{} // person-only flags, by the last value given
 	for i := 1; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			break
+			i++ // the next word is an operand
+			continue
 		}
 		name, ok := strings.CutPrefix(a, "--")
 		if !ok {
@@ -612,12 +700,16 @@ func checkBops(args []string) (Hit, bool) {
 		switch {
 		case name == "h" || name == "help":
 			return Hit{}, false
-		case bopsValued[args[0]][name] && !hasVal:
+		case c.valued[name] && !hasVal:
 			i++ // its value, whatever it looks like
-		case name == "dry-run" && hasVal:
+		case slices.Contains(c.personOnly, name):
+			b, err := strconv.ParseBool(val)
+			set[name] = !hasVal || err != nil || b
+		case c.realRun == nil || name != "dry-run": // any other flag
+		case hasVal:
 			b, err := strconv.ParseBool(val)
 			real = err != nil || !b
-		case name == "dry-run":
+		default:
 			real = false
 			if i+1 < len(args) {
 				if b, err := strconv.ParseBool(args[i+1]); err == nil && !b {
@@ -627,8 +719,13 @@ func checkBops(args []string) (Hit, bool) {
 			}
 		}
 	}
+	for _, an := range c.personOnly {
+		if set[an] {
+			return personOnlyHit(args[0], an, c.idArg), true
+		}
+	}
 	if real {
-		return hit, true
+		return *c.realRun, true
 	}
 	return Hit{}, false
 }
@@ -697,7 +794,7 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 		cmd      *simpleCmd // the command being read, once a heredoc names it
 		pipeFrom *simpleCmd // the command whose | waits for its next stage
 		words    []string
-		cur      strings.Builder
+		cur      bytes.Buffer
 		inWord   bool
 		raw      rune      // the last rune written unquoted, 0 after quoted text
 		heredocs []heredoc // pending: their bodies start at the next newline
@@ -737,6 +834,9 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 		inWord = true
 		raw = c
 	}
+	dropDollar := func() { // the $ before $'...' or $"..." is not part of the word
+		cur.Truncate(cur.Len() - 1) // one byte: raw == '$' means it was the last write
+	}
 	isHeredoc := func(i int) bool { // << but not <<<
 		return r[i] == '<' && i+1 < len(r) && r[i+1] == '<' && (i+2 >= len(r) || r[i+2] != '<')
 	}
@@ -753,7 +853,13 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			i++
 			if r[i] != '\n' { // a line continuation joins lines
 				write(r[i])
+				raw = 0 // an escaped rune starts nothing: \$'x' is $ and x
 			}
+		case c == '\'' && raw == '$': // $'...': ANSI-C quoting, its escapes decoded
+			dropDollar()
+			i = ansiC(r, i+1, &cur)
+			inWord = true
+			raw = 0
 		case c == '\'':
 			inWord = true
 			for i++; i < len(r) && r[i] != '\''; i++ {
@@ -761,6 +867,9 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			}
 			raw = 0
 		case c == '"':
+			if raw == '$' { // $"...": locale quoting, read as "..."
+				dropDollar()
+			}
 			inWord = true
 			for i++; i < len(r) && r[i] != '"'; i++ {
 				if r[i] == '\\' && i+1 < len(r) && strings.ContainsRune("\"\\$`", r[i+1]) {
@@ -836,8 +945,15 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			}
 			var d strings.Builder // the delimiter word, quotes removed
 			for i < len(r) && !strings.ContainsRune(" \t\n;&|()<>", r[i]) {
-				switch q := r[i]; q {
-				case '\'', '"':
+				switch q := r[i]; {
+				case q == '$' && i+1 < len(r) && r[i+1] == '\'': // $'EOF': ANSI-C quoted
+					h.quoted = true
+					var b bytes.Buffer
+					i = ansiC(r, i+2, &b) + 1
+					d.Write(b.Bytes())
+				case q == '$' && i+1 < len(r) && r[i+1] == '"': // $"EOF": read as "EOF"
+					i++
+				case q == '\'' || q == '"':
 					h.quoted = true
 					for i++; i < len(r) && r[i] != q && r[i] != '\n'; i++ {
 						d.WriteRune(r[i])
@@ -845,7 +961,7 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 					if i < len(r) && r[i] == q {
 						i++
 					}
-				case '\\':
+				case q == '\\':
 					h.quoted = true
 					if i++; i < len(r) && r[i] != '\n' {
 						d.WriteRune(r[i])
@@ -912,6 +1028,102 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 		endCmd()
 	}
 	return cmds, len(r)
+}
+
+// ansiC reads the body of $'...' from r[i], writing its text to cur with
+// the escapes bash decodes there (\n, \t, \', \\, \cX, \xHH, \NNN, \uHHHH,
+// ...), and returns the index of the closing quote (len(r) when it never
+// closes). As bash does, it first finds that quote, a backslash escaping
+// the one rune after it, and only then decodes what lies between, so no
+// escape reads past it. A decoded NUL ends the text, as in bash (an
+// argument is a C string anyway); zsh's eval keeps what follows it, which
+// is not read.
+func ansiC(r []rune, i int, cur *bytes.Buffer) int {
+	end := i
+	for end < len(r) && r[end] != '\'' {
+		if r[end] == '\\' && end+1 < len(r) {
+			end++
+		}
+		end++
+	}
+	s := r[i:end]
+	simple := map[rune]rune{'a': '\a', 'b': '\b', 'e': 0x1b, 'E': 0x1b, 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', 'v': '\v', '\\': '\\', '\'': '\'', '"': '"', '?': '?'}
+	digits := func(j, n, base int) (rune, int) { // up to n digits in base from s[j]
+		v, k := 0, j
+		for ; k < len(s) && k-j < n; k++ {
+			d, err := strconv.ParseInt(string(s[k]), base, 8)
+			if err != nil {
+				break
+			}
+			v = v*base + int(d)
+		}
+		return rune(v), k
+	}
+	cut := false // a NUL was decoded: write nothing more
+	put := func(c rune, raw bool) {
+		if c == 0 {
+			cut = true
+		}
+		switch {
+		case cut:
+		case raw: // \xHH and \NNN are one byte, not a code point
+			cur.WriteByte(byte(c))
+		default:
+			cur.WriteRune(c)
+		}
+	}
+	for j := 0; j < len(s); j++ {
+		if s[j] != '\\' || j+1 >= len(s) {
+			put(s[j], false)
+			continue
+		}
+		e := s[j+1]
+		if v, ok := simple[e]; ok {
+			put(v, false)
+			j++
+			continue
+		}
+		if e == 'c' { // \cX: control-X (\c? is DEL, \c@ NUL); \c\\ is one X
+			if j+2 >= len(s) { // nothing left before the quote: kept as is
+				put('\\', false)
+				put('c', false)
+				j++
+				continue
+			}
+			x, k := unicode.ToUpper(s[j+2]), j+2
+			if x == '\\' && k+1 < len(s) && s[k+1] == '\\' {
+				k++
+			}
+			if x == '?' {
+				put(0x7f, false)
+			} else {
+				put(x&0x1f, false)
+			}
+			j = k
+			continue
+		}
+		n, base, from := 0, 16, j+2
+		switch e {
+		case 'x':
+			n = 2
+		case 'u':
+			n = 4
+		case 'U':
+			n = 8
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			n, base, from = 3, 8, j+1
+		}
+		if v, k := digits(from, n, base); n > 0 && k > from {
+			if base == 8 {
+				v &= 0xff // bash keeps one byte: \562 is r
+			}
+			put(v, e != 'u' && e != 'U')
+			j = k - 1
+			continue
+		}
+		put('\\', false) // not an escape: kept as is
+	}
+	return end
 }
 
 // substitutions returns the commands of each $( ) and ` ` in r, text that

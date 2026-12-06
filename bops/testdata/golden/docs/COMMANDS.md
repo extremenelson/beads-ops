@@ -20,7 +20,7 @@ Exit codes: **0** = done, or a read's verdict; **1** = could not run: remote or 
 | `lint` | Is this bead workable? | read |
 | `sync` | Pull, heartbeat, push — with the one retry | write |
 | `session-start` | Orient a fresh agent session | read+sync |
-| `guard` | Refuse a raw bd claim, or a real reap or gc, before it runs | read |
+| `guard` | Refuse a raw bd claim, a real reap or gc, or claim --force before it runs | read |
 | `doctor` | Can the claim lock work against its remote (lock.remote, default origin)? | read |
 | `gates` | What is blocking this bead's path? | read |
 | `deps` | Blockers, dependents, longest path | read |
@@ -78,7 +78,7 @@ Take this bead for this run
 | `--next` | bool | `false` | No id: claim a workable bead in next's order, beads it ranks alike rotated per run, trying the next on lost (re-running next), refused, ref_contention or a bead bd cannot show (at most 5 tries, while 30s of budget is left; skipped lists them). Refused, naming them, when the run already holds a bead. |
 | `--resume` | bool | `false` | Take back a landing bead for PR rework, or your own held bead from another machine. Only the ref's actor can. |
 
-Agents: `--force` is a person's, at the CLI. The MCP tool does not take it and refuses `force: true`, and the generated skills do not list it (instructions only: an agent with a shell can still type it).
+Agents: `--force` is a person's, at the CLI. The MCP tool does not take it and refuses `force: true`, and the generated skills do not list it. In Claude Code the opt-in guard hook refuses an agent's `--force` (any value but false) while the claim lock is on; elsewhere an agent with a shell can still type it.
 
 Preconditions: an id, or --next and no id (--next takes neither --force nor --resume, and is refused while the run holds any bead); --avoid-conflicts not with --resume; assignee is empty OR --force; status in (open, ready); no run: label; no label listed in blocking_labels (config; --force skips it, and a bead this run already holds answers held); the lock remote (lock.remote, default origin) matches the Dolt remote (lock.mode ref); no other bops process on this machine is working on the bead (waits up to 10 seconds, then ref_contention); --resume: the claim ref's actor is this run's, and its state is landing, or held with a machine= that is not this machine (a held ref with no machine= is refused).
 
@@ -708,25 +708,25 @@ Output:
 
 ## `bops guard`
 
-Refuse a raw bd claim, or a real reap or gc, before it runs
+Refuse a raw bd claim, a real reap or gc, or claim --force before it runs
 
 | Arg | Type | Default | Doc |
 |---|---|---|---|
 | `--file <path>` | stdin\|file |  | The shell command to check. Without --hook-json only. |
 | `--hook-json` | bool | `false` | Read Claude Code's PreToolUse payload ({tool_name, tool_input:{command}, cwd}) on stdin instead (any tool whose input has a string command: the generated hook matches Bash|Monitor), and always exit 0: a refusal prints {hookSpecificOutput:{hookEventName:PreToolUse, permissionDecision:deny, permissionDecisionReason}}, anything else prints nothing, so the harness's own permission rules still apply. |
 
-Preconditions: refuses only in a worktree with a .beads directory, or whose main checkout has one (the worktree holding the payload cwd, else the current directory), and whose claim lock is on (lock.mode is not none; reap and gc refuse to run without it anyway); every other case allows.
+Preconditions: refuses only in a worktree with a .beads directory, or whose main checkout has one (the worktree holding the payload cwd, else the current directory), and whose claim lock is on (lock.mode is not none; reap and gc refuse to run without it anyway, and claim --force is allowed there); every other case allows.
 
 Never: run bd or touch the network: its one subprocess is git rev-parse --show-toplevel --git-common-dir, to find the worktree and its main checkout, cut off after 2 s (then the directory itself is used), refuse when it cannot decide (unreadable input or config allows the command, with a warning: it fails open; a bug in the guard, a panic, counts as no hit for the one simple command it panicked on and any script read through it (sh -c, eval, a shell's heredoc; a panic settling its stdin loses only the script a plain cat hands the next stage), the rest of the line still checked (a panic splitting the line into commands skips it all), or allows the command when it comes elsewhere, each with a warning naming the bug, on stderr with --hook-json), print an allow decision, which would skip the harness's permission prompt.
 
-Wraps: `finds bd update ... --claim, bd ready ... --claim and bd reclaim, and bops reap or bops gc (also as go run of a bops package, ., or .go files, after any go -C <dir>) with a --dry-run that is not true (--dry-run=false, =0, =f, any value strconv.ParseBool does not read as true, an unexpanded variable included, or --dry-run followed by a false word; the last --dry-run wins; a real run is a person's, PROCESS §12), in each simple command (after ;, &&, ||, |, subshells, command substitution, also inside double quotes, leading assignments and wrappers such as env, timeout and stdbuf, sh -c and eval, and the script a shell with no -c reads from a heredoc or here-string: bash <<EOF, sh -s <<EOF, cat <<EOF | sh, sudo -s <<EOF), skipping quoted text, comments, other heredoc bodies (but not the command substitutions of an unquoted one), shifts inside (( )), --help calls and a preview; variables, aliases, sourced scripts, script files and a script a substitution builds are not read; reading stops past 16 runes per input byte, allowing the rest`.
+Wraps: `finds bd update ... --claim, bd ready ... --claim and bd reclaim, and bops reap or bops gc (also as go run of a bops package, ., or .go files, after any go -C <dir>) with a --dry-run that is not true (--dry-run=false, =0, =f, any value strconv.ParseBool does not read as true, an unexpanded variable included, or --dry-run followed by a false word; the last --dry-run wins; a real run is a person's, PROCESS §12), and any argument this manifest marks agents none (claim --force) set by a value strconv.ParseBool does not read as false (--force, --force=true, -force, --force=$F, --force followed by any word; the last wins, so --force=false is allowed; a takeover is a person's, PROCESS §12), in each simple command (after ;, &&, ||, |, subshells, command substitution, also inside double quotes, leading assignments and wrappers such as env, timeout and stdbuf, sh -c and eval, and the script a shell with no -c reads from a heredoc or here-string: bash <<EOF, sh -s <<EOF, cat <<EOF | sh, sudo -s <<EOF), skipping quoted text, comments, other heredoc bodies (but not the command substitutions of an unquoted one), shifts inside (( )), --help calls and a preview; $'...' and $"..." quoting are decoded as bash does (a NUL ends $'...', though zsh's eval keeps what follows); variables, aliases, brace expansion, sourced scripts, script files, a program that runs bops itself (the Clojure binding) and a script a substitution builds are not read; reading stops past 16 runes per input byte, allowing the rest`.
 
 Output:
 
 ```json
 {
   "refused": "bool",
-  "matched": "string (what was found: bd update --claim, bd ready --claim, bd reclaim, bops reap --dry-run=false or bops gc --dry-run=false; empty when none)",
+  "matched": "string (what was found: bd update --claim, bd ready --claim, bd reclaim, bops reap --dry-run=false, bops gc --dry-run=false or bops claim --force; empty when none)",
   "use": "string (the bops command to run instead; empty unless refused)",
   "reason": "string (the refusal the agent sees; empty unless refused)",
   "warnings": "string[]"

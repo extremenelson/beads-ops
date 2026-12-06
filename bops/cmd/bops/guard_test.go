@@ -345,11 +345,64 @@ func TestGuardLockOffRealRunWarning(t *testing.T) {
 	}
 }
 
+// An agent's claim --force (an agents "none" argument) is denied in the
+// hook with the person-runs-it reason, naming the command a person runs;
+// --force=false and claim --resume are allowed.
+func TestGuardHookDeniesClaimForce(t *testing.T) {
+	dir := ledgerDir(t, "")
+	for _, cmd := range []string{"bops claim b-1 --force", "bops claim b-1 --force=true", "bops claim b-1 -force"} {
+		code, out, _ := runGuard(t, payload(t, "Bash", cmd, dir), "--hook-json")
+		var d denial
+		if err := json.Unmarshal([]byte(out), &d); err != nil {
+			t.Fatalf("%q: %v: %q", cmd, err, out)
+		}
+		want := "bops guard: `bops claim --force` is a person's to run, not an agent's: agents never pass --force (PROCESS §12), so this repo refuses it. Use: tell a person; they run bops claim <id> --force."
+		if code != exitVerdict || d.H.Decision != "deny" || d.H.Reason != want {
+			t.Errorf("%q: exit %d, %+v; want deny %q", cmd, code, d.H, want)
+		}
+	}
+	for _, cmd := range []string{"bops claim b-1 --force=false", "bops claim b-1 --resume", "bops claim b-1"} {
+		if code, out, _ := runGuard(t, payload(t, "Bash", cmd, dir), "--hook-json"); code != exitVerdict || out != "" {
+			t.Errorf("%q: exit %d, stdout %q; want allowed, printing nothing", cmd, code, out)
+		}
+	}
+}
+
+// Under lock.mode none the guard refuses nothing, claim --force included,
+// with a warning that says why rather than the claims one.
+func TestGuardLockOffPersonOnlyWarning(t *testing.T) {
+	ledgerDir(t, `{"lock":{"mode":"none"}}`)
+	_, out, _ := runGuard(t, "bops claim b-1 --force")
+	var got GuardOut
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("%v: %q", err, out)
+	}
+	if got.Refused || got.Matched != "bops claim --force" || len(got.Warnings) != 1 || !strings.Contains(got.Warnings[0], "--force is still a person's") {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// guard reads its bops rules from the manifest it is given, the one runIn
+// parsed, so an argument marked agents "none" there is refused.
+func TestGuardReadsTheGivenManifest(t *testing.T) {
+	ledgerDir(t, "")
+	m, err := manifest.Parse(bops.ManifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, _ := m.Lookup("release")
+	rel.Args["wipe"] = manifest.Arg{Type: "bool", Default: false, Agents: "none"}
+	got := guardCheck(m, "bops release b-1 --wipe", t.TempDir())
+	if got.Matched != "bops release --wipe" {
+		t.Fatalf("%+v; want the given manifest's release --wipe found", got)
+	}
+}
+
 // swapInspect makes guard read commands with inspect until the test ends.
 func swapInspect(t *testing.T, inspect func(string) guard.Result) {
 	t.Helper()
 	old := guardInspect
-	guardInspect = inspect
+	guardInspect = func(_ *manifest.Manifest, cmd string) guard.Result { return inspect(cmd) }
 	t.Cleanup(func() { guardInspect = old })
 }
 

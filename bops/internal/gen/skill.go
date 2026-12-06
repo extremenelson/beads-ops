@@ -43,7 +43,7 @@ var (
 		target:  "cc",
 		key:     "cc",
 		comment: "Merge into .claude/settings.json; bindings/claude-code/README.md says why there is no Stop or PreCompact hook.",
-		guard:   "Opt-in: merge into .claude/settings.json beside hooks.json to refuse bd update --claim, bd ready --claim and bd reclaim, and a real bops reap or gc (--dry-run=false), while the claim lock is on. It fails open: `|| true` allows the call when bops cannot run.",
+		guard:   "Opt-in: merge into .claude/settings.json beside hooks.json to refuse bd update --claim, bd ready --claim and bd reclaim, a real bops reap or gc (--dry-run=false) and an agent's bops claim --force, while the claim lock is on. It fails open: `|| true` allows the call when bops cannot run.",
 	}
 	codex = harness{
 		target:  "codex",
