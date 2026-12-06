@@ -251,6 +251,11 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 		return out, err
 	}
 	if !o.DryRun {
+		// reap takes each bead over before releasing it, so it writes this
+		// run's id and actor as a claim does.
+		if err := env.claimIdentity(); err != nil {
+			return out, err
+		}
 		// The ledger must be the one claims write: one on another repository
 		// would judge the claims and their evidence from the wrong beads.
 		if err := env.checkRemote(ctx); err != nil {
@@ -274,7 +279,7 @@ func Reap(ctx context.Context, env *Env, o ReapOpts) (*ReapOut, error) {
 			} else if pin, ok := pins[id]; ok && !st.Stale[k].heldBy(pin) {
 				// Taken over since the preview: not the holder the operator saw.
 				s := doneAs(st.Stale[k], nil)
-				s.Detail = "held now by run " + orDash(ShowRun(s.Run)) + ", not run " + pin + " that --only named; run reap --dry-run again"
+				s.Detail = "held now by run " + orDash(ShowRun(s.Run)) + ", not run " + ShowRun(pin) + " that --only named; run reap --dry-run again"
 				s.Reason = ReapMoved
 				out.Skipped = append(out.Skipped, s)
 			} else {
@@ -554,9 +559,11 @@ func notRunRune(r rune) bool {
 // A-Z a-z 0-9 . _ - escaped. Nothing in that form is a character a shell
 // acts on, and its backslashes keep it from parsing back as a run label. A
 // label that already starts invalid- is escaped too (its colon), so no label
-// can pass for the escaped form of another.
+// can pass for the escaped form of another, and one starting - (but "-"
+// itself) shows as invalid-run:-..., never as an option. Such a run can
+// still be pinned: id@-x does not start with -.
 func ShowRun(run string) string {
-	ok := (noRun(run) || validRun(run)) && !strings.HasPrefix(run, "invalid-")
+	ok := (noRun(run) || validRun(run) && !strings.HasPrefix(run, "-")) && !strings.HasPrefix(run, "invalid-")
 	return lock.ShowText("invalid-run", run, ok, func(r rune) bool { return r != ':' && !notRunRune(r) })
 }
 
@@ -569,13 +576,14 @@ func ShowRun(run string) string {
 // digit, no more than two marks in a row, no rune Unicode calls default-ignorable (fillers and
 // variation selectors show as nothing), and not starting invalid-. So the
 // line shows no character a shell acts on and no name that hides, blanks or
-// overdraws what is beside it. A leading - is left as it is.
+// overdraws what is beside it, and not starting -, which a pasted actor would
+// read as an option.
 func ShowActor(actor string) string {
 	return lock.ShowText("invalid-actor", actor, plainActor(actor), func(r rune) bool { return r != ' ' && !unicode.IsMark(r) && actorRune(r) })
 }
 
 func plainActor(a string) bool {
-	if len(a) > 128 || strings.HasPrefix(a, "invalid-") || a != strings.TrimSpace(a) || strings.Contains(a, "  ") {
+	if len(a) > 128 || strings.HasPrefix(a, "invalid-") || strings.HasPrefix(a, "-") || a != strings.TrimSpace(a) || strings.Contains(a, "  ") {
 		return false
 	}
 	marks, base := 0, false // base: the last non-mark was a letter or digit
@@ -1244,7 +1252,7 @@ func (e *Env) reapOne(ctx context.Context, c StaleClaim, d *ReapDone, warnings *
 	}
 	note := fmt.Sprintf("Reaped: the claim by %s (run %s) was idle %d minutes, and no needs-land label, merge request, branch or worktree of this clone carried its work%s.\n\n"+
 		"NEXT: pick it up again from the bead once its bops:hold cooling-off ends; anything left in a worktree on the holder's machine is not on the remote.",
-		orDash(c.Actor), orDash(ShowRun(c.Run)), c.AgeMinutes, searched)
+		orDash(ShowActor(c.Actor)), orDash(ShowRun(c.Run)), c.AgeMinutes, searched)
 	relctx, relcancel := context.WithTimeout(context.WithoutCancel(ctx), releaseClock)
 	defer relcancel()
 	rel, err := releaseUnderLock(relctx, e, c.ID, "abandoned", note)

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/extremenelson/beads-ops/bops/internal/bdx"
 	"github.com/extremenelson/beads-ops/bops/internal/ledger"
@@ -789,11 +790,45 @@ func Claim(ctx context.Context, env *Env, id string, force bool) (*ClaimOut, err
 	return out, err
 }
 
+// claimIdentity refuses a claim, takeover or resume by a run whose id or
+// actor starts with '-': bops writes both into the claim ref, the ledger's
+// assignee, run: label and bops:claimed comment, and one pasted from there
+// into a command line would read as an option. bops never makes such a run
+// id (NewID's first character is 0-7, a BOPS_RUN name starts with a letter
+// or digit), so only a hand-edited state file names one; the actor is
+// BEADS_ACTOR, else the run's recorded one, which was git user.name or the
+// OS user. A hold such a run already has is still released, landed and
+// reaped as any other: only taking a bead is refused.
+func (e *Env) claimIdentity() error {
+	var run, actor []string // the ledger's, then the claim ref's
+	if e.Run != nil {
+		run, actor = append(run, e.Run.ID), append(actor, e.Run.Actor)
+	}
+	if e.Lock != nil {
+		run, actor = append(run, e.Lock.Run), append(actor, e.Lock.Actor)
+	}
+	dash := func(s string) bool { return strings.HasPrefix(strings.TrimLeftFunc(s, unicode.IsSpace), "-") } // " -x" too: a reader that trims it gets -x
+	for _, r := range run {
+		if dash(r) {
+			return &lock.Error{Code: lock.CodeBadConfig, Err: fmt.Errorf("this run's id %s starts with '-', which a command line reads as an option, so it takes no bead: bops never writes such an id; release or land what the run holds, then remove the run from the clone's run state file", ShowRun(r))}
+		}
+	}
+	for _, a := range actor {
+		if dash(a) {
+			return &lock.Error{Code: lock.CodeBadConfig, Err: fmt.Errorf("the actor %s (BEADS_ACTOR, else the run's recorded one: git user.name or the OS user when it began) starts with '-', which a command line reads as an option, so this run takes no bead: set BEADS_ACTOR to a name that does not", ShowActor(a))}
+		}
+	}
+	return nil
+}
+
 func claimOne(ctx context.Context, env *Env, id string, force bool) (*ClaimOut, error) {
 	if err := lock.ValidateID(id); err != nil {
 		return nil, err
 	}
 	out := &ClaimOut{ID: id, Run: env.Run.ID, Warnings: []string{}}
+	if err := env.claimIdentity(); err != nil { // before the bead lock, so it neither waits nor logs one
+		return out.fail(err)
+	}
 	name := "claim"
 	if force {
 		name = "claim --force"
@@ -808,6 +843,9 @@ func claimOne(ctx context.Context, env *Env, id string, force bool) (*ClaimOut, 
 
 // claimLocked is claimOne once the bead's lock is held.
 func claimLocked(ctx context.Context, env *Env, id string, force bool, from *string, out *ClaimOut) (*ClaimOut, error) {
+	if err := env.claimIdentity(); err != nil {
+		return out.fail(err)
+	}
 	name := "claim"
 	if force {
 		name = "claim --force"
@@ -1457,6 +1495,9 @@ func ClaimResume(ctx context.Context, env *Env, id string) (*ClaimOut, error) {
 		return nil, err
 	}
 	out := &ClaimOut{ID: id, Run: env.Run.ID, Warnings: []string{}}
+	if err := env.claimIdentity(); err != nil {
+		return out.fail(err)
+	}
 	unlock, err := env.holdBead(ctx, "claim --resume", id, &out.Warnings)
 	if err != nil {
 		return out.fail(err)
