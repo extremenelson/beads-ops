@@ -41,7 +41,8 @@ type StatusClaim struct {
 	// §3.0), as claim and a lost holder report it; omitted with no such ref
 	// or when the ref records none. Display only: it never decides a state.
 	Generation int `json:"generation,omitempty"`
-	// AgeMinutes is since the run's bops:claimed comment, else the bead's
+	// AgeMinutes is since the run's bops:claimed comment (its claimed_at=
+	// when sync wrote it late), else the bead's
 	// started_at when the bead's claim is the row's (no ref, or a run: label
 	// naming the ref's run); nil when neither is known.
 	AgeMinutes *int `json:"age_minutes"`
@@ -355,21 +356,24 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 	return out, nil
 }
 
-// claimedBy is the machine and time of run's newest bops:claimed comment;
+// claimedBy is the machine and time of run's newest bops:claimed comment
+// (the claim's, from a claimed_at= a late repair wrote, never before the
+// run began: flooredClaimTime);
 // none for no run (see noRun).
 func claimedBy(comments []bdComment, run string) (machine string, at time.Time) {
 	if noRun(run) {
 		return "", time.Time{}
 	}
 	prefix := "bops:claimed run=" + run + " "
+	var newest time.Time
 	for _, c := range comments {
 		if !strings.HasPrefix(c.Text, prefix) {
 			continue
 		}
-		if !at.IsZero() && c.CreatedAt.Before(at) {
+		if !newest.IsZero() && c.CreatedAt.Before(newest) {
 			continue
 		}
-		at, machine = c.CreatedAt, ""
+		newest, at, machine = c.CreatedAt, flooredClaimTime(c, claimFloor(run, time.Time{})), ""
 		for _, f := range strings.Fields(strings.SplitN(c.Text, "\n", 2)[0]) {
 			if v, ok := strings.CutPrefix(f, "machine="); ok {
 				machine = v

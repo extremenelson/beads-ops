@@ -101,6 +101,29 @@ type Entry struct {
 	// retention, drops it, and the display that hold
 	// owes is then never written over the claim shown.
 	Claim string `json:"claim,omitempty"`
+	// ClaimedAt is when this hold's claim was made (RFC3339, UTC, to the
+	// second), and ClaimedSHA the hold's sha it is good for: a claim comment
+	// sync writes late carries it (claimed_at=, ClaimTime). A write that
+	// starts a claim (a new hold, one over a given hold, or another run of
+	// this clone taking the hold over) is stamped when it is journaled
+	// (Intend), in PendingClaimAt and PendingClaimSHA, the sha of that write:
+	// Confirm of that sha makes it the hold's ClaimedAt, so a write sync
+	// adopts later is not timed by the sync, and any other confirm, or an
+	// Abandon, drops it, leaving the standing claim's stamp as it was. Each
+	// later write this bops confirms on the same claim (a refresh, a
+	// landing, Settle adopting a sibling run's own refresh) carries
+	// ClaimedSHA to its sha. Strings, so an Entry stays comparable with ==
+	// (Matches). Additive: a bops that does not know them keeps them
+	// unchanged through its own writes, which move sha and not claimed_sha
+	// (nor pending_claim_sha to the sha it confirms), so a stamp such a bops
+	// left behind a new claim is seen as stale and not used (ClaimTime), and
+	// a bops from before unknown-field retention drops them. No state
+	// version bump: a stale stamp is never used, so an older bops leaves at
+	// worst no stamp, and the claim is timed as before.
+	ClaimedAt       string `json:"claimed_at,omitempty"`
+	ClaimedSHA      string `json:"claimed_sha,omitempty"`
+	PendingClaimAt  string `json:"pending_claim_at,omitempty"`
+	PendingClaimSHA string `json:"pending_claim_sha,omitempty"`
 	// unknown is the members of the hold this bops does not know, kept as
 	// read and written back after its own (unknown.go).
 	unknown string
@@ -112,6 +135,21 @@ func (e Entry) Given() bool { return e.DeletePending || e.ReleasePending }
 
 // Legacy reports whether the entry was taken before the lock existed.
 func (e Entry) Legacy() bool { return e.Phase == PhaseHeld && e.SHA == "" }
+
+// ClaimTime is when the hold's claim was made (ClaimedAt), or zero when
+// unknown: no stamp, one that does not read, or one not tied to the hold's
+// confirmed sha (a hold a bops before claimed_at took or wrote last, which
+// may be a new claim).
+func (e Entry) ClaimTime() time.Time {
+	if e.ClaimedAt == "" || e.SHA == "" || e.ClaimedSHA != e.SHA {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339, e.ClaimedAt)
+	if err != nil {
+		return time.Time{}
+	}
+	return t.UTC()
+}
 
 // At reports whether the hold is at sha: the value its write in flight
 // intends, or the one it confirmed with no other write in flight. A hold
@@ -284,6 +322,19 @@ type Store struct {
 	// is set, later ones in this process try the gate without waiting; it is
 	// cleared once one takes the gate.
 	pruneStuck atomic.Bool
+	// Now is the clock a hold's claim time is stamped with (Entry.ClaimedAt);
+	// nil is the system clock.
+	Now func() time.Time
+}
+
+// claimStamp is a claim time as claimed_at= carries it: RFC3339, UTC, to
+// the second.
+func (s *Store) claimStamp() string {
+	now := time.Now
+	if s.Now != nil {
+		now = s.Now
+	}
+	return now().UTC().Format(time.RFC3339)
 }
 
 // locate finds the clone and worktree containing dir. Outside a git
@@ -667,8 +718,16 @@ func (s *Store) Intend(id, sha string) error {
 	return s.update(func() {
 		r := s.holder(id)
 		e, ok := r.Held[id]
+		// A write that starts a claim (a new hold, one over a given hold, or
+		// another run of this clone taking the hold over) stamps its time,
+		// pending until that write is confirmed (Entry.ClaimedAt). Any other
+		// write (the claim's own refresh or landing) drops a pending stamp.
+		e.PendingClaimAt, e.PendingClaimSHA = "", ""
 		if !ok {
 			e = Entry{Phase: PhasePushing}
+		}
+		if !ok || e.Given() || r != s.run {
+			e.PendingClaimAt, e.PendingClaimSHA = s.claimStamp(), sha
 		}
 		e.Intended = sha
 		r.put(id, e)
@@ -679,7 +738,23 @@ func (s *Store) Intend(id, sha string) error {
 func (s *Store) Confirm(id, sha string) error {
 	return s.update(func() {
 		r := s.holder(id)
-		e := r.Held[id]
+		e, held := r.Held[id]
+		// A write that starts a claim takes the time Intend stamped for it,
+		// before its push; with none (a write journaled by a bops before
+		// claimed_at) its time is unknown, not this confirm's, which may be a
+		// sync adopting the write long after. A later write on the same
+		// claim, or Settle adopting a sibling run's own refresh, carries a
+		// stamp good for the sha it replaces.
+		switch {
+		case sha == "":
+		case e.PendingClaimSHA == sha && e.PendingClaimAt != "":
+			e.ClaimedAt, e.ClaimedSHA = e.PendingClaimAt, sha
+		case !held || (e.Phase == PhasePushing && e.SHA == "") || e.Given():
+			e.ClaimedAt, e.ClaimedSHA = "", ""
+		case e.ClaimedSHA != "" && e.ClaimedSHA == e.SHA:
+			e.ClaimedSHA = sha
+		}
+		e.PendingClaimAt, e.PendingClaimSHA = "", ""
 		// A confirmed write supersedes a delete that never finished: the ref
 		// is this claim now, and sync must not go on to delete it. What a
 		// given hold recorded of its release goes with it; a done release's
@@ -717,7 +792,9 @@ func (s *Store) Abandon(id string) error {
 			delete(r.Held, id)
 			return
 		}
-		e.Intended = ""
+		// The write did not land: a time it stamped is no claim's, and the
+		// standing claim keeps its own.
+		e.Intended, e.PendingClaimAt, e.PendingClaimSHA = "", "", ""
 		r.Held[id] = e
 	})
 }

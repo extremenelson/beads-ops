@@ -1618,3 +1618,321 @@ func TestDeleteMarksAndDropsOnlyTheHoldAtItsSHA(t *testing.T) {
 		t.Fatalf("holds = %+v; a hold intending the sha goes too", h)
 	}
 }
+
+// A hold's claim time is stamped when its first ref write is journaled,
+// carried through the claim's later writes, stamped again by a new claim over
+// a given hold when that write is journaled, and read back only while it is
+// tied to the hold's sha.
+func TestClaimTimeIsStampedByTheClaimAndKeptByItsWrites(t *testing.T) {
+	root, _ := repo(t)
+	s := open(t, root, Read)
+	claim := time.Date(2026, 12, 1, 9, 30, 15, 500, time.UTC)
+	s.Now = func() time.Time { return claim }
+	if err := s.Intend("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-1"); !e.ClaimTime().IsZero() {
+		t.Fatalf("a write in flight has a claim time: %+v", e)
+	}
+	s.Now = func() time.Time { return claim.Add(time.Hour) } // the push confirmed later, or adopted by sync
+	if err := s.Confirm("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	want := claim.Truncate(time.Second)
+	if e, _ := s.Entry("x-1"); !e.ClaimTime().Equal(want) {
+		t.Fatalf("after the claim: %+v", e)
+	}
+	// A refresh keeps the claim's time.
+	s.Now = func() time.Time { return claim.Add(2 * time.Hour) }
+	if err := s.Intend("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); !e.ClaimTime().Equal(want) || e.ClaimedSHA != "bbb" {
+		t.Fatalf("after a refresh, reopened: %+v", e)
+	}
+	// A new claim over the given hold takes the time its write was
+	// journaled, not the confirm's (a sync adopting it later).
+	if err := s.SetReleaseOwed("x-1", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Intend("x-1", "ccc"); err != nil {
+		t.Fatal(err)
+	}
+	s.Now = func() time.Time { return claim.Add(5 * time.Hour) }
+	if err := s.Confirm("x-1", "ccc"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-1"); !e.ClaimTime().Equal(claim.Add(2 * time.Hour).Truncate(time.Second)) {
+		t.Fatalf("a new claim over the given hold: %+v", e)
+	}
+	// A hold with no ref (lock.mode none) records none.
+	if err := s.Confirm("x-2", ""); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-2"); e.ClaimedAt != "" || !e.ClaimTime().IsZero() {
+		t.Fatalf("a hold with no ref: %+v", e)
+	}
+}
+
+// A claim whose write was journaled with no stamp (by a bops before
+// claimed_at), or a new claim over a given hold with none pending, is never
+// stamped at confirm, which may be a sync adopting it hours later: its time
+// is unknown.
+func TestClaimTimeIsNotStampedAtConfirm(t *testing.T) {
+	root, _ := repo(t)
+	s := open(t, root, Read)
+	if err := s.update(func() { s.run.put("x-1", Entry{Phase: PhasePushing, Intended: "aaa"}) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm("x-1", "aaa"); err != nil { // Settle adopting it
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-1"); e.ClaimedAt != "" || !e.ClaimTime().IsZero() {
+		t.Fatalf("an unstamped write adopted: %+v", e)
+	}
+	// A given hold whose new claim was journaled by a bops that does not
+	// reset the stamp: the old claim's stamp is not this one's.
+	if err := s.update(func() {
+		s.run.put("x-2", Entry{Phase: PhaseHeld, SHA: "aaa", ReleasePending: true, Intended: "bbb", ClaimedAt: "2026-12-01T09:00:00Z", ClaimedSHA: "aaa"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm("x-2", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-2"); e.ClaimedAt != "" || !e.ClaimTime().IsZero() {
+		t.Fatalf("an old claim's stamp kept by a new claim: %+v", e)
+	}
+}
+
+// A takeover by another run of this clone, which writes into the hold it
+// takes, is a new claim: stamped when its write is journaled. Settle
+// adopting a sibling run's own refresh carries the sibling's stamp.
+func TestClaimTimeOfATakeoverByAnotherRun(t *testing.T) {
+	root, _ := repo(t)
+	a := open(t, root, Read)
+	t0 := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a.Now = func() time.Time { return t0 }
+	if err := a.Intend("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Confirm("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	// A refresh by a, which b's sync adopts.
+	if err := a.Intend("x-1", "aab"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BOPS_RUN", "other")
+	b := open(t, root, Read)
+	t.Setenv("BOPS_RUN", "")
+	b.Now = func() time.Time { return t0.Add(time.Hour) }
+	if err := b.Confirm("x-1", "aab"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := b.Entry("x-1"); !e.ClaimTime().Equal(t0) || e.ClaimedSHA != "aab" {
+		t.Fatalf("a sibling's refresh adopted: %+v", e)
+	}
+	// b takes the hold over: its own time.
+	if err := b.Intend("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Confirm("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := b.Entry("x-1"); !e.ClaimTime().Equal(t0.Add(time.Hour)) || e.ClaimedSHA != "bbb" {
+		t.Fatalf("takeover: %+v", e)
+	}
+}
+
+// A write that did not land (Settle Kept), whether the claim's refresh, a
+// takeover or a new claim over a given hold, leaves the standing claim's
+// stamp as it was; a pending stamp is tied only to the write it was made
+// for, never to another that lands.
+func TestClaimTimeAfterAWriteThatDidNotLand(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	claimed := func(t *testing.T) (*Store, string) {
+		root, _ := repo(t)
+		s := open(t, root, Read)
+		s.Now = func() time.Time { return t0 }
+		if err := s.Intend("x-1", "aaa"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Confirm("x-1", "aaa"); err != nil {
+			t.Fatal(err)
+		}
+		s.Now = func() time.Time { return t0.Add(time.Hour) }
+		return s, root
+	}
+	t.Run("refresh", func(t *testing.T) {
+		s, _ := claimed(t)
+		if err := s.Intend("x-1", "bbb"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Abandon("x-1"); err != nil {
+			t.Fatal(err)
+		}
+		if e, _ := s.Entry("x-1"); e.SHA != "aaa" || e.ClaimedSHA != "aaa" || !e.ClaimTime().Equal(t0) {
+			t.Fatalf("%+v", e)
+		}
+	})
+	t.Run("given", func(t *testing.T) {
+		s, _ := claimed(t)
+		if err := s.SetReleaseOwed("x-1", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Intend("x-1", "bbb"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Abandon("x-1"); err != nil {
+			t.Fatal(err)
+		}
+		if e, _ := s.Entry("x-1"); !e.Given() || e.SHA != "aaa" || !e.ClaimTime().Equal(t0) || e.PendingClaimAt != "" {
+			t.Fatalf("after the abandoned claim: %+v", e)
+		}
+		s.Now = func() time.Time { return t0.Add(2 * time.Hour) }
+		if err := s.Intend("x-1", "ccc"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Confirm("x-1", "ccc"); err != nil {
+			t.Fatal(err)
+		}
+		if e, _ := s.Entry("x-1"); !e.ClaimTime().Equal(t0.Add(2 * time.Hour)) {
+			t.Fatalf("the next claim: %+v", e)
+		}
+	})
+	t.Run("takeover", func(t *testing.T) {
+		a, root := claimed(t)
+		t.Setenv("BOPS_RUN", "other")
+		b := open(t, root, Read)
+		t.Setenv("BOPS_RUN", "")
+		b.Now = a.Now
+		if err := b.Intend("x-1", "bbb"); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Abandon("x-1"); err != nil {
+			t.Fatal(err)
+		}
+		if e, _ := b.Entry("x-1"); e.SHA != "aaa" || !e.ClaimTime().Equal(t0) || e.PendingClaimAt != "" {
+			t.Fatalf("after the abandoned takeover: %+v", e)
+		}
+	})
+	t.Run("a takeover's stamp not tied to the holder's own write", func(t *testing.T) {
+		a, root := claimed(t)
+		t.Setenv("BOPS_RUN", "other")
+		b := open(t, root, Read)
+		t.Setenv("BOPS_RUN", "")
+		b.Now = a.Now
+		if err := a.Intend("x-1", "aab"); err != nil { // the holder's own refresh
+			t.Fatal(err)
+		}
+		if err := b.Intend("x-1", "bbb"); err != nil { // a takeover in flight beside it
+			t.Fatal(err)
+		}
+		if err := a.Refresh(); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Confirm("x-1", "aab"); err != nil { // the refresh won
+			t.Fatal(err)
+		}
+		if e, _ := a.Entry("x-1"); !e.ClaimTime().Equal(t0) || e.PendingClaimAt != "" {
+			t.Fatalf("the takeover's stamp tied to the holder's refresh: %+v", e)
+		}
+	})
+	t.Run("unstamped and stale holds", func(t *testing.T) {
+		root, _ := repo(t)
+		s := open(t, root, Read)
+		if err := s.update(func() {
+			s.run.put("x-1", Entry{Phase: PhaseHeld, SHA: "aaa", Intended: "bbb"})
+			s.run.put("x-2", Entry{Phase: PhaseHeld, SHA: "bbb", Intended: "ccc", ClaimedAt: "2026-12-01T09:00:00Z", ClaimedSHA: "aaa"})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"x-1", "x-2"} {
+			if err := s.Abandon(id); err != nil {
+				t.Fatal(err)
+			}
+			if e, _ := s.Entry(id); e.Intended != "" || !e.ClaimTime().IsZero() {
+				t.Errorf("%s: %+v", id, e)
+			}
+		}
+		if e, _ := s.Entry("x-2"); e.ClaimedSHA != "aaa" {
+			t.Errorf("a stale stamp changed: %+v", e)
+		}
+	})
+	t.Run("a sibling's refresh that did not land", func(t *testing.T) {
+		a, root := claimed(t)
+		if err := a.Intend("x-1", "aab"); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("BOPS_RUN", "other")
+		b := open(t, root, Read)
+		t.Setenv("BOPS_RUN", "")
+		if err := b.Abandon("x-1"); err != nil { // Settle Kept, from b's sync
+			t.Fatal(err)
+		}
+		if e, _ := b.Entry("x-1"); e.SHA != "aaa" || e.ClaimedSHA != "aaa" || !e.ClaimTime().Equal(t0) {
+			t.Fatalf("%+v", e)
+		}
+	})
+	t.Run("a pending stamp left by an older bops", func(t *testing.T) {
+		// A new claim's pending stamp that a bops without it carried through
+		// its adoption of that write and a later new claim is not the later
+		// claim's.
+		root, _ := repo(t)
+		s := open(t, root, Read)
+		if err := s.update(func() {
+			s.run.put("x-1", Entry{Phase: PhaseHeld, SHA: "xxx", ReleasePending: true, Intended: "yyy", PendingClaimAt: "2026-12-01T09:00:00Z", PendingClaimSHA: "xxx"})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Confirm("x-1", "yyy"); err != nil {
+			t.Fatal(err)
+		}
+		if e, _ := s.Entry("x-1"); e.ClaimedAt != "" || !e.ClaimTime().IsZero() || e.PendingClaimAt != "" {
+			t.Fatalf("%+v", e)
+		}
+	})
+}
+
+// A stamp not tied to the hold's sha is stale (a bops that does not know
+// claimed_sha wrote the hold last, maybe a new claim) and reads as unknown,
+// as do a hold with no stamp and an unreadable one; a later write never
+// revives a stale one.
+func TestClaimTimeNotTiedToTheHoldsSHAIsUnknown(t *testing.T) {
+	const at = "2026-12-01T09:00:00Z"
+	for name, e := range map[string]Entry{
+		"stale":      {Phase: PhaseHeld, SHA: "bbb", ClaimedAt: at, ClaimedSHA: "aaa"},
+		"no sha":     {Phase: PhaseHeld, ClaimedAt: at},
+		"no stamp":   {Phase: PhaseHeld, SHA: "aaa", ClaimedSHA: "aaa"},
+		"unreadable": {Phase: PhaseHeld, SHA: "aaa", ClaimedAt: "yesterday", ClaimedSHA: "aaa"},
+	} {
+		if got := e.ClaimTime(); !got.IsZero() {
+			t.Errorf("%s: ClaimTime = %v", name, got)
+		}
+	}
+	root, _ := repo(t)
+	s := open(t, root, Read)
+	if err := s.Intend("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.update(func() { // as a bops without claimed_sha refreshing it
+		e := s.run.Held["x-1"]
+		e.SHA = "bbb"
+		s.run.Held["x-1"] = e
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm("x-1", "ccc"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-1"); !e.ClaimTime().IsZero() || e.ClaimedSHA != "aaa" {
+		t.Fatalf("a stale stamp revived: %+v", e)
+	}
+}
