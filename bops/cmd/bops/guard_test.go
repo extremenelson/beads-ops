@@ -71,17 +71,24 @@ type denial struct {
 	} `json:"hookSpecificOutput"`
 }
 
-// With the lock on, a raw claim gets a deny decision naming the bops command
-// to use, and exit 0 so Claude Code reads it.
+// With the lock on, a raw claim, or a real reap or gc, gets a deny decision
+// naming the bops command to use, and exit 0 so Claude Code reads it. No
+// reason steers the agent to a takeover (claim --force, a real reap or gc)
+// of its own.
 func TestGuardHookDeniesRawClaims(t *testing.T) {
 	dir := ledgerDir(t, "")
 	for cmd, use := range map[string]string{
-		"bd update bops-1 --claim": "bops claim <id>, or bops claim --force <id>",
-		"bd reclaim":               "bops claim --force <id>",
+		"bd update bops-1 --claim": "Use: bops claim <id>; a claim someone else holds, even a stale one, is a person's",
+		"bd reclaim":               "Use: bops stale or bops reap (a preview)",
 		"bd ready --claim --json":  "bops next, then bops claim <id>",
 		// a script fed to a shell on stdin
-		"bash <<'EOF'\nbd reclaim\nEOF":              "bops claim --force <id>",
-		"sh -s <<EOF\nbd update bops-1 --claim\nEOF": "bops claim <id>, or bops claim --force <id>",
+		"bash <<'EOF'\nbd reclaim\nEOF":              "Use: bops stale or bops reap (a preview)",
+		"sh -s <<EOF\nbd update bops-1 --claim\nEOF": "Use: bops claim <id>;",
+		// a real reap or gc is a person's (PROCESS §12)
+		"bops reap --dry-run=false --only b-1@r":   "`bops reap --dry-run=false` is a person's to run, not an agent's",
+		"bops gc --dry-run false":                  "`bops gc --dry-run=false` is a person's to run, not an agent's",
+		"bash -c 'bops gc --dry-run=0'":            "Use: bops gc (a preview), then hand a person",
+		"bash <<'EOF'\nbops reap --dry-run=f\nEOF": "Use: bops reap (a preview), then hand a person",
 	} {
 		for _, tool := range []string{"Bash", "Monitor"} {
 			code, out, _ := runGuard(t, payload(t, tool, cmd, dir), "--hook-json")
@@ -91,6 +98,9 @@ func TestGuardHookDeniesRawClaims(t *testing.T) {
 			}
 			if code != exitVerdict || d.H.Event != "PreToolUse" || d.H.Decision != "deny" || !strings.Contains(d.H.Reason, use) {
 				t.Errorf("%s %q: exit %d, %+v; want deny naming %q", tool, cmd, code, d.H, use)
+			}
+			if strings.Contains(d.H.Reason, "--force") || strings.Contains(d.H.Reason, "then bops reap --dry-run=false") {
+				t.Errorf("%s %q: reason %q steers the agent to a takeover", tool, cmd, d.H.Reason)
 			}
 		}
 	}
@@ -115,6 +125,9 @@ func TestGuardHookAllows(t *testing.T) {
 		"lock off: reclaim": payload(t, "Bash", "bd reclaim", off),
 		"no .beads":         payload(t, "Bash", "bd reclaim", notLedger),
 		"help":              payload(t, "Bash", "bd reclaim --help", on),
+		"reap preview":      payload(t, "Bash", "bops reap --only b-1", on),
+		"gc preview":        payload(t, "Bash", "bops gc --dry-run=true", on),
+		"lock off: reap":    payload(t, "Bash", "bops reap --dry-run=false", off),
 	} {
 		if code, out, _ := runGuard(t, in, "--hook-json"); code != exitVerdict || out != "" {
 			t.Errorf("%s: exit %d, stdout %q; want 0 and nothing", name, code, out)
@@ -293,5 +306,40 @@ func TestGuardFindsTheLedgerOfALinkedWorktree(t *testing.T) {
 	code, out, _ := runGuard(t, payload(t, "Bash", "bd reclaim", wt), "--hook-json")
 	if code != exitVerdict || !strings.Contains(out, `"deny"`) {
 		t.Fatalf("exit %d, stdout %q; want a deny", code, out)
+	}
+}
+
+// A refused real reap or gc names the command to hand a person as the MCP
+// refusal does (gen.RealRun), so gc's hint covers a --ref-sha preview too.
+func TestGuardRealRunHintMatchesMCP(t *testing.T) {
+	ledgerDir(t, "")
+	m, err := manifest.Parse(bops.ManifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for cmd, name := range map[string]string{"bops reap --dry-run=false": "reap", "bops gc --ref-sha abc --dry-run=false": "gc"} {
+		_, out, _ := runGuard(t, cmd)
+		var got GuardOut
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatalf("%q: %v: %q", cmd, err, out)
+		}
+		c, _ := m.Lookup(name)
+		if !got.Refused || !strings.HasPrefix(got.Use, "bops "+name+" (a preview), then hand a person ") || !strings.HasSuffix(got.Use, gen.RealRun(c)) || !strings.Contains(got.Reason, gen.RealRun(c)) {
+			t.Errorf("%q: %+v; want the hint to name %q", cmd, got, gen.RealRun(c))
+		}
+	}
+}
+
+// Under lock.mode none a real reap or gc is allowed (each refuses to run
+// without the lock), with a warning that says so rather than the claims one.
+func TestGuardLockOffRealRunWarning(t *testing.T) {
+	ledgerDir(t, `{"lock":{"mode":"none"}}`)
+	_, out, _ := runGuard(t, "bops gc --dry-run=false")
+	var got GuardOut
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("%v: %q", err, out)
+	}
+	if got.Refused || got.Matched != "bops gc --dry-run=false" || len(got.Warnings) != 1 || !strings.Contains(got.Warnings[0], "bops gc refuses to run without the claim lock") {
+		t.Fatalf("%+v", got)
 	}
 }

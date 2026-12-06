@@ -89,7 +89,7 @@ Only `.bops.json` may set it: a user file or `BOPS_MIN_BOPS` could otherwise low
 
 A build with no version, such as `go install ./cmd/bops` from a clone, reports `dev`. It cannot be compared, so commands run; `bops doctor` warns that it could not check.
 
-`bops guard`, the opt-in Claude Code hook, is not checked: it fails open, so a `bops` below `min_bops`, or one that rejects `.bops.json` with `bad_config`, lets raw claims through without a word. Raise `min_bops` to the release that brought the guard when you adopt it.
+`bops guard`, the opt-in Claude Code hook, is not checked: it fails open, so a `bops` below `min_bops`, or one that rejects `.bops.json` with `bad_config`, lets raw claims, and an agent's real `bops reap` or `bops gc`, through without a word. Raise `min_bops` to the release that brought the guard checks you rely on when you adopt it: the refusal of a real reap or gc came after the raw-claim checks.
 
 **Upgrade every machine before raising it**, as with any change to `.bops.json`. Also, a `bops` older than the release that adds `min_bops` does not know the key, so it fails every command with `bad_config` instead of `bops_too_old`. That is also a refusal, with a less helpful message.
 

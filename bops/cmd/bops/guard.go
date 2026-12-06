@@ -12,13 +12,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/extremenelson/beads-ops/bops/internal/gen"
 	"github.com/extremenelson/beads-ops/bops/internal/guard"
 	"github.com/extremenelson/beads-ops/bops/internal/lock"
 	"github.com/extremenelson/beads-ops/bops/internal/manifest"
 )
 
 // GuardOut is the `guard` output: whether the command holds a raw bd claim
-// that the claim lock refuses.
+// that the claim lock refuses, or a real reap or gc, a person's to run.
 type GuardOut struct {
 	Refused  bool     `json:"refused"`
 	Matched  string   `json:"matched"`
@@ -39,13 +40,14 @@ type hookPayload struct {
 	Cwd string `json:"cwd"`
 }
 
-// cmdGuard checks a shell command for bd update --claim, bd ready --claim
-// and bd reclaim. It reads the command as text, or with --hook-json Claude
-// Code's PreToolUse payload, and refuses those claims while the repo's claim
-// lock is on. It fails open: whatever stops it from deciding (unreadable
-// input or config) allows the command. With --hook-json it always exits 0
-// and prints a deny decision only when it refuses; an allowed command prints
-// nothing, so Claude Code's own permission prompt still applies.
+// cmdGuard checks a shell command for bd update --claim, bd ready --claim,
+// bd reclaim and bops reap or gc --dry-run=false. It reads the command as
+// text, or with --hook-json Claude Code's PreToolUse payload, and refuses
+// them while the repo's claim lock is on (reap and gc need it on anyway).
+// It fails open: whatever stops it from deciding (unreadable input or
+// config) allows the command. With --hook-json it always exits 0 and prints
+// a deny decision only when it refuses; an allowed command prints nothing,
+// so Claude Code's own permission prompt still applies.
 func cmdGuard(m *manifest.Manifest, args []string, asJSON bool, stdin io.Reader, stdinTTY bool, stdout, stderr *os.File) (code int) {
 	fs := newFlagSet("guard", stderr)
 	file := fs.String("file", "", "read the command from this file instead of stdin")
@@ -68,7 +70,7 @@ func cmdGuard(m *manifest.Manifest, args []string, asJSON bool, stdin io.Reader,
 		if !ok {
 			return exitVerdict
 		}
-		out := guardCheck(cmd, cwd)
+		out := guardCheck(m, cmd, cwd)
 		if out.Refused {
 			_ = json.NewEncoder(stdout).Encode(map[string]any{"hookSpecificOutput": map[string]any{
 				"hookEventName":            "PreToolUse",
@@ -101,7 +103,7 @@ func cmdGuard(m *manifest.Manifest, args []string, asJSON bool, stdin io.Reader,
 		return emit(m, "guard", asJSON, out, nil, stdout, stderr)
 	}
 	wd, _ := os.Getwd()
-	return emit(m, "guard", asJSON, guardCheck(string(b), wd), nil, stdout, stderr)
+	return emit(m, "guard", asJSON, guardCheck(m, string(b), wd), nil, stdout, stderr)
 }
 
 // readHookPayload returns the shell command and directory of a PreToolUse
@@ -152,11 +154,13 @@ func hasBeads(dir string) bool {
 	return err == nil && fi.IsDir()
 }
 
-// guardCheck refuses a raw claim in cmd when the worktree holding dir is a
-// beads ledger (it, or its main checkout, has .beads) whose claim lock is on. Anything else allows:
-// no .beads (not a ledger, so bd would not claim here anyway), lock.mode
-// none, or a config it cannot load, the last two with a warning.
-func guardCheck(cmd, dir string) *GuardOut {
+// guardCheck refuses a raw claim, or a real reap or gc, in cmd when the
+// worktree holding dir is a beads ledger (it, or its main checkout, has
+// .beads) whose claim lock is on. Anything else allows: no .beads (not a
+// ledger, so bd would not claim here and reap and gc fail anyway), lock.mode
+// none (where reap and gc refuse to run), or a config it cannot load, the
+// last two with a warning.
+func guardCheck(m *manifest.Manifest, cmd, dir string) *GuardOut {
 	out := &GuardOut{Warnings: []string{}}
 	hit, found := guard.Check(cmd)
 	if !found {
@@ -178,11 +182,20 @@ func guardCheck(cmd, dir string) *GuardOut {
 		return out
 	}
 	if cfg.LockOff() {
-		out.Warnings = append(out.Warnings, lock.OffWarning)
+		if hit.Preview != "" {
+			out.Warnings = append(out.Warnings, "lock.mode is none, so the command is allowed: bops "+hit.Preview+" refuses to run without the claim lock")
+		} else {
+			out.Warnings = append(out.Warnings, lock.OffWarning)
+		}
 		return out
 	}
 	out.Refused = true
 	out.Use = hit.Use
-	out.Reason = fmt.Sprintf("bops guard: `%s` ignores the bops claim lock (it claims on this replica only), so this repo refuses it. Use: %s.", hit.Matched, hit.Use)
+	if hit.Preview != "" { // the command to hand a person, as the MCP refusal names it
+		if c, ok := m.Lookup(hit.Preview); ok {
+			out.Use = fmt.Sprintf("bops %s (a preview), then hand a person %s", c.Name, gen.RealRun(c))
+		}
+	}
+	out.Reason = fmt.Sprintf("bops guard: `%s` %s, so this repo refuses it. Use: %s.", hit.Matched, hit.Why, out.Use)
 	return out
 }
