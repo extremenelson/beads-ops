@@ -151,17 +151,22 @@ func TestGCTakesBopsLandingOffBeadsNoLongerInProgress(t *testing.T) {
 // release by its ref's run since the ref was written keeps both: its
 // landing's ledger write may be pending.
 func TestGCKeepsALabelledReopenedBeadWithNoDoneReleaseByItsRun(t *testing.T) {
-	a, g, bd := landedWorld(t)
-	n := bd.beads["y-reopen"]
-	for k := range n.Comments {
-		n.Comments[k] = strings.Replace(n.Comments[k], "run=A ", "run=OTHER ", 1)
-	}
-	out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"y-reopen"}})
-	if err != nil || gcIDs(out.Kept) != "y-reopen" || len(out.Deleted) != 0 || !strings.Contains(out.Kept[0].Detail, "ledger write may be pending") {
-		t.Fatalf("%+v, %v", out, err)
-	}
-	if liveSHA(t, a, "y-reopen") == "" || !hasLanding(bd, "y-reopen") || bd.wrote("y-reopen") {
-		t.Error("gc deleted the ref or took the label off")
+	for _, status := range []string{"", "blocked", "deferred"} {
+		a, g, bd := landedWorld(t)
+		n := bd.beads["y-reopen"]
+		if status != "" {
+			n.Status = status // parked with the label on it
+		}
+		for k := range n.Comments {
+			n.Comments[k] = strings.Replace(n.Comments[k], "run=A ", "run=OTHER ", 1)
+		}
+		out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"y-reopen"}})
+		if err != nil || gcIDs(out.Kept) != "y-reopen" || len(out.Deleted) != 0 || !strings.Contains(out.Kept[0].Detail, "ledger write may be pending") {
+			t.Fatalf("%q: %+v, %v", status, out, err)
+		}
+		if liveSHA(t, a, "y-reopen") == "" || !hasLanding(bd, "y-reopen") || bd.wrote("y-reopen") {
+			t.Errorf("%q: gc deleted the ref or took the label off", status)
+		}
 	}
 }
 
@@ -337,6 +342,20 @@ func TestGCTakesBopsLandingOffAClosedBeadByItsLastDoneRelease(t *testing.T) {
 	out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"y-handed"}})
 	if err != nil || gcIDs(out.Deleted) != "y-handed" || out.Deleted[0].Label != "bops:landing" || hasLanding(bd, "y-handed") {
 		t.Fatalf("%+v, %v", out, err)
+	}
+}
+
+// A closed bead's done release without op= does not show its landing: the
+// ref goes, as for any closed bead, and bops:landing stays.
+func TestGCLeavesBopsLandingOnAClosedBeadWhoseDoneReleaseHasNoOp(t *testing.T) {
+	a, g, bd := landedWorld(t)
+	stripOp(bd.beads["y-handed"])
+	out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"y-handed"}})
+	if err != nil || gcIDs(out.Deleted) != "y-handed" || out.Deleted[0].Label != "" || !strings.Contains(out.Deleted[0].Detail, "bops:landing stays") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if liveSHA(t, a, "y-handed") != "" || !hasLanding(bd, "y-handed") {
+		t.Error("ref kept, or label taken off")
 	}
 }
 
