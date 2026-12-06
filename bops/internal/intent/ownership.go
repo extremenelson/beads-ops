@@ -451,6 +451,27 @@ func resumedExtra(h runstate.Entry) string {
 	return " resumed=" + h.Resumed
 }
 
+// claimedAtExtra is the claimed_at=<RFC3339> a claim comment sync writes
+// late, repairing the display a claim owes, carries: the claim's own time,
+// which the comment's created_at (the repair's) is not, so reap times the
+// claim from it (runClaimedAt). The earlier of the hold's stamp
+// (Entry.ClaimTime) and the claim ref's at: the ref's is its latest write's
+// (a refresh rewrites it), so no earlier than the claim and no later than
+// the repair, and it bounds a stamp that came out late. A ref at later than
+// now is not used. Nothing when neither is known. It goes last, after the
+// fields the claim's own comment writes, so their readers see the same
+// fields in the same order.
+func claimedAtExtra(h runstate.Entry, ref *lock.Ref, now time.Time) string {
+	at := h.ClaimTime()
+	if ref != nil && !ref.At.IsZero() && !ref.At.After(now) && (at.IsZero() || ref.At.Before(at)) {
+		at = ref.At
+	}
+	if at.IsZero() {
+		return ""
+	}
+	return " " + claimedAtKey + at.UTC().Format(time.RFC3339)
+}
+
 // shellWords joins args for a command a person pastes. Labels come from the
 // shared ledger and may hold anything, so an arg that is not plainly safe is
 // single-quoted.
@@ -3283,7 +3304,7 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 		// the bead back with: the claim shows in progress again, not parked.
 		// A deferred status, which no release sets, is a person's, kept.
 		keepParked := !(h.entry.LedgerPending && halfReleased(cur, ref.Run)) || cur.Status == "deferred"
-		_, err = e.display(ctx, cur, ref.Actor, ref.Run, h.entry.LedgerPending, keepParked, resumedExtra(h.entry))
+		_, err = e.display(ctx, cur, ref.Actor, ref.Run, h.entry.LedgerPending, keepParked, resumedExtra(h.entry)+claimedAtExtra(h.entry, &ref, e.now()))
 	}
 	if err != nil {
 		out.Warnings = append(out.Warnings, lock.ShowID(h.id)+": ledger display pending: "+lock.Scrub(err.Error()))

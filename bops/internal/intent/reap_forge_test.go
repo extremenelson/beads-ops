@@ -799,3 +799,63 @@ func TestReapIgnoresAnotherBeadsMRInTheListing(t *testing.T) {
 		t.Fatalf("err = %v, %+v", err, out)
 	}
 }
+
+// A claim whose bops:claimed comment sync wrote late, repairing a failed
+// ledger write, is timed by the claim, not the repair: the comment carries
+// claimed_at=, the hold's own time, so a merge between the claim and the
+// repair keeps the claim. Without the field the same merge would read as an
+// earlier claim's work and the claim would be released.
+func TestReapTimesALateRepairedClaimFromTheClaim(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	n := bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	claim := time.Now().UTC().Truncate(time.Second)
+	a.store.Now = func() time.Time { return claim }
+	broken := true
+	bd.fail = func(args []string) error {
+		if broken && args[0] == "comments" && len(args) > 1 && args[1] == "add" {
+			return errors.New("bd comments add: boom")
+		}
+		return nil
+	}
+	if out, err := intent.Claim(bg, a.env, "x-1", false); err != nil || !out.LedgerPending {
+		t.Fatalf("claim: %+v, %v", out, err)
+	}
+	broken = false
+	a.store.Now = func() time.Time { return claim.Add(2 * time.Hour) } // no new stamp from the repair
+	if _, err := intent.Sync(bg, a.env, false); err != nil {
+		t.Fatal(err)
+	}
+	e, _ := a.store.Entry("x-1")
+	want := fmt.Sprintf("bops:claimed run=A actor=tester machine=%s claim=%s claimed_at=%s", a.store.Run().Machine, e.Claim, claim.Format(time.RFC3339))
+	if len(n.Comments) != 1 || n.Comments[0] != want {
+		t.Fatalf("repair comment = %q, want %q", n.Comments, want)
+	}
+	// The hold's ops still scope to the repaired comment: a repeated note
+	// replays.
+	text := "work\n\nNEXT: more"
+	for i, replay := range []bool{false, true} {
+		if out, err := intent.Note(bg, a.env, "x-1", text); err != nil || out.Replayed != replay {
+			t.Fatalf("note %d: %+v, %v", i, out, err)
+		}
+	}
+	n.CommentTimes = []time.Time{claim.Add(2 * time.Hour)} // the repair's time; the notes' are unknown
+
+	b := client(t, remote, "B", bd)
+	later(b, 5*time.Hour)
+	f := &searchForge{mrs: map[string][]forge.MR{"x-1": {{URL: "https://github.com/o/r/pull/3", Title: "x-1", State: "merged", MergedAt: claim.Add(time.Hour)}}}}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.WouldRelease) != 0 || keptEvidence(out)["x-1"] != "mr https://github.com/o/r/pull/3 (merged, found on the forge)"+override("x-1") {
+		t.Fatalf("a merge between the claim and its repair should keep it: %+v", out)
+	}
+
+	// The same comment with no claimed_at is timed by the repair.
+	n.Comments[0] = strings.TrimSuffix(n.Comments[0], " claimed_at="+claim.Format(time.RFC3339))
+	f.asked = nil
+	if out, err = intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: f}); err != nil || reapIDs(out.WouldRelease) != "x-1" {
+		t.Fatalf("without claimed_at: %+v, %v", out, err)
+	}
+}

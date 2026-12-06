@@ -16,6 +16,7 @@ import (
 	"github.com/extremenelson/beads-ops/bops/internal/forge"
 	"github.com/extremenelson/beads-ops/bops/internal/ledger"
 	"github.com/extremenelson/beads-ops/bops/internal/lock"
+	"github.com/extremenelson/beads-ops/bops/internal/runstate"
 )
 
 // ReapOpts are the arguments of `reap`.
@@ -929,7 +930,7 @@ func withOverride(ev []string, mergedOnly bool, id, run string) []string {
 // claimed comment, not the newest as claimedBy takes, so a later one (a
 // re-claim, or one anyone can add) can only move the claim earlier and keep
 // more. A claimed comment sync wrote late, repairing a claim whose ledger
-// write failed, times the claim late: a limit, documented in PROCESS.md. The bead's
+// write failed, is timed by the claimed_at= it carries (runClaimedAt). The bead's
 // started_at is not used: a takeover or display write rewrites it, so it can
 // be later than the claim. c.comments, when not nil, are the bead's comments
 // already read. It reads them at most once, on its own clock, and only if
@@ -981,6 +982,12 @@ func (e *Env) claimedAt(ctx context.Context, c StaleClaim) func() time.Time {
 // stopped part way leaves the claim it released on the bead, its comment
 // newer than the claim, and the comment alone does not say which path wrote
 // it. A done release is so never a floor, which errs towards keeping.
+//
+// A claimed comment sync wrote late carries the claim's own time
+// (claimed_at=, claimedAtExtra), which counts in place of its created_at
+// (commentClaimTime), though never before the run began or its last
+// release; which comments count is still judged by created_at, when the
+// comment was written.
 func runClaimedAt(comments []bdComment, run string) time.Time {
 	if noRun(run) {
 		return time.Time{}
@@ -994,16 +1001,77 @@ func runClaimedAt(comments []bdComment, run string) time.Time {
 			released = cm.CreatedAt
 		}
 	}
+	// No claim of run is older than the run itself (its id's time, less
+	// claimSkew) or than its last release: a claimed_at before either is
+	// moved up to it, so a forged one cannot reach a merge of an earlier
+	// run's or an earlier claim's.
+	floor := claimFloor(run, released)
 	var at time.Time
 	for _, cm := range comments {
-		if strings.HasPrefix(cm.Text, prefix) && !cm.CreatedAt.IsZero() && !cm.CreatedAt.Before(released) && (at.IsZero() || cm.CreatedAt.Before(at)) {
-			at = cm.CreatedAt
+		if strings.HasPrefix(cm.Text, prefix) && !cm.CreatedAt.IsZero() && !cm.CreatedAt.Before(released) {
+			if t := flooredClaimTime(cm, floor); !t.IsZero() && (at.IsZero() || t.Before(at)) {
+				at = t
+			}
 		}
 	}
 	if at.IsZero() {
 		return released
 	}
 	return at
+}
+
+// claimFloor is the earliest a claim of run can have been made: its last
+// release (zero for none), or the run's own start, its id's time less
+// claimSkew, when that is later. A run id not shaped as bops writes them
+// gives no start.
+func claimFloor(run string, released time.Time) time.Time {
+	if born, ok := runstate.IDTime(run); ok && born.Add(-claimSkew).After(released) {
+		return born.Add(-claimSkew)
+	}
+	return released
+}
+
+// flooredClaimTime is commentClaimTime of cm, moved up to floor (but never
+// past cm's own created_at), so a claimed_at anyone can write never times a
+// claim before its run began or its last release.
+func flooredClaimTime(cm bdComment, floor time.Time) time.Time {
+	t := commentClaimTime(cm)
+	if t.Before(floor) {
+		t = floor
+		if cm.CreatedAt.Before(t) {
+			t = cm.CreatedAt
+		}
+	}
+	return t
+}
+
+// claimedAtKey is the bops:claimed field that carries a claim's own time
+// when sync wrote its comment late (claimedAtExtra).
+const claimedAtKey = "claimed_at="
+
+// commentClaimTime is when the claim cm records was made: the claimed_at=
+// that ends its first line (claimedAtExtra writes it last; one earlier on
+// the line may be actor= text, which is free) when that reads as RFC3339,
+// is not the zero time (which callers read as no time) and is not after
+// cm's created_at, else its created_at. The field is ledger text anyone can
+// write, so it may only move the claim earlier than the comment that
+// records it: one later than created_at is ignored, which also rules out
+// one in the future of a comment whose created_at is not.
+func commentClaimTime(cm bdComment) time.Time {
+	first, _, _ := strings.Cut(cm.Text, "\n")
+	fields := strings.Fields(first)
+	if len(fields) == 0 {
+		return cm.CreatedAt
+	}
+	stamp, ok := strings.CutPrefix(fields[len(fields)-1], claimedAtKey)
+	if !ok || stamp == "" {
+		return cm.CreatedAt
+	}
+	t, err := time.Parse(time.RFC3339, stamp)
+	if err != nil || t.IsZero() || t.After(cm.CreatedAt) {
+		return cm.CreatedAt
+	}
+	return t.UTC()
 }
 
 // unansweredAs is the start of the evidence a search that found nothing

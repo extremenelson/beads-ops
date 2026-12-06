@@ -1274,7 +1274,7 @@ func TestClaimResumeWhosePutBackFailsKeepsTheHoldPending(t *testing.T) {
 		t.Errorf("sync did not write the resumed display: %+v", n)
 	}
 	if !slices.ContainsFunc(n.Comments, func(c string) bool {
-		return strings.HasPrefix(c, "bops:claimed run=B ") && strings.HasSuffix(c, " resumed=A")
+		return strings.HasPrefix(c, "bops:claimed run=B ") && strings.Contains(c, " resumed=A claimed_at=")
 	}) {
 		t.Errorf("the display sync wrote lacks resumed=A: %q", n.Comments)
 	}
@@ -1314,7 +1314,7 @@ func TestClaimResumeWhosePutBackFailsIsFinishedAsNextSays(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !slices.ContainsFunc(bd.beads["x-1"].Comments, func(s string) bool {
-		return strings.HasPrefix(s, "bops:claimed run=B ") && strings.HasSuffix(s, " resumed=A")
+		return strings.HasPrefix(s, "bops:claimed run=B ") && strings.Contains(s, " resumed=A claimed_at=")
 	}) {
 		t.Errorf("comments = %q", bd.beads["x-1"].Comments)
 	}
