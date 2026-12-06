@@ -518,13 +518,112 @@ func TestCheckReadsGoRunAndStdbuf(t *testing.T) {
 	}
 }
 
-// Check never panics: a panic in the hook allows the whole command line.
-// The seeds are the truncated commands that once did.
+// Check never panics, and reports no guard bug: a panic is recovered, but it
+// skips the command it came in. The seeds are the truncated commands that
+// once panicked.
 func FuzzCheck(f *testing.F) {
 	for _, s := range []string{"go -C", "go -C; bd reclaim", "sudo -s -p", "sudo -i -u; bops reap --dry-run=false", "stdbuf -o", "bops reap --only", "go run -tags", "bash -c", "env -u", "timeout"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, cmd string) {
-		Check(cmd)
+		if r := Inspect(cmd); len(r.Bugs) != 0 {
+			t.Errorf("Inspect(%q): guard bugs %+v", cmd, r.Bugs)
+		}
 	})
+}
+
+// panicOn makes the guard panic at the point at on each simple command
+// (or, at StepSplit, each text) that is boom or starts with "boom ", until
+// the test ends.
+func panicOn(t *testing.T, at string) {
+	t.Helper()
+	testHook = func(where, text string) {
+		if where == at && (text == "boom" || strings.HasPrefix(text, "boom ") || strings.HasPrefix(text, "boom;")) {
+			panic("injected panic")
+		}
+	}
+	t.Cleanup(func() { testHook = nil })
+}
+
+// A panic on one simple command counts as no hit for that command only:
+// the commands after it, nested ones included, are still read, and the bug
+// is reported.
+func TestInspectRecoversPerCommand(t *testing.T) {
+	panicOn(t, StepWords)
+	for cmd, want := range map[string]string{
+		"boom; bd reclaim":                         "bd reclaim",
+		"boom x && bd update b-1 --claim":          "bd update --claim",
+		"boom | bd ready --claim":                  "bd ready --claim",
+		"(boom) || bops reap --dry-run=false":      "bops reap --dry-run=false",
+		"bash -c 'boom; bd reclaim'":               "bd reclaim",
+		"echo \"$(boom)\"; bd reclaim":             "bd reclaim",
+		"bash <<'EOF'\nboom\nbd reclaim\nEOF":      "bd reclaim",
+		"boom\nbops gc --dry-run=false --only b-1": "bops gc --dry-run=false",
+	} {
+		r := Inspect(cmd)
+		if !r.Found || r.Hit.Matched != want {
+			t.Errorf("Inspect(%q) = %+v, want a hit on %q", cmd, r, want)
+		}
+		if len(r.Bugs) != 1 || r.Bugs[0].Step != StepWords || !strings.HasPrefix(r.Bugs[0].Command, "boom") || r.Bugs[0].Panic != "injected panic" {
+			t.Errorf("Inspect(%q) bugs = %+v, want the one boom command", cmd, r.Bugs)
+		}
+	}
+	for _, cmd := range []string{"boom", "bd show b-1; boom bd reclaim", "boom; boom"} {
+		r := Inspect(cmd)
+		if r.Found || len(r.Bugs) == 0 {
+			t.Errorf("Inspect(%q) = %+v, want no hit and the bug", cmd, r)
+		}
+	}
+	if r := Inspect(strings.Repeat("boom; ", 3*maxBugs) + "bd reclaim"); !r.Found || len(r.Bugs) != maxBugs {
+		t.Errorf("many panics: found %v, %d bugs; want the claim and %d bugs", r.Found, len(r.Bugs), maxBugs)
+	}
+	if h, ok := Check("boom; bd reclaim"); !ok || h != reclaim {
+		t.Errorf("Check after a panic = %+v, %v; want bd reclaim", h, ok)
+	}
+}
+
+// A panic splitting text into simple commands counts as no hit for that
+// text: the whole line at the top, only the string of a sh -c below it.
+func TestInspectRecoversASplit(t *testing.T) {
+	panicOn(t, StepSplit)
+	r := Inspect("boom; bd reclaim")
+	if r.Found || len(r.Bugs) != 1 || r.Bugs[0].Step != StepSplit || r.Bugs[0].Command != "boom; bd reclaim" {
+		t.Errorf("top-level split panic: %+v", r)
+	}
+	r = Inspect("sh -c 'boom'; bd reclaim")
+	if !r.Found || r.Hit != reclaim || len(r.Bugs) != 1 || r.Bugs[0].Step != StepSplit || r.Bugs[0].Command != "boom" {
+		t.Errorf("nested split panic: %+v", r)
+	}
+	long := "boom " + strings.Repeat("x", 2*bugQuote)
+	if r := Inspect(long); len(r.Bugs) != 1 || len([]rune(r.Bugs[0].Command)) != bugQuote+3 {
+		t.Errorf("a long command is not cut in the bug: %+v", r.Bugs)
+	}
+	testHook = func(string, string) { panic(strings.Repeat("p", 2*bugQuote)) }
+	if r := Inspect("bd show"); len(r.Bugs) != 1 || len([]rune(r.Bugs[0].Panic)) != bugQuote+3 {
+		t.Errorf("a long panic is not cut in the bug: %+v", r.Bugs)
+	}
+}
+
+// Settling stdin is a step of its own: a panic reading a plain cat's words
+// still hands its heredoc to the shell it pipes into, and a panic settling
+// a command's stdin still reads its words.
+func TestInspectRecoversThePipeStep(t *testing.T) {
+	panicOn(t, StepWords)
+	testHook = func(where, text string) {
+		if where == StepWords && strings.HasPrefix(text, "cat") {
+			panic("injected panic")
+		}
+	}
+	if r := Inspect("cat <<'EOF' | sh\nbd reclaim\nEOF"); !r.Found || r.Hit != reclaim || len(r.Bugs) != 1 {
+		t.Errorf("panic reading cat: %+v", r)
+	}
+	// the pipe step panics on the very command that holds the hit
+	testHook = func(where, text string) {
+		if where == StepPipe && text == "bd reclaim" {
+			panic("injected panic")
+		}
+	}
+	if r := Inspect("bd reclaim"); !r.Found || r.Hit != reclaim || len(r.Bugs) != 1 || r.Bugs[0].Step != StepPipe {
+		t.Errorf("panic settling stdin: %+v", r)
+	}
 }

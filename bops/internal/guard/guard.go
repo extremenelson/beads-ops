@@ -18,9 +18,14 @@
 // | sh`), one another program pipes in (`echo ... | sh`) or a heredoc on a
 // group (`{ sh; } <<EOF`), so a claim or real run spelled through one is not
 // seen; the guard is a reminder for an agent that forgot, not a sandbox.
+//
+// A bug in the guard fails open for the least it can: a panic while reading
+// one simple command counts as no hit for that command only, and the
+// commands after it are still read (Inspect).
 package guard
 
 import (
+	"fmt"
 	"path"
 	"strconv"
 	"strings"
@@ -52,9 +57,54 @@ var (
 )
 
 // Check returns the first raw claim, or real reap or gc, in cmd, or false
-// when it has none.
+// when it has none. It drops the guard bugs Inspect reports; bops guard
+// calls Inspect.
 func Check(cmd string) (Hit, bool) {
-	return check([]rune(cmd), 0, &budget{left: max(minWork, workPerByte*len(cmd))})
+	r := Inspect(cmd)
+	return r.Hit, r.Found
+}
+
+// Result is what Inspect found in a command: the first hit, if any, and
+// the guard bugs it got past on the way.
+type Result struct {
+	Hit   Hit
+	Found bool
+	Bugs  []Bug
+}
+
+// Bug is a panic the guard recovered from: a bug in the guard, not in the
+// command. Step is where: StepSplit (Command is the text it was splitting
+// into simple commands), StepPipe (settling a simple command's stdin and
+// what a plain cat hands the next stage; Command is its words) or StepWords
+// (reading a simple command's words). Command and Panic are cut to bugQuote
+// runes. A call keeps its first maxBugs.
+type Bug struct {
+	Command string
+	Step    string
+	Panic   string
+}
+
+// The steps a Bug can come from; testHook is called at each.
+const (
+	StepSplit = "split"
+	StepPipe  = "pipe"
+	StepWords = "words"
+)
+
+// Inspect is Check, also returning the guard bugs it recovered from. A
+// panic while reading one simple command counts as no hit for that command
+// only, together with any script it runs that is read through it (an sh -c
+// string, eval, or the heredoc or here-string a shell reads on stdin): the
+// rest of the line is still read, so a bug cannot hide a later raw claim.
+// Handing a plain cat's stdin to the next stage is a step of its own, so a
+// panic reading cat does not lose the script `cat <<EOF | sh` feeds sh;
+// a panic in that step loses it. A panic while splitting text into simple
+// commands counts as no hit for that text (the whole line, or one script),
+// since its commands are not known.
+func Inspect(cmd string) Result {
+	b := &budget{left: max(minWork, workPerByte*len(cmd))}
+	h, ok := check([]rune(cmd), 0, b)
+	return Result{Hit: h, Found: ok, Bugs: b.bugs}
 }
 
 // Reading a command may cost workPerByte runes read per byte of input (at
@@ -68,7 +118,40 @@ const (
 	minWork     = 1 << 16
 )
 
-type budget struct{ left int }
+// budget is one Inspect call's state: the work it has left, and the guard
+// bugs it recovered from.
+type budget struct {
+	left int
+	bugs []Bug
+}
+
+// bugQuote caps how much of a command, or of a panic's text, a Bug quotes,
+// and maxBugs how many Bugs one call keeps (a bug may hit every command of
+// a long line).
+const (
+	bugQuote = 120
+	maxBugs  = 8
+)
+
+// recovered records a recovered panic, v, at step while reading what.
+func (b *budget) recovered(v any, what, step string) {
+	if len(b.bugs) >= maxBugs {
+		return
+	}
+	b.bugs = append(b.bugs, Bug{Command: cut(what), Step: step, Panic: cut(fmt.Sprint(v))})
+}
+
+// cut cuts s to bugQuote runes.
+func cut(s string) string {
+	if r := []rune(s); len(r) > bugQuote {
+		return string(r[:bugQuote]) + "..."
+	}
+	return s
+}
+
+// testHook, when set (by a test), is called at the start of each step (see
+// Bug) with its text or space-joined words, so a test can make one panic.
+var testHook func(at, text string)
 
 // spend takes n units, and reports whether any were left.
 func (b *budget) spend(n int) bool {
@@ -79,23 +162,68 @@ func (b *budget) spend(n int) bool {
 // maxDepth bounds `sh -c` nesting.
 const maxDepth = 4
 
+// check reads cmd's simple commands in order and returns the first hit.
+// A panic is recovered where it happens (see Inspect).
 func check(cmd []rune, depth int, b *budget) (Hit, bool) {
-	for _, c := range simpleCommands(cmd, b) {
-		// The last redirect of fd 0 wins: a here-string, or a file (nil),
-		// after the heredoc.
-		if text, at, ok := stdinRedirect(c.words); ok && (c.stdin == nil || at >= c.stdinAt) {
-			c.stdin = text
-		}
-		// `cat <<EOF | sh`: cat hands its stdin to the next stage. The next
-		// stage comes later in the list, so it sees it.
-		if c.next != nil && c.stdin != nil && c.next.stdin == nil && isPlainCat(c.words) {
-			c.next.stdin = c.stdin
-		}
-		if h, ok := checkWords(c.words, c.stdin, depth, b); ok {
+	for _, c := range splitCommands(cmd, b) {
+		if h, ok := checkCmd(c, depth, b); ok {
 			return h, true
 		}
 	}
 	return Hit{}, false
+}
+
+// splitCommands is simpleCommands, with a panic recovered as none.
+func splitCommands(cmd []rune, b *budget) (cmds []*simpleCmd) {
+	defer func() {
+		if v := recover(); v != nil {
+			b.recovered(v, string(cmd), StepSplit)
+			cmds = nil
+		}
+	}()
+	if testHook != nil {
+		testHook(StepSplit, string(cmd))
+	}
+	return simpleCommands(cmd, b)
+}
+
+// checkCmd reads one simple command: it settles its stdin, then reads its
+// words, each step with a panic recovered as no hit.
+func checkCmd(c *simpleCmd, depth int, b *budget) (h Hit, found bool) {
+	pipeStdin(c, b)
+	defer func() {
+		if v := recover(); v != nil {
+			b.recovered(v, strings.Join(c.words, " "), StepWords)
+			h, found = Hit{}, false
+		}
+	}()
+	if testHook != nil {
+		testHook(StepWords, strings.Join(c.words, " "))
+	}
+	return checkWords(c.words, c.stdin, depth, b)
+}
+
+// pipeStdin settles c's stdin and hands a plain cat's on to the next stage.
+// A panic stops it where it was: the next stage may not get cat's stdin.
+func pipeStdin(c *simpleCmd, b *budget) {
+	defer func() {
+		if v := recover(); v != nil {
+			b.recovered(v, strings.Join(c.words, " "), StepPipe)
+		}
+	}()
+	if testHook != nil {
+		testHook(StepPipe, strings.Join(c.words, " "))
+	}
+	// The last redirect of fd 0 wins: a here-string, or a file (nil), after
+	// the heredoc.
+	if text, at, ok := stdinRedirect(c.words); ok && (c.stdin == nil || at >= c.stdinAt) {
+		c.stdin = text
+	}
+	// `cat <<EOF | sh`: cat hands its stdin to the next stage. The next
+	// stage comes later in the list, so it sees it.
+	if c.next != nil && c.stdin != nil && c.next.stdin == nil && isPlainCat(c.words) {
+		c.next.stdin = c.stdin
+	}
 }
 
 // stdinRedirect reads the last redirect of fd 0 in w (heredocs are not in

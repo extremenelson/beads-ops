@@ -10,6 +10,7 @@ import (
 
 	bops "github.com/extremenelson/beads-ops/bops"
 	"github.com/extremenelson/beads-ops/bops/internal/gen"
+	"github.com/extremenelson/beads-ops/bops/internal/guard"
 	"github.com/extremenelson/beads-ops/bops/internal/lock"
 	"github.com/extremenelson/beads-ops/bops/internal/manifest"
 )
@@ -341,5 +342,103 @@ func TestGuardLockOffRealRunWarning(t *testing.T) {
 	}
 	if got.Refused || got.Matched != "bops gc --dry-run=false" || len(got.Warnings) != 1 || !strings.Contains(got.Warnings[0], "bops gc refuses to run without the claim lock") {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// swapInspect makes guard read commands with inspect until the test ends.
+func swapInspect(t *testing.T, inspect func(string) guard.Result) {
+	t.Helper()
+	old := guardInspect
+	guardInspect = inspect
+	t.Cleanup(func() { guardInspect = old })
+}
+
+// A guard bug the check recovered from (one command it panicked on) is a
+// warning naming the bug in both modes, and the rest of the line still
+// decides: here a later raw claim is refused.
+func TestGuardReportsARecoveredBug(t *testing.T) {
+	dir := ledgerDir(t, "")
+	swapInspect(t, func(cmd string) guard.Result {
+		r := guard.Inspect(cmd)
+		r.Bugs = append(r.Bugs, guard.Bug{Command: "boom\x1b[2J", Panic: "injected\npanic"})
+		return r
+	})
+	code, out, _ := runGuard(t, "boom; bd reclaim")
+	var got GuardOut
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("%v: %q", err, out)
+	}
+	if code != exitVerdict || !got.Refused || got.Matched != "bd reclaim" || len(got.Warnings) != 1 ||
+		got.Warnings[0] != guardBugPrefix+"reading `boom?[2J` panicked (injected panic), so that command, and any script it runs, was not checked (the rest of the line was)" {
+		t.Fatalf("text: exit %d: %+v", code, got)
+	}
+
+	code, out, errOut := runGuard(t, payload(t, "Bash", "boom; bd reclaim", dir), "--hook-json")
+	var d denial
+	if err := json.Unmarshal([]byte(out), &d); err != nil || code != exitVerdict || d.H.Decision != "deny" {
+		t.Fatalf("hook: exit %d, %q: %v", code, out, err)
+	}
+	if !strings.Contains(errOut, "bops guard: "+guardBugPrefix+"reading `boom?[2J`") {
+		t.Errorf("hook stderr %q does not name the bug", errOut)
+	}
+
+	code, out, errOut = runGuard(t, payload(t, "Bash", "boom; bd show b-1", dir), "--hook-json")
+	if code != exitVerdict || out != "" || !strings.Contains(errOut, guardBugPrefix) {
+		t.Errorf("hook, allowed: exit %d, stdout %q, stderr %q; want 0, nothing, the bug", code, out, errOut)
+	}
+}
+
+// A panic the per-command recovery does not catch allows the command with
+// a warning naming the bug: the text path answers instead of crashing, and
+// the hook prints no decision.
+func TestGuardAnswersAfterAPanic(t *testing.T) {
+	dir := ledgerDir(t, "")
+	swapInspect(t, func(string) guard.Result { panic("injected") })
+	code, out, _ := runGuard(t, "bd reclaim")
+	var got GuardOut
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("%v: %q", err, out)
+	}
+	if code != exitVerdict || got.Refused || len(got.Warnings) != 1 || got.Warnings[0] != guardBugPrefix+"the check panicked (injected), so the command is allowed" {
+		t.Fatalf("text: exit %d: %+v", code, got)
+	}
+	code, out, errOut := runGuard(t, payload(t, "Bash", "bd reclaim", dir), "--hook-json")
+	if code != exitVerdict || out != "" || !strings.Contains(errOut, guardBugPrefix+"the check panicked") {
+		t.Errorf("hook: exit %d, stdout %q, stderr %q; want 0, nothing, the bug", code, out, errOut)
+	}
+}
+
+// A panic after the match (here a nil manifest, read for a real reap's
+// hint) allows the command but keeps what was found, and the bugs before
+// it, in the answer.
+func TestGuardPanicKeepsTheReport(t *testing.T) {
+	dir := ledgerDir(t, "")
+	swapInspect(t, func(cmd string) guard.Result {
+		r := guard.Inspect(cmd)
+		r.Bugs = append(r.Bugs, guard.Bug{Command: "boom", Panic: "first"})
+		return r
+	})
+	out := guardCheck(nil, "bops reap --dry-run=false", dir)
+	if out.Refused || out.Use != "" || out.Reason != "" || out.Matched != "bops reap --dry-run=false" || len(out.Warnings) != 2 ||
+		!strings.Contains(out.Warnings[0], "`boom` panicked (first)") || !strings.HasPrefix(out.Warnings[1], guardBugPrefix+"the check panicked") {
+		t.Fatalf("%+v", out)
+	}
+}
+
+// In hook mode only a guard bug's warning goes to stderr: an ordinary one
+// (lock.mode none) stays quiet. Each step of a bug has its own wording.
+func TestGuardHookStderrIsForBugsOnly(t *testing.T) {
+	off := otherLedger(t, `{"lock":{"mode":"none"}}`)
+	if code, out, errOut := runGuard(t, payload(t, "Bash", "bd reclaim", off), "--hook-json"); code != exitVerdict || out != "" || errOut != "" {
+		t.Errorf("lock off: exit %d, stdout %q, stderr %q; want 0 and nothing", code, out, errOut)
+	}
+	for step, want := range map[string]string{
+		guard.StepSplit: "splitting `x` into commands panicked (p), so none of it was checked",
+		guard.StepPipe:  "settling the stdin of `x` panicked (p), so a script it reads or hands to the next stage may not have been checked",
+		guard.StepWords: "reading `x` panicked (p), so that command, and any script it runs, was not checked",
+	} {
+		if got := guardBug(&guard.Bug{Command: "x", Step: step, Panic: "p"}, nil); !strings.HasPrefix(got, guardBugPrefix+want) {
+			t.Errorf("%s: %q", step, got)
+		}
 	}
 }

@@ -45,9 +45,14 @@ type hookPayload struct {
 // text, or with --hook-json Claude Code's PreToolUse payload, and refuses
 // them while the repo's claim lock is on (reap and gc need it on anyway).
 // It fails open: whatever stops it from deciding (unreadable input or
-// config) allows the command. With --hook-json it always exits 0 and prints
-// a deny decision only when it refuses; an allowed command prints nothing,
-// so Claude Code's own permission prompt still applies.
+// config) allows the command. A bug in the guard (a panic) fails open for
+// the least it can: one simple command it panics on counts as no hit and
+// the rest of the line is still checked, and a panic anywhere else allows
+// the command; either way, in both modes, it answers with a warning naming
+// the bug. With --hook-json it always exits 0 and prints a deny decision
+// only when it refuses; an allowed command prints nothing on stdout, so
+// Claude Code's own permission prompt still applies, and the warnings go to
+// stderr.
 func cmdGuard(m *manifest.Manifest, args []string, asJSON bool, stdin io.Reader, stdinTTY bool, stdout, stderr *os.File) (code int) {
 	fs := newFlagSet("guard", stderr)
 	file := fs.String("file", "", "read the command from this file instead of stdin")
@@ -61,8 +66,9 @@ func cmdGuard(m *manifest.Manifest, args []string, asJSON bool, stdin io.Reader,
 		return exitUsage
 	}
 	if *hook {
-		defer func() { // fail open, even on a bug
+		defer func() { // fail open, even on a bug guardCheck does not catch
 			if r := recover(); r != nil {
+				fmt.Fprintln(stderr, "bops guard:", oneLine(guardBug(nil, r)))
 				code = exitVerdict
 			}
 		}()
@@ -71,6 +77,11 @@ func cmdGuard(m *manifest.Manifest, args []string, asJSON bool, stdin io.Reader,
 			return exitVerdict
 		}
 		out := guardCheck(m, cmd, cwd)
+		for _, w := range out.Warnings {
+			if strings.HasPrefix(w, guardBugPrefix) { // the hook shows stderr only in verbose mode
+				fmt.Fprintln(stderr, "bops guard:", oneLine(w))
+			}
+		}
 		if out.Refused {
 			_ = json.NewEncoder(stdout).Encode(map[string]any{"hookSpecificOutput": map[string]any{
 				"hookEventName":            "PreToolUse",
@@ -154,18 +165,49 @@ func hasBeads(dir string) bool {
 	return err == nil && fi.IsDir()
 }
 
+// guardInspect is guard.Inspect; a test swaps in one that panics.
+var guardInspect = guard.Inspect
+
+// guardBugPrefix starts the warning for a bug in the guard.
+const guardBugPrefix = "guard bug (please report it): "
+
+// guardBug is the warning for a panic the guard recovered from, b, or for
+// one, v, it caught outside the per-command recovery (b nil).
+func guardBug(b *guard.Bug, v any) string {
+	switch {
+	case b == nil:
+		return guardBugPrefix + "the check panicked (" + textLine(fmt.Sprint(v)) + "), so the command is allowed"
+	case b.Step == guard.StepSplit:
+		return guardBugPrefix + "splitting `" + textLine(b.Command) + "` into commands panicked (" + textLine(b.Panic) + "), so none of it was checked"
+	case b.Step == guard.StepPipe:
+		return guardBugPrefix + "settling the stdin of `" + textLine(b.Command) + "` panicked (" + textLine(b.Panic) + "), so a script it reads or hands to the next stage may not have been checked (its words and the rest of the line were)"
+	}
+	return guardBugPrefix + "reading `" + textLine(b.Command) + "` panicked (" + textLine(b.Panic) + "), so that command, and any script it runs, was not checked (the rest of the line was)"
+}
+
 // guardCheck refuses a raw claim, or a real reap or gc, in cmd when the
 // worktree holding dir is a beads ledger (it, or its main checkout, has
 // .beads) whose claim lock is on. Anything else allows: no .beads (not a
 // ledger, so bd would not claim here and reap and gc fail anyway), lock.mode
 // none (where reap and gc refuse to run), or a config it cannot load, the
-// last two with a warning.
-func guardCheck(m *manifest.Manifest, cmd, dir string) *GuardOut {
-	out := &GuardOut{Warnings: []string{}}
-	hit, found := guard.Check(cmd)
-	if !found {
+// last two with a warning. A guard bug it recovered from is a warning too;
+// a panic outside the per-command recovery allows the command.
+func guardCheck(m *manifest.Manifest, cmd, dir string) (out *GuardOut) {
+	out = &GuardOut{Warnings: []string{}}
+	defer func() { // allow, keeping what was found for the report
+		if r := recover(); r != nil {
+			out.Refused, out.Use, out.Reason = false, "", ""
+			out.Warnings = append(out.Warnings, guardBug(nil, r))
+		}
+	}()
+	res := guardInspect(cmd)
+	for i := range res.Bugs {
+		out.Warnings = append(out.Warnings, guardBug(&res.Bugs[i], nil))
+	}
+	if !res.Found {
 		return out
 	}
+	hit := res.Hit
 	out.Matched = hit.Matched
 	root, main := guardRoot(dir)
 	if !hasBeads(root) && !hasBeads(main) {
