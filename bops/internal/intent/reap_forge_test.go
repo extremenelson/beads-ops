@@ -340,6 +340,30 @@ func TestReapShowsTheMRAuthor(t *testing.T) {
 	}
 }
 
+// A merge request URL the forge gives is text whoever opened it shaped: one
+// holding shell metacharacters shows escaped in the evidence.
+func TestReapEscapesAForgeMRURL(t *testing.T) {
+	_, b, _ := reapWorld(t, "x-1")
+	f := &searchForge{mrs: map[string][]forge.MR{
+		"x-1": {{URL: "https://h/o/r;`id`|x/pull/5", Title: "x-1", State: "open"}},
+	}}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev := keptEvidence(out)["x-1"]; ev != `mr invalid-ref:https\x3a//h/o/r\x3b\x60id\x60\x7cx/pull/5 (open, found on the forge)` {
+		t.Fatalf("evidence = %q", ev)
+	}
+	// One with no usable URL says so plainly, not as an escaped ref.
+	f.mrs["x-1"][0].URL = "not a url"
+	if out, err = intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: f}); err != nil {
+		t.Fatal(err)
+	}
+	if ev := keptEvidence(out)["x-1"]; ev != "mr (no usable URL) (open, found on the forge)" {
+		t.Fatalf("evidence = %q", ev)
+	}
+}
+
 // A forge that refuses to search this repository (no owner/repo for gh) keeps
 // the claim with a warning naming the remote's URL, not the CLI's login.
 func TestReapSaysWhenTheForgeCannotSearchTheRepository(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -84,6 +85,13 @@ func TestWarningIDsAreShown(t *testing.T) {
 
 // funcRawIDs is where fd's warning text names a raw id.
 func funcRawIDs(fd *ast.FuncDecl, closures map[string]bool) []token.Pos {
+	return funcRaw(fd, closures, rawIDs, nil)
+}
+
+// funcRaw is where fd's warning text, or what is appended to one of lists,
+// holds what raw finds: raw reports the raw values in an expression, and the
+// locals it names as text, which are followed to the strings they were given.
+func funcRaw(fd *ast.FuncDecl, closures map[string]bool, raw func(ast.Expr) ([]token.Pos, []string), lists []string) []token.Pos {
 	var sinks []ast.Expr
 	helper := warnHelper(fd.Name.Name)
 	ast.Inspect(fd.Body, func(n ast.Node) bool {
@@ -95,7 +103,7 @@ func funcRawIDs(fd *ast.FuncDecl, closures map[string]bool) []token.Pos {
 		case *ast.CallExpr:
 			switch fn := n.Fun.(type) {
 			case *ast.Ident:
-				if fn.Name == "append" && len(n.Args) > 1 && warnList(n.Args[0]) {
+				if fn.Name == "append" && len(n.Args) > 1 && (warnList(n.Args[0]) || slices.Contains(lists, exprText(n.Args[0]))) {
 					sinks = append(sinks, n.Args[1:]...)
 				}
 				if closures[fn.Name] {
@@ -134,7 +142,7 @@ func funcRawIDs(fd *ast.FuncDecl, closures map[string]bool) []token.Pos {
 	for len(sinks) > 0 {
 		var names []string
 		for _, x := range sinks {
-			ids, refs := rawIDs(x)
+			ids, refs := raw(x)
 			out = append(out, ids...)
 			names = append(names, refs...)
 		}

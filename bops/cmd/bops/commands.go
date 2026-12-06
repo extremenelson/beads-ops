@@ -497,14 +497,14 @@ func previousDetails(w io.Writer, p *intent.Previous) {
 		return
 	}
 	line := func(s string) string { return cleanText(orDashText(strings.Join(strings.Fields(s), " "))) }
-	// The holder, its runs and the branch print in a form no shell acts on.
+	// The holder, its runs, the branch and the merge request print in a form no shell acts on.
 	fmt.Fprintf(w, "previous_holder=%s (run %s, idle %dm)\n", orDashText(intent.ShowActor(p.Actor)), orDashText(intent.ShowRun(p.Run)), p.AgeMinutes)
 	fmt.Fprintf(w, "previous_last_note=%s\n", line(p.LastNote))
 	if p.NoteRun != "" && p.NoteRun != p.Run {
 		fmt.Fprintf(w, "previous_note_run=%s\n", intent.ShowRun(p.NoteRun))
 	}
 	fmt.Fprintf(w, "previous_branch=%s\n", orDashText(intent.ShowBranch(p.Branch)))
-	fmt.Fprintf(w, "previous_mr=%s\n", line(p.MR))
+	fmt.Fprintf(w, "previous_mr=%s\n", orDashText(intent.ShowRef(p.MR)))
 }
 
 // noteText reads the note body. It is never taken from an argument.
@@ -924,9 +924,9 @@ func statusTable(w io.Writer, out *intent.StatusOut) {
 			machine += "*"
 		}
 		machine = orDashText(machine)
-		// the holder, machine, run and branch in a form no shell acts on
+		// the holder, machine, run, branch and MR in a form no shell acts on
 		cells := []string{lock.ShowID(c.ID), c.State, orDashText(intent.ShowActor(c.Actor)), machine, orDashText(intent.ShowRun(c.Run)),
-			minutesText(c.AgeMinutes), minutesText(c.IdleMinutes), minutesText(c.LastNoteMinutes), orDashText(intent.ShowBranch(c.Branch)), orDashText(c.MR), orDashText(strings.Join(c.Touches, "; "))}
+			minutesText(c.AgeMinutes), minutesText(c.IdleMinutes), minutesText(c.LastNoteMinutes), orDashText(intent.ShowBranch(c.Branch)), orDashText(intent.ShowRef(c.MR)), orDashText(strings.Join(c.Touches, "; "))}
 		for k := range cells {
 			cells[k] = cleanText(cells[k]) // a tab, a control rune, becomes ? and cannot shift the columns
 		}

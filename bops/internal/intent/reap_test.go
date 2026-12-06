@@ -286,7 +286,7 @@ func TestReapKeepsWorkThatArrivesWithTheTakeoversPull(t *testing.T) {
 
 func TestReapEvidenceSources(t *testing.T) {
 	_, b, bdB := reapWorld(t, "x-gh", "x-landed", "x-landnote", "x-notes", "x-desc", "x-ac", "x-bare", "x-pr", "x-bang",
-		"x-mr", "x-paren", "x-port", "x-repo", "x-none")
+		"x-mr", "x-paren", "x-port", "x-repo", "x-none", "x-shurl", "x-shland")
 	bdB.beads["x-gh"].Comments = []string{"PR at https://github.com/o/r/pull/7 for review"}
 	bdB.beads["x-notes"].Notes = "see https://bitbucket.example.com/p/r/pull-requests/3"
 	bdB.beads["x-landed"].Metadata = json.RawMessage(`{"bops":{"landed":[{"ref":"https://github.com/o/r/pull/8","sha":"abc","run":"A","at":"t"}]}}`)
@@ -301,6 +301,10 @@ func TestReapEvidenceSources(t *testing.T) {
 	bdB.beads["x-paren"].Notes = "landed (!47)"
 	bdB.beads["x-port"].Notes = "gitlab.example.com:8443/g/p/-/merge_requests/3"
 	bdB.beads["x-repo"].Notes = "opened `g/p!48`"
+	// Ledger text anyone with write access sets: a URL or landed ref holding
+	// shell metacharacters.
+	bdB.beads["x-shurl"].Notes = "see https://github.com/o/r;`id`$x/pull/13"
+	bdB.beads["x-shland"].Metadata = json.RawMessage(`{"bops":{"landed":[{"ref":"https://h/o/r/pull/9&id","sha":"abc","run":"A","at":"t"},{"ref":"x;$(id)","sha":"abc","run":"A","at":"t"}]}}`)
 	bdB.beads["x-none"].Description = "wow!45 is no reference, nor issue #7 or o/r#8, xpr #5, PR\n#6 or v1.2"
 	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true})
 	if err != nil {
@@ -314,13 +318,16 @@ func TestReapEvidenceSources(t *testing.T) {
 		"x-notes":    "mr https://bitbucket.example.com/p/r/pull-requests/3",
 		"x-desc":     "mr https://gitlab.example.com/g/p/-/merge_requests/9",
 		"x-ac":       "mr https://github.com/o/r/pull/10",
-		"x-bare":     "mr github.com/o/r/pull/12",
-		"x-pr":       "mr PR #128",
-		"x-bang":     "mr !45",
-		"x-mr":       "mr MR !46",
-		"x-paren":    "mr !47",
-		"x-port":     "mr gitlab.example.com:8443/g/p/-/merge_requests/3",
-		"x-repo":     "mr g/p!48",
+		// Not an http(s) URL: shown escaped, a GitLab short ref included.
+		"x-bare":   "mr invalid-ref:github.com/o/r/pull/12",
+		"x-pr":     `mr invalid-ref:PR\x20\x23128`,
+		"x-bang":   `mr invalid-ref:\x2145`,
+		"x-mr":     `mr invalid-ref:MR\x20\x2146`,
+		"x-paren":  `mr invalid-ref:\x2147`,
+		"x-port":   `mr invalid-ref:gitlab.example.com\x3a8443/g/p/-/merge_requests/3`,
+		"x-repo":   `mr invalid-ref:g/p\x2148`,
+		"x-shurl":  `mr invalid-ref:https\x3a//github.com/o/r\x3b\x60id\x60\x24x/pull/13`,
+		"x-shland": `landed invalid-ref:x\x3b\x24\x28id\x29;mr invalid-ref:https\x3a//h/o/r/pull/9\x26id`,
 	} {
 		if ev[id] != want {
 			t.Errorf("%s evidence = %q, want %q", id, ev[id], want)

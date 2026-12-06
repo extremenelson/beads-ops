@@ -537,3 +537,34 @@ func TestALockOffDoneReleaseOnABeadAlreadyClosedReopensItFirst(t *testing.T) {
 		t.Errorf("bead = %+v, warnings %q; want it reopened locally", b, out.Warnings)
 	}
 }
+
+// A landed ref ShowRef escapes (an & in its query): sweep's close of this
+// run's own landing, in the form it writes now or as an older bops wrote it
+// (the ref as it is), still reads as that landing's close, so neither land's
+// re-check nor a done release reopens the bead.
+func TestASweepCloseOfAnEscapedRefsOwnLandingLeavesItClosed(t *testing.T) {
+	const ref = relandRef + "?tab=x&y"
+	for _, reason := range []string{
+		`merged via invalid-ref:https\x3a//github.com/o/r/pull/7\x3ftab\x3dx\x26y (` + relandSHA + ")",
+		"merged via " + ref + " (" + relandSHA + ")",
+	} {
+		a, bd := claimedWithEarlierLanding(t)
+		b := bd.beads["x-1"]
+		start := rejectFirstPush(bd, func() { b.Status, b.CloseReason = "closed", reason })
+		if out, err := intent.Land(bg, a.env, "x-1", intent.LandOpts{Ref: ref, SHA: relandSHA}); err != nil || out.Outcome != intent.OutcomeLanded {
+			t.Fatalf("%s: land: %+v, %v", reason, out, err)
+		}
+		if b.Status != "closed" || countFrom(bd, start, "update x-1 --status") != 0 {
+			t.Errorf("%s: land reopened it: status %s, calls %v", reason, b.Status, bd.calls[start:])
+		}
+		start = len(bd.calls)
+		out, err := intent.Release(bg, a.env, "x-1", "done")
+		if err != nil || out.Outcome != intent.OutcomeReleased {
+			t.Fatalf("%s: release: %+v, %v", reason, out, err)
+		}
+		closedReleased(t, b, a.env.Run.ID)
+		if n := countFrom(bd, start, "update x-1 --status"); n != 0 {
+			t.Errorf("%s: calls = %v; want no reopen", reason, bd.calls[start:])
+		}
+	}
+}
