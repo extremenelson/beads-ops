@@ -96,7 +96,7 @@ func Lint(i *ledger.Issue, env LintEnv) LintResult {
 		pass("W04")
 	}
 	if g := env.OpenGates[i.ID]; len(g) > 0 {
-		fail("W05", "open gates: "+strings.Join(g, ","))
+		fail("W05", "open gates: "+strings.Join(showIDs(g), ","))
 	} else {
 		pass("W05")
 	}

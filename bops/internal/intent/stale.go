@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -475,7 +476,7 @@ func (e *Env) readBeads(ctx context.Context, ids []string) beadReads {
 			case !slices.Contains(asked, id):
 				odd = fmt.Errorf("bd show answered for %s, not asked for", lock.ShowID(id))
 			case seen[id]:
-				odd = fmt.Errorf("bd show answered for %s twice", id)
+				odd = fmt.Errorf("bd show answered for %s twice", lock.ShowID(id))
 			default:
 				seen[id] = true
 				out.issues[id] = &issues[k]
@@ -624,6 +625,28 @@ func (e *Env) claimSnapshot(ctx context.Context, warnings *[]string, invalid *in
 // Its id is ref-name or ledger text: passed to bd it may read as a flag, and
 // a failing bd or forge call copies it, raw, into its error.
 const InvalidIDReason = "not a valid bead id, so bops neither passes it to bd or the forge nor acts on it by name; a lead removes it by hand or, for a claim ref, with bops gc --ref-sha <its sha> (in --json, invalid_ids' sha)"
+
+// invalidHoldAdvice is the advice for a hold whose id fails lock.ValidateID
+// (run state written by hand or corrupted) in place of a bops command naming
+// it, which would refuse that id: the hold is an entry of this clone's
+// state.json, named by its path when a store is open.
+func (e *Env) invalidHoldAdvice(id string) string {
+	where := "this clone's run state (state.json in its bops state directory, under $XDG_STATE_HOME or ~/.local/state)"
+	if d, ok := e.Store.(interface{ Dir() string }); ok && e.Store != nil {
+		where = shellPath(filepath.Join(d.Dir(), "state.json"))
+	}
+	return "its id " + lock.ShowID(id) + " is " + InvalidIDReason + "; the hold itself is an entry of " + where + ", which a lead edits by hand while no bops command runs"
+}
+
+// shellPath is a path as advice to paste shows it: in double quotes when
+// nothing in it acts there, else in single quotes, each ' as '\”. A
+// worktree path is run state text, so it may hold $ or a backtick.
+func shellPath(p string) string {
+	if !strings.ContainsAny(p, "$`\\\"!") {
+		return `"` + p + `"`
+	}
+	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
+}
 
 // validRefs returns the refs in seen whose id is a valid bead id, and records
 // the rest in invalid, which warns once for each, shown as lock.ShowID shows

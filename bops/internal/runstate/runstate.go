@@ -1164,6 +1164,9 @@ func (s *Store) Run() *Run { return s.run }
 // Worktree is the root of the worktree this Store's run belongs to.
 func (s *Store) Worktree() string { return s.worktree }
 
+// Dir is the directory that holds this clone's run state (state.json).
+func (s *Store) Dir() string { return s.dir }
+
 // Holds lists every bead held by any run in this clone, ordered by bead id.
 func (s *Store) Holds() []Hold {
 	out := []Hold{}

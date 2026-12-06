@@ -346,7 +346,7 @@ func GC(ctx context.Context, env *Env, o GCOpts) (*GCOut, error) {
 			!slices.ContainsFunc(out.Kept, named) && !slices.ContainsFunc(out.Failed, named) {
 			// Already gone, as after a rerun of a run that was cut short:
 			// what was asked for holds, so the run is not negative.
-			out.Warnings = append(out.Warnings, id+": no claim ref and nothing gc takes off, so nothing to delete")
+			out.Warnings = append(out.Warnings, lock.ShowID(id)+": no claim ref and nothing gc takes off, so nothing to delete")
 			continue
 		}
 		if !slices.ContainsFunc(cands, func(c gcCandidate) bool { return c.ref.ID == id }) && !slices.ContainsFunc(out.Kept, named) &&
@@ -752,7 +752,7 @@ func keepsAssignee(cur *ledger.Issue, r lock.Ref) bool {
 // as assignee: gc deletes the ref, and nothing lists the bead afterwards, so
 // a person decides whether it is a hand assignment or a leftover claim.
 func gcKeptAssignee(id string) string {
-	return "the bead keeps its assignee, the ref's actor, as no run: label on it names the ref's run: it may be a hand assignment; if it is a leftover claim and the bead is still not in progress, clear it with bd update " + id + " --assignee '' (PROCESS.md, List what is stuck)"
+	return "the bead keeps its assignee, the ref's actor, as no run: label on it names the ref's run: it may be a hand assignment; if it is a leftover claim and the bead is still not in progress, clear it with bd update " + lock.ShowID(id) + " --assignee '' (PROCESS.md, List what is stuck)"
 }
 
 // withDetail adds more to an entry's detail.
@@ -934,7 +934,7 @@ func (e *Env) gcOne(ctx context.Context, c gcCandidate, g *GCRef, warnings *[]st
 		e.event("gc", id, "ref_delete", OutcomeUnreachable, c.ref.SHA, err)
 		return gcLost, err
 	}
-	*warnings = append(*warnings, prefixed(id, res.Warnings)...)
+	*warnings = append(*warnings, prefixed(lock.ShowID(id), res.Warnings)...)
 	if res.Outcome != lock.Gone {
 		g.Detail = "the ref changed since gc read it; run gc --dry-run again"
 		e.event("gc", id, "ref_delete", OutcomeLost, c.ref.SHA, nil)

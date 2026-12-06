@@ -85,11 +85,14 @@ func halfReleased(cur *ledger.Issue, run string) bool {
 }
 
 // clearsPending names what clears a hold whose check failed the push.
-func clearsPending(h cloneHold) string {
-	if h.entry.Given() {
-		return fmt.Sprintf("bops sync from this checkout finishes the release of %s once that works", h.id)
+func (e *Env) clearsPending(h cloneHold) string {
+	if lock.ValidateID(h.id) != nil {
+		return e.invalidHoldAdvice(h.id)
 	}
-	return fmt.Sprintf("bops sync from this checkout shows the claim again once that works, or bops release %s --reason abandoned gives it back (as run %s, or from any worktree of this clone once that run's worktree is gone)", h.id, ShowRun(h.run))
+	if h.entry.Given() {
+		return fmt.Sprintf("bops sync from this checkout finishes the release of %s once that works", lock.ShowID(h.id))
+	}
+	return fmt.Sprintf("bops sync from this checkout shows the claim again once that works, or bops release %s --reason abandoned gives it back (as run %s, or from any worktree of this clone once that run's worktree is gone)", lock.ShowID(h.id), ShowRun(h.run))
 }
 
 // mootAction is what supersedeIfMoot writes for a hold: ref's holder's
@@ -125,10 +128,10 @@ func (e *Env) supersedeIfMoot(ctx context.Context, h cloneHold) error {
 			e.warnTo(nil, w)
 		}
 		if lock.CodeOf(err) == lock.CodeContention {
-			return fmt.Errorf("%s: its release on this machine's ledger must be superseded before the ledger is pushed, and another bops process on this machine is working on the bead, so the ledger is not pushed; retry once that process is done, or %s: %w", h.id, clearsPending(h), err)
+			return fmt.Errorf("%s: its release on this machine's ledger must be superseded before the ledger is pushed, and another bops process on this machine is working on the bead, so the ledger is not pushed; retry once that process is done, or %s: %w", lock.ShowID(h.id), e.clearsPending(h), err)
 		}
 		if err != nil {
-			return fmt.Errorf("%s: its bead lock could not be taken to supersede its release on this machine's ledger, so the ledger is not pushed; %s: %w", h.id, clearsPending(h), err)
+			return fmt.Errorf("%s: its bead lock could not be taken to supersede its release on this machine's ledger, so the ledger is not pushed; %s: %w", lock.ShowID(h.id), e.clearsPending(h), err)
 		}
 		defer unlock()
 		fresh, ok := e.cloneHoldOf(h.run, h.id)
@@ -142,14 +145,14 @@ func (e *Env) supersedeIfMoot(ctx context.Context, h cloneHold) error {
 	}
 	wrote, err := e.showRefHolder(ctx, act.cur, act.ref)
 	if err != nil {
-		return fmt.Errorf("%s: the release on this machine's ledger could not be superseded with its claim ref's holder, so the ledger is not pushed; %s: %w", h.id, clearsPending(h), err)
+		return fmt.Errorf("%s: the release on this machine's ledger could not be superseded with its claim ref's holder, so the ledger is not pushed; %s: %w", lock.ShowID(h.id), e.clearsPending(h), err)
 	}
 	if !wrote {
 		return nil
 	}
 	e.event(cmd, h.id, "release", "superseded", act.ref.SHA, nil)
 	if act.own {
-		e.warnTo(nil, fmt.Sprintf("%s: this machine's ledger did not show its claim (a release stopped part way, or a claim display not written yet) while its claim ref is still held here, so before this push the ledger shows the claim again (assignee, run label, in progress, no bops:hold); any bops:released comment it wrote stands, but the claim is live; if a release failed, rerun bops release %s", h.id, h.id))
+		e.warnTo(nil, fmt.Sprintf("%s: this machine's ledger did not show its claim (a release stopped part way, or a claim display not written yet) while its claim ref is still held here, so before this push the ledger shows the claim again (assignee, run label, in progress, no bops:hold); any bops:released comment it wrote stands, but the claim is live; if a release failed, rerun bops release %s", lock.ShowID(h.id), lock.ShowID(h.id)))
 	} else {
 		e.warnTo(nil, supersededWarning(h.id, act.ref))
 	}
@@ -194,7 +197,7 @@ func (e *Env) mootCheck(ctx context.Context, h cloneHold, heldBefore bool) (*moo
 			if beadMissing(err) {
 				return nil, nil
 			}
-			return nil, fmt.Errorf("%s: its ledger display could not be read to check for a release stopped part way, so the ledger is not pushed; %s: %w", h.id, clearsPending(h), err)
+			return nil, fmt.Errorf("%s: its ledger display could not be read to check for a release stopped part way, so the ledger is not pushed; %s: %w", lock.ShowID(h.id), e.clearsPending(h), err)
 		}
 		if cur.Status == "closed" || !halfReleased(cur, h.run) {
 			return nil, nil
@@ -202,7 +205,7 @@ func (e *Env) mootCheck(ctx context.Context, h cloneHold, heldBefore bool) (*moo
 	}
 	ref, err := e.Lock.Read(ctx, h.id)
 	if err != nil {
-		return nil, fmt.Errorf("%s: a release on this machine's ledger is not on the remote yet, and its claim ref could not be read to check who holds the bead, so the ledger is not pushed; %s: %w", h.id, clearsPending(h), err)
+		return nil, fmt.Errorf("%s: a release on this machine's ledger is not on the remote yet, and its claim ref could not be read to check who holds the bead, so the ledger is not pushed; %s: %w", lock.ShowID(h.id), e.clearsPending(h), err)
 	}
 	if ref == nil || ref.Run == "" {
 		return nil, nil // no one holds the claim: the release shows the bead as it is
@@ -219,7 +222,7 @@ func (e *Env) mootCheck(ctx context.Context, h cloneHold, heldBefore bool) (*moo
 			if beadMissing(err) {
 				return nil, nil
 			}
-			return nil, fmt.Errorf("%s: its ledger display could not be read to supersede a moot release, so the ledger is not pushed; %s: %w", h.id, clearsPending(h), err)
+			return nil, fmt.Errorf("%s: its ledger display could not be read to supersede a moot release, so the ledger is not pushed; %s: %w", lock.ShowID(h.id), e.clearsPending(h), err)
 		}
 	}
 	return &mootAction{cur: cur, ref: ref, own: own}, nil
@@ -235,7 +238,7 @@ func supersededWarning(id string, ref *lock.Ref) string {
 	if ref.State == lock.StateLanding {
 		shown = "that run's landing (no assignee, in progress, bops:landing)"
 	}
-	return fmt.Sprintf("%s: another run took its claim ref (generation %d) while this machine's release of it was not on the remote, so that release is moot: this machine's ledger shows %s again before it is pushed; the release's bops:released comment stands, but that claim is live", id, ref.Gen, shown)
+	return fmt.Sprintf("%s: another run took its claim ref (generation %d) while this machine's release of it was not on the remote, so that release is moot: this machine's ledger shows %s again before it is pushed; the release's bops:released comment stands, but that claim is live", lock.ShowID(id), ref.Gen, shown)
 }
 
 // supersedeBeforeDrop is the check of a hold about to be dropped because
@@ -261,14 +264,14 @@ func (e *Env) supersedeBeforeDrop(ctx context.Context, cmd, id, run string, h ru
 		if beadMissing(err) {
 			return nil
 		}
-		return fmt.Errorf("another run took the claim ref of %s (generation %d), and the release of it on this machine's ledger could not be read to supersede it, so the hold is kept: %w", id, ref.Gen, err)
+		return fmt.Errorf("another run took the claim ref of %s (generation %d), and the release of it on this machine's ledger could not be read to supersede it, so the hold is kept: %w", lock.ShowID(id), ref.Gen, err)
 	}
 	if !pending && (cur.Status == "closed" || !halfReleased(cur, run)) {
 		return nil
 	}
 	wrote, err := e.showRefHolder(ctx, cur, ref)
 	if err != nil {
-		return fmt.Errorf("another run took the claim ref of %s (generation %d), and the release of it on this machine's ledger could not be superseded, so the hold is kept: %w", id, ref.Gen, err)
+		return fmt.Errorf("another run took the claim ref of %s (generation %d), and the release of it on this machine's ledger could not be superseded, so the hold is kept: %w", lock.ShowID(id), ref.Gen, err)
 	}
 	if wrote {
 		e.event(cmd, id, "release", "superseded", ref.SHA, nil)

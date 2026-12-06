@@ -11,6 +11,7 @@ import (
 
 	"github.com/extremenelson/beads-ops/bops/internal/depgraph"
 	"github.com/extremenelson/beads-ops/bops/internal/ledger"
+	"github.com/extremenelson/beads-ops/bops/internal/lock"
 )
 
 // cteID is what engine=cte accepts as a bead id. The id is written into the
@@ -147,7 +148,7 @@ func rowInt(r cteRow) int {
 // answer is engine=bd's for the same ledger.
 func depsCTE(ctx context.Context, env *Env, id string, o DepsOpts) (*DepsOut, error) {
 	if !cteID.MatchString(id) {
-		return nil, fmt.Errorf("deps: engine=cte: %q is not a bead id", id)
+		return nil, fmt.Errorf("deps: engine=cte: %s is not a bead id", lock.ShowID(id))
 	}
 	rows, err := sqlRows(ctx, env, cteQuery(id, o))
 	if err != nil {
@@ -245,7 +246,7 @@ func cteCycle(id string, edges []cteRow) error {
 	if _, err := g.CriticalPath(id); err != nil {
 		return err
 	}
-	return fmt.Errorf("deps: engine=cte found a cycle above %s that its edges do not show", id)
+	return fmt.Errorf("deps: engine=cte found a cycle above %s that its edges do not show", lock.ShowID(id))
 }
 
 func sorted(s []string) []string {

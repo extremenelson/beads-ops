@@ -516,11 +516,11 @@ func parsePinned(entries []string, p onlyPin) (ids []string, pins map[string]str
 			return nil, nil, err
 		}
 		if hasPin && !p.valid(pin) {
-			return nil, nil, &lock.Error{Code: lock.CodeBadID, Err: fmt.Errorf("%q does not name %s; pass the bare id %s instead", e, p.want, id)}
+			return nil, nil, &lock.Error{Code: lock.CodeBadID, Err: fmt.Errorf("%q does not name %s; pass the bare id %s instead", e, p.want, lock.ShowID(id))}
 		}
 		if prev, seen := pinned[id]; seen {
 			if prev != pin {
-				return nil, nil, fmt.Errorf("%w: --only names %s twice, with different %ss", ErrPrecondition, id, p.name)
+				return nil, nil, fmt.Errorf("%w: --only names %s twice, with different %ss", ErrPrecondition, lock.ShowID(id), p.name)
 			}
 			continue
 		}
@@ -1081,7 +1081,7 @@ func (e *Env) reapOne(ctx context.Context, c StaleClaim, d *ReapDone, warnings *
 		if _, ok := e.Run.Held[c.ID]; !ok { // this run's own journal, not a stranded hold
 			return ""
 		}
-		return "; this run now holds " + c.ID + "; once decided, run `bops release " + c.ID + " --reason abandoned` from this checkout"
+		return "; this run now holds " + lock.ShowID(c.ID) + "; once decided, run `bops release " + lock.ShowID(c.ID) + " --reason abandoned` from this checkout"
 	}
 	var lockWarnings []string
 	unlock, err := e.holdBead(rctx, "reap", c.ID, &lockWarnings)

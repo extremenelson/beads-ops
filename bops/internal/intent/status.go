@@ -116,9 +116,12 @@ func (e *Env) resumeHolds(refs map[string]lock.Ref, warnings *[]string) []Resume
 		if r, ok := refs[h.ID]; ok && (r.State == lock.StateLanding || r.SHA != "" && r.SHA != h.Entry.SHA) {
 			continue // landed since, or no longer this hold's ref: sync reports it lost
 		}
-		steps := resumeHoldSteps(h.ID)
+		steps := e.invalidHoldAdvice(h.ID) // no bops command takes such an id
+		if lock.ValidateID(h.ID) == nil {
+			steps = resumeHoldSteps(lock.ShowID(h.ID))
+		}
 		out = append(out, ResumeHold{ID: h.ID, Run: h.Run, Resumed: h.Entry.Resumed, Next: steps})
-		*warnings = append(*warnings, lock.ShowID(h.ID)+": held by run "+h.Run+" after a claim --resume that failed on ledger_conflict; "+steps)
+		*warnings = append(*warnings, lock.ShowID(h.ID)+": held by run "+ShowRun(h.Run)+" after a claim --resume that failed on ledger_conflict; "+steps)
 	}
 	return out
 }
@@ -271,7 +274,7 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 		cs, read := comments.got[c.ID]
 		if err, bad := comments.failed[c.ID]; bad {
 			if len(failed) == 0 {
-				out.Warnings = append(out.Warnings, "comments not read for "+c.ID+": "+lock.Scrub(err.Error()))
+				out.Warnings = append(out.Warnings, "comments not read for "+lock.ShowID(c.ID)+": "+lock.Scrub(err.Error()))
 			}
 			failed = append(failed, c.ID)
 		}
@@ -327,7 +330,7 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 			var err error
 			if landed, err = b.Landed(); err != nil {
 				if badLanded++; badLanded == 1 {
-					out.Warnings = append(out.Warnings, "landed metadata not read for "+c.ID+": "+lock.Scrub(err.Error()))
+					out.Warnings = append(out.Warnings, "landed metadata not read for "+lock.ShowID(c.ID)+": "+lock.Scrub(err.Error()))
 				}
 			}
 		}

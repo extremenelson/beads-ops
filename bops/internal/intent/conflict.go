@@ -220,6 +220,15 @@ const describeIDs = 20
 // listIDs joins ids, naming at most describeIDs of them. The ids are ledger
 // text another clone wrote, and the description reaches a terminal: one that
 // is not a bead id is shown by lock.ShowID, which nothing can paste as one.
+// showIDs is ids, each as lock.ShowID shows it, for a list a caller joins.
+func showIDs(ids []string) []string {
+	shown := make([]string, len(ids))
+	for i, id := range ids {
+		shown[i] = lock.ShowID(id)
+	}
+	return shown
+}
+
 func listIDs(ids []string) string {
 	n := min(len(ids), describeIDs)
 	shown := make([]string, n)

@@ -128,7 +128,7 @@ func DescribePullFailure(f *runstate.LedgerPullFailure) string {
 		by = "bops " + f.Command + "'s ledger pull"
 	}
 	if f.Bead != "" {
-		by += " for " + f.Bead
+		by += " for " + lock.ShowID(f.Bead)
 	}
 	return fmt.Sprintf("%s at %s failed (%s)", by, f.At.UTC().Format(time.RFC3339), f.Detail)
 }
@@ -152,7 +152,7 @@ func (e *Env) pullFailureReport(warnings *[]string) *PullFailureReport {
 	if f == nil {
 		return nil
 	}
-	*warnings = append(*warnings, "ledger not pulled: "+DescribePullFailure(f)+"; next: "+pullFailureNext)
+	*warnings = append(*warnings, "ledger not pulled: "+lock.Scrub(DescribePullFailure(f))+"; next: "+pullFailureNext)
 	return &PullFailureReport{LedgerPullFailure: *f, Next: pullFailureNext}
 }
 
