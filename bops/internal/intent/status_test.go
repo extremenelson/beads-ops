@@ -2,6 +2,7 @@ package intent_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -591,5 +592,114 @@ func TestStatusALandingClosedSoonAfterAndABeadClaimedSince(t *testing.T) {
 	}
 	if c := m["x-orphan"]; c.State != intent.StatusStale || c.Source != "ref+ledger" {
 		t.Errorf("x-orphan: %+v, want stale, its claim read", c)
+	}
+}
+
+// With many leftover refs of closed beads ahead of it, status still finds a
+// parked claim within its bead reads' clock, reading the beads showBatch to
+// a bd call, and the parked row carries its bead's title, touches and the
+// merge request its notes name, as a closed bead's row does.
+func TestStatusReadsManyLeftoverRefsInFewCallsAndFillsParkedRows(t *testing.T) {
+	a, bd, _ := staleWorld(t)
+	const n = 250
+	leftoverRefs(t, a, bd, n)
+	bd.beads["a-249"].Notes = "landed in https://github.com/o/r/pull/10"
+	slowShow(bd, 50*time.Millisecond) // one call each: 12.5 s, past the reads' 10 s clock
+	bd.calls = nil
+	out, err := intent.Status(bg, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := statusByID(out)
+	c := m["x-orphan"]
+	if c.State != intent.StatusParked || c.Title != "parked work" || !slices.Equal(c.Touches, []string{"bops/x.go"}) ||
+		c.MR != "https://github.com/o/r/pull/9" {
+		t.Errorf("x-orphan: %+v, want parked with its bead's title, touches and MR", c)
+	}
+	if c := m["a-249"]; c.State != intent.StatusClosed || c.MR != "https://github.com/o/r/pull/10" {
+		t.Errorf("a-249: %+v, want closed with its bead's MR", c)
+	}
+	if got := bd.count("show"); got != 3 { // 252 beads (x-young too), 100 to a call
+		t.Errorf("%d bd show calls, want 3", got)
+	}
+	for _, w := range out.Warnings {
+		if strings.Contains(w, "not read") {
+			t.Errorf("warning %q", w)
+		}
+	}
+}
+
+// When the time runs out during the ref rows' bead reads, the beads not
+// read leave their refs judged from the ref alone, under one warning.
+func TestStatusJudgesRefsAloneWhenTheBeadReadsAreCut(t *testing.T) {
+	a, bd, _ := staleWorld(t)
+	bd.beads["x-orphan"].Status = "closed" // unread, so judged from the ref alone
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	bd.fail = func(args []string) error {
+		if args[0] == "show" {
+			cancel()
+			return context.Canceled
+		}
+		return nil
+	}
+	out, err := intent.Status(ctx, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := statusByID(out)["x-orphan"]; c.State != intent.StatusOrphan {
+		t.Errorf("x-orphan: %+v, want orphan", c)
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.HasPrefix(w, "beads of 2 claim refs not read") }) {
+		t.Errorf("warnings %q", out.Warnings)
+	}
+}
+
+// A ref row's bead that bd answers under another id is not read, so its ref
+// is judged alone, with the warning, not taken as missing.
+func TestStatusTakesAnAliasAnswerAsUnread(t *testing.T) {
+	a, bd, _ := staleWorld(t)
+	n := bd.beads["x-orphan"]
+	n.Status, n.Labels = "blocked", []string{"run:C"} // parked, were it read
+	bd.add("x-alias").Status = "open"
+	bd.aliases = map[string]string{"x-orphan": "x-alias"}
+	out, err := intent.Status(bg, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := statusByID(out)["x-orphan"]; c.State != intent.StatusOrphan {
+		t.Errorf("x-orphan: %+v, want orphan", c)
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool {
+		return strings.HasPrefix(w, "beads of 1 claim refs not read") && strings.Contains(w, "not asked for")
+	}) {
+		t.Errorf("warnings %q", out.Warnings)
+	}
+}
+
+// An orphan row shows no merge request from its bead, which may be an
+// earlier claim's; and landed metadata that does not decode warns once,
+// with a count of the rest.
+func TestStatusOrphanRowsTakeNoMRAndBadLandedWarnsOnce(t *testing.T) {
+	a, bd, _ := staleWorld(t)
+	bd.beads["x-orphan"].Notes = "earlier: https://github.com/o/r/pull/3" // open, so an orphan
+	out, err := intent.Status(bg, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := statusByID(out)["x-orphan"]; c.State != intent.StatusOrphan || c.MR != "" {
+		t.Errorf("x-orphan: %+v, want an orphan with no MR", c)
+	}
+	for _, id := range []string{"x-here", "x-away"} {
+		bd.beads[id].Metadata = json.RawMessage(`{"bops":{"landed":"not a list"}}`)
+	}
+	out, err = intent.Status(bg, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := slices.IndexFunc(out.Warnings, func(w string) bool { return strings.HasPrefix(w, "landed metadata not read for x-away") })
+	more := slices.Contains(out.Warnings, "landed metadata not read for 1 more beads: their merge request may be missing")
+	if first < 0 || !more {
+		t.Errorf("warnings %q", out.Warnings)
 	}
 }

@@ -45,12 +45,18 @@ type bead struct {
 }
 
 type fakeBD struct {
-	mu      sync.Mutex
-	actor   string
-	beads   map[string]*bead
+	mu    sync.Mutex
+	actor string
+	beads map[string]*bead
+	// aliases makes a several-id show answer an id with another bead, as a
+	// bd that resolves an alias would.
+	aliases map[string]string
 	remotes string // `dolt remote list --json`; "" lists none until client points it at the clone's remote
 	calls   [][]string
 	fail    func(args []string) error
+	// failCtx is fail with the call's context, for a bd that a deadline
+	// stops.
+	failCtx func(ctx context.Context, args []string) error
 	onPull  func()
 	ready   []byte // bd ready output; nil means two fixed beads
 	prime   string
@@ -92,10 +98,15 @@ func (b *fakeBD) count(prefix string) int {
 	return n
 }
 
-func (b *fakeBD) Run(_ context.Context, args ...string) ([]byte, error) {
+func (b *fakeBD) Run(ctx context.Context, args ...string) ([]byte, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.calls = append(b.calls, args)
+	if b.failCtx != nil {
+		if err := b.failCtx(ctx, args); err != nil {
+			return nil, err
+		}
+	}
 	if b.fail != nil {
 		if err := b.fail(args); err != nil {
 			return nil, err
@@ -143,6 +154,9 @@ func (b *fakeBD) Run(_ context.Context, args ...string) ([]byte, error) {
 			// Several ids, as bd: the ones that exist, an error if none does.
 			out := []map[string]any{}
 			for _, id := range ids {
+				if alt, ok := b.aliases[id]; ok {
+					id = alt
+				}
 				if n, ok := b.beads[id]; ok {
 					out = append(out, b.issue(id, n))
 				}

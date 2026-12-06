@@ -3,12 +3,14 @@ package intent_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/extremenelson/beads-ops/bops/internal/bdx"
 	"github.com/extremenelson/beads-ops/bops/internal/intent"
 	"github.com/extremenelson/beads-ops/bops/internal/runstate"
 )
@@ -516,5 +518,268 @@ func TestStaleAndStatusNeverMatchADashRunToAComment(t *testing.T) {
 		if _, ok := statusByID(mine)["x-dash"]; ok {
 			t.Errorf("%s: status --mine lists it", tc.name)
 		}
+	}
+}
+
+// leftoverRefs adds n old held refs, copies of x-orphan's (run C), named
+// a-000 on, so they sort before it, each of a bead closed with a plain bd
+// close that kept its run: label: the many leftover refs a plain bd close
+// leaves. x-orphan is parked: blocked, with its ref's run: label.
+func leftoverRefs(t *testing.T, a *rig, bd *fakeBD, n int) {
+	t.Helper()
+	sha := liveSHA(t, a, "x-orphan")
+	git(t, a.dir, "fetch", "-q", "origin", "refs/bops/claims/x-orphan") // C's claim commit, for the push
+	push := []string{"push", "-q", "origin"}
+	for k := range n {
+		id := fmt.Sprintf("a-%03d", k)
+		b := bd.add(id)
+		b.Status, b.Assignee, b.Labels = "closed", "tester", []string{"run:C"}
+		push = append(push, sha+":refs/bops/claims/"+id)
+	}
+	git(t, a.dir, push...)
+	p := bd.beads["x-orphan"]
+	p.Status, p.Assignee, p.Labels, p.Title = "blocked", "tester", []string{"run:C", "touches:bops/x.go"}, "parked work"
+	p.Notes = "review: https://github.com/o/r/pull/9"
+}
+
+// slowShow makes each bd show take d, as a real bd does, so reading the
+// beads one call each would outrun a command budget the batched reads fit.
+func slowShow(bd *fakeBD, d time.Duration) {
+	bd.fail = func(args []string) error {
+		if args[0] == "show" {
+			time.Sleep(d)
+		}
+		return nil
+	}
+}
+
+// With many leftover refs of closed beads ahead of it in id order, stale
+// still reads a parked claim's bead within its budget: the beads are read
+// showBatch to a bd call, not one call each.
+func TestStaleReadsManyLeftoverRefsInFewCalls(t *testing.T) {
+	a, bd, _ := staleWorld(t)
+	const n = 250
+	leftoverRefs(t, a, bd, n)
+	slowShow(bd, 50*time.Millisecond) // one call each: 12.5 s
+	ctx, cancel := context.WithTimeout(bg, 3*time.Second)
+	defer cancel()
+	bd.calls = nil
+	out, err := intent.Stale(ctx, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour, AllMachines: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Parked) != 1 || out.Parked[0].ID != "x-orphan" || out.Parked[0].Status != "blocked" {
+		t.Errorf("parked %+v, want x-orphan", out.Parked)
+	}
+	if len(out.Orphans) != n || len(out.Warnings) != 0 {
+		t.Errorf("%d orphans, want %d; warnings %q", len(out.Orphans), n, out.Warnings)
+	}
+	if k := slices.IndexFunc(out.Orphans, func(o intent.Orphan) bool { return o.Unread }); k >= 0 {
+		t.Errorf("%s marked unread, though its bead was read", out.Orphans[k].ID)
+	}
+	if got := bd.count("show"); got != 3 { // 251 beads, 100 to a call
+		t.Errorf("%d bd show calls, want 3", got)
+	}
+}
+
+// An orphan whose bead was not read, as its read failed or the command's
+// time ran out, is marked unread for scripts, beside the warning; one bd
+// says does not exist, or whose bead was read, is not.
+func TestStaleMarksUnreadOrphans(t *testing.T) {
+	a, bd, _ := staleWorld(t)
+	here := bd.beads["x-here"]
+	here.Status, here.Assignee, here.Labels = "open", "", nil // a second old orphan
+	for _, tc := range []struct {
+		name   string
+		fail   func(args []string) error
+		unread bool
+	}{
+		{"read", nil, false},
+		{"failed", func(args []string) error {
+			if args[0] == "show" {
+				return errors.New("bd down")
+			}
+			return nil
+		}, true},
+		{"missing", func(args []string) error {
+			if args[0] == "show" {
+				return errors.New("no issues found matching the provided IDs")
+			}
+			return nil
+		}, false},
+	} {
+		bd.fail = tc.fail
+		out, err := intent.Stale(bg, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour, AllMachines: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Orphans) != 2 {
+			t.Fatalf("%s: orphans %+v", tc.name, out.Orphans)
+		}
+		for _, o := range out.Orphans {
+			if o.Unread != tc.unread {
+				t.Errorf("%s: %+v, want unread %v", tc.name, o, tc.unread)
+			}
+		}
+	}
+
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	bd.fail = func(args []string) error {
+		if args[0] == "show" {
+			cancel() // the command's time runs out during the read
+			return context.Canceled
+		}
+		return nil
+	}
+	out, err := intent.Stale(ctx, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour, AllMachines: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Orphans) != 2 {
+		t.Fatalf("out of time: orphans %+v", out.Orphans)
+	}
+	for _, o := range out.Orphans {
+		if !o.Unread {
+			t.Errorf("out of time: %+v, want unread", o)
+		}
+	}
+}
+
+// A bead bd answers for under another id (an alias, say) leaves the ref it
+// was asked for unread, not missing; and when bd is not on PATH the batch
+// is not read again one id at a time.
+func TestStaleReadsAnAliasAnswerAsUnread(t *testing.T) {
+	a, bd, _ := staleWorld(t)
+	here := bd.beads["x-here"]
+	here.Status, here.Assignee, here.Labels = "open", "", nil                               // a second old orphan
+	bd.beads["x-orphan"].Status, bd.beads["x-orphan"].Labels = "blocked", []string{"run:C"} // parked, so missing it would hide a claim
+	bd.add("x-alias").Status = "open"
+	bd.aliases = map[string]string{"x-orphan": "x-alias"} // bd answers x-alias for x-orphan
+	out, err := intent.Stale(bg, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour, AllMachines: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range out.Orphans {
+		if want := o.ID == "x-orphan"; o.Unread != want {
+			t.Errorf("%+v: unread %v, want %v", o, o.Unread, want)
+		}
+	}
+	if len(out.Warnings) != 1 || !strings.Contains(out.Warnings[0], "x-orphan: bead not read") {
+		t.Errorf("warnings %q", out.Warnings)
+	}
+
+	// An answer for a bead asked for under another id too (x-here, twice).
+	bd.aliases = map[string]string{"x-orphan": "x-here"}
+	out, err = intent.Stale(bg, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour, AllMachines: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range out.Orphans {
+		if want := o.ID == "x-orphan"; o.Unread != want {
+			t.Errorf("twice: %+v: unread %v, want %v", o, o.Unread, want)
+		}
+	}
+
+	bd.aliases = nil
+	bd.fail = func(args []string) error {
+		if args[0] == "show" {
+			return bdx.ErrNotFound
+		}
+		return nil
+	}
+	bd.calls = nil
+	out, err = intent.Stale(bg, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour, AllMachines: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := bd.count("show"); n != 1 || len(out.Orphans) != 2 || !out.Orphans[0].Unread || !out.Orphans[1].Unread {
+		t.Errorf("bd not on PATH: %d show calls, want 1; orphans %+v", n, out.Orphans)
+	}
+}
+
+// Once the time runs out between batches, the later batches are not read:
+// their refs are orphans marked unread, a parked claim among them too.
+func TestStaleCutsLaterBatchesWhenTimeRunsOut(t *testing.T) {
+	a, bd, _ := staleWorld(t)
+	leftoverRefs(t, a, bd, 250)
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	bd.fail = func(args []string) error {
+		if args[0] == "show" {
+			cancel() // after this, the first, batch is answered
+		}
+		return nil
+	}
+	bd.calls = nil
+	out, err := intent.Stale(ctx, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour, AllMachines: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unread := 0
+	for _, o := range out.Orphans {
+		if o.Unread {
+			unread++
+		}
+	}
+	if n := bd.count("show"); n != 1 || len(out.Parked) != 0 || unread != 151 {
+		t.Errorf("%d show calls, want 1; parked %+v; %d unread, want 151 (x-orphan's among them)", n, out.Parked, unread)
+	}
+}
+
+// A batch read again one bead at a time stops once bd fails three reads in
+// a row the same way: it fails whatever it is asked, and reading the rest
+// would spend the command's time for nothing.
+func TestStaleStopsReadingAFailedBatchAloneWhenBdKeepsFailing(t *testing.T) {
+	a, bd, _ := staleWorld(t)
+	leftoverRefs(t, a, bd, 250)
+	bd.fail = func(args []string) error {
+		if args[0] == "show" { // as bdx words it: the args, so each id's text differs
+			return fmt.Errorf("bd %s: exit status 1: database locked", strings.Join(args, " "))
+		}
+		return nil
+	}
+	bd.calls = nil
+	out, err := intent.Stale(bg, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour, AllMachines: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := bd.count("show"); n != 3+3 { // three batches, three reads alone in the first only
+		t.Errorf("%d show calls, want 6", n)
+	}
+	if k := slices.IndexFunc(out.Orphans, func(o intent.Orphan) bool { return !o.Unread }); len(out.Orphans) != 251 || k >= 0 {
+		t.Errorf("%d orphans, first not unread at %d", len(out.Orphans), k)
+	}
+}
+
+// A bead answered under an id another batch asks for still counts as odd in
+// the batch that did not ask for it, and three failures in a row at the end
+// of a batch still stop the later batches being read one bead at a time.
+func TestStaleJudgesEachAnswerByItsOwnBatch(t *testing.T) {
+	a, bd, _ := staleWorld(t)
+	leftoverRefs(t, a, bd, 250) // a-000..a-249, then x-orphan, in the third batch
+	bd.aliases = map[string]string{"a-000": "x-orphan"}
+	out, err := intent.Stale(bg, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour, AllMachines: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k := slices.IndexFunc(out.Orphans, func(o intent.Orphan) bool { return o.ID == "a-000" }); k < 0 || !out.Orphans[k].Unread {
+		t.Errorf("a-000 answered as x-orphan in the first batch: want an unread orphan, got %+v", out.Orphans)
+	}
+
+	bd.aliases = nil
+	bd.fail = func(args []string) error {
+		// The batches fail; alone, only the first batch's last three fail.
+		if args[0] == "show" && (len(args) > 3 || slices.Contains([]string{"a-097", "a-098", "a-099"}, args[1])) {
+			return fmt.Errorf("bd %s: exit status 1: database locked", strings.Join(args, " "))
+		}
+		return nil
+	}
+	bd.calls = nil
+	if _, err := intent.Stale(bg, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour, AllMachines: true}); err != nil {
+		t.Fatal(err)
+	}
+	if n := bd.count("show"); n != 3+100 { // three batches; the first read alone, tripping at its end
+		t.Errorf("%d show calls, want 103", n)
 	}
 }
