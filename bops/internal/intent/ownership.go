@@ -1042,7 +1042,7 @@ func (e *Env) alreadyHeld(ctx context.Context, id string, out *ClaimOut) (bool, 
 				return true, err
 			}
 		}
-		if err := e.Lock.Journal.Drop(id); err != nil {
+		if err := e.dropEntry(id, entry); err != nil {
 			_, err = out.fail(err)
 			return true, err
 		}
@@ -1227,7 +1227,8 @@ func (e *Env) publishClaim(ctx context.Context, cur *ledger.Issue, extra string,
 }
 
 // checkHold settles any unfinished ref write and reports whether this run
-// still owns the bead. A legacy hold has no ref to compare.
+// still owns the bead. A legacy hold has no ref to compare. A hold not
+// owned is returned as it was read before it was settled (dropLost).
 func (e *Env) checkHold(ctx context.Context, id string) (runstate.Entry, bool, error) {
 	entry, ok := e.Lock.Journal.Entry(id)
 	if !ok {
@@ -1251,14 +1252,15 @@ func (e *Env) checkHold(ctx context.Context, id string) (runstate.Entry, bool, e
 	return entry, ok, nil
 }
 
-// dropLost forgets a hold that is gone and says who has the bead now. A
-// release of the hold on this machine's ledger, pending its push or stopped
-// part way, is superseded by the new holder's display first
-// (supersedeBeforeDrop), since only the hold finds it; when that cannot be
-// done, or the ref cannot be read to do it, the hold is kept and the error
-// returned, for the next command to try again.
-func (e *Env) dropLost(ctx context.Context, id string) (*Holder, error) {
-	entry, _ := e.Lock.Journal.Entry(id)
+// dropLost forgets entry, a hold checkHold found gone (as it read it before
+// settling it), and says who has the bead now. A release of the hold on
+// this machine's ledger, pending its push or stopped part way, is
+// superseded by the new holder's display first (supersedeBeforeDrop), since
+// only the hold finds it; when that cannot be done, or the ref cannot be
+// read to do it, the hold is kept and the error returned, for the next
+// command to try again. The journal is not read again here: a hold settling
+// discarded is gone, and the hold it would find instead is another run's.
+func (e *Env) dropLost(ctx context.Context, id string, entry runstate.Entry) (*Holder, error) {
 	ref, err := e.Lock.Read(ctx, id)
 	switch {
 	case err == nil:
@@ -1270,7 +1272,7 @@ func (e *Env) dropLost(ctx context.Context, id string) (*Holder, error) {
 	default:
 		ref = nil // the holder is a courtesy
 	}
-	if err := e.Lock.Journal.Drop(id); err != nil {
+	if err := e.dropEntry(id, entry); err != nil {
 		return nil, err
 	}
 	return e.holder(ref), nil
@@ -1643,6 +1645,22 @@ func (e *Env) givenHold(id string) (cloneHold, bool) {
 		}
 	}
 	return live, live.id != ""
+}
+
+// dropEntry forgets the hold of id that entry is, and no other run's hold
+// of it (DropAt on the value its write in flight intends, else the one it
+// confirmed): a sibling run's fresh hold of the sha that displaced it is
+// kept. No entry (the zero Entry) drops nothing; a legacy hold, with no
+// sha, is every run's, as Drop.
+func (e *Env) dropEntry(id string, entry runstate.Entry) error {
+	if entry == (runstate.Entry{}) {
+		return nil
+	}
+	sha := entry.Intended
+	if sha == "" {
+		sha = entry.SHA
+	}
+	return e.Lock.Journal.DropAt(id, sha)
 }
 
 // dropHold forgets h's hold, of its own run only: another run of this clone
@@ -2378,7 +2396,7 @@ func (e *Env) verifyHold(ctx context.Context, id, reason, text string, entry run
 			_, err = out.fail(err)
 			return "", true, err
 		}
-		if err := e.Lock.Journal.Drop(id); err != nil {
+		if err := e.dropEntry(id, entry); err != nil {
 			_, err = out.fail(err)
 			return "", true, err
 		}
@@ -2428,7 +2446,9 @@ func (e *Env) verifyHold(ctx context.Context, id, reason, text string, entry run
 	}
 	out.Warnings = append(out.Warnings, res.Warnings...)
 	if res.Outcome == lock.Lost {
-		if err := e.Lock.Journal.Drop(id); err != nil {
+		// This run's hold, at live; another run's fresh hold of the sha
+		// that beat the lease is kept.
+		if err := e.Lock.Journal.DropAt(id, live); err != nil {
 			_, err = out.fail(err)
 			return "", true, err
 		}
@@ -3226,7 +3246,9 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 		}
 		out.lost(h.id, now)
 		e.event(name, h.id, "ref_check", OutcomeLost, live, nil)
-		if err := e.Lock.Journal.Drop(h.id); err != nil {
+		// h only: another run's hold of the bead (a live sibling's, of the
+		// sha that displaced h) is kept.
+		if err := e.dropHold(h); err != nil {
 			out.Warnings = append(out.Warnings, h.id+": "+lock.Scrub(err.Error()))
 		}
 		if !found {

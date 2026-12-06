@@ -114,8 +114,9 @@ type Journal interface {
 	Intend(id, sha string) error
 	Confirm(id, sha string) error
 	Abandon(id string) error
-	IntendDelete(id string) error
+	IntendDelete(id, sha string) error
 	Drop(id string) error
+	DropAt(id, sha string) error
 	Entry(id string) (runstate.Entry, bool)
 }
 
@@ -379,6 +380,12 @@ func (l *Lock) lost(ctx context.Context, id string) (*Result, error) {
 	if err := l.Journal.Abandon(id); err != nil {
 		return nil, &Error{Code: CodeJournal, Err: err}
 	}
+	return l.lostTo(ctx, id)
+}
+
+// lostTo is Lost with the ref's holder, if it can be read. It writes no
+// journal entry.
+func (l *Lock) lostTo(ctx context.Context, id string) (*Result, error) {
 	res := &Result{Outcome: Lost}
 	ref, err := l.Read(ctx, id)
 	if err != nil {
@@ -390,12 +397,22 @@ func (l *Lock) lost(ctx context.Context, id string) (*Result, error) {
 }
 
 // Delete removes the ref, succeeding only if it is still at expected. An
-// error leaves delete_pending set, so sync can finish it.
+// error leaves delete_pending set on the hold confirmed at expected, so sync
+// can finish it. Gone and Lost (the ref is at another sha) drop only the
+// holds at expected (DropAt), and Lost abandons nothing, as Delete intends
+// no write: a hold of the sha that beat the lease, or a write in flight, is
+// another run's claim, which the per-bead file lock does not always keep
+// from landing meanwhile.
 func (l *Lock) Delete(ctx context.Context, id, expected string) (*Result, error) {
 	if err := ValidateID(id); err != nil {
 		return nil, err
 	}
-	if err := l.Journal.IntendDelete(id); err != nil {
+	if expected == "" {
+		// A lease on no value would refuse any ref and then drop every
+		// run's hold of the bead as lost.
+		return nil, &Error{Code: CodeBadID, Err: errors.New("a ref delete needs the value the ref is leased on")}
+	}
+	if err := l.Journal.IntendDelete(id, expected); err != nil {
 		return nil, &Error{Code: CodeJournal, Err: err}
 	}
 	st, out, pushErr := l.push(ctx, claimsRoot+id, "", expected)
@@ -407,13 +424,13 @@ func (l *Lock) Delete(ctx context.Context, id, expected string) (*Result, error)
 		case found && live == expected:
 			return nil, l.failure(out, pushErr)
 		case found:
-			if err := l.Journal.Drop(id); err != nil {
+			if err := l.Journal.DropAt(id, expected); err != nil {
 				return nil, &Error{Code: CodeJournal, Err: err}
 			}
-			return l.lost(ctx, id)
+			return l.lostTo(ctx, id)
 		}
 	}
-	if err := l.Journal.Drop(id); err != nil {
+	if err := l.Journal.DropAt(id, expected); err != nil {
 		return nil, &Error{Code: CodeJournal, Err: err}
 	}
 	res := &Result{Outcome: Gone}

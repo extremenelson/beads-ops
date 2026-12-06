@@ -14,12 +14,14 @@ import (
 // with Delete), and its commit must be in this clone, as it is once Read
 // has fetched it.
 //
-// Owned means the ref is at prev again, and this run's hold is dropped (a
-// drop that fails is a warning: the ref is back either way).
-// Lost means the ref was moved or deleted by someone else; the hold is
-// dropped too, since it is no longer this run's. An error means the ref is
-// still at expected or its value is unknown (or prev's commit is not in this
-// clone: code git), and the hold stays as it was:
+// Owned means the ref is at prev again, and this run's hold, at expected,
+// is dropped (a drop that fails is a warning: the ref is back either way);
+// another run's hold of prev is kept.
+// Lost means the ref was moved or deleted by someone else; the hold at
+// expected is dropped too, since it is no longer this run's, and a hold of
+// the value that beat it (another run's of this clone) is kept. An error
+// means the ref is still at expected or its value is unknown (or prev's
+// commit is not in this clone: code git), and the hold stays as it was:
 // nothing is journalled ahead of the push, so a later Settle drops the hold
 // if the push did land.
 func (l *Lock) Restore(ctx context.Context, id, prev, expected string) (*Result, error) {
@@ -42,10 +44,11 @@ func (l *Lock) Restore(ctx context.Context, id, prev, expected string) (*Result,
 		case found && live == expected:
 			return nil, l.failure(out, pushErr)
 		case !found || live != prev:
-			// Someone else's now: a hold left in the journal is settled as
-			// displaced by the next command that reads it.
+			// Someone else's now: this run's hold, at expected, is dropped
+			// (one left is settled as displaced by the next command that
+			// reads it), and a hold of the value that beat it is kept.
 			res := &Result{Outcome: Lost}
-			if err := l.Journal.Drop(id); err != nil {
+			if err := l.Journal.DropAt(id, expected); err != nil {
 				res.Warnings = append(res.Warnings, "the hold was not dropped from this clone's journal; the next sync reports it lost: "+Scrub(err.Error()))
 			}
 			if found {
@@ -60,7 +63,7 @@ func (l *Lock) Restore(ctx context.Context, id, prev, expected string) (*Result,
 		// live == prev: the reply was lost, not the push
 	}
 	res := &Result{Outcome: Owned, SHA: prev}
-	if err := l.Journal.Drop(id); err != nil {
+	if err := l.Journal.DropAt(id, expected); err != nil {
 		// The ref is back; a hold left in the journal is settled as
 		// displaced by the next command that reads it.
 		res.Warnings = append(res.Warnings, "the hold was not dropped from this clone's journal; the next sync reports it lost: "+Scrub(err.Error()))

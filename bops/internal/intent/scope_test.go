@@ -190,7 +190,7 @@ func TestSessionStartListsAGivenStrandedHoldAsPendingRelease(t *testing.T) {
 	}{
 		{"release pending", func(s *rig) error { return s.store.SetReleasePending("x-1", true) }},
 		{"release owed", func(s *rig) error { return s.store.SetReleaseOwed("x-1", "", "") }},
-		{"delete pending", func(s *rig) error { return s.store.IntendDelete("x-1") }},
+		{"delete pending", func(s *rig) error { return s.store.IntendDelete("x-1", heldSHA(s.store, "x-1")) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			remote, bd := bareRemote(t), newBD()
@@ -346,4 +346,171 @@ func TestSessionStartListsAnUnmarkedStrandedDoneReleaseAsPendingRelease(t *testi
 			}
 		})
 	}
+}
+
+// displacedBeside sets a clone up with run A's hold of x-1 at old, the ref
+// since replaced (fresh) by a claim from outside this clone, and a sibling
+// worktree's run SIB holding x-1 at fresh beside A's stale hold.
+func displacedBeside(t *testing.T) (a *rig, wt, old, fresh string) {
+	t.Helper()
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a = client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	old = liveSHA(t, a, "x-1")
+	git(t, a.dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init")
+	wt = filepath.Join(t.TempDir(), "wt")
+	git(t, a.dir, "worktree", "add", "-q", wt, "-b", "wt")
+	rigAt(t, wt, "SIB", bd)
+	return a, wt, old, holdBeside(t, a, wt, old)
+}
+
+// holdBeside replaces the ref of x-1 at old from outside this clone and
+// gives the sibling run of worktree wt its own hold of the new value,
+// beside A's hold. It returns the new value.
+func holdBeside(t *testing.T, a *rig, wt, old string) string {
+	t.Helper()
+	other := &lock.Lock{Git: lock.Exec{Dir: a.dir}, Journal: newMemJournal(), Run: "F", Actor: "tester"}
+	res, err := other.Replace(bg, "x-1", old, lock.StateHeld)
+	if err != nil || res.Outcome != lock.Owned {
+		t.Fatalf("replace: %+v, %v", res, err)
+	}
+	w, err := runstate.Open(wt, runstate.Write)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Run().Hold("x-1")
+	if err := w.Save(); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	s, err := runstate.Open(wt, runstate.Read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Confirm("x-1", res.SHA); err != nil {
+		t.Fatal(err)
+	}
+	return res.SHA
+}
+
+// onlySibling fails unless the clone's one hold of x-1 is SIB's, at fresh.
+func onlySibling(t *testing.T, a *rig, fresh string) {
+	t.Helper()
+	holds := openStore(t, a.dir, "A").Holds()
+	if len(holds) != 1 || holds[0].Run != "SIB" || holds[0].Entry.SHA != fresh {
+		t.Fatalf("holds = %+v; want only the sibling's hold at %s", holds, fresh)
+	}
+}
+
+// Every command that finds this run's hold displaced, or loses a leased
+// write, drops that hold only: another run of the clone holding the bead at
+// the sha that displaced it keeps its hold.
+func TestADisplacedHoldIsDroppedBesideASiblingsFreshHold(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T, a *rig)
+	}{
+		{"sync", func(t *testing.T, a *rig) {
+			if _, err := intent.Sync(bg, a.env, true); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"claim of a held bead", func(t *testing.T, a *rig) {
+			_, _ = intent.Claim(bg, a.env, "x-1", false)
+		}},
+		{"release", func(t *testing.T, a *rig) {
+			out, err := intent.Release(bg, a.env, "x-1", "blocked")
+			if err != nil || out.Outcome != intent.OutcomeLost {
+				t.Fatalf("release: %+v, %v", out, err)
+			}
+		}},
+		{"note", func(t *testing.T, a *rig) {
+			_, _ = intent.Note(bg, a.env, "x-1", "progress")
+		}},
+		{"note on a discarded pushing claim", func(t *testing.T, a *rig) {
+			// a's own claim of old was still pushing when the ref moved on:
+			// settling discards it, and the hold found instead is SIB's.
+			w, err := runstate.Open(a.dir, runstate.Write)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.Run().Held["x-1"] = runstate.Entry{Phase: runstate.PhasePushing, Intended: liveSHAOf(t, w, a)}
+			if err := w.Save(); err != nil {
+				t.Fatal(err)
+			}
+			w.Close()
+			_, _ = intent.Note(bg, a.env, "x-1", "progress")
+		}},
+		{"note on a release pending", func(t *testing.T, a *rig) {
+			if err := a.store.SetReleasePending("x-1", true); err != nil {
+				t.Fatal(err)
+			}
+			_, _ = intent.Note(bg, a.env, "x-1", "progress")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, _, fresh := displacedBeside(t)
+			tc.run(t, a)
+			onlySibling(t, a, fresh)
+		})
+	}
+}
+
+// liveSHAOf is the sha a's hold of x-1 is at in w, the stale value the ref
+// has moved on from.
+func liveSHAOf(t *testing.T, w *runstate.Store, a *rig) string {
+	t.Helper()
+	e, ok := w.Run().Held["x-1"]
+	if !ok || e.SHA == "" {
+		t.Fatalf("a holds no x-1 at a sha: %+v", w.Run().Held)
+	}
+	return e.SHA
+}
+
+// A release --reason done whose landing write loses its lease to another
+// run of the clone, after the hold was checked, drops this run's hold only.
+func TestALostLandingKeepsASiblingsFreshHold(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	old := liveSHA(t, a, "x-1")
+	git(t, a.dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init")
+	wt := filepath.Join(t.TempDir(), "wt")
+	git(t, a.dir, "worktree", "add", "-q", wt, "-b", "wt")
+	rigAt(t, wt, "SIB", bd)
+	if _, err := intent.Land(bg, a.env, "x-1", intent.LandOpts{Ref: prRef, SHA: prSHA}); err != nil {
+		t.Fatal(err)
+	}
+	old = liveSHA(t, a, "x-1")
+	var fresh string
+	a.git.beforePush = func() { fresh = holdBeside(t, a, wt, old) }
+	out, err := intent.Release(bg, a.env, "x-1", "done")
+	if fresh == "" || err != nil || out.Outcome != intent.OutcomeLost {
+		t.Fatalf("release: %+v, %v (fresh %q)", out, err, fresh)
+	}
+	onlySibling(t, a, fresh)
+}
+
+// A refresh (note) whose leased write loses to another run of the clone,
+// after this run's hold was checked, drops this run's hold only.
+func TestALostRefreshKeepsASiblingsFreshHold(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	old := liveSHA(t, a, "x-1")
+	git(t, a.dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init")
+	wt := filepath.Join(t.TempDir(), "wt")
+	git(t, a.dir, "worktree", "add", "-q", wt, "-b", "wt")
+	rigAt(t, wt, "SIB", bd)
+	var fresh string
+	a.git.beforePush = func() { fresh = holdBeside(t, a, wt, old) }
+	out, err := intent.Note(bg, a.env, "x-1", "progress")
+	if fresh == "" {
+		t.Fatalf("note pushed nothing: %+v, %v", out, err)
+	}
+	onlySibling(t, a, fresh)
 }
