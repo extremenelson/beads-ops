@@ -261,7 +261,7 @@ func (e *Env) finishReleaseOrWarn(ctx context.Context, cmd, id string, warnings 
 		e.event(cmd, id, "release", "ledger_pending", "", err)
 		return true, nil
 	}
-	_, err := e.finishRelease(ctx, cmd, id)
+	_, err := e.finishRelease(ctx, cmd, id, warnings)
 	if err == nil || !errors.Is(err, errDoneUnfinished) {
 		return false, err
 	}
@@ -357,8 +357,10 @@ func (e *Env) finishGivenOff(ctx context.Context, cmd string, h cloneHold, op, t
 		w = fmt.Sprintf("finished the release of %s by run %s that lock.mode ref left pending; the ledger no longer shows its claim (its display written already, or another run's claim shown), so nothing is written, and its hold is dropped", lock.ShowID(id), ShowRun(run))
 	case shown == "in_progress":
 		w = fmt.Sprintf("finished the release --reason done of %s by run %s (op %s) that lock.mode ref left owing its ledger display: the bead is marked bops:landing for sweep; to rework it, run `bd label remove %s bops:landing` and `bd update %s --status open`, then claim it", lock.ShowID(id), ShowRun(run), op, lock.ShowID(id), lock.ShowID(id))
+	case shown == "closed":
+		w = fmt.Sprintf("finished the release --reason done of %s by run %s (op %s) that lock.mode ref left owing its ledger display: the bead is closed, so it is given back with no bops:landing and stays closed", lock.ShowID(id), ShowRun(run), op)
 	default: // a status a person set, so shown as any ledger text is
-		w = fmt.Sprintf("finished the release --reason done of %s by run %s (op %s) that lock.mode ref left owing its ledger display: the bead is %s, so it is given back with no bops:landing", lock.ShowID(id), ShowRun(run), op, lock.Scrub(shown))
+		w = fmt.Sprintf("finished the release --reason done of %s by run %s (op %s) that lock.mode ref left owing its ledger display: the bead is %s, so it is given back with no bops:landing; %s", lock.ShowID(id), ShowRun(run), op, lock.Scrub(shown), parkedDoneAdvice)
 	}
 	*warnings = append(*warnings, w)
 	return true, nil
@@ -377,25 +379,28 @@ func (e *Env) finishGivenOff(ctx context.Context, cmd string, h cloneHold, op, t
 // pending hold whose ref is gone and whose bead is closed is dropped, once
 // a done release's display still owed is written so. It reports whether it
 // removed the hold. Its ref_check lines name cmd, the command that found
-// the release unfinished. The caller holds the bead's lock.
-func (e *Env) finishRelease(ctx context.Context, cmd, id string) (bool, error) {
-	finished, _, err := e.settleRelease(ctx, cmd, id)
+// the release unfinished. A done release it finishes on a bead a person
+// parked (doneOffProgress) adds a warning to warnings, which may be nil.
+// The caller holds the bead's lock.
+func (e *Env) finishRelease(ctx context.Context, cmd, id string, warnings *[]string) (bool, error) {
+	finished, _, err := e.settleRelease(ctx, cmd, id, warnings)
 	return finished, err
 }
 
 // settleRelease is finishRelease that also returns, for a pending release
 // whose ref another run took meanwhile, that run as the holder: the hold is
 // dropped and nothing is pushed or deleted for it.
-func (e *Env) settleRelease(ctx context.Context, cmd, id string) (bool, *Holder, error) {
-	return e.settleReleaseAs(ctx, cmd, id, "", "")
+func (e *Env) settleRelease(ctx context.Context, cmd, id string, warnings *[]string) (bool, *Holder, error) {
+	return e.settleReleaseAs(ctx, cmd, id, "", "", warnings)
 }
 
 // settleReleaseAs is settleRelease for a release --reason done by this run
 // with op and text: a done release whose display is still owed is written
 // with them, so that release finds its own record and answers replayed.
 // What cmd finds on the ref or ledger (ref_check) is logged under cmd; the
-// release's own steps it finishes are logged as release's.
-func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string) (bool, *Holder, error) {
+// release's own steps it finishes are logged as release's, and its warnings
+// added to warnings (finishDone).
+func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string, warnings *[]string) (bool, *Holder, error) {
 	if e.LockOff || e.Lock == nil {
 		return false, nil, nil
 	}
@@ -456,7 +461,7 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string) (bo
 				// which a release that was not a done one has taken off.
 				// Another run's claim shown (the bead reopened and claimed
 				// since) is never overwritten.
-				return e.finishDone(ctx, id, h, cur, op, text)
+				return e.finishDone(ctx, id, h, cur, op, text, warnings)
 			}
 			by, _ := e.owedDoneBy(id, h, holder)
 			if !h.LedgerPending && !foreign && (cur.HasLabel("bops:landing") || e.unjudged(cur, by)) {
@@ -465,7 +470,7 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string) (bo
 				// landing no sweep judged (unjudgedLanding), has not landed
 				// (a failed check after a pulling push): finishDone pushes,
 				// checks again and drops the hold.
-				return e.finishDone(ctx, id, h, cur, op, text)
+				return e.finishDone(ctx, id, h, cur, op, text, warnings)
 			}
 			// Nothing owed (sweep closed it after the display landed), or
 			// another run's claim since: the hold is only dropped, and
@@ -499,7 +504,7 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string) (bo
 			return true, holder, nil
 		}
 		if ref.State == lock.StateLanding {
-			return e.finishDone(ctx, id, h, nil, op, text)
+			return e.finishDone(ctx, id, h, nil, op, text, warnings)
 		}
 		if err := e.pushLedger(ctx); err != nil {
 			return false, nil, fmt.Errorf("a release of %s is on this machine's ledger but not on the remote yet, so its claim ref stays until a ledger push lands: %w: %w", lock.ShowID(id), errReleasePush, err)
@@ -646,8 +651,9 @@ func landingReleaser(id string, h runstate.Entry, ref *lock.Ref) (run, op string
 // this clone's ledger, may merge it in under the display. So once the push
 // lands, a display written with bops:landing is checked again
 // (closedSincePush): one local read, no pull. A failed check keeps the
-// hold, so the next command checks again.
-func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, cur *ledger.Issue, op, text string) (bool, *Holder, error) {
+// hold, so the next command checks again. A display given back on a parked
+// bead instead (doneOffProgress) warns through warnings, which may be nil.
+func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, cur *ledger.Issue, op, text string, warnings *[]string) (bool, *Holder, error) {
 	closed := false
 	run, dop, dtext := e.owedDoneAs(id, h, "", op, text)
 	if h.LedgerPending {
@@ -662,7 +668,7 @@ func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, cur *
 			return false, nil, err
 		}
 		if !closed && cur.Status != "in_progress" {
-			return e.doneOffProgress(ctx, id, h, cur, run, dop, dtext)
+			return e.doneOffProgress(ctx, id, h, cur, run, dop, dtext, op != "" && run == e.Run.ID, warnings)
 		}
 		if !closed {
 			if err := e.writeOwedDone(ctx, id, h, op, text); err != nil {
@@ -708,12 +714,26 @@ func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, cur *
 // failed write is an error that keeps the hold, still owed; a failed push
 // or delete is an error that keeps it marked delete pending, so the next
 // command or sync deletes the ref (and sync pushes the ledger). A ref
-// another run took meanwhile returns that run as the holder.
-func (e *Env) doneOffProgress(ctx context.Context, id string, h runstate.Entry, cur *ledger.Issue, run, op, text string) (bool, *Holder, error) {
+// another run took meanwhile returns that run as the holder. Once the bead
+// is given back, the command that finished the release warns, as a first
+// release --reason done of a parked bead does (parkedDoneWarning), that
+// sweep will not close it: on success and on a failed push or delete, which
+// only the ref's cleanup retries; not when another run's claim is shown or
+// the ref is that run's, whose own landing decides the bead, nor when the
+// push merged in a close made elsewhere meanwhile. own is whether the
+// command is that release's own repeat, which the warning names as this
+// release.
+func (e *Env) doneOffProgress(ctx context.Context, id string, h runstate.Entry, cur *ledger.Issue, run, op, text string, own bool, warnings *[]string) (bool, *Holder, error) {
+	warn := func() {}
 	if !e.foreignClaim(cur, id, h, run) {
 		if err := e.giveBackShown(ctx, id, h, "", cur, run, "done", op, text, true); err != nil {
 			return false, nil, err
 		}
+		by := settledDoneBy(run)
+		if own {
+			by = "this release --reason done"
+		}
+		warn = func() { e.addWarning(warnings, parkedDoneWarning(id, cur.Status, by)) }
 	} else if e.Store != nil {
 		if err := e.Store.SetLedgerPending(id, false); err != nil {
 			return false, nil, &lock.Error{Code: lock.CodeJournal, Err: err}
@@ -726,10 +746,17 @@ func (e *Env) doneOffProgress(ctx context.Context, id string, h runstate.Entry, 
 		if jerr := e.Lock.Journal.IntendDelete(id, h.SHA); jerr != nil {
 			return false, nil, &lock.Error{Code: lock.CodeJournal, Err: jerr}
 		}
+		warn()
 		return false, nil, fmt.Errorf("the release --reason done of %s found the bead %s and gave it back on this machine's ledger, which is not on the remote yet; its landing ref is deleted by the next command or bops sync: %w: %w: %w", lock.ShowID(id), lock.Scrub(cur.Status), errReleasePush, errDoneUnfinished, err)
+	}
+	if now, err := e.show(ctx, id); err == nil && now.Status == "closed" {
+		// The push's pull merged in a close made elsewhere: no one need
+		// close it by hand. A failed read keeps the warning.
+		warn = func() {}
 	}
 	res, err := e.Lock.Delete(ctx, id, h.SHA)
 	if err != nil {
+		warn()
 		return false, nil, fmt.Errorf("the release --reason done of %s found the bead %s, so gave it back with no bops:landing, and its landing ref is not deleted yet (bops sync deletes it): %w: %w", lock.ShowID(id), lock.Scrub(cur.Status), errDoneUnfinished, err)
 	}
 	if res.Outcome == lock.Lost {
@@ -740,8 +767,37 @@ func (e *Env) doneOffProgress(ctx context.Context, id string, h runstate.Entry, 
 		}
 		return true, holder, nil
 	}
+	warn()
 	e.event("release", id, "done", "not_in_progress", h.SHA, nil)
 	return true, nil, nil
+}
+
+// parkedDoneWarning is the warning that a release --reason done given back
+// on a bead a person set status (blocked, deferred or open) leaves it for a
+// person to close: by names the release ("this release --reason done", or
+// settledDoneBy's). Sweep reads in-progress beads only.
+func parkedDoneWarning(id, status, by string) string {
+	return lock.ShowID(id) + " was set " + lock.Scrub(status) + " on the ledger before " + by + ", so it got no bops:landing (" + parkedDoneAdvice + ")"
+}
+
+// parkedDoneAdvice is why a done release given back on a parked bead is a
+// person's to close, and what they do.
+const parkedDoneAdvice = "sweep reads in-progress beads only, so it will not be closed when its merge request merges: close it by hand once it does"
+
+// settledDoneBy names, for parkedDoneWarning, an earlier release --reason
+// done by run that a later command finished (doneOffProgress).
+func settledDoneBy(run string) string {
+	if run == "" {
+		return "an earlier release --reason done, which this command finished"
+	}
+	return "the release --reason done by run " + ShowRun(run) + ", which this command finished"
+}
+
+// addWarning is warnTo that leaves out a warning warnings already has.
+func (e *Env) addWarning(warnings *[]string, w string) {
+	if warnings == nil || !slices.Contains(*warnings, w) {
+		e.warnTo(warnings, w)
+	}
 }
 
 // doneOnClosed is the one place that decides what a release --reason done
@@ -1647,7 +1703,7 @@ func (e *Env) lockHeld(ctx context.Context, cmd, id string, warnings *[]string) 
 	if err != nil {
 		return nil, false, err
 	}
-	if _, err := e.finishRelease(ctx, cmd, id); err != nil {
+	if _, err := e.finishRelease(ctx, cmd, id, warnings); err != nil {
 		unlock()
 		return nil, false, err
 	}
@@ -2648,7 +2704,7 @@ func (e *Env) sweepOne(ctx context.Context, c sweepCandidate, refs map[string]lo
 	defer unlock()
 	// A done release of this clone still owing its display or push finishes
 	// first, so the bead is not closed with its claim still shown.
-	if _, err := e.finishRelease(ctx, "sweep", id); err != nil {
+	if _, err := e.finishRelease(ctx, "sweep", id, &out.Warnings); err != nil {
 		out.Pending = append(out.Pending, id)
 		out.Warnings = append(out.Warnings, lock.ShowID(id)+": "+lock.Scrub(err.Error()))
 		e.event("sweep", id, "release", eventDeferred, "", err)

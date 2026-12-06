@@ -819,7 +819,7 @@ func claimLocked(ctx context.Context, env *Env, id string, force bool, from *str
 			}
 		}
 	}
-	if _, err := env.finishRelease(ctx, "claim", id); err != nil {
+	if _, err := env.finishRelease(ctx, "claim", id, &out.Warnings); err != nil {
 		return out.fail(err)
 	}
 	if force {
@@ -1796,7 +1796,7 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string) 
 	if reason == "done" {
 		sop, stext = op, text
 	}
-	finished, lost, err := env.settleReleaseAs(ctx, "release", id, sop, stext)
+	finished, lost, err := env.settleReleaseAs(ctx, "release", id, sop, stext, &out.Warnings)
 	if err != nil {
 		if env.replayPendingRelease(ctx, out, text, err) {
 			return out, nil
@@ -2157,7 +2157,7 @@ func (e *Env) releasedNotInProgress(ctx context.Context, out *ReleaseOut, text s
 		warn(lock.ShowID(out.ID) + " was closed on the ledger (bd close) before this release --reason " + out.Reason + "; it stays closed")
 	} else {
 		out.Detail = out.ID + " is " + lock.Scrub(cur.Status) + " on the ledger, not in progress, so its claim was taken off with no bops:landing and no status change"
-		warn(lock.ShowID(out.ID) + " was set " + lock.Scrub(cur.Status) + " on the ledger before this release --reason done, so it got no bops:landing (sweep reads in-progress beads only) and will not be closed when its merge request merges; close it by hand once it does")
+		warn(parkedDoneWarning(out.ID, cur.Status, "this release --reason done"))
 	}
 	if err := e.dropOrDelete(ctx, out, sha); err != nil {
 		return true, err
@@ -2374,7 +2374,7 @@ func (e *Env) finishFoundLanding(ctx context.Context, id, reason, text string, r
 		}
 		if h, ok := e.Lock.Journal.Entry(id); !ok {
 			finished = true
-		} else if finished, lost, err = e.finishDone(ctx, id, h, nil, sop, stext); err != nil {
+		} else if finished, lost, err = e.finishDone(ctx, id, h, nil, sop, stext, &out.Warnings); err != nil {
 			_, err = out.fail(err)
 			return err
 		}
@@ -3239,7 +3239,7 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 			}
 			return false
 		}
-		_, lost, err := e.settleRelease(ctx, name, h.id)
+		_, lost, err := e.settleRelease(ctx, name, h.id, &out.Warnings)
 		if err != nil {
 			out.Warnings = append(out.Warnings, lock.ShowID(h.id)+": "+lock.Scrub(err.Error()))
 			out.pushFailed = errors.Is(err, errReleasePush)

@@ -1773,7 +1773,7 @@ func TestLockOffClaimOfAReopenedBeadFinishesTheOldReleaseThenClaims(t *testing.T
 	if err != nil || out.Outcome != intent.OutcomeClaimed {
 		t.Fatalf("%+v, %v", out, err)
 	}
-	finishedRelease(t, out.Warnings, "A", "the bead is open, so it is given back with no bops:landing")
+	finishedRelease(t, out.Warnings, "A", "the bead is open, so it is given back with no bops:landing; sweep reads in-progress beads only, so it will not be closed when its merge request merges: close it by hand once it does")
 	b := r.bd.beads["x-1"]
 	if !slices.ContainsFunc(b.Comments, func(c string) bool { return strings.HasPrefix(c, "bops:released run=A reason=done op=") }) {
 		t.Errorf("comments = %v", b.Comments)
@@ -2209,5 +2209,20 @@ func TestClaimWritesNoCommentWhenItsClaimIDIsNotRecorded(t *testing.T) {
 	}
 	if bd.count("comments add") != 0 || len(b.Comments) != 0 {
 		t.Errorf("comments = %v", b.Comments)
+	}
+}
+
+// On a bead a person closed meanwhile, the release a note finishes says it
+// stays closed, not that a person must close it.
+func TestLockOffNoteOfAClosedBeadSaysItStaysClosed(t *testing.T) {
+	r := owedDoneOff(t)
+	r.bd.beads["x-1"].Status = "closed"
+	out, err := intent.Note(bg, r.env, "x-1", "NEXT: more")
+	if err != nil {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	finishedRelease(t, out.Warnings, "A", "the bead is closed, so it is given back with no bops:landing and stays closed")
+	if w := strings.Join(out.Warnings, "\n"); strings.Contains(w, "close it by hand") {
+		t.Errorf("warnings = %q; a closed bead needs no close", w)
 	}
 }
