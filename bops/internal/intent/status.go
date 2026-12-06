@@ -137,11 +137,12 @@ func (e *Env) resumeHolds(refs map[string]lock.Ref, warnings *[]string) []Resume
 // landing with bops:landing, else aged from the ledger as stale ages it,
 // unknown when its ledger time is in the future, and unknown when that age is
 // past OlderThan but its comments could not be read. The beads of refs
-// outside the in-progress list are read in one bd call (refBeads): a closed
-// bead's ref is closed, and a held ref that would be an orphan is parked when
-// its blocked or deferred bead still carries the ref's run: label, as stale
-// lists it (parkedClaim); a bead not read
-// leaves its ref judged from the ref alone. Unlike stale, a mismatched stale
+// outside the in-progress list are read showBatch to a bd call (refBeads): a
+// closed bead's ref is closed, and a held ref that would be an orphan is
+// parked when its blocked or deferred bead still carries the ref's run:
+// label, as stale lists it (parkedClaim); such a row takes its title and
+// touches from that bead, and a parked or closed one its merge request. A bead not read leaves its ref
+// judged from the ref alone. Unlike stale, a mismatched stale
 // ref is one orphan row, not also a stale one, and same_machine also counts
 // the ref's machine. Branch and MR are inferred as claim --force's previous
 // infers them; the forge is not asked, a branch listing that fails leaves
@@ -212,8 +213,8 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 	}
 	sort.Strings(sorted) // warnings name beads in a stable order
 
-	// The beads of ref rows outside the in-progress list, read in one bd
-	// call, so a closed bead's ref is closed and a parked claim parked. Under
+	// The beads of ref rows outside the in-progress list, read showBatch to
+	// a bd call, so a closed bead's ref is closed and a parked claim parked. Under
 	// --mine too: another machine's ref can still be this machine's by a
 	// bops:claimed comment, and the call costs no more for it.
 	var refOnly []string
@@ -264,6 +265,7 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 	}
 	comments := env.statusComments(ctx, need)
 	failed := []string{}
+	badLanded := 0 // beads whose landed metadata did not decode: the first warns
 	for _, w := range rows {
 		c, i, r := w.c, w.i, w.r
 		cs, read := comments.got[c.ID]
@@ -316,11 +318,17 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 		}
 		var landed []ledger.Landed
 		notes := ""
-		if i != nil {
-			notes = i.Notes
+		b := i
+		if b == nil && (c.State == StatusParked || c.State == StatusClosed) {
+			b = w.bead // the claim's own bead; an orphan's may carry an earlier claim's MR
+		}
+		if b != nil {
+			notes = b.Notes
 			var err error
-			if landed, err = i.Landed(); err != nil {
-				out.Warnings = append(out.Warnings, "landed metadata not read for "+c.ID+": "+lock.Scrub(err.Error()))
+			if landed, err = b.Landed(); err != nil {
+				if badLanded++; badLanded == 1 {
+					out.Warnings = append(out.Warnings, "landed metadata not read for "+c.ID+": "+lock.Scrub(err.Error()))
+				}
 			}
 		}
 		c.MR = newestMR(landed, notes, cs)
@@ -328,6 +336,9 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 	}
 	if len(failed) > 1 {
 		out.Warnings = append(out.Warnings, "comments not read for "+strconv.Itoa(len(failed)-1)+" more beads: their age, last note and machine may be missing")
+	}
+	if badLanded > 1 {
+		out.Warnings = append(out.Warnings, "landed metadata not read for "+strconv.Itoa(badLanded-1)+" more beads: their merge request may be missing")
 	}
 	if comments.cut > 0 {
 		out.Warnings = append(out.Warnings, "the command's time ran out before "+strconv.Itoa(comments.cut)+" beads' comments were read: their age, last note and machine may be missing, and a claim with no ref may show unknown")
@@ -449,61 +460,35 @@ func (w *statusRow) judge(comments []bdComment, commentsOK bool, now, cutoff tim
 	return StatusStale, last
 }
 
-// refBeads reads the beads of ids, ref rows with no in-progress bead, in one
-// bd call, so status judges each from its bead's status. A bead missing from
-// the answer is not on the ledger, and its ref is judged from the ref alone.
-// If that call fails (one id bd rejects fails it for all), each bead is read
-// alone, as renew's closedBeads does; the reads share their own clock
-// (closedCheckClock), so a bd that hangs cannot use the comments' budget. A
-// bead still not read leaves its ref judged from the ref alone, with one
-// warning for them all.
+// refBeads reads the beads of ids, ref rows with no in-progress bead, in a
+// bounded number of bd calls (readBeads, showBatch to a call), so status
+// judges each from its bead's status. A bead missing from an answer is not
+// on the ledger, and its ref is judged from the ref alone. The reads share
+// their own clock (closedCheckClock), so a bd that hangs cannot use the
+// comments' budget. A bead not read leaves its ref judged from the ref
+// alone, with one warning for them all.
 func (e *Env) refBeads(ctx context.Context, ids []string, warnings *[]string) map[string]*ledger.Issue {
-	got := map[string]*ledger.Issue{}
 	if len(ids) == 0 {
-		return got
-	}
-	want := map[string]bool{}
-	for _, id := range ids {
-		want[id] = true
-	}
-	keep := func(issues []ledger.Issue) {
-		for k := range issues {
-			if want[issues[k].ID] {
-				got[issues[k].ID] = &issues[k]
-			}
-		}
+		return map[string]*ledger.Issue{}
 	}
 	ctx, cancel := context.WithTimeout(ctx, closedCheckClock)
 	defer cancel()
-	issues, err := e.showMany(ctx, ids)
-	switch {
-	case err == nil:
-		keep(issues)
-		return got
-	case beadMissing(err): // none of them exists
-		return got
-	}
-	unread, first := 0, err
-	if len(ids) == 1 || ctx.Err() != nil {
-		unread = len(ids)
-	} else {
+	got := e.readBeads(ctx, ids)
+	unread := len(got.failed) + len(got.cut)
+	if unread > 0 {
+		var why []string
 		for _, id := range ids {
-			cur, err := e.show(ctx, id)
-			switch {
-			case err == nil:
-				keep([]ledger.Issue{*cur})
-			case beadMissing(err):
-			default:
-				if unread++; unread == 1 {
-					first = err
-				}
+			if err, bad := got.failed[id]; bad {
+				why = append(why, lock.Scrub(err.Error()))
+				break
 			}
 		}
+		if len(got.cut) > 0 {
+			why = append(why, strconv.Itoa(len(got.cut))+" not read before the time for reading them ran out")
+		}
+		*warnings = append(*warnings, "beads of "+strconv.Itoa(unread)+" claim refs not read, so each is judged from its ref alone: a closed bead's ref may show as landing or orphan, and a parked (blocked or deferred) claim as orphan: "+strings.Join(why, "; "))
 	}
-	if unread > 0 {
-		*warnings = append(*warnings, "beads of "+strconv.Itoa(unread)+" claim refs not read, so each is judged from its ref alone: a closed bead's ref may show as landing or orphan, and a parked (blocked or deferred) claim as orphan: "+lock.Scrub(first.Error()))
-	}
-	return got
+	return got.issues
 }
 
 // commentReads is what statusComments read: each bead's comments, each

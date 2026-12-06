@@ -3,12 +3,15 @@ package intent
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/extremenelson/beads-ops/bops/internal/bdx"
 	"github.com/extremenelson/beads-ops/bops/internal/ledger"
 	"github.com/extremenelson/beads-ops/bops/internal/lock"
 )
@@ -18,12 +21,16 @@ type StaleOpts struct {
 	OlderThan   time.Duration // idle longer than this is stale; zero means env.StaleAfter
 	AllMachines bool          // false hides claims made on other machines
 	// claimsOnly skips reading the beads of old held refs with no
-	// in-progress claim (reap, which judges claims only, and session-start,
-	// which counts and must leave its budget to next): those refs are all
+	// in-progress claim (reap, which judges claims only): those refs are all
 	// listed under orphans, none under parked.
 	claimsOnly bool
+	// readClock, when not zero, bounds those reads on their own clock
+	// (session-start, which must leave its budget to next): the refs not
+	// read by then are listed under orphans, unread.
+	readClock time.Duration
 	// only, when not empty, limits those reads to these ids (gc --only):
-	// the other refs are listed under orphans unread.
+	// the other refs are listed under orphans, their beads not read (and
+	// not marked unread, which means a read was due).
 	only []string
 }
 
@@ -63,6 +70,10 @@ type Orphan struct {
 	At          time.Time `json:"at"`
 	AgeMinutes  int       `json:"age_minutes"`
 	SameMachine bool      `json:"same_machine"`
+	// Unread is true when its bead could not be read (a warning says why) or
+	// was not read before the command's time ran out: it may be a parked
+	// claim, so check it before deleting the ref.
+	Unread bool `json:"unread"`
 }
 
 // Parked is a held claim ref, as old as an orphan, whose bead is outside the
@@ -93,7 +104,7 @@ type StaleOut struct {
 	// InvalidIDsTotal counts them all, listed or not.
 	InvalidIDsTotal int `json:"invalid_ids_total"`
 	invalid         *invalidSet
-	// beads is each bead parkedRef read, by id, with the sha of the ref it
+	// beads is each bead parkedRefs read, by id, with the sha of the ref it
 	// was read for, so gc's first judgement of that same ref need not read
 	// it again.
 	beads map[string]parkedRead
@@ -220,11 +231,12 @@ func (s *invalidSet) total() int { return len(s.at) + len(s.past) }
 // bd, or made before the lock) is aged from the latest of updated_at,
 // heartbeat_at and its newest bops: comment. A landing ref is waiting on a
 // PR and is neither stale nor an orphan. A ref whose `at` is unreadable or in
-// the future is never stale, matching claim --force. An old held ref with no
-// in-progress claim is read with bd show: one whose blocked or deferred bead
-// still carries the ref's run: label is listed under parked, not orphans, as
-// gc keeps it (see parkedRef); one whose bead is open, say, or carries only
-// the ref's actor as assignee, is an orphan. A ref
+// the future is never stale, matching claim --force. The beads of the old
+// held refs with no in-progress claim are read with bd show, showBatch to a
+// call (parkedRefs): one whose blocked or deferred bead still carries the
+// ref's run: label is listed under parked, not orphans, as gc keeps it; one
+// whose bead is open, say, or carries only the ref's actor as assignee, is
+// an orphan, and one whose bead was not read an orphan marked unread. A ref
 // whose bead is in progress is never read: it is not parked.
 //
 // A claim or ref whose id is not a valid bead id is left out, with a warning,
@@ -315,7 +327,13 @@ func Stale(ctx context.Context, env *Env, o StaleOpts) (*StaleOut, error) {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids) // beads are read, and warned about, in a stable order
-	reads := &parkedReads{beads: map[string]parkedRead{}}
+	type oldRef struct {
+		r      lock.Ref
+		orphan Orphan
+		read   bool // its bead is read, to tell a parked claim from an orphan
+	}
+	var old []oldRef
+	var toRead []lock.Ref
 	for _, id := range ids {
 		r := refs[id]
 		if r.State != lock.StateHeld || r.At.IsZero() || r.At.After(cutoff) {
@@ -329,14 +347,29 @@ func Stale(ctx context.Context, env *Env, o StaleOpts) (*StaleOut, error) {
 		if !orphan.SameMachine && !o.AllMachines {
 			continue
 		}
-		if !o.claimsOnly && !inProgress[r.ID] && (len(o.only) == 0 || slices.Contains(o.only, r.ID)) {
-			if status := env.parkedRef(ctx, r, reads); status != "" {
-				out.Parked = append(out.Parked, Parked{ID: r.ID, Status: status, Run: r.Run, Actor: r.Actor, At: r.At,
-					AgeMinutes: orphan.AgeMinutes, SameMachine: orphan.SameMachine})
+		read := !o.claimsOnly && !inProgress[r.ID] && (len(o.only) == 0 || slices.Contains(o.only, r.ID))
+		if read {
+			toRead = append(toRead, r)
+		}
+		old = append(old, oldRef{r: r, orphan: orphan, read: read})
+	}
+	readCtx := ctx
+	if o.readClock > 0 {
+		var cancel context.CancelFunc
+		readCtx, cancel = context.WithTimeout(ctx, o.readClock)
+		defer cancel()
+	}
+	reads := env.parkedRefs(readCtx, toRead)
+	for _, k := range old {
+		if k.read {
+			if status := reads.status[k.r.ID]; status != "" {
+				out.Parked = append(out.Parked, Parked{ID: k.r.ID, Status: status, Run: k.r.Run, Actor: k.r.Actor, At: k.r.At,
+					AgeMinutes: k.orphan.AgeMinutes, SameMachine: k.orphan.SameMachine})
 				continue
 			}
+			k.orphan.Unread = reads.unread[k.r.ID]
 		}
-		out.Orphans = append(out.Orphans, orphan)
+		out.Orphans = append(out.Orphans, k.orphan)
 	}
 	reads.warn(&out.Warnings)
 	out.beads = reads.beads
@@ -344,56 +377,191 @@ func Stale(ctx context.Context, env *Env, o StaleOpts) (*StaleOut, error) {
 	return out, nil
 }
 
-// parkedRead is a bead parkedRef read and the sha of the ref it judged.
+// parkedRead is a bead parkedRefs read and the sha of the ref it judged.
 type parkedRead struct {
 	sha   string
 	issue *ledger.Issue
 }
 
-// parkedReads is what parkedRef read: the beads, when beads is not nil, and
-// the reads that failed, which warn once, as status's failed comment reads
-// do, and the reads the command's deadline stopped, which warn once more.
+// parkedReads is what parkedRefs read: the beads, the status of each
+// parked claim among them, the reads that failed, which warn once, as
+// status's failed comment reads do, and the reads the command's deadline
+// stopped, which warn once more.
 type parkedReads struct {
 	beads   map[string]parkedRead
+	status  map[string]string // a parked claim's bead status, by id
+	unread  map[string]bool   // beads not read, failed or stopped: each may be a parked claim
 	failed  int
 	first   string // the first failure's warning
 	timeout int    // reads not made: the command's deadline had passed
 }
 
-// parkedRef reads the bead of r, an old held ref with no in-progress claim
-// by its run or actor, and returns the bead's status when it is a parked claim
-// (see parkedClaim), else "". A bead that cannot be read, for any reason but
-// bd's no issues found, leaves r an orphan and is counted in p, whose warning
-// says it may be a parked claim, so a lead checks before deleting it. Once
-// the command's deadline has passed no more beads are read: the refs left
-// are orphans, counted in one warning that says so, and the command still
-// answers, as it did before it read beads, rather than fail outright.
-func (e *Env) parkedRef(ctx context.Context, r lock.Ref, p *parkedReads) string {
-	if ctx.Err() != nil {
-		p.timeout++
-		return ""
+// parkedRefs reads the beads of refs, old held refs with no in-progress
+// claim by their run or actor, in a bounded number of bd calls (readBeads),
+// and records each that is a parked claim (see parkedClaim). A bead bd says
+// does not exist leaves its ref an orphan. One that cannot be read, for any
+// other reason, leaves it an orphan marked unread, counted in one warning
+// that says it may be a parked claim, so a lead checks before deleting it.
+// Once the deadline has passed no more beads are read: the refs left are
+// orphans marked unread, counted in one warning that says so, and the
+// command still answers, as it did before it read beads, rather than fail
+// outright.
+func (e *Env) parkedRefs(ctx context.Context, refs []lock.Ref) *parkedReads {
+	p := &parkedReads{beads: map[string]parkedRead{}, status: map[string]string{}, unread: map[string]bool{}}
+	ids := make([]string, len(refs))
+	for k, r := range refs {
+		ids[k] = r.ID
 	}
-	cur, err := e.show(ctx, r.ID)
-	switch {
-	case err != nil && ctx.Err() != nil:
-		p.timeout++
-		return ""
-	case err != nil && beadMissing(err):
-		return ""
-	case err != nil:
-		if p.failed++; p.failed == 1 {
-			p.first = r.ID + ": bead not read, so this orphan may be a parked (blocked or deferred) claim: " + lock.Scrub(err.Error())
+	got := e.readBeads(ctx, ids)
+	for _, r := range refs {
+		if err, bad := got.failed[r.ID]; bad {
+			if p.failed++; p.failed == 1 {
+				p.first = r.ID + ": bead not read, so this orphan may be a parked (blocked or deferred) claim: " + lock.Scrub(err.Error())
+			}
+			p.unread[r.ID] = true
+			continue
 		}
-		return ""
-	}
-	if p.beads != nil {
+		if got.cut[r.ID] {
+			p.timeout++
+			p.unread[r.ID] = true
+			continue
+		}
+		cur := got.issues[r.ID]
+		if cur == nil {
+			continue // not on the ledger: an orphan
+		}
 		p.beads[r.ID] = parkedRead{sha: r.SHA, issue: cur}
+		if parkedClaim(cur, r) {
+			p.status[r.ID] = cur.Status
+		}
 	}
-	if parkedClaim(cur, r) {
-		return cur.Status
-	}
-	return ""
+	return p
 }
+
+// showBatch is the most beads one bd show reads (readBeads), so many old
+// refs are read in a few calls, each with a bounded command line.
+const showBatch = 100
+
+// beadReads is what readBeads read: each bead found, each read that failed
+// for any reason but bd's no issues found, and each the deadline stopped.
+type beadReads struct {
+	issues map[string]*ledger.Issue
+	failed map[string]error
+	cut    map[string]bool
+}
+
+// readBeads reads the beads of ids, valid bead ids, showBatch to a bd show.
+// bd answers several ids with the beads that exist, and fails with its no
+// issues found only when none does, so a bead missing from an answer is not
+// on the ledger, unless the answer names a bead not asked for, or one twice,
+// when those it left out are not read. A batch that fails otherwise (one id
+// bd rejects fails it for all) is read again one bead at a time, as renew's
+// closedBeads does, unless bd is not on PATH, and until bd fails
+// fallbackStreak such reads in a row.
+// Once ctx is done no read starts, and the ids left, with those of a call
+// the deadline stopped, are cut.
+func (e *Env) readBeads(ctx context.Context, ids []string) beadReads {
+	out := beadReads{issues: map[string]*ledger.Issue{}, failed: map[string]error{}, cut: map[string]bool{}}
+	// keep stores the answered beads of those asked, and returns why the
+	// answer cannot be trusted to leave out only beads not on the ledger:
+	// an id not asked in this call (an alias, say), none, or one given
+	// twice, so that one answered bead may stand for an id it left out.
+	keep := func(issues []ledger.Issue, asked []string) error {
+		var odd error
+		seen := map[string]bool{}
+		for k := range issues {
+			id := issues[k].ID
+			switch {
+			case !slices.Contains(asked, id):
+				odd = fmt.Errorf("bd show answered for %s, not asked for", lock.ShowID(id))
+			case seen[id]:
+				odd = fmt.Errorf("bd show answered for %s twice", id)
+			default:
+				seen[id] = true
+				out.issues[id] = &issues[k]
+			}
+		}
+		return odd
+	}
+	cut := func(ids []string) {
+		for _, id := range ids {
+			out.cut[id] = true
+		}
+	}
+	fail := func(ids []string, err error) {
+		for _, id := range ids {
+			if out.issues[id] == nil {
+				out.failed[id] = err
+			}
+		}
+	}
+	var broken error // set once reads alone have failed fallbackStreak in a row
+	for start := 0; start < len(ids); start += showBatch {
+		batch := ids[start:min(start+showBatch, len(ids))]
+		if ctx.Err() != nil {
+			cut(batch)
+			continue
+		}
+		issues, err := e.showMany(ctx, batch)
+		switch {
+		case err == nil:
+			if odd := keep(issues, batch); odd != nil {
+				fail(batch, odd) // those it left out are not read, not missing
+			}
+			continue
+		case beadMissing(err): // none of them exists
+			continue
+		case ctx.Err() != nil:
+			cut(batch)
+			continue
+		case len(batch) == 1 || errors.Is(err, bdx.ErrNotFound): // no id of it would read either
+			fail(batch, err)
+			continue
+		}
+		// One id bd rejects fails the batch for all, so each is read alone;
+		// but after fallbackStreak failures in a row (whatever their text:
+		// bd's errors name the id), bd is failing whatever it is asked, and
+		// neither the rest of this batch nor a later failed batch is read
+		// one bead at a time.
+		if broken != nil {
+			fail(batch, err)
+			continue
+		}
+		streak := 0
+		for k, id := range batch {
+			if ctx.Err() != nil {
+				out.cut[id] = true
+				continue
+			}
+			cur, err := e.show(ctx, id)
+			switch {
+			case err == nil:
+				streak = 0
+				if odd := keep([]ledger.Issue{*cur}, []string{id}); odd != nil {
+					out.failed[id] = odd
+				}
+			case ctx.Err() != nil:
+				out.cut[id] = true
+			case beadMissing(err):
+				streak = 0
+			default:
+				out.failed[id] = err
+				if streak++; streak >= fallbackStreak {
+					broken = err
+					fail(batch[k+1:], err)
+				}
+			}
+			if broken != nil {
+				break
+			}
+		}
+	}
+	return out
+}
+
+// fallbackStreak is how many reads in a row of a failed batch, one bead at a
+// time, may fail before readBeads reads no more batches one bead at a time.
+const fallbackStreak = 3
 
 // warn adds p's warnings: the first failed read, and a count of the rest.
 func (p *parkedReads) warn(warnings *[]string) {
@@ -404,7 +572,7 @@ func (p *parkedReads) warn(warnings *[]string) {
 		*warnings = append(*warnings, "beads not read for "+strconv.Itoa(p.failed-1)+" more orphans: each may be a parked (blocked or deferred) claim")
 	}
 	if p.timeout > 0 {
-		*warnings = append(*warnings, "the command's time ran out before "+strconv.Itoa(p.timeout)+" orphans' beads were read: each may be a parked (blocked or deferred) claim; run it again before deleting any")
+		*warnings = append(*warnings, "the bead reads' time ran out before "+strconv.Itoa(p.timeout)+" orphans' beads were read: each may be a parked (blocked or deferred) claim; run it again before deleting any")
 	}
 }
 

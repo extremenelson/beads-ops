@@ -30,7 +30,7 @@ type SessionStartOut struct {
 	// release's landing it never marked: run bops sync to finish them.
 	PendingReleases IDList   `json:"pending_releases"`
 	Deferred        IDList   `json:"deferred"`    // holds the sync left for the next one
-	Stale           int      `json:"stale"`       // idle claims and orphans, all machines; reads no beads, so parked refs count as orphans
+	Stale           int      `json:"stale"`       // idle claims and orphans, all machines; a parked claim is not counted (an old ref whose bead was not read is, with a warning)
 	ReadyCount      int      `json:"ready_count"` // workable candidates for this run
 	Synced          bool     `json:"synced"`
 	Prime           string   `json:"prime"`
@@ -57,6 +57,13 @@ var primeArgs = []string{"prime", "--mcp", "--max-memory-chars", "600"}
 // workable count and bd prime, so a slow pull still ends with a document
 // (bops-9rb).
 const DefaultPullReserve = 25 * time.Second
+
+// sessionParkedClock bounds session-start's reads of old refs' beads, which
+// keep a parked claim out of its stale count; a ref not read by then is
+// counted, with a warning. A bd stopped at the clock may take up to
+// bdx.TermGrace more to exit, so the reads take at most about 8 s of the
+// DefaultPullReserve that next and bd prime share.
+const sessionParkedClock = 3 * time.Second
 
 func (e *Env) pullReserve() time.Duration {
 	if e.PullReserve > 0 {
@@ -119,10 +126,29 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 	}
 	sort.Strings(out.Mine)
 
-	if st, err := Stale(ctx, env, StaleOpts{AllMachines: true, claimsOnly: true}); err != nil { // a count: no bead reads, so next keeps its budget
+	// A count: the old refs' beads are read in a few batched calls, under
+	// a short clock so next and bd prime keep most of the reserve, and a
+	// parked claim is not counted.
+	if st, err := Stale(ctx, env, StaleOpts{AllMachines: true, readClock: sessionParkedClock}); err != nil {
 		warn("stale", err)
 	} else {
 		out.Stale = len(st.Stale) + len(st.Orphans)
+		unread := 0
+		for _, o := range st.Orphans {
+			if o.Unread {
+				unread++
+			}
+		}
+		if unread > 0 {
+			why := "bops stale says why"
+			for _, w := range st.Warnings {
+				if strings.Contains(w, "parked (blocked or deferred) claim") { // the first read failure, or the time running out
+					why = firstLine(w)
+					break
+				}
+			}
+			out.Warnings = append(out.Warnings, "stale: the count includes "+strconv.Itoa(unread)+" old claim refs whose beads were not read, so some may be parked claims: "+why)
+		}
 	}
 
 	if n, err := Next(ctx, env, NextOpts{N: 1 << 20, Local: syncErr == nil}); err != nil { // a sync that worked just fetched the refs

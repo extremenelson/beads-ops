@@ -3,6 +3,7 @@ package intent_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -160,25 +161,84 @@ func TestSessionStartLeavesTimeAfterASlowPull(t *testing.T) {
 	}
 }
 
-// session-start's stale count is a count of idle claims and orphans read
-// within its budget, which next needs: it reads no beads to tell a parked
-// claim from an orphan, so a parked claim counts, as it did before.
-func TestSessionStartReadsNoBeadsForItsStaleCount(t *testing.T) {
-	for _, st := range []string{"blocked", "open"} {
+// session-start's stale count leaves out a parked claim: it reads the old
+// refs' beads in one batched bd show, as stale does, and counts an orphan,
+// a closed or missing bead's ref, and one whose bead it could not read, in
+// time or at all, which it warns of.
+func TestSessionStartDoesNotCountAParkedClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+		show         func() error
+		stale        int
+		warn         bool
+	}{
+		{"blocked", "blocked", nil, 0, false},
+		{"open", "open", nil, 1, false},
+		{"closed", "closed", nil, 1, false},
+		{"missing", "blocked", func() error { return errors.New("no issues found matching the provided IDs") }, 1, false},
+		{"bd down", "blocked", func() error { return errors.New("bd down") }, 1, true},
+	} {
 		remote, bd := bareRemote(t), newBD()
 		bd.add("x-old")
+		bd.prime = "rules"
 		a := client(t, remote, "A", bd)
 		other := client(t, remote, "B", bd)
 		other.env.Lock.Now = func() time.Time { return time.Now().Add(-3 * time.Hour) }
 		mustClaim(t, other, "x-old")
-		bd.beads["x-old"].Status = st
+		bd.beads["x-old"].Status = tc.status // its run: label stays
+		if tc.show != nil {
+			bd.fail = func(args []string) error {
+				if args[0] == "show" {
+					return tc.show()
+				}
+				return nil
+			}
+		}
 		bd.calls = nil
 		out, err := intent.SessionStart(bg, a.env)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if out.Stale != 1 || bd.count("show") != 0 {
-			t.Errorf("%s: stale = %d, show calls %d (%+v)", st, out.Stale, bd.count("show"), out)
+		warned := slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.Contains(w, "1 old claim refs whose beads were not read") })
+		if out.Stale != tc.stale || warned != tc.warn || bd.count("show") != 1 || out.Prime != "rules" {
+			t.Errorf("%s: stale = %d, want %d; warned %v; show calls %d (%+v)", tc.name, out.Stale, tc.stale, warned, bd.count("show"), out)
 		}
+	}
+}
+
+// A bd show that does not answer is stopped at session-start's read clock:
+// the ref whose bead it did not read is counted, with a warning, and the
+// ready count and prime still come.
+func TestSessionStartStopsItsBeadReadsAtTheirClock(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-old")
+	bd.prime = "rules"
+	a := client(t, remote, "A", bd)
+	other := client(t, remote, "B", bd)
+	other.env.Lock.Now = func() time.Time { return time.Now().Add(-3 * time.Hour) }
+	mustClaim(t, other, "x-old")
+	bd.beads["x-old"].Status = "blocked" // parked, were it read
+	bd.failCtx = func(ctx context.Context, args []string) error {
+		if args[0] != "show" {
+			return nil
+		}
+		select {
+		case <-ctx.Done(): // a real bd is stopped here
+			return ctx.Err()
+		case <-time.After(20 * time.Second):
+			return nil // answers, far past the clock
+		}
+	}
+	start := time.Now()
+	out, err := intent.SessionStart(bg, a.env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	warned := slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.Contains(w, "1 old claim refs whose beads were not read") })
+	if out.Stale != 1 || !warned || out.Prime != "rules" || out.ReadyCount == 0 {
+		t.Errorf("stale %d, warned %v (%+v)", out.Stale, warned, out)
+	}
+	if d := time.Since(start); d > 15*time.Second {
+		t.Errorf("session-start took %s: its bead reads were not stopped at their clock", d)
 	}
 }

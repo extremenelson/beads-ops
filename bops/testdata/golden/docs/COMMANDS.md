@@ -298,7 +298,7 @@ Claims nobody is working
 | `--all-machines` | bool | `true` | false hides claims, orphans and parked refs from other machines. |
 | `--older-than` | duration | `stale_minutes` | Idle longer than this is stale; defaults to the stale_minutes config (120). Age is from the claim ref's at, which note refreshes; a claim with no ref uses updated_at, heartbeat_at and its newest bops: comment. |
 
-Wraps: `git fetch --prune refs/bops/claims/* (the last sync's copy if offline, with a warning)`, `bd list --status in_progress --limit 0 --json`, `bd comments <id> --json`, `bd show <id> --json (each old held ref with no in-progress claim: parked or orphan)`.
+Wraps: `git fetch --prune refs/bops/claims/* (the last sync's copy if offline, with a warning)`, `bd list --status in_progress --limit 0 --json`, `bd comments <id> --json`, `bd show <id>... --json (100 ids to a call: the old held refs with no in-progress claim, parked or orphan; a batch that fails is read one id at a time)`.
 
 Output:
 
@@ -322,7 +322,8 @@ Output:
       "actor": "string",
       "at": "string",
       "age_minutes": "int",
-      "same_machine": "bool"
+      "same_machine": "bool",
+      "unread": "bool (its bead was not read, a warning says why: it may be a parked claim)"
     }
   ],
   "parked": [
@@ -360,7 +361,7 @@ Every claim on every machine
 
 Never: write the ledger or a ref, call a claim stale when stale would not: a ref whose state or at is unreadable or whose at is in the future, or a no-ref claim whose comments could not be read, is unknown, ask the forge: branch and mr are inferred from branch names and the ledger, as claim --force's previous infers them.
 
-Wraps: `git fetch --prune refs/bops/claims/* (the last sync's copy if offline, with a warning)`, `bd list --status in_progress --limit 0 --json`, `bd comments <id> --json`, `bd show <id>... --json (one call for every held or landing ref with no in-progress bead: closed, parked or as its ref shows; each alone if that call fails)`, `git ls-remote --heads <lock remote> (and origin; lock.mode ref after a claim-ref fetch that worked)`, `git for-each-ref refs/heads refs/remotes, git worktree list --porcelain (also under lock.mode none and offline)`, `ledger-conflict.json in this clone's state directory (read only: the record a command's stopped ledger pull left)`, `ledger-pull-failed.json in this clone's state directory (read only: a claim's failed ledger pull)`, `state.json in this clone's state directory (read only: resume_holds)`, `bd federation status --json, lock.mode ref only (fetches each Dolt remote, merges nothing): commits the local ledger has that the remote lacks`.
+Wraps: `git fetch --prune refs/bops/claims/* (the last sync's copy if offline, with a warning)`, `bd list --status in_progress --limit 0 --json`, `bd comments <id> --json`, `bd show <id>... --json (100 ids to a call, for every held or landing ref with no in-progress bead: closed, parked or as its ref shows; a batch that fails is read one id at a time)`, `git ls-remote --heads <lock remote> (and origin; lock.mode ref after a claim-ref fetch that worked)`, `git for-each-ref refs/heads refs/remotes, git worktree list --porcelain (also under lock.mode none and offline)`, `ledger-conflict.json in this clone's state directory (read only: the record a command's stopped ledger pull left)`, `ledger-pull-failed.json in this clone's state directory (read only: a claim's failed ledger pull)`, `state.json in this clone's state directory (read only: resume_holds)`, `bd federation status --json, lock.mode ref only (fetches each Dolt remote, merges nothing): commits the local ledger has that the remote lacks`.
 
 Output:
 
@@ -685,7 +686,7 @@ Orient a fresh agent session
 |---|---|---|---|
 | `--hook-json` | bool | `false` | Print the document as Claude Code SessionStart hook output ({hookSpecificOutput:{hookEventName,additionalContext}}) and always exit 0, so the harness injects it. In that context an id that is not a valid bead id shows as invalid-id: and the id, unsafe bytes as \xNN, as the terminal output shows it; --json keeps it as it is. |
 
-Wraps: `sync --no-push, for this run's holds only (another run's stranded hold is listed, under pending_releases when it was given back and waits on its push or ref delete; nothing else of another run's is touched); its bd dolt pull ends 25 s before the 60 s budget, so the rest still reports`, `stale (stale_minutes; count, all machines)`, `next (count of workable)`, `bd prime --mcp --max-memory-chars 600 (capped at 3000 bytes)`.
+Wraps: `sync --no-push, for this run's holds only (another run's stranded hold is listed, under pending_releases when it was given back and waits on its push or ref delete; nothing else of another run's is touched); its bd dolt pull ends 25 s before the 60 s budget, so the rest still reports`, `stale (stale_minutes; count, all machines; the old refs' beads read 100 to a bd show under a 3 s clock, so a parked claim is not counted)`, `next (count of workable)`, `bd prime --mcp --max-memory-chars 600 (capped at 3000 bytes)`.
 
 Output:
 
