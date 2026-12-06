@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -598,6 +599,117 @@ func TestEmitHookEnvelope(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// session-start --hook-json puts its document in additionalContext, text an
+// agent reads and may paste into a shell: an id failing lock.ValidateID, with
+// shell metacharacters and a backslash, shows there only in lock.ShowID's
+// form in every id list, as the terminal output shows it, while --json keeps
+// the id as it is.
+func TestEmitHookShowsInvalidIDsThroughShowID(t *testing.T) {
+	m, err := manifest.Parse(bops.ManifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := "x;`id`|$(a)&>y \\b"
+	// A raw id that already looks like ShowID's form of another id is
+	// escaped again, so it cannot pass for that id's shown form.
+	lookalike := lock.ShowID("a;b")
+	newOut := func() *intent.SessionStartOut {
+		list := intent.IDList{"x-1", bad}
+		return &intent.SessionStartOut{Mine: list, LostClaims: list, StrandedHolds: list, PendingReleases: list, Deferred: list,
+			LostClaimsDetail: []intent.LostGeneration{{ID: "x-1", Generation: 2}, {ID: bad}, {ID: lookalike}}, Warnings: []string{}}
+	}
+	keys := []string{"mine", "lost_claims", "stranded_holds", "pending_releases", "deferred"}
+
+	var out, stderr strings.Builder
+	if code := emitHook(m, "session-start", "SessionStart", newOut(), nil, &out, &stderr); code != exitVerdict {
+		t.Fatalf("exit %d, want 0", code)
+	}
+	var hook struct {
+		H struct {
+			Context string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal([]byte(out.String()), &hook); err != nil {
+		t.Fatalf("%v: %s", err, out.String())
+	}
+	text := hook.H.Context
+	// & and > are left out: json.MarshalIndent writes them as \u0026 and \u003e
+	// whatever the id, so only the decoded values below can show them.
+	for _, raw := range []string{";", "`", "|", "$(", `\\b`} {
+		if strings.Contains(text, raw) {
+			t.Errorf("%q reached the hook context raw:\n%s", raw, text)
+		}
+	}
+	body, ok := strings.CutPrefix(text, "bops session-start:\n")
+	if !ok {
+		t.Fatalf("context = %q", text)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(body), &doc); err != nil {
+		t.Fatalf("%v: %s", err, body)
+	}
+	want := []any{"x-1", lock.ShowID(bad)}
+	for _, k := range keys {
+		if !reflect.DeepEqual(doc[k], want) {
+			t.Errorf("%s = %v, want %v", k, doc[k], want)
+		}
+	}
+	if d, _ := doc["lost_claims_detail"].([]any); len(d) != 3 || d[0].(map[string]any)["id"] != "x-1" || d[1].(map[string]any)["id"] != lock.ShowID(bad) ||
+		d[2].(map[string]any)["id"] != lock.ShowID(lookalike) {
+		t.Errorf("lost_claims_detail = %v, want ids x-1, %s and %s", doc["lost_claims_detail"], lock.ShowID(bad), lock.ShowID(lookalike))
+	}
+
+	// --json is the document unchanged: the id as it is, for a program.
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	errf, err := os.CreateTemp(t.TempDir(), "err")
+	if err != nil {
+		t.Fatal(err)
+	}
+	emit(m, "session-start", true, newOut(), nil, f, errf)
+	b, _ := os.ReadFile(f.Name())
+	var plain map[string]any
+	if err := json.Unmarshal(b, &plain); err != nil {
+		t.Fatalf("%v: %s", err, b)
+	}
+	for _, k := range keys {
+		if !reflect.DeepEqual(plain[k], []any{"x-1", bad}) {
+			t.Errorf("--json %s = %v, want the raw id", k, plain[k])
+		}
+	}
+	if d, _ := plain["lost_claims_detail"].([]any); len(d) != 3 || d[1].(map[string]any)["id"] != bad {
+		t.Errorf("--json lost_claims_detail = %v, want the raw id", plain["lost_claims_detail"])
+	}
+}
+
+// showHookIDs escapes intent.IDList and intent.OnlyList fields and the id of
+// each object in a top-level list, so a session-start field of another shape
+// could put ids into an agent's context raw: every field must be a scalar, the
+// free-text warnings, an id list, or lost_claims_detail, whose objects hold
+// only an id and a number.
+func TestSessionStartStringListsAreIDLists(t *testing.T) {
+	typ := reflect.TypeFor[intent.SessionStartOut]()
+	for i := range typ.NumField() {
+		f := typ.Field(i)
+		switch {
+		case f.Name == "Warnings" || f.Name == "Prime":
+		case f.Type == reflect.TypeFor[intent.IDList]() || f.Type == reflect.TypeFor[intent.OnlyList]():
+		case f.Type == reflect.TypeFor[[]intent.LostGeneration]():
+		case f.Type.Kind() == reflect.Bool || f.Type.Kind() == reflect.Int:
+		default:
+			t.Errorf("SessionStartOut.%s is %v: an id it holds would reach --hook-json raw; use intent.IDList, or teach showHookIDs and this test the new shape", f.Name, f.Type)
+		}
+	}
+	lg := reflect.TypeFor[intent.LostGeneration]()
+	for i := range lg.NumField() {
+		if f := lg.Field(i); f.Name != "ID" && f.Type.Kind() != reflect.Int {
+			t.Errorf("LostGeneration.%s is %v: showHookIDs rewrites only its id", f.Name, f.Type)
+		}
 	}
 }
 

@@ -163,9 +163,13 @@ var pushWarnings []string
 // the prime text verbatim, which is markdown and reads badly as an escaped
 // string. It always exits 0, because Claude Code ignores stdout on any other
 // exit code; a failed sync shows as ok:false inside the context instead.
+// The context is text an agent reads and may paste into a shell, so its id
+// lists show ids as the terminal output does (showHookIDs); --json is the
+// document unchanged.
 func emitHook(m *manifest.Manifest, cmd, event string, result any, err error, stdout, stderr io.Writer) int {
 	env, _ := wrap(m, cmd, result, err, stderr)
 	doc := document(env, result)
+	showHookIDs(doc, result)
 	prime, _ := doc["prime"].(string)
 	delete(doc, "prime")
 	b, _ := json.MarshalIndent(doc, "", "  ")
@@ -176,6 +180,36 @@ func emitHook(m *manifest.Manifest, cmd, event string, result any, err error, st
 	out := map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": event, "additionalContext": text}}
 	_ = json.NewEncoder(stdout).Encode(out)
 	return exitVerdict
+}
+
+// showHookIDs rewrites doc's id lists in place as printKV prints them: each
+// entry of result's intent.IDList and intent.OnlyList fields through
+// idListKeys, and the id of each object in a top-level list through
+// lock.ShowID, so an id that fails lock.ValidateID reaches an agent's context
+// only in ShowID's form, which holds no shell metacharacter. A raw id that
+// already looks like that form is escaped again, as printKV does outside
+// invalid_ids, so it cannot pass for another id's shown form. Free text
+// (warnings, prime) is not rewritten.
+func showHookIDs(doc map[string]any, result any) {
+	idLists := idListKeys(result)
+	for k, v := range doc {
+		x, ok := v.([]any)
+		if !ok {
+			continue
+		}
+		for i, e := range x {
+			switch e := e.(type) {
+			case string:
+				if show := idLists[k]; show != nil {
+					x[i] = show(e)
+				}
+			case map[string]any:
+				if id, ok := e["id"].(string); ok {
+					e["id"] = lock.ShowID(id)
+				}
+			}
+		}
+	}
 }
 
 // printKV flattens a result one level: scalars as key=value, slices as
