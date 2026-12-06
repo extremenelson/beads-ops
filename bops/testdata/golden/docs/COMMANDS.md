@@ -20,7 +20,7 @@ Exit codes: **0** = done, or a read's verdict; **1** = could not run: remote or 
 | `lint` | Is this bead workable? | read |
 | `sync` | Pull, heartbeat, push — with the one retry | write |
 | `session-start` | Orient a fresh agent session | read+sync |
-| `guard` | Refuse a raw bd claim before it runs | read |
+| `guard` | Refuse a raw bd claim, or a real reap or gc, before it runs | read |
 | `doctor` | Can the claim lock work against its remote (lock.remote, default origin)? | read |
 | `gates` | What is blocking this bead's path? | read |
 | `deps` | Blockers, dependents, longest path | read |
@@ -707,25 +707,25 @@ Output:
 
 ## `bops guard`
 
-Refuse a raw bd claim before it runs
+Refuse a raw bd claim, or a real reap or gc, before it runs
 
 | Arg | Type | Default | Doc |
 |---|---|---|---|
 | `--file <path>` | stdin\|file |  | The shell command to check. Without --hook-json only. |
 | `--hook-json` | bool | `false` | Read Claude Code's PreToolUse payload ({tool_name, tool_input:{command}, cwd}) on stdin instead (any tool whose input has a string command: the generated hook matches Bash|Monitor), and always exit 0: a refusal prints {hookSpecificOutput:{hookEventName:PreToolUse, permissionDecision:deny, permissionDecisionReason}}, anything else prints nothing, so the harness's own permission rules still apply. |
 
-Preconditions: refuses only in a worktree with a .beads directory, or whose main checkout has one (the worktree holding the payload cwd, else the current directory), and whose claim lock is on (lock.mode is not none); every other case allows.
+Preconditions: refuses only in a worktree with a .beads directory, or whose main checkout has one (the worktree holding the payload cwd, else the current directory), and whose claim lock is on (lock.mode is not none; reap and gc refuse to run without it anyway); every other case allows.
 
 Never: run bd or touch the network: its one subprocess is git rev-parse --show-toplevel --git-common-dir, to find the worktree and its main checkout, cut off after 2 s (then the directory itself is used), refuse when it cannot decide (unreadable input or config allows the command, with a warning: it fails open), print an allow decision, which would skip the harness's permission prompt.
 
-Wraps: `finds bd update ... --claim, bd ready ... --claim and bd reclaim in each simple command (after ;, &&, ||, |, subshells, command substitution, also inside double quotes, leading assignments and wrappers such as env and timeout, sh -c and eval, and the script a shell with no -c reads from a heredoc or here-string: bash <<EOF, sh -s <<EOF, cat <<EOF | sh, sudo -s <<EOF), skipping quoted text, comments, other heredoc bodies (but not the command substitutions of an unquoted one), shifts inside (( )) and --help calls; variables, aliases, sourced scripts, script files and a script a substitution builds are not read; reading stops past 16 runes per input byte, allowing the rest`.
+Wraps: `finds bd update ... --claim, bd ready ... --claim and bd reclaim, and bops reap or bops gc (also as go run of a bops package, ., or .go files, after any go -C <dir>) with a --dry-run that is not true (--dry-run=false, =0, =f, any value strconv.ParseBool does not read as true, an unexpanded variable included, or --dry-run followed by a false word; the last --dry-run wins; a real run is a person's, PROCESS §12), in each simple command (after ;, &&, ||, |, subshells, command substitution, also inside double quotes, leading assignments and wrappers such as env, timeout and stdbuf, sh -c and eval, and the script a shell with no -c reads from a heredoc or here-string: bash <<EOF, sh -s <<EOF, cat <<EOF | sh, sudo -s <<EOF), skipping quoted text, comments, other heredoc bodies (but not the command substitutions of an unquoted one), shifts inside (( )), --help calls and a preview; variables, aliases, sourced scripts, script files and a script a substitution builds are not read; reading stops past 16 runes per input byte, allowing the rest`.
 
 Output:
 
 ```json
 {
   "refused": "bool",
-  "matched": "string (the raw claim found: bd update --claim, bd ready --claim or bd reclaim; empty when none)",
+  "matched": "string (what was found: bd update --claim, bd ready --claim, bd reclaim, bops reap --dry-run=false or bops gc --dry-run=false; empty when none)",
   "use": "string (the bops command to run instead; empty unless refused)",
   "reason": "string (the refusal the agent sees; empty unless refused)",
   "warnings": "string[]"

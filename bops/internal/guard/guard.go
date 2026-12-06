@@ -1,7 +1,9 @@
-// Package guard finds raw bd claims in a shell command: `bd update --claim`,
-// `bd ready --claim` and `bd reclaim`. Each ignores the bops claim lock, so on
-// a ledger whose lock is on, `bops guard` refuses them before the harness runs
-// the command (SPEC.md §8).
+// Package guard finds, in a shell command, raw bd claims (`bd update
+// --claim`, `bd ready --claim` and `bd reclaim`), which ignore the bops claim
+// lock, and real runs of `bops reap` and `bops gc` (`--dry-run=false`), which
+// PROCESS §12 leaves to a person: an agent only previews them. On a ledger
+// whose lock is on, `bops guard` refuses each before the harness runs the
+// command (SPEC.md §8).
 //
 // It reads the command the way a shell splits it into simple commands, well
 // enough for what an agent types: quotes, escapes, `;`, `&&`, `||`, `|`,
@@ -14,28 +16,43 @@
 // not expand variables or aliases, or read sourced scripts, script files, a
 // script a substitution builds (`bash -c "$(cat <<EOF ...)"`, `(cat <<EOF)
 // | sh`), one another program pipes in (`echo ... | sh`) or a heredoc on a
-// group (`{ sh; } <<EOF`), so a claim spelled through one is not seen; the
-// guard is a reminder for an agent that forgot, not a sandbox.
+// group (`{ sh; } <<EOF`), so a claim or real run spelled through one is not
+// seen; the guard is a reminder for an agent that forgot, not a sandbox.
 package guard
 
 import (
 	"path"
+	"strconv"
 	"strings"
 )
 
-// Hit is a raw claim the command would run.
+// Hit is a raw claim, or a real reap or gc, the command would run.
 type Hit struct {
-	Matched string // bd update --claim | bd ready --claim | bd reclaim
+	Matched string // bd update --claim | bd ready --claim | bd reclaim | bops reap --dry-run=false | bops gc --dry-run=false
+	Why     string // why it is refused, after the matched command
 	Use     string // what to run instead
+	Preview string // reap or gc: the preview-only command whose real run this is
 }
 
-var (
-	updateClaim = Hit{"bd update --claim", "bops claim <id>, or bops claim --force <id> to take over a stale claim"}
-	readyClaim  = Hit{"bd ready --claim", "bops next, then bops claim <id>"}
-	reclaim     = Hit{"bd reclaim", "bops stale to list idle claims, then bops claim --force <id> (or bops reap)"}
+const (
+	ignoresLock = "ignores the bops claim lock (it claims on this replica only)"
+	personsRun  = "is a person's to run, not an agent's: agents only preview reap and gc (PROCESS §12)"
 )
 
-// Check returns the first raw claim in cmd, or false when it has none.
+// No Use hands an agent a takeover (claim --force, a real reap or gc): each
+// is a person's decision (PROCESS §12).
+var (
+	updateClaim = Hit{"bd update --claim", ignoresLock, "bops claim <id>; a claim someone else holds, even a stale one, is a person's to take over", ""}
+	readyClaim  = Hit{"bd ready --claim", ignoresLock, "bops next, then bops claim <id>", ""}
+	reclaim     = Hit{"bd reclaim", ignoresLock, "bops stale or bops reap (a preview) to list idle claims, and leave releasing them to a person", ""}
+	// bops guard spells out the real-run command to hand over from the
+	// manifest (gen.RealRun), as the MCP refusal does.
+	realReap = Hit{"bops reap --dry-run=false", personsRun, "bops reap (a preview), then hand a person the real-run command it lists", "reap"}
+	realGC   = Hit{"bops gc --dry-run=false", personsRun, "bops gc (a preview), then hand a person the real-run command it lists", "gc"}
+)
+
+// Check returns the first raw claim, or real reap or gc, in cmd, or false
+// when it has none.
 func Check(cmd string) (Hit, bool) {
 	return check([]rune(cmd), 0, &budget{left: max(minWork, workPerByte*len(cmd))})
 }
@@ -172,6 +189,7 @@ var wrappers = map[string]map[string]bool{
 	"nice":    {"-n": true},
 	"timeout": {"-s": true, "--signal": true, "-k": true, "--kill-after": true},
 	"xargs":   {"-I": true, "-n": true, "-P": true, "-L": true, "-d": true, "-E": true, "-s": true},
+	"stdbuf":  {"-i": true, "-o": true, "-e": true, "--input": true, "--output": true, "--error": true},
 }
 
 // shells take a command string after -c, or read a script on stdin when
@@ -217,7 +235,7 @@ func checkWords(w []string, stdin []rune, depth int, b *budget) (Hit, bool) {
 				if prog == "sudo" && (w[i] == "--shell" || w[i] == "--login" || (!strings.HasPrefix(w[i], "--") && strings.ContainsAny(w[i], "si"))) {
 					shell = true
 				}
-				if valued[w[i]] {
+				if valued[w[i]] && i+1 < len(w) { // its value, when it has one
 					i++
 				}
 				i++
@@ -236,10 +254,19 @@ func checkWords(w []string, stdin []rune, depth int, b *budget) (Hit, bool) {
 		if shells[prog] && depth < maxDepth {
 			return checkShell(w[i+1:], stdin, depth, b)
 		}
-		if prog != "bd" {
+		if prog == "go" { // go run ./cmd/bops reap ..., go -C bops run ./cmd/bops ...
+			if args, ok := goRunBops(w[i+1:]); ok {
+				return checkBops(args)
+			}
 			return Hit{}, false
 		}
-		return checkBD(w[i+1:])
+		switch prog {
+		case "bd":
+			return checkBD(w[i+1:])
+		case "bops":
+			return checkBops(w[i+1:])
+		}
+		return Hit{}, false
 	}
 	return Hit{}, false
 }
@@ -352,6 +379,130 @@ func hasClaim(args []string) bool {
 		}
 	}
 	return false
+}
+
+// goRunValued are the go run (build) flags that take a separate value word.
+var goRunValued = map[string]bool{"-C": true, "-o": true, "-p": true, "-asmflags": true, "-buildmode": true, "-compiler": true, "-gccgoflags": true, "-gcflags": true, "-installsuffix": true, "-ldflags": true, "-mod": true, "-modfile": true, "-overlay": true, "-pgo": true, "-pkgdir": true, "-tags": true, "-toolexec": true, "-exec": true, "-covermode": true, "-coverpkg": true}
+
+// goRunBops reads go's arguments (after any -C <dir>): for go run of a bops
+// command, it returns the arguments go run passes it. The package counts
+// when its last path element, any @version dropped, is bops, or when it is
+// . or .go files, whose directory is not known: checkBops then still needs
+// reap or gc as the first argument.
+func goRunBops(args []string) ([]string, bool) {
+	for len(args) > 0 { // -C dir, -C=dir, --C dir, --C=dir
+		c := strings.TrimPrefix(strings.TrimPrefix(args[0], "-"), "-")
+		if c == args[0] || (c != "C" && !strings.HasPrefix(c, "C=")) {
+			break
+		}
+		if c == "C" {
+			if len(args) < 2 {
+				return nil, false
+			}
+			args = args[1:]
+		}
+		args = args[1:]
+	}
+	if len(args) == 0 || args[0] != "run" {
+		return nil, false
+	}
+	args = args[1:]
+	for j := 0; j < len(args); j++ {
+		a := args[j]
+		if strings.HasPrefix(a, "-") {
+			flag, _, _ := strings.Cut(strings.TrimLeft(a, "-"), "=")
+			if flag == "n" { // prints the commands, runs nothing
+				return nil, false
+			}
+			if goRunValued["-"+strings.TrimLeft(a, "-")] {
+				j++
+			}
+			continue
+		}
+		if strings.HasSuffix(a, ".go") {
+			for j < len(args) && strings.HasSuffix(args[j], ".go") {
+				j++
+			}
+			return args[j:], true
+		}
+		pkg, _, _ := strings.Cut(a, "@")
+		if pkg == "." || path.Base(pkg) == "bops" {
+			return args[j+1:], true
+		}
+		return nil, false
+	}
+	return nil, false
+}
+
+// bopsValued are, per command, the flags of bops reap and gc that take a
+// value, which the flag package reads from the next word when it has no =.
+// A flag the command does not define fails its parse, so it is not one.
+var bopsValued = map[string]map[string]bool{
+	"reap": {"older-than": true, "only": true, "forge": true},
+	"gc":   {"only": true, "ref-sha": true, "forge": true},
+}
+
+// checkBops reads bops's arguments: a real run of reap or gc is a hit. The
+// subcommand is the first word (bops has no global flags). The flags are
+// read as Go's flag package reads them, the last --dry-run winning. It
+// differs in three ways, each refusing more, never a literal preview: it
+// reads on past an operand (a usage error); any --dry-run= value but a true
+// one (strconv.ParseBool) is a real run, as the MCP tool reads it, so an
+// unexpanded variable (--dry-run=$DRY), which may be a preview at run time,
+// is refused; and --dry-run followed by a false word (`--dry-run false`,
+// which the flag package reads as --dry-run=true and an operand, a usage
+// error) is a real run, since it is one in intent. The min_bops gate
+// (gateKind) reads the same values but no precedence: any false --dry-run
+// makes it a write. A call asking for help runs nothing.
+func checkBops(args []string) (Hit, bool) {
+	if len(args) == 0 {
+		return Hit{}, false
+	}
+	var hit Hit
+	switch args[0] {
+	case "reap":
+		hit = realReap
+	case "gc":
+		hit = realGC
+	default:
+		return Hit{}, false
+	}
+	real := false
+	for i := 1; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		name, ok := strings.CutPrefix(a, "--")
+		if !ok {
+			name, ok = strings.CutPrefix(a, "-")
+		}
+		if !ok || name == "" {
+			continue // an operand
+		}
+		name, val, hasVal := strings.Cut(name, "=")
+		switch {
+		case name == "h" || name == "help":
+			return Hit{}, false
+		case bopsValued[args[0]][name] && !hasVal:
+			i++ // its value, whatever it looks like
+		case name == "dry-run" && hasVal:
+			b, err := strconv.ParseBool(val)
+			real = err != nil || !b
+		case name == "dry-run":
+			real = false
+			if i+1 < len(args) {
+				if b, err := strconv.ParseBool(args[i+1]); err == nil && !b {
+					real = true
+					i++
+				}
+			}
+		}
+	}
+	if real {
+		return hit, true
+	}
+	return Hit{}, false
 }
 
 func isAssignment(w string) bool {

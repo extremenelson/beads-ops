@@ -371,3 +371,160 @@ func TestCheckThirdPass(t *testing.T) {
 		}
 	}
 }
+
+// A real run of bops reap or gc is a person's (PROCESS §12): each spelling
+// the flag package reads as false, and `--dry-run false`, which it reads as
+// a preview with a stray operand (a usage error) but is a real run in
+// intent, is refused, through the shell syntax the guard reads. A preview,
+// a help call and other bops commands are not.
+func TestCheckRefusesRealReapAndGC(t *testing.T) {
+	for cmd, want := range map[string]string{
+		"bops reap --dry-run=false":                        "bops reap --dry-run=false",
+		"bops reap --dry-run false":                        "bops reap --dry-run=false",
+		"bops reap --dry-run=0":                            "bops reap --dry-run=false",
+		"bops reap --dry-run=f":                            "bops reap --dry-run=false",
+		"bops reap --dry-run=F --json":                     "bops reap --dry-run=false",
+		"bops reap --dry-run=FALSE":                        "bops reap --dry-run=false",
+		"bops reap --dry-run 0":                            "bops reap --dry-run=false",
+		"bops reap -dry-run=false":                         "bops reap --dry-run=false",
+		"bops reap --dry-run=no":                           "bops reap --dry-run=false", // a usage error, but not a preview
+		"bops reap --dry-run=$DRY":                         "bops reap --dry-run=false", // may be a preview at run time: refused, fail-closed
+		"bops gc --dry-run=\"$DRY\"":                       "bops gc --dry-run=false",
+		"bops reap --ref-sha --dry-run=false":              "bops reap --dry-run=false", // reap has no --ref-sha: a parse error, not a preview
+		"bops reap --older-than 3h --dry-run=false":        "bops reap --dry-run=false",
+		"bops reap --only b-1@01ABC,b-2 --dry-run=false":   "bops reap --dry-run=false",
+		"bops reap --dry-run --dry-run=false":              "bops reap --dry-run=false",
+		"bops gc --dry-run=false":                          "bops gc --dry-run=false",
+		"bops gc --dry-run false --only b-1":               "bops gc --dry-run=false",
+		"bops gc --dry-run=0":                              "bops gc --dry-run=false",
+		"bops gc --dry-run=f":                              "bops gc --dry-run=false",
+		"bops gc --ref-sha=abc --dry-run=false":            "bops gc --dry-run=false",
+		"/usr/local/bin/bops gc --dry-run=false":           "bops gc --dry-run=false",
+		"cd /repo && bops reap --dry-run=false --only b-1": "bops reap --dry-run=false",
+		"BOPS_RUN=x timeout 30 bops gc --dry-run=false":    "bops gc --dry-run=false",
+		"bash -c 'bops reap --dry-run=false'":              "bops reap --dry-run=false",
+		"sh -euo pipefail -c \"bops gc --dry-run false\"":  "bops gc --dry-run=false",
+		"eval bops gc --dry-run=0":                         "bops gc --dry-run=false",
+		"bash <<'EOF'\nset -e\nbops reap --dry-run=f\nEOF": "bops reap --dry-run=false",
+		"cat <<EOF | sh\nbops gc --dry-run=false\nEOF":     "bops gc --dry-run=false",
+		"bash <<< 'bops gc --dry-run=false'":               "bops gc --dry-run=false",
+		"echo $(bops reap --dry-run=false)":                "bops reap --dry-run=false",
+		"cat <<EOF\n$(bops gc --dry-run=false)\nEOF":       "bops gc --dry-run=false",
+	} {
+		h, ok := Check(cmd)
+		if !ok || h.Matched != want {
+			t.Errorf("Check(%q) = %+v, %v; want %q", cmd, h, ok, want)
+			continue
+		}
+		if !strings.Contains(h.Why, "PROCESS §12") || !strings.Contains(h.Use, "a person") {
+			t.Errorf("Check(%q) = %+v: want the person-runs-it rule", cmd, h)
+		}
+	}
+	for _, cmd := range []string{
+		"bops reap",
+		"bops reap --dry-run",
+		"bops reap --dry-run=true",
+		"bops reap --dry-run=1",
+		"bops reap --dry-run=T",
+		"bops reap --dry-run true",
+		"bops reap --dry-run \"$DRY\"", // a preview and an operand: a usage error
+		"bops reap --only b-1@01ABC",
+		"bops reap --dry-run=false --dry-run",    // the last one wins
+		"bops reap --dry-run=0 --dry-run=true",   // the last one wins
+		"bops reap --only --dry-run=false",       // --only's value
+		"bops reap --older-than --dry-run=false", // --older-than's value
+		"bops gc --forge --dry-run=false",
+		"bops gc --ref-sha --dry-run=false",
+		"bops gc",
+		"bops gc --dry-run=t --only b-1",
+		"bops reap --dry-run=false --help",
+		"bops gc -h --dry-run=false",
+		"bops reap -- --dry-run=false",
+		"bops sweep --dry-run=false",
+		"bops stale --dry-run=false",
+		"bops claim reap --dry-run=false",
+		"bops",
+		"echo bops reap --dry-run=false",
+		"bops note b-1 <<'EOF'\nbops reap --dry-run=false --only b-1\nEOF",
+		"git commit -m 'refuse bops gc --dry-run=false'",
+		"bd comments add b-1 \"run: bops reap --dry-run=false --only b-1\"",
+		"# bops gc --dry-run=false",
+		"grep -rn 'bops reap --dry-run=false' docs",
+	} {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+	}
+}
+
+// No refusal hands an agent a takeover of its own: claim --force, or a real
+// reap or gc, is a person's (PROCESS §12).
+func TestCheckHintsSteerNoTakeover(t *testing.T) {
+	for _, h := range []Hit{updateClaim, readyClaim, reclaim, realReap, realGC} {
+		if strings.Contains(h.Use, "--force") {
+			t.Errorf("%s: Use %q names claim --force", h.Matched, h.Use)
+		}
+		if strings.Contains(h.Use, "--dry-run=false") && !strings.Contains(h.Use, "hand a person") {
+			t.Errorf("%s: Use %q names a real run for the agent", h.Matched, h.Use)
+		}
+		if h.Why == "" || h.Use == "" {
+			t.Errorf("%+v: empty reason or hint", h)
+		}
+	}
+}
+
+// bops run from source (this repository's own agents do) or through stdbuf
+// is read as bops (review findings).
+func TestCheckReadsGoRunAndStdbuf(t *testing.T) {
+	for _, cmd := range []string{
+		"go run ./cmd/bops reap --dry-run=false",
+		"cd bops && go run ./cmd/bops gc --dry-run false",
+		"go run -tags netgo -ldflags '-s -w' ./bops/cmd/bops reap --dry-run=0",
+		"go run --race github.com/extremenelson/beads-ops/bops/cmd/bops@latest gc --dry-run=f",
+		"stdbuf -o0 bops reap --dry-run=false",
+		"stdbuf -o 0 bops gc --dry-run=false",
+		"stdbuf --output L bops gc --dry-run=false",
+		"go -C bops run ./cmd/bops reap --dry-run=false",
+		"go -C=bops run ./cmd/bops gc --dry-run=0",
+		"cd bops/cmd/bops && go run . reap --dry-run=false",
+		"go run ./cmd/bops/main.go gc --dry-run=false",
+		"go --C bops run ./cmd/bops reap --dry-run=false",
+		"go --C=bops run ./cmd/bops reap --dry-run=false",
+		// a truncated command before a real run must not stop the guard
+		"go -C; bops reap --dry-run=false",
+		"sudo -s -p; bops gc --dry-run=false",
+		"sudo -i -u\nbd reclaim",
+	} {
+		if _, ok := Check(cmd); !ok {
+			t.Errorf("Check(%q) allowed, want refused", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		"go run ./cmd/bops reap",
+		"go run ./cmd/bops gc --dry-run=true",
+		"go run ./cmd/other reap --dry-run=false",
+		"go run ./cmd/bops version",
+		"go test ./cmd/bops -run Reap --dry-run=false",
+		"go run main.go bops reap --dry-run=false",
+		"go run -tags bops ./cmd/x reap --dry-run=false",
+		"go -C bops test ./cmd/bops reap --dry-run=false",
+		"go run . version",
+		"go run -n ./cmd/bops reap --dry-run=false", // prints, runs nothing
+		"go", "go -C", "go -C bops", "go --C", "go run", "go run -tags", "go -C=x",
+	} {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+	}
+}
+
+// Check never panics: a panic in the hook allows the whole command line.
+// The seeds are the truncated commands that once did.
+func FuzzCheck(f *testing.F) {
+	for _, s := range []string{"go -C", "go -C; bd reclaim", "sudo -s -p", "sudo -i -u; bops reap --dry-run=false", "stdbuf -o", "bops reap --only", "go run -tags", "bash -c", "env -u", "timeout"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, cmd string) {
+		Check(cmd)
+	})
+}
