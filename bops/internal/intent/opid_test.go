@@ -5,8 +5,10 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/intent"
+	"github.com/extremenelson/beads-ops/bops/internal/runstate"
 )
 
 // loseAnswer lets bd's matching writes land, then fails them, as a timeout
@@ -449,5 +451,292 @@ func TestReleaseReplayWithARejectedPushIsAWarning(t *testing.T) {
 	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "blocked", text)
 	if err != nil || !out.Replayed || !out.LedgerPending || !out.RefPending || out.SavedTo != "" || !strings.Contains(strings.Join(out.Warnings, ";"), "ledger push pending") {
 		t.Fatalf("%+v, %v", out, err)
+	}
+}
+
+// A derived op id names the text, not the hold: a release repeating, word for
+// word, the one that ended an earlier hold of the same run is no replay of
+// it. Released, claimed again, lost to another run's claim --force (the
+// first release after it answers lost and drops the hold), the release
+// answers refused, and writes nothing.
+func TestReleaseRepeatingAnEarlierHoldsIsRefused(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	n := bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	text := "BLOCKER: waiting on a key"
+	if out, err := intent.ReleaseWithText(bg, a.env, "x-1", "blocked", text); err != nil || out.Outcome != intent.OutcomeReleased || out.Replayed {
+		t.Fatalf("first: %+v, %v", out, err)
+	}
+	n.Labels, n.Status = nil, "open" // the blocker is cleared
+	mustClaim(t, a, "x-1")
+	takeOver(t, client(t, remote, "B", bd), "x-1")
+	// The first release finds the ref another run's: lost, and the hold goes.
+	if out, err := intent.ReleaseWithText(bg, a.env, "x-1", "blocked", text); err != nil || out.Replayed || out.Outcome != intent.OutcomeLost {
+		t.Fatalf("lost: %+v, %v", out, err)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Fatal("the lost hold should be dropped")
+	}
+	before := len(bd.calls)
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "blocked", text)
+	if err != nil || out.Replayed || out.Outcome != intent.OutcomeRefused {
+		t.Fatalf("after the lost hold: %+v, %v", out, err)
+	}
+	if w := writeCalls(bd.calls[before:]); len(w) != 0 {
+		t.Errorf("wrote: %v", w)
+	}
+	if c := countPrefix(n.Comments, "bops:released run=A "); c != 1 {
+		t.Errorf("released comments = %d: %v", c, n.Comments)
+	}
+	if got := countPrefix(n.Comments, "bops:claimed run=A "); got != 2 {
+		t.Errorf("each hold writes its own claimed comment: %d: %v", got, n.Comments)
+	}
+}
+
+// The release that ended the most recent hold is still a replay once the
+// hold is gone: the scope is that hold, not the bead's whole history.
+func TestReleaseOfTheMostRecentHoldStillReplays(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	n := bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	text := "BLOCKER: waiting on a key"
+	if out, err := intent.ReleaseWithText(bg, a.env, "x-1", "blocked", text); err != nil || out.Outcome != intent.OutcomeReleased {
+		t.Fatalf("first: %+v, %v", out, err)
+	}
+	n.Labels, n.Status = nil, "open"
+	mustClaim(t, a, "x-1")
+	if out, err := intent.ReleaseWithText(bg, a.env, "x-1", "blocked", text); err != nil || out.Outcome != intent.OutcomeReleased || out.Replayed {
+		t.Fatalf("second hold's release runs in full: %+v, %v", out, err)
+	}
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "blocked", text)
+	if err != nil || out.Outcome != intent.OutcomeReleased || !out.Replayed {
+		t.Fatalf("repeat: %+v, %v", out, err)
+	}
+	if c := countPrefix(n.Comments, "bops:released run=A "); c != 2 {
+		t.Errorf("released comments = %d: %v", c, n.Comments)
+	}
+}
+
+// A note repeating an earlier hold's text is a new note in this hold: it is
+// written, not replayed; repeated again within the hold, it is replayed.
+func TestNoteRepeatingAnEarlierHoldsIsWritten(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	n := bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	text := "same\n\nNEXT: same"
+	if out, err := intent.Note(bg, a.env, "x-1", text); err != nil || out.Replayed {
+		t.Fatalf("first: %+v, %v", out, err)
+	}
+	if out, err := intent.Release(bg, a.env, "x-1", "scope"); err != nil || out.Outcome != intent.OutcomeReleased {
+		t.Fatalf("release: %+v, %v", out, err)
+	}
+	n.Labels = nil
+	mustClaim(t, a, "x-1")
+	out, err := intent.Note(bg, a.env, "x-1", text)
+	if err != nil || out.Replayed || out.Outcome != intent.OutcomeNoted {
+		t.Fatalf("new hold: %+v, %v", out, err)
+	}
+	if out, err := intent.Note(bg, a.env, "x-1", text); err != nil || !out.Replayed {
+		t.Fatalf("repeat in the hold: %+v, %v", out, err)
+	}
+	if c := countPrefix(n.Comments, "bops:note run=A "); c != 2 {
+		t.Errorf("notes = %d: %v", c, n.Comments)
+	}
+	// Lost to another run, the earlier hold's note is no replay either:
+	// refused as any note on a bead not held, not noted.
+	takeOver(t, client(t, remote, "B", bd), "x-1")
+	if out, err := intent.Note(bg, a.env, "x-1", "other\n\nNEXT: other"); err != nil || out.Replayed || !out.Negative() {
+		t.Fatalf("lost: %+v, %v", out, err)
+	}
+}
+
+// bd lists comments by created_at, to the second: an earlier hold's release
+// and the claim that followed it in the same second may be listed either way
+// round. One listed after the claim but in its second is still no replay.
+func TestReleaseInTheClaimsSecondIsNoReplay(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	n := bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	text := "BLOCKER: waiting on a key"
+	if out, err := intent.ReleaseWithText(bg, a.env, "x-1", "blocked", text); err != nil || out.Outcome != intent.OutcomeReleased {
+		t.Fatalf("first: %+v, %v", out, err)
+	}
+	n.Labels, n.Status = nil, "open"
+	mustClaim(t, a, "x-1")
+	takeOver(t, client(t, remote, "B", bd), "x-1")
+	if out, err := intent.ReleaseWithText(bg, a.env, "x-1", "blocked", text); err != nil || out.Outcome != intent.OutcomeLost {
+		t.Fatalf("lost: %+v, %v", out, err)
+	}
+	// List the first hold's release after the second claim, all in one second.
+	var rel string
+	var rest []string
+	for _, c := range n.Comments {
+		if strings.HasPrefix(c, "bops:released run=A ") {
+			rel = c
+		} else {
+			rest = append(rest, c)
+		}
+	}
+	last := -1
+	for k, c := range rest {
+		if strings.HasPrefix(c, "bops:claimed run=A ") {
+			last = k
+		}
+	}
+	if rel == "" || last < 0 {
+		t.Fatalf("comments: %v", n.Comments)
+	}
+	n.Comments = append(append(append([]string{}, rest[:last+1]...), rel), rest[last+1:]...)
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	n.CommentTimes = make([]time.Time, len(n.Comments))
+	for k := range n.CommentTimes {
+		n.CommentTimes[k] = at
+	}
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "blocked", text)
+	if err != nil || out.Replayed || out.Outcome != intent.OutcomeRefused {
+		t.Fatalf("same second: %+v, %v", out, err)
+	}
+	// A second later it is this hold's: a replay.
+	for k, c := range n.Comments {
+		if c == rel {
+			n.CommentTimes[k] = at.Add(time.Second)
+		}
+	}
+	if out, err := intent.ReleaseWithText(bg, a.env, "x-1", "blocked", text); err != nil || !out.Replayed || out.Outcome != intent.OutcomeReleased {
+		t.Fatalf("a second later: %+v, %v", out, err)
+	}
+}
+
+// A landing repeated after a later hold of the same run was claimed and
+// given back is no replay of the earlier hold's: refused, not landed.
+func TestLandRepeatingAnEarlierHoldsIsRefused(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	n := bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	o := intent.LandOpts{Ref: "https://github.com/o/r/pull/9", SHA: "abc1234"}
+	if out, err := intent.Land(bg, a.env, "x-1", o); err != nil || out.Outcome != intent.OutcomeLanded {
+		t.Fatalf("land: %+v, %v", out, err)
+	}
+	for k := 0; k < 2; k++ {
+		if out, err := intent.Release(bg, a.env, "x-1", "scope"); err != nil || out.Outcome != intent.OutcomeReleased {
+			t.Fatalf("release %d: %+v, %v", k, out, err)
+		}
+		if k == 0 {
+			n.Labels, n.Status = nil, "open"
+			mustClaim(t, a, "x-1")
+		}
+	}
+	before := len(bd.calls)
+	out, err := intent.Land(bg, a.env, "x-1", o)
+	if err != nil || out.Replayed || out.Outcome != intent.OutcomeRefused {
+		t.Fatalf("after a later hold: %+v, %v", out, err)
+	}
+	if w := writeCalls(bd.calls[before:]); len(w) != 0 {
+		t.Errorf("wrote: %v", w)
+	}
+	if c := countPrefix(n.Comments, "bops:landed run=A "); c != 1 {
+		t.Errorf("landed comments = %d", c)
+	}
+}
+
+// While this clone holds the bead, only ops after the comment carrying the
+// hold's claim id count: a new hold whose bops:claimed comment is not on the
+// bead yet (its display owed) does not replay the earlier hold's note.
+func TestNoteOfAHoldWithItsClaimCommentOwedIsWritten(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	n := bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	text := "same\n\nNEXT: same"
+	if out, err := intent.Note(bg, a.env, "x-1", text); err != nil || out.Replayed {
+		t.Fatalf("first: %+v, %v", out, err)
+	}
+	if out, err := intent.Release(bg, a.env, "x-1", "scope"); err != nil || out.Outcome != intent.OutcomeReleased {
+		t.Fatalf("release: %+v, %v", out, err)
+	}
+	n.Labels = nil
+	mustClaim(t, a, "x-1")
+	e, ok := a.store.Entry("x-1")
+	if !ok || e.Claim == "" {
+		t.Fatalf("hold: %+v", e)
+	}
+	kept := n.Comments[:0]
+	for _, c := range n.Comments {
+		if !strings.Contains(c, "claim="+e.Claim) {
+			kept = append(kept, c)
+		}
+	}
+	n.Comments = kept // the second claim's comment is not written yet
+	out, err := intent.Note(bg, a.env, "x-1", text)
+	if err != nil || out.Replayed || out.Outcome != intent.OutcomeNoted {
+		t.Fatalf("owed claim comment: %+v, %v", out, err)
+	}
+	if c := countPrefix(n.Comments, "bops:note run=A "); c != 2 {
+		t.Errorf("notes = %d: %v", c, n.Comments)
+	}
+}
+
+// A claim of a bead this run already holds is the same hold: it writes no
+// second bops:claimed comment, and a note repeated after it is a replay.
+func TestNoteRepeatedAfterAReclaimOfTheSameHoldReplays(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	n := bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	text := "same\n\nNEXT: same"
+	if out, err := intent.Note(bg, a.env, "x-1", text); err != nil || out.Replayed {
+		t.Fatalf("first: %+v, %v", out, err)
+	}
+	if out, err := intent.Claim(bg, a.env, "x-1", false); err != nil || out.Negative() {
+		t.Fatalf("claim again: %+v, %v", out, err)
+	}
+	if out, err := intent.Note(bg, a.env, "x-1", text); err != nil || !out.Replayed {
+		t.Fatalf("repeat: %+v, %v", out, err)
+	}
+	if c := countPrefix(n.Comments, "bops:claimed run=A "); c != 1 {
+		t.Errorf("claimed comments = %d: %v", c, n.Comments)
+	}
+	if c := countPrefix(n.Comments, "bops:note run=A "); c != 1 {
+		t.Errorf("notes = %d: %v", c, n.Comments)
+	}
+}
+
+// A hold this clone keeps with no claim id (taken by a bops before claim ids)
+// has no comment to find its ops after: none replays, and a repeat writes again.
+func TestNoteOfAHoldWithNoClaimIDIsWrittenAgain(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	n := bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	w, err := runstate.Open(a.dir, runstate.Write) // the journal as such a hold reads
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := w.Run().Held["x-1"]
+	nonce := e.Claim
+	e.Claim = ""
+	w.Run().Held["x-1"] = e
+	if err := w.Save(); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	for k, c := range n.Comments { // and its claim comment, with no claim id
+		if strings.HasPrefix(c, "bops:claimed run=A ") {
+			n.Comments[k] = strings.Replace(c, " claim="+nonce, "", 1)
+		}
+	}
+	text := "same\n\nNEXT: same"
+	for k := 0; k < 2; k++ {
+		if out, err := intent.Note(bg, a.env, "x-1", text); err != nil || out.Replayed || out.Outcome != intent.OutcomeNoted {
+			t.Fatalf("%d: %+v, %v", k, out, err)
+		}
+	}
+	if c := countPrefix(n.Comments, "bops:note run=A "); c != 2 {
+		t.Errorf("notes = %d: %v", c, n.Comments)
 	}
 }
