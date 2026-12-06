@@ -659,7 +659,7 @@ func (e *Env) gcClosedLabel(ctx context.Context, cur *ledger.Issue, err error) (
 	if err != nil {
 		return false, "bops:landing stays on the bead: its comments could not be read: " + lock.Scrub(err.Error())
 	}
-	return false, "bops:landing stays on the bead: its comments show no release --reason done by the ref's run since the ref was written, and its last release is not a done one"
+	return false, "bops:landing stays on the bead: its comments show no release --reason done by the ref's run (with an op=) since the ref was written, and its last release is not a done one with an op="
 }
 
 // gcUnread begins the detail of a ref whose bead could not be read.
@@ -790,6 +790,13 @@ func orphanDisplay(cur *ledger.Issue, r lock.Ref) (runLabel, assignee string) {
 // leaves. An older one is an earlier landing's by the same run. Without it,
 // the landing's ledger write may not have reached this ledger (the bead
 // reads open as its claim never did), and the ref may be live.
+//
+// Only a release as bops writes it, with its op=, counts, as for gcLastDone
+// and runClaimedAt: a bare comment, typed by hand, would delete a reopened or
+// parked bead's landing ref and take bops:landing off. This checks the form,
+// not who wrote it: ledger writers are trusted (SPEC §3.0). bops before op ids
+// (v0.5.1 and earlier) wrote its done release without one, so such a
+// landing's ref is kept as unshown, for a person to check and delete by hand.
 func (e *Env) gcDoneShown(ctx context.Context, r lock.Ref) (string, error) {
 	cs, err := e.comments(ctx, r.ID)
 	if err != nil {
@@ -801,11 +808,11 @@ func (e *Env) gcDoneShown(ctx context.Context, r lock.Ref) (string, error) {
 		if c.CreatedAt.IsZero() || r.At.IsZero() || c.CreatedAt.Before(r.At.Add(-gcSkew)) {
 			continue
 		}
-		if k, f := eventFields(c.Text); k == evReleased && f["reason"] == "done" && r.Run != "" && f["run"] == r.Run {
+		if k, f := eventFields(c.Text); k == evReleased && f["reason"] == "done" && f["op"] != "" && r.Run != "" && f["run"] == r.Run {
 			return "", nil
 		}
 	}
-	return "the bead is not in progress, but shows no release --reason done by the ref's run since the ref was written: a landing whose ledger write may be pending; check it by hand (PROCESS.md, an orphan ref)", nil
+	return "the bead is not in progress, but shows no release --reason done by the ref's run (with an op=) since the ref was written: a landing whose ledger write may be pending, or one by a bops before op ids; check it by hand (PROCESS.md, an orphan ref)", nil
 }
 
 // holdsClaim reports whether cur carries ref r's claim: r's run: label, or

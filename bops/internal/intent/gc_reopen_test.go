@@ -2,6 +2,7 @@ package intent_test
 
 import (
 	"errors"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -207,18 +208,52 @@ func TestGCReportsAClosedRefReopenedSinceAsReopened(t *testing.T) {
 // Only the ref's own run's done release shows its landing: another run's, or
 // a release for another reason, keeps the ref.
 func TestGCKeepsAReopenedBeadsRefWithNoDoneReleaseByItsRun(t *testing.T) {
-	for _, swap := range [][2]string{{"run=A ", "run=OTHER "}, {"reason=done", "reason=abandoned"}} {
+	for _, id := range []string{"x-reopen", "x-blocked"} {
+		for _, swap := range [][2]string{{"run=A ", "run=OTHER "}, {"reason=done", "reason=abandoned"}} {
+			a, g, bd := reopenWorld(t)
+			n := bd.beads[id]
+			for k := range n.Comments {
+				n.Comments[k] = strings.Replace(n.Comments[k], swap[0], swap[1], 1)
+			}
+			out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{id}})
+			if err != nil || gcIDs(out.Kept) != id || len(out.Deleted) != 0 || !strings.Contains(out.Kept[0].Detail, "ledger write may be pending") {
+				t.Fatalf("%s %v: %+v, %v", id, swap, out, err)
+			}
+			if liveSHA(t, a, id) == "" {
+				t.Errorf("%s %v: gc deleted the ref", id, swap)
+			}
+		}
+	}
+}
+
+// stripOp drops op= from each bops:released comment of n, as a hand-typed
+// comment, or one by a bops before op ids, reads.
+func stripOp(n *bead) {
+	for k, c := range n.Comments {
+		if strings.HasPrefix(c, "bops:released ") {
+			n.Comments[k] = regexp.MustCompile(` op=\S+`).ReplaceAllString(c, "")
+		}
+	}
+}
+
+// A done release comment without op= (hand-typed, or by a bops before op ids)
+// does not show the landing, as for gcLastDone: a reopened or parked bead's
+// ref is kept, and a labelled one's bops:landing stays.
+func TestGCKeepsAReopenedBeadsRefWhoseDoneReleaseHasNoOp(t *testing.T) {
+	for _, tc := range [][2]string{{"x-reopen", ""}, {"x-blocked", ""}, {"x-labelled", ""}, {"x-labelled", "blocked"}, {"x-labelled", "deferred"}} {
+		id := tc[0]
 		a, g, bd := reopenWorld(t)
-		n := bd.beads["x-reopen"]
-		for k := range n.Comments {
-			n.Comments[k] = strings.Replace(n.Comments[k], swap[0], swap[1], 1)
+		if tc[1] != "" {
+			bd.beads[id].Status = tc[1] // parked with the label on it
 		}
-		out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-reopen"}})
-		if err != nil || gcIDs(out.Kept) != "x-reopen" || len(out.Deleted) != 0 || !strings.Contains(out.Kept[0].Detail, "ledger write may be pending") {
-			t.Fatalf("%v: %+v, %v", swap, out, err)
+		stripOp(bd.beads[id])
+		bd.calls = nil // the setup's release wrote it
+		out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{id}})
+		if err != nil || gcIDs(out.Kept) != id || len(out.Deleted) != 0 || !strings.Contains(out.Kept[0].Detail, "before op ids") {
+			t.Fatalf("%v: %+v, %v", tc, out, err)
 		}
-		if liveSHA(t, a, "x-reopen") == "" {
-			t.Errorf("%v: gc deleted the ref", swap)
+		if liveSHA(t, a, id) == "" || bd.wrote(id) || (id == "x-labelled" && !slices.Contains(bd.beads[id].Labels, "bops:landing")) {
+			t.Errorf("%v: gc deleted the ref or wrote the bead", tc)
 		}
 	}
 }
