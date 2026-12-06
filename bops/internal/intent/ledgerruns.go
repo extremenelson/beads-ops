@@ -149,7 +149,8 @@ func anyRunMine(runs []string, mine map[string]bool) bool {
 }
 
 // anyClaimedHere reports whether the bops:claimed comment of any run in runs
-// (see noRun) names machine, as claimedHere does for one run. It reads each
+// (see noRun) names machine on its first line; it covers runs whose
+// worktree, and so whose state, is gone. It reads each
 // comment once, looking a prefix of it up as a run only at the lengths the
 // runs have, where a space follows it, so each comment costs at most the
 // bytes of the distinct runs, never runs times comments or a label's square.

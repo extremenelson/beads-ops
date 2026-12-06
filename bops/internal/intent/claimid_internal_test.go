@@ -16,7 +16,7 @@ func TestClaimedCommentReadersParseTheClaimID(t *testing.T) {
 	if m, when := claimedBy(comments, "R1"); m != "far" || !when.Equal(at.Add(time.Hour)) {
 		t.Errorf("claimedBy = %q, %v", m, when)
 	}
-	if !anyClaimedHere(comments, []string{"R1"}, "box") || !claimedHere(comments, "R1", "far") || claimedHere(comments, "R1", "elsewhere") {
+	if !anyClaimedHere(comments, []string{"R1"}, "box") || !anyClaimedHere(comments, []string{"R1"}, "far") || anyClaimedHere(comments, []string{"R1"}, "elsewhere") {
 		t.Error("claimed here misread a comment with a claim id")
 	}
 	if got := runClaimedAt(comments, "R1"); !got.Equal(at) {
