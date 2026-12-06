@@ -625,6 +625,37 @@ func ShowMachine(name string) string {
 	return showName("invalid-machine", name, hostRune)
 }
 
+// ShowRef is a landed ref or a merge request named in bead text (ledger text
+// anyone with write access sets) as a terminal line shows it: the ref itself
+// when it is "", a commit sha or a note: ref as land records them, or an
+// http(s) URL whose every character is one RFC 3986 allows but for the quote
+// and the ones that run a command when the URL is pasted unquoted: plain is
+// A-Z a-z 0-9 and - . _ ~ : / ? # [ ] @ % * + , =, so ; $ & ( ) ! ' ` | < >
+// " \ { } ^, whitespace and every control, format or non-ASCII character make
+// it escaped. Anything else, a GitLab short ref such as g/p!12 or PR #128
+// included, shows as lock.ShowText shows it: invalid-ref: and the ref with
+// every byte outside A-Z a-z 0-9 . _ - / written as \xNN.
+func ShowRef(ref string) string {
+	return lock.ShowText("invalid-ref", ref, plainRef(ref), func(r rune) bool { return r == '/' || hostRune(r) })
+}
+
+func plainRef(ref string) bool {
+	switch landRefKind(ref) {
+	case refCommit, refNote:
+		return true
+	case refMR:
+		return !strings.ContainsFunc(ref, func(r rune) bool { return !refURLRune(r) })
+	}
+	return ref == ""
+}
+
+// refURLRune is a rune ShowRef leaves in a URL: RFC 3986's unreserved and
+// gen-delims, %, and the sub-delims * + , = (the others, $ & ' ( ) ; and !,
+// substitute, quote, split or expand in a shell).
+func refURLRune(r rune) bool {
+	return hostRune(r) || strings.ContainsRune("~:/?#[]@%*+,=", r)
+}
+
 func showName(kind, name string, safe func(rune) bool) string {
 	ok := len(name) <= 128 && !strings.HasPrefix(name, "-") && !strings.HasPrefix(name, "invalid-") && !strings.ContainsFunc(name, func(r rune) bool { return !safe(r) })
 	return lock.ShowText(kind, name, ok, safe)
@@ -828,9 +859,9 @@ func (f *forgeSearch) evidence(ctx context.Context, id string, since func() time
 				continue
 			}
 		}
-		u := mrURL.FindString(m.URL)
-		if u == "" {
-			u = "(no usable URL)"
+		shown := "(no usable URL)"
+		if u := mrURL.FindString(m.URL); u != "" {
+			shown = ShowRef(u)
 		}
 		// The author is the forge's: anyone who can open a merge request
 		// can name a bead in its title.
@@ -838,7 +869,7 @@ func (f *forgeSearch) evidence(ctx context.Context, id string, since func() time
 		if m.Author != "" {
 			by = ", author " + lock.Scrub(m.Author)
 		}
-		ev = append(ev, "mr "+u+" ("+m.State+", found on the forge"+by+")")
+		ev = append(ev, "mr "+shown+" ("+m.State+", found on the forge"+by+")")
 		if m.State == "merged" {
 			merged++
 		}
@@ -1409,9 +1440,9 @@ func (e *Env) workEvidence(ctx context.Context, id string, cur *ledger.Issue, co
 		switch {
 		case past != nil:
 		case landRefKind(l.Ref) == refMR:
-			ev = append(ev, "mr "+l.Ref)
+			ev = append(ev, "mr "+ShowRef(l.Ref))
 		default:
-			ev = append(ev, "landed "+l.Ref)
+			ev = append(ev, "landed "+ShowRef(l.Ref))
 		}
 	}
 	if comments == nil {
@@ -1430,7 +1461,7 @@ func (e *Env) workEvidence(ctx context.Context, id string, cur *ledger.Issue, co
 	}
 	for _, t := range texts {
 		for _, m := range mrRef.FindAllStringSubmatch(t, -1) {
-			ev = append(ev, "mr "+m[1]+m[2]) // one group matched
+			ev = append(ev, "mr "+ShowRef(m[1]+m[2])) // one group matched
 		}
 	}
 	if e.Store != nil {

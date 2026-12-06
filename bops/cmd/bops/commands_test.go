@@ -1224,6 +1224,37 @@ func TestStatusAndPreviousEscapeShellHolderRunAndBranch(t *testing.T) {
 	}
 }
 
+// status's MR cell and claim --force's previous_mr are ledger text: an
+// ordinary GitHub or GitLab merge request URL prints as it is, one holding
+// shell metacharacters, or a ref that is not an http(s) URL (a GitLab short
+// ref included), escaped.
+func TestStatusAndPreviousEscapeShellMR(t *testing.T) {
+	const gh, gl = "https://github.com/o/r/pull/12", "https://gitlab.com/g/sub/p/-/merge_requests/34"
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	statusTable(f, &intent.StatusOut{Claims: []intent.StatusClaim{
+		{ID: "x-1", State: intent.StatusLanding, MR: gh},
+		{ID: "x-2", State: intent.StatusLanding, MR: gl},
+		{ID: "x-3", State: intent.StatusLanding, MR: "https://h/o/r;$(id)/pull/1"},
+		{ID: "x-4", State: intent.StatusLanding, MR: "g/p!12"},
+	}})
+	previousDetails(f, &intent.Previous{MR: "https://h/o/r/pull/2?a&id`x`"})
+	previousDetails(f, &intent.Previous{MR: gl})
+	b, _ := os.ReadFile(f.Name())
+	got := string(b)
+	for _, want := range []string{gh + " ", gl + " ", `invalid-ref:https\x3a//h/o/r\x3b\x24\x28id\x29/pull/1`, `invalid-ref:g/p\x2112`,
+		"previous_mr=invalid-ref:https\\x3a//h/o/r/pull/2\\x3fa\\x26id\\x60x\\x60\n", "previous_mr=" + gl + "\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %s in:\n%s", want, got)
+		}
+	}
+	if strings.ContainsAny(got, "$`&!") {
+		t.Errorf("shell metacharacter printed:\n%s", got)
+	}
+}
+
 // printKV's lists are cleaned: a ref-named id or a warning cannot forge a
 // line or hide text.
 func TestPrintKVCleansListItems(t *testing.T) {

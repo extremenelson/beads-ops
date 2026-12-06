@@ -991,7 +991,7 @@ func (e *Env) reopenUnjudged(ctx context.Context, id string, cur *ledger.Issue, 
 		cur.Labels = append(cur.Labels, "bops:landing")
 	}
 	e.event("release", id, "reopen", "reopened", "", nil)
-	e.warnTo(warnings, lock.ShowID(id)+": a sweep elsewhere closed it on an earlier landing before this run's landing ("+showSHA(l.SHA)+" via "+lock.Scrub(l.Ref)+") reached it, and a pull merged that close in under that landing, so the release reopened it to in_progress with bops:landing, keeping that landing for a later sweep to judge")
+	e.warnTo(warnings, lock.ShowID(id)+": a sweep elsewhere closed it on an earlier landing before this run's landing ("+showSHA(l.SHA)+" via "+ShowRef(l.Ref)+") reached it, and a pull merged that close in under that landing, so the release reopened it to in_progress with bops:landing, keeping that landing for a later sweep to judge")
 	return true, nil
 }
 
@@ -1816,9 +1816,9 @@ func Land(ctx context.Context, env *Env, id string, o LandOpts) (*LandOut, error
 	kind := landRefKind(o.Ref)
 	switch {
 	case kind == "":
-		return nil, fmt.Errorf("%w: ref %q is not an http(s) URL, a commit sha or note:<text> (letters, digits and ._:/#-, no spaces or //)", ErrPrecondition, o.Ref)
+		return nil, fmt.Errorf("%w: ref %s is not an http(s) URL, a commit sha or note:<text> (letters, digits and ._:/#-, no spaces or //)", ErrPrecondition, ShowRef(o.Ref))
 	case kind != refMR && !o.NoForge:
-		return nil, fmt.Errorf("%w: ref %q is not an http(s) URL; a commit or note: ref, for work with no merge request, needs --forge none", ErrPrecondition, o.Ref)
+		return nil, fmt.Errorf("%w: ref %s is not an http(s) URL; a commit or note: ref, for work with no merge request, needs --forge none", ErrPrecondition, ShowRef(o.Ref))
 	case kind == refNote && o.SHA == "":
 		return nil, fmt.Errorf("%w: a note: ref needs --sha, the commit the work was verified at", ErrPrecondition)
 	}
@@ -1909,10 +1909,10 @@ func Land(ctx context.Context, env *Env, id string, o LandOpts) (*LandOut, error
 	default:
 		head, err := o.Verify.RefSHA(ctx, o.Ref)
 		if err != nil {
-			return nil, fmt.Errorf("could not verify %s: %w", o.Ref, err)
+			return nil, fmt.Errorf("could not verify %s: %w", ShowRef(o.Ref), err)
 		}
 		if !strings.HasPrefix(head, o.SHA) {
-			return nil, fmt.Errorf("%w: %s is at %s, not %s", ErrPrecondition, o.Ref, head, o.SHA)
+			return nil, fmt.Errorf("%w: %s is at %s, not %s", ErrPrecondition, ShowRef(o.Ref), head, o.SHA)
 		}
 	}
 	entry := ledger.Landed{Ref: o.Ref, SHA: o.SHA, Run: env.Run.ID, At: env.now().Format(time.RFC3339)}
@@ -2000,7 +2000,7 @@ func (e *Env) reopenLanded(ctx context.Context, id string, entry ledger.Landed, 
 		e.event("land", id, "reopen_check", OutcomeError, "", err)
 		return false
 	}
-	if cur.Status != "closed" || len(landed) == 0 || landed[len(landed)-1] != entry || cur.CloseReason == sweepCloseReason(entry) {
+	if cur.Status != "closed" || len(landed) == 0 || landed[len(landed)-1] != entry || sweptOn(cur.CloseReason, entry) {
 		return false
 	}
 	held := len(cur.LabelsWithPrefix("run:")) > 0
@@ -2052,7 +2052,7 @@ func landRefKind(ref string) string {
 // branch deleted there no longer counts.
 func (e *Env) commitRef(ctx context.Context, ref, sha string, verify bool) (string, error) {
 	if e.Lock == nil || e.Lock.Git == nil {
-		return "", fmt.Errorf("%w: no git repository to resolve commit %s in", ErrPrecondition, ref)
+		return "", fmt.Errorf("%w: no git repository to resolve commit %s in", ErrPrecondition, ShowRef(ref))
 	}
 	remote := e.Lock.RemoteName()
 	git := func(args ...string) (string, error) {
@@ -2070,25 +2070,25 @@ func (e *Env) commitRef(ctx context.Context, ref, sha string, verify bool) (stri
 	}
 	if verify {
 		if _, err := git("fetch", "--quiet", "--prune", "--no-tags", remote); err != nil {
-			return "", fmt.Errorf("could not verify %s: %w", ref, err)
+			return "", fmt.Errorf("could not verify %s: %w", ShowRef(ref), err)
 		}
 	}
 	full := resolve(ref)
 	if full == "" {
-		return "", fmt.Errorf("%w: %s names no commit in this clone (fetch it first)", ErrPrecondition, ref)
+		return "", fmt.Errorf("%w: %s names no commit in this clone (fetch it first)", ErrPrecondition, ShowRef(ref))
 	}
 	if sha != "" && sha != ref && resolve(sha) != full {
-		return "", fmt.Errorf("%w: sha %q is not the commit ref %q", ErrPrecondition, sha, ref)
+		return "", fmt.Errorf("%w: sha %q is not the commit ref %s", ErrPrecondition, sha, ShowRef(ref))
 	}
 	if !verify {
 		return full, nil
 	}
 	on, err := git("for-each-ref", "--contains", full, "--count=1", "--format=%(refname)", "refs/remotes/"+remote+"/")
 	if err != nil {
-		return "", fmt.Errorf("could not verify %s: %w", ref, err)
+		return "", fmt.Errorf("could not verify %s: %w", ShowRef(ref), err)
 	}
 	if on == "" {
-		return "", fmt.Errorf("%w: commit %s is on no branch of %s: push it first", ErrPrecondition, ref, remote)
+		return "", fmt.Errorf("%w: commit %s is on no branch of %s: push it first", ErrPrecondition, ShowRef(ref), remote)
 	}
 	return full, nil
 }
@@ -2398,9 +2398,20 @@ func (e *Env) pushRechecking(ctx context.Context, recheck func() bool) error {
 }
 
 // sweepCloseReason is the close reason sweep gives a bead it closes on
-// landing l, which names the landing it judged.
+// landing l, which names the landing it judged. bd show prints it, so the
+// ref is in ShowRef's form and a sha that is not hex is escaped the same way
+// (invalid-sha:), so two landings still give two reasons.
 func sweepCloseReason(l ledger.Landed) string {
-	return fmt.Sprintf("%s%s (%s)", sweptPrefix, l.Ref, l.SHA)
+	sha := lock.ShowText("invalid-sha", l.SHA, hexSHA.MatchString(l.SHA), hostRune)
+	return fmt.Sprintf("%s%s (%s)", sweptPrefix, ShowRef(l.Ref), sha)
+}
+
+// sweptOn reports whether close reason r is the one sweep gives a bead it
+// closes on landing l: as sweepCloseReason writes it, or with the ref and
+// sha as they are, as an older bops wrote it (the two differ only for a ref
+// ShowRef escapes or a sha that is not hex).
+func sweptOn(r string, l ledger.Landed) bool {
+	return r == sweepCloseReason(l) || r == fmt.Sprintf("%s%s (%s)", sweptPrefix, l.Ref, l.SHA)
 }
 
 // sweptPrefix begins every close reason sweep writes (sweepCloseReason).
@@ -2412,7 +2423,7 @@ const sweptPrefix = "merged via "
 // other reason, or none) is not.
 func sweptOnEarlier(cur *ledger.Issue, l ledger.Landed) bool {
 	r := cur.CloseReason
-	return cur.Status == "closed" && strings.HasPrefix(r, sweptPrefix) && strings.HasSuffix(r, ")") && r != sweepCloseReason(l)
+	return cur.Status == "closed" && strings.HasPrefix(r, sweptPrefix) && strings.HasSuffix(r, ")") && !sweptOn(r, l)
 }
 
 // reopenLanding moves cur, a bead read closed, back to in_progress with bd
@@ -2489,7 +2500,7 @@ func (e *Env) reopenOne(ctx context.Context, c sweepCandidate, out *SweepOut) bo
 		return false // still the landing sweep closed on
 	}
 	last := landed[len(landed)-1]
-	again := "landed again elsewhere (latest landed sha " + showSHA(last.SHA) + " via " + lock.Scrub(last.Ref) + ") after sweep closed it"
+	again := "landed again elsewhere (latest landed sha " + showSHA(last.SHA) + " via " + ShowRef(last.Ref) + ") after sweep closed it"
 	reopened := false
 	landing := false // a landing now, not held or claimed again
 	// A claim shown by another run than the one whose landing sweep
@@ -2542,12 +2553,12 @@ func sortNoMergeRequest(c sweepCandidate, refs map[string]lock.Ref, out *SweepOu
 		return
 	}
 	out.Pending = append(out.Pending, id)
-	out.Warnings = append(out.Warnings, lock.ShowID(id)+" landed with no merge request ("+lock.Scrub(c.last.Ref)+") but is held, or claimed again since, so sweep leaves it; once it is released done, a lead closes it")
+	out.Warnings = append(out.Warnings, lock.ShowID(id)+" landed with no merge request ("+ShowRef(c.last.Ref)+") but is held, or claimed again since, so sweep leaves it; once it is released done, a lead closes it")
 }
 
 // needsLeadWarning is the warning for a landing sweep lists under needs_lead.
 func needsLeadWarning(id, ref string) string {
-	return lock.ShowID(id) + " landed with no merge request (" + lock.Scrub(ref) + "): sweep never closes it; a lead closes it with bd close, then bops gc deletes its ref"
+	return lock.ShowID(id) + " landed with no merge request (" + ShowRef(ref) + "): sweep never closes it; a lead closes it with bd close, then bops gc deletes its ref"
 }
 
 // noMergeRequest reports a landed ref no merge request will ever merge: a

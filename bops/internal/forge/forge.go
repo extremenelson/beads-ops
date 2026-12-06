@@ -36,6 +36,8 @@ type Forge interface {
 	// IsMerged returns Unknown rather than failing, so one bad ref cannot
 	// stop a sweep.
 	IsMerged(ctx context.Context, ref string) Merged
+	// RefSHA's errors do not name the ref (ledger text): a caller that
+	// shows one names the ref itself, as intent.ShowRef shows it.
 	RefSHA(ctx context.Context, ref string) (string, error)
 }
 
@@ -309,24 +311,26 @@ var (
 	number      = regexp.MustCompile(`^[0-9]+$`)
 )
 
-// segments checks that ref is on host and returns its clean path parts. The
+// segments checks that ref is on host and returns its clean path parts. Its
+// errors, and fetch's, leave the ref out: it is ledger text, and the caller
+// names it in a form no shell acts on (intent.ShowRef). The
 // host check matters: refs come from the ledger, and a forge CLI must not
 // be pointed at a server this repository does not use.
 func segments(ref, host string) ([]string, error) {
 	u, err := url.Parse(ref)
 	if err != nil {
-		return nil, fmt.Errorf("ref %q is not a URL: %w", ref, err)
+		return nil, errors.New("the ref is not a URL")
 	}
 	if u.Scheme != "https" && u.Scheme != "http" {
-		return nil, fmt.Errorf("ref %q is not an http(s) URL", ref)
+		return nil, errors.New("the ref is not an http(s) URL")
 	}
 	if !strings.EqualFold(u.Hostname(), host) {
-		return nil, fmt.Errorf("ref %q is not on %s", ref, host)
+		return nil, fmt.Errorf("the ref is not on %s", host)
 	}
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 	for _, p := range parts {
 		if !safeSegment.MatchString(p) || p == "." || p == ".." {
-			return nil, fmt.Errorf("ref %q has an invalid path", ref)
+			return nil, errors.New("the ref has an invalid path")
 		}
 	}
 	return parts, nil
@@ -355,7 +359,7 @@ func (g *github) fetch(ctx context.Context, ref string) (*githubPull, error) {
 		return nil, err
 	}
 	if len(p) != 4 || p[2] != "pull" || !number.MatchString(p[3]) {
-		return nil, fmt.Errorf("ref %q is not a pull request", ref)
+		return nil, errors.New("the ref is not a pull request")
 	}
 	out, err := g.run(ctx, "gh", "api", "--hostname", g.host, fmt.Sprintf("repos/%s/%s/pulls/%s", p[0], p[1], p[3]))
 	if err != nil {
@@ -472,7 +476,7 @@ func (g *gitlab) fetch(ctx context.Context, ref string) (*gitlabMR, error) {
 	// group/sub/project/-/merge_requests/1
 	n := len(p)
 	if n < 5 || p[n-3] != "-" || p[n-2] != "merge_requests" || !number.MatchString(p[n-1]) {
-		return nil, fmt.Errorf("ref %q is not a merge request", ref)
+		return nil, errors.New("the ref is not a merge request")
 	}
 	project := url.PathEscape(strings.Join(p[:n-3], "/"))
 	out, err := g.run(ctx, "glab", "api", "--hostname", g.host, fmt.Sprintf("projects/%s/merge_requests/%s", project, p[n-1]))

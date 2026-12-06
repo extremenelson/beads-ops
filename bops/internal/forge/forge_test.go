@@ -155,6 +155,9 @@ func TestBadRefsNeverReachTheForgeCLI(t *testing.T) {
 		}
 		if _, err := g.RefSHA(context.Background(), ref); err == nil {
 			t.Errorf("%q: RefSHA should fail", ref)
+		} else if ref != "" && strings.Contains(err.Error(), ref) {
+			// The ref is ledger text; the caller names it, escaped.
+			t.Errorf("%q: the error repeats the ref: %v", ref, err)
 		}
 		if len(s.calls) != 0 {
 			t.Errorf("%q reached the CLI: %v", ref, s.calls)

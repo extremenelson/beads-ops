@@ -85,6 +85,20 @@ func TestGCKeepsAnOrphanLabelledOrWithAnMROnTheBead(t *testing.T) {
 	if d := gcKeptDetail(out, "x-orphan"); !strings.Contains(d, "mr https://github.com/o/r/pull/7") {
 		t.Errorf("kept detail = %q", d)
 	}
+	// Ledger text anyone with write access sets: a merge request named or a
+	// ref landed holding shell metacharacters shows escaped.
+	bd.beads["x-orphan"].Comments = []string{"MR: https://h/o/r;$x`id`/pull/7"}
+	bd.beads["x-orphan"].Metadata = json.RawMessage(`{"bops":{"landed":[{"ref":"note:x|id","sha":"abc","run":"A","at":"t"}]}}`)
+	out, err = intent.GC(bg, g.env, intent.GCOpts{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := gcKeptDetail(out, "x-orphan")
+	for _, want := range []string{`mr invalid-ref:https\x3a//h/o/r\x3b\x24x\x60id\x60/pull/7`, `landed invalid-ref:note\x3ax\x7cid`} {
+		if !strings.Contains(d, want) || strings.Contains(d, "`") || strings.Contains(d, "|") {
+			t.Errorf("kept detail = %q, want %s", d, want)
+		}
+	}
 }
 
 func TestGCKeepsOrphansWhenTheForgeDoesNotAnswer(t *testing.T) {
@@ -511,11 +525,11 @@ func TestGCKeepsAClosedBeadsRefWithWorkSinceItsClose(t *testing.T) {
 		{name: "landed branch moved on", want: "branch work/x-orphan", add: func(t *testing.T, c *rig, _ *fakeBD, _ *searchForge, _ time.Time) {
 			pushBranch(t, c, "work/x-orphan")
 		}},
-		{name: "comment since the close", want: "mr PR #4", add: func(_ *testing.T, _ *rig, bd *fakeBD, _ *searchForge, closed time.Time) {
+		{name: "comment since the close", want: `mr invalid-ref:PR\x20\x234`, add: func(_ *testing.T, _ *rig, bd *fakeBD, _ *searchForge, closed time.Time) {
 			n := bd.beads["x-orphan"]
 			n.Comments, n.CommentTimes = append(n.Comments, "reopened: PR #4"), append(n.CommentTimes, closed.Add(time.Hour))
 		}},
-		{name: "comment of unknown time", want: "mr PR #4", add: func(_ *testing.T, _ *rig, bd *fakeBD, _ *searchForge, _ time.Time) {
+		{name: "comment of unknown time", want: `mr invalid-ref:PR\x20\x234`, add: func(_ *testing.T, _ *rig, bd *fakeBD, _ *searchForge, _ time.Time) {
 			n := bd.beads["x-orphan"]
 			n.Comments, n.CommentTimes = []string{"reopened: PR #4"}, nil
 		}},

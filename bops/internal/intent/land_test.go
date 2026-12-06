@@ -484,3 +484,25 @@ func TestSweepSortsANoMergeRequestLandingByItsClaimRef(t *testing.T) {
 		}
 	})
 }
+
+// land's refusals and its --verify failure name the ref, ledger or pasted
+// text, in ShowRef's form: one holding shell metacharacters prints escaped.
+func TestLandErrorsShowARefEscaped(t *testing.T) {
+	for _, tc := range []struct {
+		ref, want string
+		verify    bool
+	}{
+		{"x;$(id)", `ref invalid-ref:x\x3b\x24\x28id\x29 is not`, false},
+		{prURL + "&id", `could not verify invalid-ref:https\x3a//`, true},
+	} {
+		r := landRunner(heldWith(`{}`))
+		o := intent.LandOpts{Ref: tc.ref, SHA: sha}
+		if tc.verify {
+			o.Verify = &fakeForge{err: errors.New("the ref is not a pull request")}
+		}
+		_, err := intent.Land(context.Background(), noteEnv(r), "x-1", o)
+		if err == nil || !strings.Contains(err.Error(), tc.want) || strings.ContainsAny(err.Error(), "$;&") {
+			t.Errorf("%s: err = %v", tc.ref, err)
+		}
+	}
+}

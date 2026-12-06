@@ -125,6 +125,39 @@ func TestShowBranch(t *testing.T) {
 	}
 }
 
+// ShowRef leaves an ordinary merge request URL, commit sha or note: ref as it
+// is and escapes any other ref: a URL holding a character a pasted line would
+// run, quote or expand on, and anything not an http(s) URL, a GitLab short
+// ref included.
+func TestShowRef(t *testing.T) {
+	sha := strings.Repeat("ab", 20)
+	for ref, want := range map[string]string{
+		"":                               "",
+		"https://github.com/o/r/pull/12": "https://github.com/o/r/pull/12",
+		"https://gitlab.com/g/sub/p/-/merge_requests/12":               "https://gitlab.com/g/sub/p/-/merge_requests/12",
+		"http://git.example:8080/~u/p/pull-requests/3?tab=diff#note_4": "http://git.example:8080/~u/p/pull-requests/3?tab=diff#note_4",
+		"https://h/o/r/pull/12%20x,y*z+w=v[1]@a":                       "https://h/o/r/pull/12%20x,y*z+w=v[1]@a",
+		sha:                                                            sha,
+		"note:docs/x#1":                                                "note:docs/x#1",
+		"https://h/o/r/pull/1;$(id)":                                   `invalid-ref:https\x3a//h/o/r/pull/1\x3b\x24\x28id\x29`,
+		"https://h/o/r/pull/1?a=1&id":                                  `invalid-ref:https\x3a//h/o/r/pull/1\x3fa\x3d1\x26id`,
+		"https://h/o/r/pull/1`id`|x":                                   `invalid-ref:https\x3a//h/o/r/pull/1\x60id\x60\x7cx`,
+		"https://h/o/r/pull/1'!":                                       `invalid-ref:https\x3a//h/o/r/pull/1\x27\x21`,
+		"https://h/o/r/pull/1\u202e":                                   `invalid-ref:https\x3a//h/o/r/pull/1\xe2\x80\xae`,
+		"https://h/o/r/pull/1\\x":                                      `invalid-ref:https\x3a//h/o/r/pull/1\x5cx`,
+		"g/p!12":                                                       `invalid-ref:g/p\x2112`,
+		"!45":                                                          `invalid-ref:\x2145`,
+		"PR #128":                                                      `invalid-ref:PR\x20\x23128`,
+		"github.com/o/r/pull/12":                                       "invalid-ref:github.com/o/r/pull/12",
+		"ftp://h/o/r/pull/1":                                           `invalid-ref:ftp\x3a//h/o/r/pull/1`,
+		"invalid-ref:x":                                                `invalid-ref:invalid-ref\x3ax`,
+	} {
+		if got := ShowRef(ref); got != want {
+			t.Errorf("ShowRef(%q) = %s, want %s", ref, got, want)
+		}
+	}
+}
+
 // resume's refusals name the ref's actor and run in a form no shell acts on.
 func TestResumeRefusalEscapesShellHolder(t *testing.T) {
 	for _, tc := range []struct {
@@ -160,5 +193,40 @@ func TestPutBackWarningAndW06EscapeShellText(t *testing.T) {
 	}
 	if !strings.Contains(w06, `assignee=invalid-actor:a\x3b\x24\x28id\x29 run=invalid-run:R\x60id\x60`) || strings.ContainsAny(w06, "$`") {
 		t.Errorf("W06 = %q (fails %+v)", w06, r.Fails)
+	}
+}
+
+// sweep's warnings name a landed ref, ledger text, in ShowRef's form.
+func TestSweepWarningShowsALandedRef(t *testing.T) {
+	if w := needsLeadWarning("x-1", "note:x|id"); !strings.Contains(w, `(invalid-ref:note\x3ax\x7cid)`) || strings.Contains(w, "|") {
+		t.Errorf("warning = %q", w)
+	}
+	if w := needsLeadWarning("x-1", "note:rotated-key"); !strings.Contains(w, "(note:rotated-key)") {
+		t.Errorf("warning = %q", w)
+	}
+}
+
+// sweep's close reason, which bd show prints, names the landed ref in
+// ShowRef's form, and a close an older bops wrote with the ref as it is still
+// reads as sweep's close of that landing.
+func TestSweepCloseReasonShowsTheRef(t *testing.T) {
+	l := ledger.Landed{Ref: "https://h/o/r/pull/1&id", SHA: "abc1234"}
+	r := sweepCloseReason(l)
+	if r != `merged via invalid-ref:https\x3a//h/o/r/pull/1\x26id (abc1234)` {
+		t.Errorf("close reason = %q", r)
+	}
+	if !sweptOn(r, l) || !sweptOn("merged via https://h/o/r/pull/1&id (abc1234)", l) || sweptOn(r, ledger.Landed{Ref: "https://h/o/r/pull/2", SHA: "abc1234"}) {
+		t.Error("sweptOn does not tell this landing's close from another's")
+	}
+	bad := ledger.Landed{Ref: "https://github.com/o/r/pull/1", SHA: "x;$(id)"}
+	if r := sweepCloseReason(bad); r != `merged via https://github.com/o/r/pull/1 (invalid-sha:x\x3b\x24\x28id\x29)` || !sweptOn("merged via https://github.com/o/r/pull/1 (x;$(id))", bad) {
+		t.Errorf("close reason for a non-hex sha = %q", r)
+	}
+	if other := (ledger.Landed{Ref: bad.Ref, SHA: "y;$(id)"}); sweptOn(sweepCloseReason(other), bad) {
+		t.Error("two landings with different non-hex shas give one close reason")
+	}
+	plain := ledger.Landed{Ref: "https://github.com/o/r/pull/1", SHA: "abc1234"}
+	if got := sweepCloseReason(plain); got != "merged via https://github.com/o/r/pull/1 (abc1234)" {
+		t.Errorf("plain close reason = %q", got)
 	}
 }
