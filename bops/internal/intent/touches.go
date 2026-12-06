@@ -79,7 +79,7 @@ func pitfallWarnings(claims []*ledger.Issue, whose string) []string {
 	var out []string
 	for _, i := range claims {
 		if ps := touchesPitfalls(i); len(ps) > 0 {
-			out = append(out, fmt.Sprintf("%s %s: W16 %s; --avoid-conflicts reads it as shown", whose, i.ID, strings.Join(ps, "; ")))
+			out = append(out, fmt.Sprintf("%s %s: W16 %s; --avoid-conflicts reads it as shown", whose, lock.ShowID(i.ID), strings.Join(ps, "; ")))
 		}
 	}
 	return out
@@ -203,7 +203,7 @@ func wholeRepoWarnings(live map[string][]string, order []string, whose string) [
 	for _, id := range order {
 		for _, p := range live[id] {
 			if touchRoot(p) == "." {
-				out = append(out, fmt.Sprintf("touches:%s of %s %s covers the whole repo, so --avoid-conflicts leaves out every candidate that declares touches:", p, whose, id))
+				out = append(out, fmt.Sprintf("touches:%s of %s %s covers the whole repo, so --avoid-conflicts leaves out every candidate that declares touches:", p, whose, lock.ShowID(id)))
 				break
 			}
 		}
@@ -234,7 +234,7 @@ func conflict(id string, mine []string, live map[string][]string, order []string
 		for _, a := range mine {
 			for _, b := range live[other] {
 				if touchesOverlap(a, b) {
-					return fmt.Sprintf("touches: %s overlaps %s of %s %s%s", a, b, whose, other, staleNote(stale[other]))
+					return fmt.Sprintf("touches: %s overlaps %s of %s %s%s", a, b, whose, lock.ShowID(other), staleNote(stale[other]))
 				}
 			}
 		}
@@ -434,7 +434,7 @@ func (e *Env) overlapReads(ctx context.Context, id, prefix string) []string {
 	stale := staleLive(live, inProgress, claims, refsRead, LintEnv{Now: e.now(), StaleAfter: e.staleAfter()})
 	for _, other := range order {
 		if why := conflict(id, mine, live, []string{other}, "claimed", stale); why != "" {
-			ws = append(ws, fmt.Sprintf("claimed %s, but %s (--avoid-conflicts warns, never refuses)", id, why))
+			ws = append(ws, fmt.Sprintf("claimed %s, but %s (--avoid-conflicts warns, never refuses)", lock.ShowID(id), why))
 		}
 	}
 	return ws

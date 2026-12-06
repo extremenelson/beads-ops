@@ -354,11 +354,11 @@ func (e *Env) finishGivenOff(ctx context.Context, cmd string, h cloneHold, op, t
 	case unmatched:
 		w = unmatchedWarning(id, run)
 	case shown == "":
-		w = fmt.Sprintf("finished the release of %s by run %s that lock.mode ref left pending; the ledger no longer shows its claim (its display written already, or another run's claim shown), so nothing is written, and its hold is dropped", id, ShowRun(run))
+		w = fmt.Sprintf("finished the release of %s by run %s that lock.mode ref left pending; the ledger no longer shows its claim (its display written already, or another run's claim shown), so nothing is written, and its hold is dropped", lock.ShowID(id), ShowRun(run))
 	case shown == "in_progress":
-		w = fmt.Sprintf("finished the release --reason done of %s by run %s (op %s) that lock.mode ref left owing its ledger display: the bead is marked bops:landing for sweep; to rework it, run `bd label remove %s bops:landing` and `bd update %s --status open`, then claim it", id, ShowRun(run), op, id, id)
+		w = fmt.Sprintf("finished the release --reason done of %s by run %s (op %s) that lock.mode ref left owing its ledger display: the bead is marked bops:landing for sweep; to rework it, run `bd label remove %s bops:landing` and `bd update %s --status open`, then claim it", lock.ShowID(id), ShowRun(run), op, lock.ShowID(id), lock.ShowID(id))
 	default: // a status a person set, so shown as any ledger text is
-		w = fmt.Sprintf("finished the release --reason done of %s by run %s (op %s) that lock.mode ref left owing its ledger display: the bead is %s, so it is given back with no bops:landing", id, ShowRun(run), op, lock.Scrub(shown))
+		w = fmt.Sprintf("finished the release --reason done of %s by run %s (op %s) that lock.mode ref left owing its ledger display: the bead is %s, so it is given back with no bops:landing", lock.ShowID(id), ShowRun(run), op, lock.Scrub(shown))
 	}
 	*warnings = append(*warnings, w)
 	return true, nil
@@ -430,7 +430,7 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string) (bo
 				// sha as landing: an auth, forge_refused or config error keeps
 				// its code and fails the command.
 				if lock.CodeOf(err) == lock.CodeUnreachable && e.Lock.LocalState(ctx, h.SHA) == lock.StateLanding {
-					err = fmt.Errorf("the release --reason done of %s is not finished: %w: %w: %w", id, errRefUnread, errDoneUnfinished, err)
+					err = fmt.Errorf("the release --reason done of %s is not finished: %w: %w: %w", lock.ShowID(id), errRefUnread, errDoneUnfinished, err)
 				}
 				return false, nil, err
 			}
@@ -442,7 +442,7 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string) (bo
 				// A done release's hold may still owe a cleanup on a bead
 				// closed elsewhere (closedSincePush), which nothing else
 				// retries once its landing ref is gone: kept, not lost.
-				return false, nil, fmt.Errorf("the release --reason done of %s is not finished: its landing ref is gone and its bead could not be read: %w: %w", id, errDoneUnfinished, err)
+				return false, nil, fmt.Errorf("the release --reason done of %s is not finished: its landing ref is gone and its bead could not be read: %w: %w", lock.ShowID(id), errDoneUnfinished, err)
 			} // otherwise a failed read is not closed
 		}
 		if cur != nil && cur.Status == "closed" {
@@ -502,7 +502,7 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string) (bo
 			return e.finishDone(ctx, id, h, nil, op, text)
 		}
 		if err := e.pushLedger(ctx); err != nil {
-			return false, nil, fmt.Errorf("a release of %s is on this machine's ledger but not on the remote yet, so its claim ref stays until a ledger push lands: %w: %w", id, errReleasePush, err)
+			return false, nil, fmt.Errorf("a release of %s is on this machine's ledger but not on the remote yet, so its claim ref stays until a ledger push lands: %w: %w", lock.ShowID(id), errReleasePush, err)
 		}
 		e.event("release", id, "ledger", "pushed", h.SHA, nil)
 	}
@@ -654,7 +654,7 @@ func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, cur *
 		if cur == nil {
 			var err error
 			if cur, err = e.show(ctx, id); err != nil {
-				return false, nil, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", id, errDoneUnfinished, err)
+				return false, nil, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", lock.ShowID(id), errDoneUnfinished, err)
 			}
 		}
 		var err error
@@ -671,7 +671,7 @@ func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, cur *
 		}
 	}
 	if err := e.pushLedger(ctx); err != nil {
-		err = fmt.Errorf("the release --reason done of %s is on this machine's ledger but not on the remote yet: %w: %w: %w", id, errReleasePush, errDoneUnfinished, err)
+		err = fmt.Errorf("the release --reason done of %s is on this machine's ledger but not on the remote yet: %w: %w: %w", lock.ShowID(id), errReleasePush, errDoneUnfinished, err)
 		if !closed && !h.LedgerPending {
 			// A display written earlier on a bead this ledger now shows
 			// closed still owes its cleanup, or its reopen for a landing
@@ -726,11 +726,11 @@ func (e *Env) doneOffProgress(ctx context.Context, id string, h runstate.Entry, 
 		if jerr := e.Lock.Journal.IntendDelete(id, h.SHA); jerr != nil {
 			return false, nil, &lock.Error{Code: lock.CodeJournal, Err: jerr}
 		}
-		return false, nil, fmt.Errorf("the release --reason done of %s found the bead %s and gave it back on this machine's ledger, which is not on the remote yet; its landing ref is deleted by the next command or bops sync: %w: %w: %w", id, cur.Status, errReleasePush, errDoneUnfinished, err)
+		return false, nil, fmt.Errorf("the release --reason done of %s found the bead %s and gave it back on this machine's ledger, which is not on the remote yet; its landing ref is deleted by the next command or bops sync: %w: %w: %w", lock.ShowID(id), lock.Scrub(cur.Status), errReleasePush, errDoneUnfinished, err)
 	}
 	res, err := e.Lock.Delete(ctx, id, h.SHA)
 	if err != nil {
-		return false, nil, fmt.Errorf("the release --reason done of %s found the bead %s, so gave it back with no bops:landing, and its landing ref is not deleted yet (bops sync deletes it): %w: %w", id, cur.Status, errDoneUnfinished, err)
+		return false, nil, fmt.Errorf("the release --reason done of %s found the bead %s, so gave it back with no bops:landing, and its landing ref is not deleted yet (bops sync deletes it): %w: %w", lock.ShowID(id), lock.Scrub(cur.Status), errDoneUnfinished, err)
 	}
 	if res.Outcome == lock.Lost {
 		e.event("release", id, "ref_delete", OutcomeLost, h.SHA, nil)
@@ -774,7 +774,7 @@ func (e *Env) doneOnClosedAs(ctx context.Context, id string, h runstate.Entry, c
 	if cur == nil {
 		var err error
 		if cur, err = e.show(ctx, id); err != nil {
-			return false, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", id, errDoneUnfinished, err)
+			return false, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", lock.ShowID(id), errDoneUnfinished, err)
 		}
 	}
 	if cur.Status != "closed" {
@@ -785,7 +785,7 @@ func (e *Env) doneOnClosedAs(ctx context.Context, id string, h runstate.Entry, c
 		// before this display: reopened, it gets the display as usual.
 		reopened, err := e.reopenUnjudged(ctx, id, cur, run, nil)
 		if err != nil {
-			return false, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", id, errDoneUnfinished, err)
+			return false, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", lock.ShowID(id), errDoneUnfinished, err)
 		}
 		if reopened || cur.Status != "closed" {
 			return false, nil
@@ -818,12 +818,12 @@ func (e *Env) giveBackShown(ctx context.Context, id string, h runstate.Entry, ho
 	if comment {
 		ev := fmt.Sprintf("%s run=%s reason=%s op=%s", evReleased, run, reason, op)
 		if err := e.addReleasedComment(ctx, id, ev, text); err != nil {
-			return fmt.Errorf("the release --reason %s of %s is not on the ledger yet: %w: %w", reason, id, unfinished(reason), err)
+			return fmt.Errorf("the release --reason %s of %s is not on the ledger yet: %w: %w", reason, lock.ShowID(id), unfinished(reason), err)
 		}
 	}
 	update := append([]string{"update", id, "--assignee", ""}, labels.args()...)
 	if _, err := e.BD.Run(ctx, update...); err != nil {
-		return fmt.Errorf("the release --reason %s of %s is not on the ledger yet: %w: %w", reason, id, unfinished(reason), err)
+		return fmt.Errorf("the release --reason %s of %s is not on the ledger yet: %w: %w", reason, lock.ShowID(id), unfinished(reason), err)
 	}
 	if e.Store != nil {
 		if err := e.Store.SetLedgerPendingOf(holder, id, false); err != nil {
@@ -888,7 +888,7 @@ func (e *Env) closedSincePush(ctx context.Context, id string, h runstate.Entry, 
 		if beadMissing(err) {
 			return nil
 		}
-		return fmt.Errorf("the release --reason done of %s is pushed, but its bead could not be read again to check for a close another clone pushed meanwhile: %w: %w: %w", id, errClosedCleanup, errDoneUnfinished, err)
+		return fmt.Errorf("the release --reason done of %s is pushed, but its bead could not be read again to check for a close another clone pushed meanwhile: %w: %w: %w", lock.ShowID(id), errClosedCleanup, errDoneUnfinished, err)
 	}
 	if cur.Status != "closed" || e.foreignClaim(cur, id, h, run) {
 		return nil
@@ -900,10 +900,10 @@ func (e *Env) closedSincePush(ctx context.Context, id string, h runstate.Entry, 
 		return nil
 	}
 	if _, err := e.doneOnClosedAs(ctx, id, h, cur, run, "", "", false); err != nil {
-		return fmt.Errorf("the release --reason done of %s met a close another clone pushed, and its cleanup is not on the ledger yet: %w: %w: %w", id, errClosedCleanup, errDoneUnfinished, err)
+		return fmt.Errorf("the release --reason done of %s met a close another clone pushed, and its cleanup is not on the ledger yet: %w: %w: %w", lock.ShowID(id), errClosedCleanup, errDoneUnfinished, err)
 	}
 	if err := e.pushLedger(ctx); err != nil {
-		return fmt.Errorf("the release --reason done of %s met a close another clone pushed, and its cleanup is on this machine's ledger but not on the remote yet: %w: %w: %w: %w", id, errClosedCleanup, errReleasePush, errDoneUnfinished, err)
+		return fmt.Errorf("the release --reason done of %s met a close another clone pushed, and its cleanup is on this machine's ledger but not on the remote yet: %w: %w: %w: %w", lock.ShowID(id), errClosedCleanup, errReleasePush, errDoneUnfinished, err)
 	}
 	return nil
 }
@@ -933,7 +933,7 @@ func (e *Env) unjudgedLanding(cur *ledger.Issue, run string) (ledger.Landed, boo
 func (e *Env) reopenReleased(ctx context.Context, id string, cur *ledger.Issue, l ledger.Landed, warnings *[]string) error {
 	reopened, err := e.reopenUnjudged(ctx, id, cur, l.Run, warnings)
 	if err != nil {
-		return fmt.Errorf("the release --reason done of %s: %w: %w: %w", id, errClosedCleanup, errDoneUnfinished, err)
+		return fmt.Errorf("the release --reason done of %s: %w: %w: %w", lock.ShowID(id), errClosedCleanup, errDoneUnfinished, err)
 	}
 	if !reopened {
 		return nil
@@ -947,7 +947,7 @@ func (e *Env) reopenReleased(ctx context.Context, id string, cur *ledger.Issue, 
 		return err == nil && again
 	}
 	if err := e.pushRechecking(ctx, recheck); err != nil {
-		return fmt.Errorf("the release --reason done of %s reopened its bead after a sweep close of an earlier landing, and the reopen is on this machine's ledger but not on the remote yet: %w: %w: %w: %w", id, errClosedCleanup, errReleasePush, errDoneUnfinished, err)
+		return fmt.Errorf("the release --reason done of %s reopened its bead after a sweep close of an earlier landing, and the reopen is on this machine's ledger but not on the remote yet: %w: %w: %w: %w", lock.ShowID(id), errClosedCleanup, errReleasePush, errDoneUnfinished, err)
 	}
 	return nil
 }
@@ -974,14 +974,14 @@ func (e *Env) reopenUnjudged(ctx context.Context, id string, cur *ledger.Issue, 
 	}
 	moved, err := e.reopenLanding(ctx, id, cur, false)
 	if err != nil {
-		return false, fmt.Errorf("a sweep elsewhere closed %s on an earlier landing, merged in under this run's landing, and the bead could not be reopened for it (run bd update %s --status in_progress --add-label bops:landing): %w", id, id, err)
+		return false, fmt.Errorf("a sweep elsewhere closed %s on an earlier landing, merged in under this run's landing, and the bead could not be reopened for it (run bd update %s --status in_progress --add-label bops:landing): %w", lock.ShowID(id), lock.ShowID(id), err)
 	}
 	if moved {
 		// Moved off closed since the read: the caller goes on from the
 		// bead as it is now.
 		c, err := e.show(ctx, id)
 		if err != nil {
-			return false, fmt.Errorf("%s moved off closed while it was being reopened, and could not be read again: %w", id, err)
+			return false, fmt.Errorf("%s moved off closed while it was being reopened, and could not be read again: %w", lock.ShowID(id), err)
 		}
 		*cur = *c
 		return false, nil
@@ -991,7 +991,7 @@ func (e *Env) reopenUnjudged(ctx context.Context, id string, cur *ledger.Issue, 
 		cur.Labels = append(cur.Labels, "bops:landing")
 	}
 	e.event("release", id, "reopen", "reopened", "", nil)
-	e.warnTo(warnings, id+": a sweep elsewhere closed it on an earlier landing before this run's landing ("+showSHA(l.SHA)+" via "+lock.Scrub(l.Ref)+") reached it, and a pull merged that close in under that landing, so the release reopened it to in_progress with bops:landing, keeping that landing for a later sweep to judge")
+	e.warnTo(warnings, lock.ShowID(id)+": a sweep elsewhere closed it on an earlier landing before this run's landing ("+showSHA(l.SHA)+" via "+lock.Scrub(l.Ref)+") reached it, and a pull merged that close in under that landing, so the release reopened it to in_progress with bops:landing, keeping that landing for a later sweep to judge")
 	return true, nil
 }
 
@@ -1022,7 +1022,7 @@ func (e *Env) writeOwedDone(ctx context.Context, id string, h runstate.Entry, op
 func (e *Env) writeOwedDoneAs(ctx context.Context, id string, h runstate.Entry, holder, op, text string) error {
 	run, op, text := e.owedDoneAs(id, h, holder, op, text)
 	if err := e.releaseDisplayAs(ctx, id, run, "done", text, op, false); err != nil {
-		return fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", id, errDoneUnfinished, err)
+		return fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", lock.ShowID(id), errDoneUnfinished, err)
 	}
 	if e.Store != nil {
 		if err := e.Store.SetLedgerPendingOf(holder, id, false); err != nil {
@@ -1610,7 +1610,7 @@ func closedReason(id string) string {
 // record, deletes its claim ref and leaves the bead closed
 // (releasedNotInProgress).
 func closedNext(cur *ledger.Issue) string {
-	return "the bead was closed: stop work on it and run bops release " + cur.ID + " --reason done, which gives it back, leaves it closed and deletes its claim ref"
+	return "the bead was closed: stop work on it and run bops release " + lock.ShowID(cur.ID) + " --reason done, which gives it back, leaves it closed and deletes its claim ref"
 }
 
 // refuse records why a note was not applied and keeps its text, so the work
@@ -1707,14 +1707,14 @@ func (e *Env) refreshRef(ctx context.Context, cmd, id, done string, warnings *[]
 	// commit is checked here, with no network, for that case.
 	if e.Lock.LocalState(ctx, entry.SHA) == lock.StateLanding {
 		e.event(cmd, id, "ref_refresh", "landing", entry.SHA, nil)
-		return refreshResult{outcome: refreshFailed, err: fmt.Errorf("the claim ref of %s is landing, so it is not refreshed; bops sync finishes its release --reason done", id)}
+		return refreshResult{outcome: refreshFailed, err: fmt.Errorf("the claim ref of %s is landing, so it is not refreshed; bops sync finishes its release --reason done", lock.ShowID(id))}
 	}
 	res, err := e.Lock.Replace(ctx, id, entry.SHA, lock.StateHeld)
 	if err != nil {
 		e.event(cmd, id, "ref_refresh", "pending", entry.SHA, err)
 		return refreshResult{outcome: refreshFailed, err: err}
 	}
-	*warnings = append(*warnings, prefixed(id, res.Warnings)...)
+	*warnings = append(*warnings, prefixed(lock.ShowID(id), res.Warnings)...)
 	if res.Outcome == lock.Lost {
 		// A release of this hold stopped part way may be on this machine's
 		// ledger, which only the hold finds: superseded by the new holder's
@@ -1989,14 +1989,14 @@ func Land(ctx context.Context, env *Env, id string, o LandOpts) (*LandOut, error
 // judged it, and is left. A failed read or reopen is a warning naming what
 // to run; nothing more is written.
 func (e *Env) reopenLanded(ctx context.Context, id string, entry ledger.Landed, warnings *[]string) bool {
-	check := "run bd show " + id + " and, if it is closed with this landing last, bd update " + id + " --status in_progress (with --add-label bops:landing unless a run: label shows a claim)"
+	check := "run bd show " + lock.ShowID(id) + " and, if it is closed with this landing last, bd update " + lock.ShowID(id) + " --status in_progress (with --add-label bops:landing unless a run: label shows a claim)"
 	cur, err := e.show(ctx, id)
 	var landed []ledger.Landed
 	if err == nil {
 		landed, err = cur.Landed()
 	}
 	if err != nil {
-		*warnings = append(*warnings, id+": landed, but could not be read again after the push pulled the ledger, to check for a close merged in under this landing: "+check+": "+lock.Scrub(err.Error()))
+		*warnings = append(*warnings, lock.ShowID(id)+": landed, but could not be read again after the push pulled the ledger, to check for a close merged in under this landing: "+check+": "+lock.Scrub(err.Error()))
 		e.event("land", id, "reopen_check", OutcomeError, "", err)
 		return false
 	}
@@ -2008,7 +2008,7 @@ func (e *Env) reopenLanded(ctx context.Context, id string, entry ledger.Landed, 
 	if moved {
 		return false // no longer closed: whoever moved it decides
 	}
-	closed := id + ": closed elsewhere (by a sweep on an earlier landing, or by hand) before this landing reached the remote, and the push's pull merged that close in under it"
+	closed := lock.ShowID(id) + ": closed elsewhere (by a sweep on an earlier landing, or by hand) before this landing reached the remote, and the push's pull merged that close in under it"
 	if err != nil {
 		*warnings = append(*warnings, closed+"; land could not reopen it: "+check+": "+lock.Scrub(err.Error()))
 		e.event("land", id, "reopen", OutcomeError, "", err)
@@ -2288,7 +2288,7 @@ func SweepOnly(ctx context.Context, env *Env, f forge.Forge, dryRun bool, only [
 		if pin, ok := pins[i.ID]; ok && last.SHA != pin {
 			// Landed again since the preview: not the landing the person saw.
 			out.Pending = append(out.Pending, i.ID)
-			out.Warnings = append(out.Warnings, i.ID+": latest landed sha "+showSHA(last.SHA)+" is not "+pin+" that --only named, so sweep does not close it; run sweep --dry-run again")
+			out.Warnings = append(out.Warnings, lock.ShowID(i.ID)+": latest landed sha "+showSHA(last.SHA)+" is not "+pin+" that --only named, so sweep does not close it; run sweep --dry-run again")
 			continue
 		}
 		if noMergeRequest(last.Ref) {
@@ -2474,7 +2474,7 @@ func (e *Env) reopenOne(ctx context.Context, c sweepCandidate, out *SweepOut) bo
 	}
 	unlock, err := e.lockBead(ctx, "sweep", id, &out.Warnings, 0)
 	if err != nil {
-		return unknown(id+": closed, but could not be checked after the push pulled the ledger, for a landing made elsewhere meanwhile: run bd show "+id+" and reopen it if it landed again: "+lock.Scrub(err.Error()), err)
+		return unknown(lock.ShowID(id)+": closed, but could not be checked after the push pulled the ledger, for a landing made elsewhere meanwhile: run bd show "+lock.ShowID(id)+" and reopen it if it landed again: "+lock.Scrub(err.Error()), err)
 	}
 	defer unlock()
 	cur, err := e.show(ctx, id)
@@ -2483,7 +2483,7 @@ func (e *Env) reopenOne(ctx context.Context, c sweepCandidate, out *SweepOut) bo
 		landed, err = cur.Landed()
 	}
 	if err != nil {
-		return unknown(id+": closed, but could not be read again after the push pulled the ledger, to check for a landing made elsewhere meanwhile: run bd show "+id+" and reopen it if it landed again: "+lock.Scrub(err.Error()), err)
+		return unknown(lock.ShowID(id)+": closed, but could not be read again after the push pulled the ledger, to check for a landing made elsewhere meanwhile: run bd show "+lock.ShowID(id)+" and reopen it if it landed again: "+lock.Scrub(err.Error()), err)
 	}
 	if len(landed) == 0 || landed[len(landed)-1] == c.last {
 		return false // still the landing sweep closed on
@@ -2498,22 +2498,22 @@ func (e *Env) reopenOne(ctx context.Context, c sweepCandidate, out *SweepOut) bo
 	if cur.Status == "closed" {
 		if moved, err := e.reopenLanding(ctx, id, cur, held); moved {
 			// --if-status: someone moved it off closed since the read.
-			out.Warnings = append(out.Warnings, id+": "+again+", and it is no longer closed, so sweep leaves it")
+			out.Warnings = append(out.Warnings, lock.ShowID(id)+": "+again+", and it is no longer closed, so sweep leaves it")
 			out.Closed = slices.DeleteFunc(out.Closed, func(s string) bool { return s == id })
 			out.Pending = append(out.Pending, id)
 			return false
 		} else if err != nil {
-			return unknown(id+": "+again+", and sweep could not reopen it: run `bd update "+id+" --status in_progress --add-label bops:landing` (without --add-label if a run: label shows a claim): "+lock.Scrub(err.Error()), err)
+			return unknown(lock.ShowID(id)+": "+again+", and sweep could not reopen it: run `bd update "+lock.ShowID(id)+" --status in_progress --add-label bops:landing` (without --add-label if a run: label shows a claim): "+lock.Scrub(err.Error()), err)
 		}
 		reopened, landing = true, !held
-		w := id + ": " + again + ", so sweep reopened it to in_progress, keeping that landing for a later sweep to judge"
+		w := lock.ShowID(id) + ": " + again + ", so sweep reopened it to in_progress, keeping that landing for a later sweep to judge"
 		if held {
-			w = id + ": " + again + ", so sweep reopened it to in_progress, keeping that landing; a run: label shows it held, so a later sweep judges it once that run releases it"
+			w = lock.ShowID(id) + ": " + again + ", so sweep reopened it to in_progress, keeping that landing; a run: label shows it held, so a later sweep judges it once that run releases it"
 		}
 		out.Warnings = append(out.Warnings, w)
 		e.event("sweep", id, "reopen", "reopened", "", nil)
 	} else {
-		out.Warnings = append(out.Warnings, id+": "+again+", and it is "+lock.Scrub(cur.Status)+" now, so sweep leaves it")
+		out.Warnings = append(out.Warnings, lock.ShowID(id)+": "+again+", and it is "+lock.Scrub(cur.Status)+" now, so sweep leaves it")
 		landing = cur.Status == "in_progress" && cur.HasLabel("bops:landing") && !held
 	}
 	out.Closed = slices.DeleteFunc(out.Closed, func(s string) bool { return s == id })
@@ -2542,12 +2542,12 @@ func sortNoMergeRequest(c sweepCandidate, refs map[string]lock.Ref, out *SweepOu
 		return
 	}
 	out.Pending = append(out.Pending, id)
-	out.Warnings = append(out.Warnings, id+" landed with no merge request ("+lock.Scrub(c.last.Ref)+") but is held, or claimed again since, so sweep leaves it; once it is released done, a lead closes it")
+	out.Warnings = append(out.Warnings, lock.ShowID(id)+" landed with no merge request ("+lock.Scrub(c.last.Ref)+") but is held, or claimed again since, so sweep leaves it; once it is released done, a lead closes it")
 }
 
 // needsLeadWarning is the warning for a landing sweep lists under needs_lead.
 func needsLeadWarning(id, ref string) string {
-	return id + " landed with no merge request (" + lock.Scrub(ref) + "): sweep never closes it; a lead closes it with bd close, then bops gc deletes its ref"
+	return lock.ShowID(id) + " landed with no merge request (" + lock.Scrub(ref) + "): sweep never closes it; a lead closes it with bd close, then bops gc deletes its ref"
 }
 
 // noMergeRequest reports a landed ref no merge request will ever merge: a
@@ -2570,7 +2570,7 @@ func (e *Env) sweepGone(ctx context.Context, id, pin string, out *SweepOut) {
 		err = fmt.Errorf("bd show returned %s", lock.ShowID(cur.ID)) // not the bead named: never its verdict
 	}
 	if err == nil && cur.Status == "closed" {
-		w := id + ": closed already, so nothing to close (if an earlier sweep's push failed, bops sync pushes it)"
+		w := lock.ShowID(id) + ": closed already, so nothing to close (if an earlier sweep's push failed, bops sync pushes it)"
 		if pin != "" { // it may have closed through another landing
 			w += "; whether it closed through landed sha " + pin + " was not checked"
 		}
@@ -2579,11 +2579,11 @@ func (e *Env) sweepGone(ctx context.Context, id, pin string, out *SweepOut) {
 	}
 	if err != nil { // no verdict on it: unknown, as sweepOne lists a bead it cannot re-read
 		out.Unknown = append(out.Unknown, id)
-		out.Warnings = append(out.Warnings, id+": could not be read, so sweep does not close it: "+lock.Scrub(err.Error()))
+		out.Warnings = append(out.Warnings, lock.ShowID(id)+": could not be read, so sweep does not close it: "+lock.Scrub(err.Error()))
 		return
 	}
 	out.Pending = append(out.Pending, id)
-	out.Warnings = append(out.Warnings, id+": not a landed bead in progress, so sweep does not close it; run sweep --dry-run again")
+	out.Warnings = append(out.Warnings, lock.ShowID(id)+": not a landed bead in progress, so sweep does not close it; run sweep --dry-run again")
 }
 
 // stillLanding re-reads c's bead and reports whether it is still the landing
@@ -2619,7 +2619,7 @@ func (e *Env) sweepOne(ctx context.Context, c sweepCandidate, refs map[string]lo
 		if hexSHA.MatchString(c.last.SHA) {
 			entry += "@" + c.last.SHA
 		} else {
-			out.Warnings = append(out.Warnings, id+": its latest landed sha is not a hex commit id, so its would_close_only entry is the bare id and does not pin the landing")
+			out.Warnings = append(out.Warnings, lock.ShowID(id)+": its latest landed sha is not a hex commit id, so its would_close_only entry is the bare id and does not pin the landing")
 		}
 		out.WouldCloseOnly = append(out.WouldCloseOnly, entry)
 		return nil
@@ -2628,7 +2628,7 @@ func (e *Env) sweepOne(ctx context.Context, c sweepCandidate, refs map[string]lo
 	if err != nil {
 		out.Unknown = append(out.Unknown, id)
 		if lock.CodeOf(err) == lock.CodeContention {
-			out.Warnings = append(out.Warnings, id+": "+lock.Scrub(err.Error()))
+			out.Warnings = append(out.Warnings, lock.ShowID(id)+": "+lock.Scrub(err.Error()))
 			e.event("sweep", id, "bead_lock", eventDeferred, "", nil)
 			return nil
 		}
@@ -2639,7 +2639,7 @@ func (e *Env) sweepOne(ctx context.Context, c sweepCandidate, refs map[string]lo
 	// first, so the bead is not closed with its claim still shown.
 	if _, err := e.finishRelease(ctx, "sweep", id); err != nil {
 		out.Pending = append(out.Pending, id)
-		out.Warnings = append(out.Warnings, id+": "+lock.Scrub(err.Error()))
+		out.Warnings = append(out.Warnings, lock.ShowID(id)+": "+lock.Scrub(err.Error()))
 		e.event("sweep", id, "release", eventDeferred, "", err)
 		return nil
 	}
@@ -2671,7 +2671,7 @@ func (e *Env) sweepOne(ctx context.Context, c sweepCandidate, refs map[string]lo
 	if step != "" {
 		out.Pending = append(out.Pending, id)
 		if inFlight != "" {
-			out.Warnings = append(out.Warnings, fmt.Sprintf("%s: its hold has a write in flight (to %s) that sweep could not settle, so sweep does not close it; bops sync settles it once the remote is reachable, and a later sweep then closes the landing", id, lock.Scrub(inFlight)))
+			out.Warnings = append(out.Warnings, fmt.Sprintf("%s: its hold has a write in flight (to %s) that sweep could not settle, so sweep does not close it; bops sync settles it once the remote is reachable, and a later sweep then closes the landing", lock.ShowID(id), lock.Scrub(inFlight)))
 		}
 		e.event("sweep", id, step, eventDeferred, want, nil)
 		return nil
@@ -2711,7 +2711,7 @@ func (e *Env) sweepOne(ctx context.Context, c sweepCandidate, refs map[string]lo
 	// warning with the command that removes it, never an unclosed bead.
 	if c.issue.HasLabel("bops:landing") {
 		if _, err := e.BD.Run(ctx, "label", "remove", id, "bops:landing"); err != nil {
-			out.Warnings = append(out.Warnings, fmt.Sprintf("%s closed, but its bops:landing label stayed: run `bd label remove %s bops:landing`: %s", id, id, lock.Scrub(err.Error())))
+			out.Warnings = append(out.Warnings, fmt.Sprintf("%s closed, but its bops:landing label stayed: run `bd label remove %s bops:landing`: %s", lock.ShowID(id), lock.ShowID(id), lock.Scrub(err.Error())))
 		}
 	}
 	return nil

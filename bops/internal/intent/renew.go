@@ -104,7 +104,7 @@ func Renew(ctx context.Context, env *Env, ids []string) (*RenewOut, error) {
 			}
 		}
 		if b.Outcome == OutcomeUnreachable || b.Outcome == OutcomeError {
-			failed = append(failed, fmt.Errorf("%s: %s", b.ID, b.Reason))
+			failed = append(failed, fmt.Errorf("%s: %s", lock.ShowID(b.ID), b.Reason))
 			code = worseCode(code, b.Code)
 		}
 		out.Beads = append(out.Beads, b)
@@ -181,7 +181,7 @@ func (e *Env) closedBeads(ctx context.Context, ids []string, warnings *[]string)
 			cur, err := e.show(ctx, id)
 			if err != nil {
 				if !beadMissing(err) {
-					*warnings = append(*warnings, "ledger status of "+id+" not checked: "+lock.Scrub(err.Error()))
+					*warnings = append(*warnings, "ledger status of "+lock.ShowID(id)+" not checked: "+lock.Scrub(err.Error()))
 				}
 				continue
 			}
