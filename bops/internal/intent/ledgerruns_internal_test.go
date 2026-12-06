@@ -11,9 +11,11 @@ import (
 	"github.com/extremenelson/beads-ops/bops/internal/runstate"
 )
 
-// anyClaimedHere's one pass over the comments answers as claimedHere does
-// for each run in turn.
-func TestAnyClaimedHereMatchesClaimedHerePerRun(t *testing.T) {
+// anyClaimedHere's one pass over the comments answers, for a set of runs,
+// whether a bops:claimed comment of any one of them names the machine on its
+// first line: "run=<run> " read as a prefix (so run a is named by "run=a b"),
+// never a no run, a note, or a run with no space after it.
+func TestAnyClaimedHerePerRun(t *testing.T) {
 	comments := []bdComment{
 		{Text: "bops:note run=R1 machine=box"},
 		{Text: "bops:claimed run=R1 actor=a machine=far"},
@@ -24,6 +26,9 @@ func TestAnyClaimedHereMatchesClaimedHerePerRun(t *testing.T) {
 		{Text: "bops:claimed run=- actor=a machine=box"},
 		{Text: "bops:claimed run= actor=a machine=box"},
 	}
+	// The one machine each run is claimed on; every other run, none. Keep it
+	// in step with the comments above: a row added there needs its entry here.
+	claimedOn := map[string]string{"R1": "far", "R2": "box", "R3x": "box", "a": "box", "a b": "box"}
 	runSets := [][]string{
 		nil, {""}, {"R1"}, {"R2"}, {"", "R2"}, {"R1", "R2"}, {"R3"}, {"a"}, {"a b"},
 		{"R4"}, {"R1", "a b"}, {"R0", "R9", "R3x"}, {"-"}, {"", "-"}, {"-", "R2"},
@@ -32,19 +37,19 @@ func TestAnyClaimedHereMatchesClaimedHerePerRun(t *testing.T) {
 		for _, runs := range runSets {
 			want := false
 			for _, r := range runs {
-				if claimedHere(comments, r, machine) {
+				if machine != "" && claimedOn[r] == machine {
 					want = true
 				}
 			}
 			if got := anyClaimedHere(comments, runs, machine); got != want {
-				t.Errorf("machine %q, runs %q: anyClaimedHere = %v, claimedHere says %v", machine, runs, got, want)
+				t.Errorf("machine %q, runs %q: anyClaimedHere = %v, want %v", machine, runs, got, want)
 			}
 		}
 	}
 }
 
 // With more than 8 runs (where Go's map hashes every key it looks up) and a
-// long one, anyClaimedHere still answers as claimedHere does, and a comment
+// long one, anyClaimedHere still finds the run a comment names, and a comment
 // of spaces as long as that run costs about its length, not its square.
 func TestAnyClaimedHereManyLabelsAndALongOne(t *testing.T) {
 	const n = 1 << 20

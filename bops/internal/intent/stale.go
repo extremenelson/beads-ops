@@ -741,24 +741,3 @@ func (e *Env) clonesRuns() map[string]bool {
 	}
 	return m
 }
-
-// claimedHere reports whether run's bops:claimed comment names this
-// machine; never for no run (see noRun). It covers runs whose worktree, and
-// so whose state, is gone.
-func claimedHere(comments []bdComment, run, machine string) bool {
-	if machine == "" || noRun(run) {
-		return false
-	}
-	prefix := "bops:claimed run=" + run + " "
-	for _, c := range comments {
-		if !strings.HasPrefix(c.Text, prefix) {
-			continue
-		}
-		for _, f := range strings.Fields(strings.SplitN(c.Text, "\n", 2)[0]) {
-			if f == "machine="+machine {
-				return true
-			}
-		}
-	}
-	return false
-}
