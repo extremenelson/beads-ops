@@ -113,6 +113,14 @@ func (e Entry) Given() bool { return e.DeletePending || e.ReleasePending }
 // Legacy reports whether the entry was taken before the lock existed.
 func (e Entry) Legacy() bool { return e.Phase == PhaseHeld && e.SHA == "" }
 
+// At reports whether the hold is at sha: the value its write in flight
+// intends, or the one it confirmed with no other write in flight. A hold
+// confirmed at sha that intends another value (a claim --force or refresh
+// pushing over sha) is not at sha: that write may be the one that won.
+func (e Entry) At(sha string) bool {
+	return sha != "" && (e.Intended == sha || (e.SHA == sha && e.Intended == ""))
+}
+
 // Held is a run's journal, keyed by bead id. It also decodes the list of ids
 // written by versions before the lock.
 type Held map[string]Entry
@@ -617,6 +625,28 @@ func (s *Store) holderOf(run, id string) *Run {
 	return s.run
 }
 
+// holderAt is holder for the hold of id at sha (Entry.At): this run's if
+// it is at sha, else another run's that is. Two runs' holds both at sha
+// (one confirmed there, one intending it) are not told apart; each write
+// to a ref is a new commit, so that takes one run's write landing on
+// another's. When no run's is it is an
+// empty journal, so a write finds nothing to change. "" is any run's, as
+// holder.
+func (s *Store) holderAt(id, sha string) *Run {
+	if sha == "" {
+		return s.holder(id)
+	}
+	if e, ok := s.run.Held[id]; ok && e.At(sha) {
+		return s.run
+	}
+	for _, r := range s.st.Runs {
+		if e, ok := r.Held[id]; ok && e.At(sha) {
+			return r
+		}
+	}
+	return &Run{}
+}
+
 func (r *Run) put(id string, e Entry) {
 	if r.Held == nil {
 		r.Held = Held{}
@@ -692,12 +722,17 @@ func (s *Store) Abandon(id string) error {
 	})
 }
 
-// IntendDelete records that this run is deleting its ref. Deleting a ref this
-// clone holds no entry for, as sweep does, records nothing.
-func (s *Store) IntendDelete(id string) error {
+// IntendDelete records that this run is deleting the ref of id at sha, on
+// the hold of id confirmed at sha with no other write in flight (holderAt;
+// "" is any run's, as holder). Deleting a ref this clone holds no such entry
+// for, as sweep does, records nothing: a hold at another sha, or one that
+// only intends sha, is not the claim the delete leases on, and sync, which
+// finishes a delete pending leased on the hold's confirmed sha, must not go
+// on to delete it.
+func (s *Store) IntendDelete(id, sha string) error {
 	return s.update(func() {
-		r := s.holder(id)
-		if e, ok := r.Held[id]; ok {
+		r := s.holderAt(id, sha)
+		if e, ok := r.Held[id]; ok && (sha == "" || e.SHA == sha) {
 			if !e.Given() { // not a done release: drop a done release's write-ahead
 				e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = "", "", ""
 			}
@@ -873,6 +908,24 @@ func (s *Store) SetReleaseIntent(id, run, op string) error {
 // Drop forgets id for every run in this clone.
 func (s *Store) Drop(id string) error {
 	return s.update(func() { s.DropHold(id) })
+}
+
+// DropAt forgets id for every run whose hold of it is at sha (Entry.At),
+// and leaves a hold at any other sha or with another write in flight: a
+// delete the lease refused, as the ref had moved, drops the holds of the
+// value it leased on, never a fresh hold of the value that beat it. "" is
+// every run's, as Drop.
+func (s *Store) DropAt(id, sha string) error {
+	if sha == "" {
+		return s.Drop(id)
+	}
+	return s.update(func() {
+		for _, r := range s.st.Runs {
+			if e, ok := r.Held[id]; ok && e.At(sha) {
+				r.Drop(id)
+			}
+		}
+	})
 }
 
 // DropOf forgets id for holder (a run id) only, so finishing one run's hold

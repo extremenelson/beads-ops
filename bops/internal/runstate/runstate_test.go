@@ -365,7 +365,7 @@ func TestStrandedHoldIsFinishedFromAnotherWorktree(t *testing.T) {
 	if e, ok := m.Entry("x-1"); !ok || e.SHA != "aaa" {
 		t.Fatalf("entry = %+v, %v", e, ok)
 	}
-	if err := m.IntendDelete("x-1"); err != nil {
+	if err := m.IntendDelete("x-1", "aaa"); err != nil {
 		t.Fatal(err)
 	}
 	if holds := open(t, root, Read).Holds(); len(holds) != 1 || !holds[0].Entry.DeletePending || holds[0].Run == m.Run().ID {
@@ -657,7 +657,7 @@ func TestConfirmClearsADeleteThatNeverFinished(t *testing.T) {
 	if err := s.Confirm("x-1", "aaa"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.IntendDelete("x-1"); err != nil {
+	if err := s.IntendDelete("x-1", "aaa"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Confirm("x-1", "bbb"); err != nil {
@@ -1333,7 +1333,7 @@ func TestSetReleaseIntentSurvivesConfirm(t *testing.T) {
 	if err := s.SetReleaseIntent("x-2", "run-a", "op-a"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.IntendDelete("x-2"); err != nil {
+	if err := s.IntendDelete("x-2", "ccc"); err != nil {
 		t.Fatal(err)
 	}
 	if e, _ := open(t, root, Read).Entry("x-2"); !e.DeletePending || e.ReleaseRun != "" || e.ReleaseOp != "" || e.ReleaseSHA != "" {
@@ -1548,5 +1548,73 @@ func TestReadOnlyOpenNeverWritesTheStateFile(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(path), "lock")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a ReadOnly open must leave no state lock: %v", err)
+	}
+}
+
+// With two runs of a clone holding the same bead at different shas,
+// IntendDelete and DropAt act only on the hold at the sha named (confirmed
+// or intended), from any worktree; a sha no hold is at changes nothing.
+func TestDeleteMarksAndDropsOnlyTheHoldAtItsSHA(t *testing.T) {
+	root, _ := repo(t)
+	a := open(t, worktree(t, root, "a"), Read)
+	if err := a.Confirm("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	b := open(t, worktree(t, root, "b"), Write)
+	b.Run().put("x-1", Entry{Phase: PhaseHeld, SHA: "bbb", Intended: "ccc"})
+	if err := b.Save(); err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+	runA, runB := a.Run().ID, b.Run().ID
+	byRun := func() map[string]Entry {
+		t.Helper()
+		out := map[string]Entry{}
+		for _, h := range open(t, root, Read).Holds() {
+			out[h.Run] = h.Entry
+		}
+		return out
+	}
+
+	m := open(t, root, Read)
+	if err := m.IntendDelete("x-1", "zzz"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DropAt("x-1", "zzz"); err != nil {
+		t.Fatal(err)
+	}
+	if h := byRun(); len(h) != 2 || h[runA].DeletePending || h[runB].DeletePending {
+		t.Fatalf("holds = %+v; a sha no hold is at changes nothing", h)
+	}
+	// Run b's hold is confirmed at bbb with a write to ccc in flight: a
+	// delete leased on either sha neither marks nor (at bbb) drops it.
+	for _, sha := range []string{"bbb", "ccc"} {
+		if err := m.IntendDelete("x-1", sha); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.DropAt("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if h := byRun(); len(h) != 2 || h[runA].DeletePending || h[runB].DeletePending {
+		t.Fatalf("holds = %+v; a hold with another write in flight is not at its confirmed sha, nor marked for the one it intends", h)
+	}
+	if err := m.IntendDelete("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if h := byRun(); !h[runA].DeletePending || h[runB].DeletePending {
+		t.Fatalf("holds = %+v; want only run a's hold delete pending", h)
+	}
+	if err := m.DropAt("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if h := byRun(); len(h) != 1 || h[runB].SHA != "bbb" || h[runB].DeletePending {
+		t.Fatalf("holds = %+v; want run b's hold only, unmarked", h)
+	}
+	if err := m.DropAt("x-1", "ccc"); err != nil { // its intended value
+		t.Fatal(err)
+	}
+	if h := byRun(); len(h) != 0 {
+		t.Fatalf("holds = %+v; a hold intending the sha goes too", h)
 	}
 }

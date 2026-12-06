@@ -912,7 +912,7 @@ func TestLockOffSyncWritesNoDisplayTheLedgerNoLongerOwes(t *testing.T) {
 			b.Assignee, b.Status, b.Labels = "", "blocked", nil
 		},
 		"delete pending": func(r *offRig) {
-			if err := r.store.IntendDelete("x-1"); err != nil {
+			if err := r.store.IntendDelete("x-1", heldSHA(r.store, "x-1")); err != nil {
 				t.Fatal(err)
 			}
 		},
@@ -1218,7 +1218,7 @@ func TestLockOffSyncWhosePullFailsWarnsOnlyForADisplayOwed(t *testing.T) {
 			b.Assignee, b.Status, b.Labels = "", "blocked", nil
 		},
 		"delete pending": func(r *offRig) {
-			if err := r.store.IntendDelete("x-1"); err != nil {
+			if err := r.store.IntendDelete("x-1", heldSHA(r.store, "x-1")); err != nil {
 				t.Fatal(err)
 			}
 		},
@@ -1447,7 +1447,7 @@ func TestLockOffReleaseOfAGivenHoldThatOwesNothing(t *testing.T) {
 			b.Assignee, b.Status, b.Labels = "", "blocked", nil
 		},
 		"delete pending": func(r *offRig) {
-			if err := r.store.IntendDelete("x-1"); err != nil {
+			if err := r.store.IntendDelete("x-1", heldSHA(r.store, "x-1")); err != nil {
 				t.Fatal(err)
 			}
 		},

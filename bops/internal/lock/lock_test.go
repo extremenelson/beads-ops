@@ -109,14 +109,20 @@ func (j *memJournal) Abandon(id string) error {
 	j.entries[id] = e
 	return nil
 }
-func (j *memJournal) IntendDelete(id string) error {
-	if e, ok := j.entries[id]; ok {
+func (j *memJournal) IntendDelete(id, sha string) error {
+	if e, ok := j.entries[id]; ok && (sha == "" || e.SHA == sha) {
 		e.DeletePending = true
 		j.entries[id] = e
 	}
 	return nil
 }
 func (j *memJournal) Drop(id string) error { delete(j.entries, id); return nil }
+func (j *memJournal) DropAt(id, sha string) error {
+	if e, ok := j.entries[id]; ok && (sha == "" || e.At(sha)) {
+		delete(j.entries, id)
+	}
+	return nil
+}
 
 type side struct {
 	lock *Lock
@@ -476,6 +482,9 @@ func TestDeleteOutcomes(t *testing.T) {
 	if _, found, _ := a.lock.Live(ctx, "moved"); !found {
 		t.Error("a stale lease must not delete the ref")
 	}
+	if _, ok := a.jr.entries["moved"]; ok {
+		t.Error("the hold at the sha the lost delete leased on should be dropped")
+	}
 
 	stuck := acquire(t, a, "stuck")
 	dropPushes(a)
@@ -484,6 +493,23 @@ func TestDeleteOutcomes(t *testing.T) {
 	}
 	if !a.jr.entries["stuck"].DeletePending {
 		t.Error("delete_pending should be set for sync")
+	}
+}
+
+// A delete leased on no value is refused before anything is journalled or
+// pushed: its lease would refuse any ref and drop every run's hold as lost.
+func TestDeleteRefusesAnEmptyLease(t *testing.T) {
+	r := bare(t)
+	a := client(t, r, "A")
+	sha := acquire(t, a, "x-1")
+	if _, err := a.lock.Delete(ctx, "x-1", ""); CodeOf(err) != CodeBadID {
+		t.Fatalf("delete leased on no value: %v; want %s", err, CodeBadID)
+	}
+	if e, ok := a.jr.entries["x-1"]; !ok || e.SHA != sha || e.DeletePending {
+		t.Fatalf("entry = %+v, %v; want the hold kept, unmarked", e, ok)
+	}
+	if live, _, _ := a.lock.Live(ctx, "x-1"); live != sha {
+		t.Errorf("live = %q; the ref must stay at %s", live, sha)
 	}
 }
 
@@ -1916,5 +1942,112 @@ func TestScrubURLCredentials(t *testing.T) {
 		if got := Scrub(Scrub(in)); got != want {
 			t.Errorf("Scrub twice (%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// sharedClone is a clone with a second worktree, each with its own run's
+// journal in the clone's one state file, as runstate keeps them.
+func sharedClone(t *testing.T) (main, wt string, open func(string) *runstate.Store) {
+	t.Helper()
+	r := bare(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("BEADS_ACTOR", "tester")
+	a := client(t, r, "A")
+	sh(t, a.dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init")
+	wt = filepath.Join(filepath.Dir(a.dir), "wt")
+	sh(t, a.dir, "worktree", "add", "-q", wt, "-b", "wt")
+	return a.dir, wt, func(dir string) *runstate.Store {
+		t.Helper()
+		s, err := runstate.Open(dir, runstate.Read)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.Close)
+		return s
+	}
+}
+
+// A delete whose lease lost leaves alone another run's hold with a write in
+// flight over the sha it leased on (a claim --force that won, not yet
+// confirmed): not dropped, not marked delete pending, and its intended write
+// not abandoned, since the delete intended none.
+func TestLostDeleteKeepsAWriteInFlightOverItsSHA(t *testing.T) {
+	dir, wt, open := sharedClone(t)
+	sweep := &Lock{Git: Exec{Dir: dir}, Journal: open(dir), Run: "S", Actor: "actor-S"}
+	hs := open(wt)
+	held := &Lock{Git: Exec{Dir: wt}, Journal: hs, Run: "H", Actor: "actor-H"}
+
+	old, err := held.Acquire(ctx, "x-1")
+	if err != nil || old.Outcome != Owned {
+		t.Fatalf("acquire: %+v, %v", old, err)
+	}
+	// The claim --force's push lands; its Confirm has not run yet.
+	force := &Lock{Git: Exec{Dir: wt}, Journal: newJournal(), Run: "F", Actor: "actor-F"}
+	won, err := force.Replace(ctx, "x-1", old.SHA, StateHeld)
+	if err != nil || won.Outcome != Owned {
+		t.Fatalf("force: %+v, %v", won, err)
+	}
+	if err := hs.Intend("x-1", won.SHA); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := sweep.Delete(ctx, "x-1", old.SHA); err != nil || res.Outcome != Lost {
+		t.Fatalf("stale delete: %+v, %v", res, err)
+	}
+	holds := open(dir).Holds()
+	if len(holds) != 1 || holds[0].Entry.SHA != old.SHA || holds[0].Entry.Intended != won.SHA || holds[0].Entry.DeletePending {
+		t.Fatalf("holds = %+v; want the hold at %s intending %s, not delete pending", holds, old.SHA, won.SHA)
+	}
+}
+
+// A delete whose lease lost, as another run of the clone replaced the ref
+// after the deleter read it (a claim --force where the state directory has
+// no per-bead file locks), leaves that run's fresh hold as it was: neither
+// dropped nor marked delete pending for sync to delete. The deleter's own
+// hold of the sha it leased on goes.
+func TestLostDeleteKeepsAnotherRunsFreshHold(t *testing.T) {
+	dir, wt, open := sharedClone(t)
+	sweep := &Lock{Git: Exec{Dir: dir}, Journal: open(dir), Run: "S", Actor: "actor-S"}
+	held := &Lock{Git: Exec{Dir: wt}, Journal: open(wt), Run: "H", Actor: "actor-H"}
+
+	old, err := held.Acquire(ctx, "x-1")
+	if err != nil || old.Outcome != Owned {
+		t.Fatalf("acquire: %+v, %v", old, err)
+	}
+	// The sweep read old; the hold's run replaces it before the delete.
+	fresh, err := held.Replace(ctx, "x-1", old.SHA, StateHeld)
+	if err != nil || fresh.Outcome != Owned {
+		t.Fatalf("replace: %+v, %v", fresh, err)
+	}
+	if res, err := sweep.Delete(ctx, "x-1", old.SHA); err != nil || res.Outcome != Lost {
+		t.Fatalf("stale delete: %+v, %v", res, err)
+	}
+	holds := open(dir).Holds()
+	if len(holds) != 1 || holds[0].Entry.SHA != fresh.SHA || holds[0].Entry.DeletePending {
+		t.Fatalf("holds = %+v; want the fresh hold at %s, not delete pending", holds, fresh.SHA)
+	}
+
+	// A restore whose lease lost the same way keeps the fresh hold too.
+	took, err := sweep.Replace(ctx, "x-1", fresh.SHA, StateHeld)
+	if err != nil || took.Outcome != Owned {
+		t.Fatalf("takeover: %+v, %v", took, err)
+	}
+	again, err := held.Replace(ctx, "x-1", took.SHA, StateHeld)
+	if err != nil || again.Outcome != Owned {
+		t.Fatalf("replace: %+v, %v", again, err)
+	}
+	if res, err := sweep.Restore(ctx, "x-1", fresh.SHA, took.SHA); err != nil || res.Outcome != Lost {
+		t.Fatalf("stale restore: %+v, %v", res, err)
+	}
+	holds = open(dir).Holds()
+	if len(holds) != 1 || holds[0].Entry.SHA != again.SHA {
+		t.Fatalf("holds = %+v; want the fresh hold at %s", holds, again.SHA)
+	}
+
+	// A delete that wins drops the hold at the sha it leased on.
+	if res, err := sweep.Delete(ctx, "x-1", again.SHA); err != nil || res.Outcome != Gone {
+		t.Fatalf("delete: %+v, %v", res, err)
+	}
+	if holds = open(dir).Holds(); len(holds) != 0 {
+		t.Fatalf("holds = %+v; want none once the ref is deleted", holds)
 	}
 }

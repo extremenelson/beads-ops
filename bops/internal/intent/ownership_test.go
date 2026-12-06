@@ -1953,7 +1953,7 @@ func TestDeleteAlreadyDoneIsNotALostClaim(t *testing.T) {
 	a := client(t, remote, "A", bd)
 	mustClaim(t, a, "x-1")
 	sha := liveSHA(t, a, "x-1")
-	if err := a.store.IntendDelete("x-1"); err != nil {
+	if err := a.store.IntendDelete("x-1", sha); err != nil {
 		t.Fatal(err)
 	}
 	other := &lock.Lock{Git: a.git, Journal: newMemJournal(), Run: "A", Actor: "tester"}
@@ -2177,9 +2177,15 @@ func (j *memJournal) Confirm(id, sha string) error {
 	j.entries[id] = runstate.Entry{SHA: sha, Phase: runstate.PhaseHeld}
 	return nil
 }
-func (j *memJournal) Abandon(id string) error      { delete(j.entries, id); return nil }
-func (j *memJournal) IntendDelete(id string) error { return nil }
-func (j *memJournal) Drop(id string) error         { delete(j.entries, id); return nil }
+func (j *memJournal) Abandon(id string) error           { delete(j.entries, id); return nil }
+func (j *memJournal) IntendDelete(id, sha string) error { return nil }
+func (j *memJournal) Drop(id string) error              { delete(j.entries, id); return nil }
+func (j *memJournal) DropAt(id, sha string) error {
+	if e, ok := j.entries[id]; ok && (sha == "" || e.At(sha)) {
+		delete(j.entries, id)
+	}
+	return nil
+}
 
 // ------------------------------------------- force, resume, note, land, sweep
 

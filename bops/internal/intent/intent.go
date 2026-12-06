@@ -468,8 +468,9 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string) (bo
 				return e.finishDone(ctx, id, h, cur, op, text)
 			}
 			// Nothing owed (sweep closed it after the display landed), or
-			// another run's claim since: the hold is only dropped.
-			if err := e.Lock.Journal.Drop(id); err != nil {
+			// another run's claim since: the hold is only dropped, and
+			// that run's hold kept.
+			if err := e.dropEntry(id, h); err != nil {
 				return false, nil, err
 			}
 			e.event(cmd, id, "ref_check", "closed", "", nil)
@@ -483,7 +484,7 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string) (bo
 			if err := e.supersedeBeforeDrop(ctx, cmd, id, e.holdRun(id), h, ref); err != nil {
 				return false, nil, err
 			}
-			if err := e.Lock.Journal.Drop(id); err != nil {
+			if err := e.dropEntry(id, h); err != nil {
 				return false, nil, err
 			}
 			live := ""
@@ -722,7 +723,7 @@ func (e *Env) doneOffProgress(ctx context.Context, id string, h runstate.Entry, 
 		// Marked delete pending, so a retry deletes the landing ref rather
 		// than finish it as a landing (finishDone would leave it); the
 		// give-back on this machine's ledger goes out with the next push.
-		if jerr := e.Lock.Journal.IntendDelete(id); jerr != nil {
+		if jerr := e.Lock.Journal.IntendDelete(id, h.SHA); jerr != nil {
 			return false, nil, &lock.Error{Code: lock.CodeJournal, Err: jerr}
 		}
 		return false, nil, fmt.Errorf("the release --reason done of %s found the bead %s and gave it back on this machine's ledger, which is not on the remote yet; its landing ref is deleted by the next command or bops sync: %w: %w: %w", id, cur.Status, errReleasePush, errDoneUnfinished, err)
@@ -1692,7 +1693,7 @@ func (e *Env) refreshRef(ctx context.Context, cmd, id, done string, warnings *[]
 		return refreshResult{outcome: refreshLost, holder: holder}
 	}
 	if !owned {
-		holder, err := e.dropLost(ctx, id)
+		holder, err := e.dropLost(ctx, id, entry)
 		if err != nil {
 			*warnings = append(*warnings, lock.Scrub(err.Error()))
 		}
@@ -1722,7 +1723,8 @@ func (e *Env) refreshRef(ctx context.Context, cmd, id, done string, warnings *[]
 			*warnings = append(*warnings, lock.Scrub(err.Error()))
 			return lost(e.holder(res.Holder))
 		}
-		if err := e.Lock.Journal.Drop(id); err != nil {
+		// Its write was abandoned (Replace's Lost): the hold is at its sha.
+		if err := e.Lock.Journal.DropAt(id, entry.SHA); err != nil {
 			*warnings = append(*warnings, lock.Scrub(err.Error()))
 		}
 		return lost(e.holder(res.Holder))
@@ -1870,7 +1872,7 @@ func Land(ctx context.Context, env *Env, id string, o LandOpts) (*LandOut, error
 	if env.LockOff {
 		warnings = append(warnings, lock.OffWarning)
 	} else {
-		_, owned, err := env.checkHold(ctx, id)
+		entry, owned, err := env.checkHold(ctx, id)
 		if err != nil {
 			outcome := OutcomeUnreachable
 			if lock.CodeOf(err) == lock.CodeForgeRefused {
@@ -1879,7 +1881,7 @@ func Land(ctx context.Context, env *Env, id string, o LandOpts) (*LandOut, error
 			return &LandOut{ID: id, Outcome: outcome, OpID: op}, err
 		}
 		if !owned {
-			holder, err := env.dropLost(ctx, id)
+			holder, err := env.dropLost(ctx, id, entry)
 			if err != nil {
 				return nil, err
 			}

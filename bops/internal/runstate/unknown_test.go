@@ -130,7 +130,7 @@ func TestUnknownFieldsSurviveEveryHoldTransition(t *testing.T) {
 		{"intend", nil, func(_ *testing.T, s *Store) error { return s.Intend("x-1", "bbb") }, false},
 		{"abandon a held write", func(s *Store) error { return s.Intend("x-1", "bbb") }, func(_ *testing.T, s *Store) error { return s.Abandon("x-1") }, false},
 		{"confirm a new claim over a given hold", func(s *Store) error { return s.SetReleasePending("x-1", true) }, func(_ *testing.T, s *Store) error { return s.Confirm("x-1", "bbb") }, false},
-		{"intend delete", nil, func(_ *testing.T, s *Store) error { return s.IntendDelete("x-1") }, false},
+		{"intend delete", nil, func(_ *testing.T, s *Store) error { return s.IntendDelete("x-1", "aaa") }, false},
 		{"release owed", nil, func(_ *testing.T, s *Store) error { return s.SetReleaseOwed("x-1", "run-a", "op-a") }, false},
 		{"release intent", nil, func(_ *testing.T, s *Store) error { return s.SetReleaseIntent("x-1", "run-a", "op-a") }, false},
 		{"ledger pending", nil, func(_ *testing.T, s *Store) error { return s.SetLedgerPending("x-1", true) }, false},
