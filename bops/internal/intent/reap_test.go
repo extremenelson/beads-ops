@@ -921,11 +921,15 @@ func TestReapTakeoverRefusesAClaimAnotherRunTook(t *testing.T) {
 type headsFail struct {
 	lock.Git
 	n, calls int
+	onFail   func() // called before each failure, if set
 }
 
 func (g *headsFail) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
 	if len(c.Args) > 1 && c.Args[0] == "ls-remote" && c.Args[1] == "--heads" {
 		if g.calls++; g.calls >= g.n {
+			if g.onFail != nil {
+				g.onFail()
+			}
 			return lock.Output{Stderr: "fatal: unable to access remote"}, errors.New("exit status 128")
 		}
 	}
@@ -1206,8 +1210,51 @@ func TestReapStopsWhenALaterBranchListingFails(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "nothing more was released") {
 		t.Fatalf("err = %v", err)
 	}
-	if reapIDs(out.Released) != "x-1" || reapIDs(out.Skipped) != "x-2,x-3" || reapReasons(out.Skipped) != "not_reached,not_reached" || bdB.wrote("x-2") || bdB.wrote("x-3") {
+	if reapIDs(out.Released) != "x-1" || reapIDs(out.Skipped) != "x-2,x-3" || reapReasons(out.Skipped) != "listing_failed,listing_failed" || bdB.wrote("x-2") || bdB.wrote("x-3") ||
+		!strings.Contains(out.Skipped[0].Detail, "branches could not be listed again") {
 		t.Fatalf("%+v", out)
+	}
+}
+
+// A first branch listing that fails releases nothing and lists every picked
+// claim under skipped, listing_failed, so an id --only named gets an entry;
+// one --only named that is not stale keeps its own reason.
+func TestReapListsEveryClaimWhenTheFirstBranchListingFails(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		o    intent.ReapOpts
+		want string
+	}{
+		{"preview", intent.ReapOpts{DryRun: true}, "x-1,x-2"},
+		{"real run", intent.ReapOpts{}, "x-1,x-2"},
+		{"--only", intent.ReapOpts{Only: []string{"x-2", "x-none"}}, "x-none,x-2"},
+	} {
+		_, b, bdB := reapWorld(t, "x-1", "x-2")
+		b.env.Lock.Git = &headsFail{Git: b.env.Lock.Git, n: 1}
+		out, err := intent.Reap(bg, b.env, tc.o)
+		if err == nil || !strings.Contains(err.Error(), "nothing was released") {
+			t.Fatalf("%s: err = %v", tc.name, err)
+		}
+		reasons := "listing_failed,listing_failed"
+		if tc.o.Only != nil {
+			reasons = "not_stale,listing_failed"
+		}
+		if reapIDs(out.Skipped) != tc.want || reapReasons(out.Skipped) != reasons || len(out.Released)+len(out.WouldRelease)+len(out.Kept) != 0 ||
+			!out.Negative() || bdB.wrote("x-1") || bdB.wrote("x-2") || !strings.Contains(out.Skipped[len(out.Skipped)-1].Detail, "branches could not be listed") {
+			t.Fatalf("%s: %+v", tc.name, out)
+		}
+	}
+}
+
+// One the command's deadline cut short is not reached, as for a later one.
+func TestReapSkipsWhenTheDeadlineCutsTheFirstBranchListing(t *testing.T) {
+	_, b, _ := reapWorld(t, "x-1", "x-2")
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	b.env.Lock.Git = &headsFail{Git: b.env.Lock.Git, n: 1, onFail: cancel}
+	out, err := intent.Reap(ctx, b.env, intent.ReapOpts{DryRun: true})
+	if err == nil || reapIDs(out.Skipped) != "x-1,x-2" || reapReasons(out.Skipped) != "not_reached,not_reached" {
+		t.Fatalf("err = %v, out = %+v", err, out)
 	}
 }
 
