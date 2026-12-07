@@ -796,9 +796,10 @@ func Claim(ctx context.Context, env *Env, id string, force bool) (*ClaimOut, err
 // into a command line would read as an option. bops never makes such a run
 // id (NewID's first character is 0-7, a BOPS_RUN name starts with a letter
 // or digit), so only a hand-edited state file names one; the actor is
-// BEADS_ACTOR, else the run's recorded one, which was git user.name or the
-// OS user. A hold such a run already has is still released, landed and
-// reaped as any other: only taking a bead is refused.
+// BEADS_ACTOR, else the run's stored one: the BEADS_ACTOR an earlier command
+// of the run ran under (runstate saves the override), or git user.name or
+// the OS user when it began. A hold such a run already has is still
+// released, landed and reaped as any other: only taking a bead is refused.
 func (e *Env) claimIdentity() error {
 	var run, actor []string // the ledger's, then the claim ref's
 	if e.Run != nil {
@@ -815,7 +816,7 @@ func (e *Env) claimIdentity() error {
 	}
 	for _, a := range actor {
 		if dash(a) {
-			return &lock.Error{Code: lock.CodeBadConfig, Err: fmt.Errorf("the actor %s (BEADS_ACTOR, else the run's recorded one: git user.name or the OS user when it began) starts with '-', which a command line reads as an option, so this run takes no bead: set BEADS_ACTOR to a name that does not", ShowActor(a))}
+			return &lock.Error{Code: lock.CodeBadConfig, Err: fmt.Errorf("the actor %s (BEADS_ACTOR, else the one stored for the run: the BEADS_ACTOR an earlier command of the run ran under, or git user.name or the OS user when it began) starts with '-', which a command line reads as an option, so this run takes no bead: set BEADS_ACTOR to a name that does not", ShowActor(a))}
 		}
 	}
 	return nil

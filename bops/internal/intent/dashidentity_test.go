@@ -168,3 +168,25 @@ func TestClaimRefusesADashActorBeforeTheBeadLock(t *testing.T) {
 		t.Errorf("refusal waited %v for the bead lock", d)
 	}
 }
+
+// A rerun of claim on a bead this run already holds, after the actor was
+// changed to one starting '-', answers bad_config, not held, and leaves the
+// hold as it was.
+func TestReclaimByTheHolderUnderADashActorIsBadConfig(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	before := liveSHA(t, a, "x-1")
+	a.env.Run.Actor, a.env.Lock.Actor = "-x", "-x"
+	bd.calls = nil
+	if _, err := intent.Claim(bg, a.env, "x-1", false); lock.CodeOf(err) != lock.CodeBadConfig {
+		t.Fatalf("reclaim = %v, want bad_config", err)
+	}
+	if got := liveSHA(t, a, "x-1"); got != before {
+		t.Errorf("claim ref moved: %s -> %s", before, got)
+	}
+	if bd.wrote("x-1") {
+		t.Errorf("ledger written: %v", bd.calls)
+	}
+}
