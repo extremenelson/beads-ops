@@ -2,6 +2,7 @@ package intent_test
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -776,4 +777,356 @@ func TestRepeatClaimOfALostPartReleaseSupersedesIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	showsClaim(t, "after the claim", *bd.beads["x-1"], "bob", "B")
+}
+
+// stopped is a release of x-1 by run A stopped before its push: pending its
+// push (the remote down), or part way (its update landed, its comment did
+// not). x-2 is claimed too, for an unrelated push.
+type stopped struct {
+	a      *rig
+	bd     *fakeBD
+	remote string
+	at     *[]bead // x-1 as each push from here on shows it
+	down   *bool   // pushes fail while set
+	ws     *[]string
+	holder *intent.Holder // the holder the last run named
+}
+
+func stopRelease(t *testing.T, partial bool) *stopped {
+	t.Helper()
+	s := &stopped{remote: bareRemote(t), bd: newBD()}
+	s.bd.add("x-1")
+	s.bd.add("x-2")
+	s.a = client(t, s.remote, "A", s.bd)
+	var ws []string
+	s.ws = &ws
+	s.a.env.PushWarn = func(w string) { ws = append(ws, w) }
+	mustClaim(t, s.a, "x-1")
+	mustClaim(t, s.a, "x-2")
+	down, failComment := !partial, partial
+	s.down = &down
+	s.at = shownAtPush(s.bd, "x-1", &down, func(args []string) error {
+		if failComment && args[0] == "comments" && args[1] == "add" && args[2] == "x-1" {
+			return errors.New("dolt: database is locked")
+		}
+		return nil
+	})
+	out, err := intent.Release(bg, s.a.env, "x-1", "scope")
+	switch {
+	case partial && err == nil:
+		t.Fatalf("release answered %+v", out)
+	case !partial && (err != nil || !out.RefPending):
+		t.Fatalf("release: %+v, %v", out, err)
+	}
+	// The state each cell starts from: the release's update landed; its
+	// comment too only when it is pending its push.
+	n := *s.bd.beads["x-1"]
+	released := slices.ContainsFunc(n.Comments, func(c string) bool { return strings.HasPrefix(c, "bops:released") })
+	if n.Assignee != "" || !slices.Contains(n.Labels, "bops:hold") || slices.Contains(n.Labels, "run:A") || released == partial {
+		t.Fatalf("x-1 after the release: %+v", n)
+	}
+	if e, ok := s.a.store.Entry("x-1"); !ok || e.ReleasePending == partial || e.LedgerPending != partial {
+		t.Fatalf("hold after the release: %+v, %v", e, ok)
+	}
+	down, failComment = false, false
+	*s.at = nil
+	return s
+}
+
+// refGone deletes x-1's claim ref on the remote, as a reap or gc elsewhere
+// would: no one holds the bead.
+func (s *stopped) refGone(t *testing.T) {
+	t.Helper()
+	git(t, s.a.dir, "push", "-q", "origin", ":refs/bops/claims/x-1")
+	if liveSHA(t, s.a, "x-1") != "" {
+		t.Fatal("ref still there")
+	}
+}
+
+// landedElsewhere has run B take x-1's claim ref and move it to landing.
+func (s *stopped) landedElsewhere(t *testing.T) {
+	t.Helper()
+	b := client(t, s.remote, "B", newBD())
+	b.env.Lock.Actor = "bob"
+	takeOver(t, b, "x-1")
+	landedByB(t, b)
+}
+
+// run runs cmd on x-1 as run A and returns its outcome; sync's is "lost"
+// when it reports x-1 lost.
+func (s *stopped) run(t *testing.T, cmd string) string {
+	t.Helper()
+	switch cmd {
+	case "sync":
+		out, err := intent.Sync(bg, s.a.env, false)
+		if err != nil {
+			t.Fatalf("sync: %+v, %v", out, err)
+		}
+		if slices.Equal(out.LostClaims, []string{"x-1"}) {
+			return intent.OutcomeLost
+		}
+		return ""
+	case "rerun":
+		out, err := intent.Release(bg, s.a.env, "x-1", "scope")
+		if err != nil {
+			t.Fatalf("rerun: %+v, %v", out, err)
+		}
+		s.holder = out.Holder
+		return out.Outcome
+	case "note":
+		out, err := intent.Note(bg, s.a.env, "x-1", "progress")
+		if err != nil {
+			t.Fatalf("note: %+v, %v", out, err)
+		}
+		s.holder = out.Holder
+		return out.Outcome
+	case "land":
+		out, err := intent.Land(bg, s.a.env, "x-1", intent.LandOpts{Ref: "https://github.com/o/r/pull/1", SHA: "abc1234"})
+		if err != nil {
+			t.Fatalf("land: %+v, %v", out, err)
+		}
+		s.holder = out.Holder
+		return out.Outcome
+	}
+	t.Fatalf("no command %s", cmd)
+	return ""
+}
+
+// pushX2 releases x-2, an unrelated push from this clone, and returns x-1 as
+// that push shows it.
+func (s *stopped) pushX2(t *testing.T) bead {
+	t.Helper()
+	*s.at = nil
+	if out, err := intent.Release(bg, s.a.env, "x-2", "scope"); err != nil || out.Outcome != intent.OutcomeReleased {
+		t.Fatalf("release x-2: %+v, %v", out, err)
+	}
+	if len(*s.at) == 0 {
+		t.Fatal("nothing pushed")
+	}
+	return (*s.at)[0]
+}
+
+// showsRelease fails t unless n shows run A's release of x-1 --reason scope
+// whole: no assignee, open, bops:hold, no run label, and its bops:released
+// comment.
+func showsRelease(t *testing.T, what string, n bead) {
+	t.Helper()
+	if n.Assignee != "" || n.Status != "open" || !slices.Contains(n.Labels, "bops:hold") || slices.ContainsFunc(n.Labels, func(l string) bool { return strings.HasPrefix(l, "run:") }) {
+		t.Errorf("%s: %+v, want run A's release", what, n)
+	}
+	if !slices.ContainsFunc(n.Comments, func(c string) bool { return strings.HasPrefix(c, "bops:released run=A reason=scope") }) {
+		t.Errorf("%s: comments %q, want the release's bops:released", what, n.Comments)
+	}
+}
+
+// A pending release whose ref is gone shows the bead as it is: sync, the
+// rerun, note and land each settle it, the remote up again, dropping its
+// hold with no holder named, and the release, kept as written, is what each
+// push shows, with no warning. Only sync pushes; the others leave it to the
+// next push. Sync and the rerun answer lost; note and land, on a bead this
+// run gave back, refuse.
+func TestCommandsOnAPendingReleaseWhoseRefIsGone(t *testing.T) {
+	for _, tc := range []struct{ cmd, outcome string }{
+		{"sync", intent.OutcomeLost},
+		{"rerun", intent.OutcomeLost},
+		{"note", intent.OutcomeRefused},
+		{"land", intent.OutcomeRefused},
+	} {
+		t.Run(tc.cmd, func(t *testing.T) {
+			s := stopRelease(t, false)
+			s.refGone(t)
+			before := s.bd.count("update x-1")
+			if got := s.run(t, tc.cmd); got != tc.outcome {
+				t.Fatalf("%s answered %q, want %q", tc.cmd, got, tc.outcome)
+			}
+			if s.holder != nil && (s.holder.Run != "" || s.holder.Actor != "") { // no command names one; sync sets none
+				t.Errorf("%s names holder %+v, want none", tc.cmd, s.holder)
+			}
+			if _, ok := s.a.store.Entry("x-1"); ok {
+				t.Error("hold kept")
+			}
+			// Only sync pushes; the others settle and leave it to the next push.
+			if pushed := len(*s.at) > 0; pushed != (tc.cmd == "sync") {
+				t.Fatalf("%s pushed %d times", tc.cmd, len(*s.at))
+			}
+			for i, n := range *s.at {
+				showsRelease(t, fmt.Sprintf("at %s's push %d", tc.cmd, i), n)
+			}
+			showsRelease(t, "at the next push", s.pushX2(t))
+			if liveSHA(t, s.a, "x-1") != "" {
+				t.Error("ref back")
+			}
+			if warned(*s.ws, "x-1:") || s.bd.count("update x-1") != before {
+				t.Errorf("warnings %q, x-1 written %d times", *s.ws, s.bd.count("update x-1")-before)
+			}
+		})
+	}
+}
+
+// A part-way release whose ref is gone is never published half-done: with no
+// claim to show again, the release is finished (its bops:released comment
+// written) before the push, and no hold is left owing it.
+func TestPushFinishesAPartReleaseWhoseRefIsGone(t *testing.T) {
+	t.Skip("bops-cqqz: a part-way release whose ref is gone is pushed half-done")
+	s := stopRelease(t, true)
+	s.refGone(t)
+	showsRelease(t, "at the push", s.pushX2(t))
+	if e, ok := s.a.store.Entry("x-1"); ok && e.LedgerPending {
+		t.Errorf("hold %+v still owes its display", e)
+	}
+	if liveSHA(t, s.a, "x-1") != "" {
+		t.Error("ref back")
+	}
+}
+
+// Sync, the rerun and note on a part-way release whose ref is gone finish the
+// release rather than drop its hold with the release half written.
+func TestCommandsOnAPartReleaseWhoseRefIsGone(t *testing.T) {
+	t.Skip("bops-cqqz: a part-way release whose ref is gone is pushed half-done")
+	for _, cmd := range []string{"sync", "rerun", "note"} {
+		t.Run(cmd, func(t *testing.T) {
+			s := stopRelease(t, true)
+			s.refGone(t)
+			s.run(t, cmd)
+			n := *s.bd.beads["x-1"]
+			if cmd == "sync" {
+				if len(*s.at) == 0 {
+					t.Fatal("sync pushed nothing")
+				}
+				n = (*s.at)[0]
+			}
+			showsRelease(t, "after "+cmd, n)
+			if _, ok := s.a.store.Entry("x-1"); ok {
+				t.Error("hold kept")
+			}
+			if liveSHA(t, s.a, "x-1") != "" {
+				t.Error("ref back")
+			}
+		})
+	}
+}
+
+// A pending release whose ref another run took and moved to landing: the
+// rerun answers lost, and note and land refuse (this run gave the bead
+// back); each settles the release, showing that landing before it drops the
+// hold, with a warning, and leaves the landing ref as it is.
+func TestCommandsOnAPendingReleaseWithAnotherRunsLanding(t *testing.T) {
+	for _, tc := range []struct{ cmd, outcome string }{
+		{"rerun", intent.OutcomeLost},
+		{"note", intent.OutcomeRefused},
+		{"land", intent.OutcomeRefused},
+	} {
+		t.Run(tc.cmd, func(t *testing.T) {
+			s := stopRelease(t, false)
+			s.landedElsewhere(t)
+			landing := liveSHA(t, s.a, "x-1")
+			if got := s.run(t, tc.cmd); got != tc.outcome {
+				t.Fatalf("%s answered %q, want %q", tc.cmd, got, tc.outcome)
+			}
+			if _, ok := s.a.store.Entry("x-1"); ok {
+				t.Error("hold kept")
+			}
+			// The rerun names the landing's holder; note and land, refused on a
+			// bead this run gave back, name none.
+			if tc.outcome == intent.OutcomeLost && (s.holder == nil || s.holder.Run != "B" || s.holder.Actor != "bob") {
+				t.Errorf("%s names holder %+v, want run B's landing", tc.cmd, s.holder)
+			}
+			if tc.outcome == intent.OutcomeRefused && s.holder != nil {
+				t.Errorf("%s names holder %+v, want none", tc.cmd, s.holder)
+			}
+			showsLanding(t, "after "+tc.cmd, *s.bd.beads["x-1"])
+			if len(*s.at) != 0 {
+				t.Fatalf("%s pushed %d times, want it left to the next push", tc.cmd, len(*s.at))
+			}
+			showsLanding(t, "at the next push", s.pushX2(t))
+			if liveSHA(t, s.a, "x-1") != landing {
+				t.Error("the landing ref was moved or deleted")
+			}
+			if !warned(*s.ws, "x-1: another run took its claim ref") || !warned(*s.ws, "that run's landing") {
+				t.Errorf("warnings = %q", *s.ws)
+			}
+		})
+	}
+}
+
+// A part-way release whose ref another run took and moved to landing: sync,
+// the rerun, note and land answer lost and show that landing before they
+// drop the hold, with a warning, and the landing ref stays.
+func TestCommandsOnAPartReleaseWithAnotherRunsLanding(t *testing.T) {
+	for _, cmd := range []string{"sync", "rerun", "note", "land"} {
+		t.Run(cmd, func(t *testing.T) {
+			s := stopRelease(t, true)
+			s.landedElsewhere(t)
+			landing := liveSHA(t, s.a, "x-1")
+			if got := s.run(t, cmd); got != intent.OutcomeLost {
+				t.Fatalf("%s answered %q, want lost", cmd, got)
+			}
+			if _, ok := s.a.store.Entry("x-1"); ok {
+				t.Error("hold kept")
+			}
+			if cmd != "sync" && (s.holder == nil || s.holder.Run != "B" || s.holder.Actor != "bob") { // sync names no holder
+				t.Errorf("%s names holder %+v, want run B's landing", cmd, s.holder)
+			}
+			showsLanding(t, "after "+cmd, *s.bd.beads["x-1"])
+			// Only sync pushes; the others leave it to the next push.
+			if pushed := len(*s.at) > 0; pushed != (cmd == "sync") {
+				t.Fatalf("%s pushed %d times", cmd, len(*s.at))
+			}
+			for i, n := range *s.at {
+				showsLanding(t, fmt.Sprintf("at %s's push %d", cmd, i), n)
+			}
+			showsLanding(t, "at the next push", s.pushX2(t))
+			if liveSHA(t, s.a, "x-1") != landing {
+				t.Error("the landing ref was moved or deleted")
+			}
+			if !warned(*s.ws, "x-1: another run took its claim ref") || !warned(*s.ws, "that run's landing") {
+				t.Errorf("warnings = %q", *s.ws)
+			}
+		})
+	}
+}
+
+// A note on a bead whose release is pending its push, the ref still its own
+// and the remote still down, fails: it cannot settle the release, so the
+// hold and its ref stay, its push fails and the note writes nothing. The
+// next push that lands publishes the release as written, with no warning,
+// and sync then deletes the ref.
+func TestNoteOnAPendingReleaseStillItsOwnFails(t *testing.T) {
+	s := stopRelease(t, false)
+	sha := liveSHA(t, s.a, "x-1")
+	*s.down = true
+	updates, comments := s.bd.count("update x-1"), s.bd.count("comments add x-1")
+	if out, err := intent.Note(bg, s.a.env, "x-1", "progress"); err == nil || out.Outcome != intent.OutcomeError || !strings.Contains(out.Reason, "a release of x-1 is on this machine's ledger but not on the remote yet") {
+		t.Fatalf("note: %+v, %v; want it failed on the pending release", out, err)
+	}
+	if e, ok := s.a.store.Entry("x-1"); !ok || !e.ReleasePending || e.SHA != sha {
+		t.Fatalf("hold = %+v, %v; want the pending release kept", e, ok)
+	}
+	if liveSHA(t, s.a, "x-1") != sha {
+		t.Fatal("ref moved")
+	}
+	// It tries the push and fails; nothing lands, and the note writes nothing.
+	if len(*s.at) != 0 || s.bd.count("update x-1") != updates || s.bd.count("comments add x-1") != comments {
+		t.Fatalf("note landed %d pushes, wrote x-1 %d times, commented %d times", len(*s.at), s.bd.count("update x-1")-updates, s.bd.count("comments add x-1")-comments)
+	}
+	showsRelease(t, "on this machine's ledger", *s.bd.beads["x-1"])
+	*s.down = false
+	showsRelease(t, "at the push", s.pushX2(t))
+	if warned(*s.ws, "x-1:") {
+		t.Errorf("warnings = %q", *s.ws)
+	}
+	// An unrelated command leaves the hold to sync or the next command on
+	// the bead, which delete the ref.
+	if e, ok := s.a.store.Entry("x-1"); !ok || !e.ReleasePending || liveSHA(t, s.a, "x-1") != sha {
+		t.Fatalf("after the push: hold %+v, %v; want it and its ref kept for sync", e, ok)
+	}
+	if _, err := intent.Sync(bg, s.a.env, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.a.store.Entry("x-1"); ok {
+		t.Error("hold kept after sync")
+	}
+	if liveSHA(t, s.a, "x-1") != "" {
+		t.Error("ref kept after sync")
+	}
 }
