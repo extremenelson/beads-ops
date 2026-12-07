@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -85,6 +86,19 @@ func TestGuardHookDeniesRawClaims(t *testing.T) {
 		// a script fed to a shell on stdin
 		"bash <<'EOF'\nbd reclaim\nEOF":              "Use: bops stale or bops reap (a preview)",
 		"sh -s <<EOF\nbd update bops-1 --claim\nEOF": "Use: bops claim <id>;",
+		// a script another program pipes in, a group reads, or a
+		// substitution builds; a quoted word that looks like a redirect; a
+		// heredoc in backticks; a trailing command after nested heredocs
+		"echo 'bd reclaim' | sh":                                         "Use: bops stale or bops reap (a preview)",
+		"printf '%s\\n' 'bd update bops-1 --claim' | bash":               "Use: bops claim <id>;",
+		"{ sh; } <<EOF\nbd reclaim\nEOF":                                 "Use: bops stale or bops reap (a preview)",
+		"( sh ) <<EOF\nbd reclaim\nEOF":                                  "Use: bops stale or bops reap (a preview)",
+		"cat <<EOF | (cd x && sh)\nbd reclaim\nEOF":                      "Use: bops stale or bops reap (a preview)",
+		"cat <<EOF | tee /dev/null | sh\nbd reclaim\nEOF":                "Use: bops stale or bops reap (a preview)",
+		"bash -c \"$(cat <<'EOF'\nbd reclaim\nEOF\n)\"":                  "Use: bops stale or bops reap (a preview)",
+		"sh -c '2>/dev/null bd reclaim'":                                 "Use: bops stale or bops reap (a preview)",
+		"x=`cat <<'EOF'\nhi\nEOF`\nbd reclaim":                           "Use: bops stale or bops reap (a preview)",
+		nestedHeredocs(20, strings.Repeat("x ", 50000)) + "\nbd reclaim": "Use: bops stale or bops reap (a preview)",
 		// a real reap or gc is a person's (PROCESS §12)
 		"bops reap --dry-run=false --only b-1@r":   "`bops reap --dry-run=false` is a person's to run, not an agent's",
 		"bops gc --dry-run false":                  "`bops gc --dry-run=false` is a person's to run, not an agent's",
@@ -494,4 +508,14 @@ func TestGuardHookStderrIsForBugsOnly(t *testing.T) {
 			t.Errorf("%s: %q", step, got)
 		}
 	}
+}
+
+// nestedHeredocs nests s in levels substitutions, each a bash heredoc
+// whose unquoted body holds the next.
+func nestedHeredocs(levels int, s string) string {
+	for k := levels; k >= 1; k-- {
+		d := fmt.Sprintf("D%d", k)
+		s = "$(bash <<" + d + "\n" + s + "\n" + d + "\n)"
+	}
+	return s
 }

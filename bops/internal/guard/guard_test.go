@@ -334,7 +334,7 @@ func TestCheckBudgetExhaustionAllows(t *testing.T) {
 	for n := 0; n <= len(cmd); n++ {
 		b := &budget{left: n}
 		for _, c := range simpleCommands([]rune(cmd), b) {
-			if h, ok := checkWords(c.words, c.stdin, 0, b); ok {
+			if h, ok := checkWords(c.words, c.redir, c.stdin, nil, 0, b); ok {
 				t.Errorf("budget %d: cut-off %q refused (%+v)", n, c.words, h)
 			}
 		}
@@ -378,9 +378,9 @@ func TestCheckThirdPass(t *testing.T) {
 		"bd reclaim \"`echo " + strings.Repeat("x", 100) + "`\" --help",
 	} {
 		for n := 0; n <= len(cmd); n++ {
-			b := &budget{left: n}
+			b := &budget{left: n, total: minWork}
 			for _, c := range simpleCommands([]rune(cmd), b) {
-				if h, ok := checkWords(c.words, c.stdin, 0, b); ok {
+				if h, ok := checkWords(c.words, c.redir, c.stdin, nil, 0, b); ok {
 					t.Errorf("budget %d: cut-off %q refused (%+v)", n, c.words, h)
 				}
 			}
