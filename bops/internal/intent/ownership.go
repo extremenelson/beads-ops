@@ -3151,6 +3151,13 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 				run, _ := e.owedDoneBy(h.id, h.entry, h.run)
 				out.Warnings = append(out.Warnings, unmatchedWarning(h.id, run))
 			}
+			if shown != "" && shown != "in_progress" && shown != "closed" {
+				// Given back on a bead a person parked, as finishGivenOff
+				// warns: sweep will not close it. Said once, since a retry
+				// finds the display written and shows nothing.
+				run, _ := e.owedDoneBy(h.id, h.entry, h.run)
+				e.addWarning(&out.Warnings, parkedDoneWarning(h.id, shown, settledDoneBy(run)))
+			}
 			if shown != "" { // before h's own drop, as finishGivenOff does
 				dropped, err := e.dropGivenBeside(h)
 				for _, run := range dropped {

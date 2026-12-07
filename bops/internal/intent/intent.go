@@ -724,7 +724,7 @@ func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, cur *
 // command is that release's own repeat, which the warning names as this
 // release.
 func (e *Env) doneOffProgress(ctx context.Context, id string, h runstate.Entry, cur *ledger.Issue, run, op, text string, own bool, warnings *[]string) (bool, *Holder, error) {
-	warn := func() {}
+	warn, armed := func() {}, false
 	if !e.foreignClaim(cur, id, h, run) {
 		if err := e.giveBackShown(ctx, id, h, "", cur, run, "done", op, text, true); err != nil {
 			return false, nil, err
@@ -733,7 +733,7 @@ func (e *Env) doneOffProgress(ctx context.Context, id string, h runstate.Entry, 
 		if own {
 			by = "this release --reason done"
 		}
-		warn = func() { e.addWarning(warnings, parkedDoneWarning(id, cur.Status, by)) }
+		warn, armed = func() { e.addWarning(warnings, parkedDoneWarning(id, cur.Status, by)) }, true
 	} else if e.Store != nil {
 		if err := e.Store.SetLedgerPending(id, false); err != nil {
 			return false, nil, &lock.Error{Code: lock.CodeJournal, Err: err}
@@ -749,10 +749,12 @@ func (e *Env) doneOffProgress(ctx context.Context, id string, h runstate.Entry, 
 		warn()
 		return false, nil, fmt.Errorf("the release --reason done of %s found the bead %s and gave it back on this machine's ledger, which is not on the remote yet; its landing ref is deleted by the next command or bops sync: %w: %w: %w", lock.ShowID(id), lock.Scrub(cur.Status), errReleasePush, errDoneUnfinished, err)
 	}
-	if now, err := e.show(ctx, id); err == nil && now.Status == "closed" {
-		// The push's pull merged in a close made elsewhere: no one need
-		// close it by hand. A failed read keeps the warning.
-		warn = func() {}
+	if armed {
+		if now, err := e.show(ctx, id); err == nil && now.Status == "closed" {
+			// The push's pull merged in a close made elsewhere: no one
+			// need close it by hand. A failed read keeps the warning.
+			warn = func() {}
+		}
 	}
 	res, err := e.Lock.Delete(ctx, id, h.SHA)
 	if err != nil {

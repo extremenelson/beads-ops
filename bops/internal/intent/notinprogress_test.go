@@ -2,12 +2,14 @@ package intent_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/extremenelson/beads-ops/bops/internal/forge"
 	"github.com/extremenelson/beads-ops/bops/internal/intent"
 	"github.com/extremenelson/beads-ops/bops/internal/lock"
 )
@@ -210,7 +212,8 @@ func TestReleaseDoneOnAParkedBeadWithoutARefIsGivenBack(t *testing.T) {
 // With the lock off, sync gives back a done release still owed on a bead
 // set parked or reopened that still shows the hold's claim: its run label
 // and assignee taken off, so the ledger, the only lock, shows no holder and
-// another run's claim of the bead, once open, is not refused.
+// another run's claim of the bead, once open, is not refused. It warns, as
+// finishGivenOff does, that sweep will not close the bead.
 func TestLockOffSyncGivesBackAnOwedReleaseOnAParkedBead(t *testing.T) {
 	for _, status := range parkedStatuses {
 		t.Run(status, func(t *testing.T) {
@@ -222,6 +225,9 @@ func TestLockOffSyncGivesBackAnOwedReleaseOnAParkedBead(t *testing.T) {
 				t.Fatalf("%+v, %v", out, err)
 			}
 			noBeadWarning(t, out.Warnings)
+			if !parkedDoneWarned(out.Warnings, status) {
+				t.Errorf("warnings = %q; want the sweep-will-not-close warning", out.Warnings)
+			}
 			givenBack(t, r.bd, before, "x-1", status, "A")
 			if _, ok := r.store.Entry("x-1"); ok {
 				t.Error("hold not dropped")
@@ -445,8 +451,8 @@ func TestReleaseDonePendingOnAParkedBeadWhosePushFailsDeletesTheRefLater(t *test
 		t.Fatalf("journal = %+v, %v; want the hold kept, delete pending", e, ok)
 	}
 	pushFails = false
-	if out, err := intent.Sync(bg, a.env, false); err != nil {
-		t.Fatalf("%+v, %v", out, err)
+	if out, err := intent.Sync(bg, a.env, false); err != nil || parkedDoneWarned(out.Warnings, "blocked") {
+		t.Fatalf("%+v, %v; want the ref deleted with no second warning", out, err)
 	}
 	if _, ok := a.store.Entry("x-1"); ok {
 		t.Error("hold kept")
@@ -630,6 +636,65 @@ func TestAStrandedDoneReleaseOnAParkedBeadClosedElsewhereDoesNotWarn(t *testing.
 	out, err := intent.Note(bg, a.env, "x-1", "NEXT: more")
 	if err != nil || out == nil || strings.Contains(strings.Join(out.Warnings, "\n"), "close it by hand") {
 		t.Fatalf("%+v, %v; want no close-it-by-hand warning", out, err)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	claimRefDeleted(t, a, "x-1")
+}
+
+// parkingForge reports every ref merged and, asked, parks x-1 first: a
+// person sets it blocked between sweep's list read and its bead lock.
+type parkingForge struct {
+	mergedForge
+	bd *fakeBD
+}
+
+func (f parkingForge) IsMerged(ctx context.Context, ref string) forge.Merged {
+	f.bd.beads["x-1"].Status = "blocked"
+	return f.mergedForge.IsMerged(ctx, ref)
+}
+
+// Sweep, finishing a stranded done release of a bead parked after its list
+// read, gives the bead back and warns that it will not close it, and closes
+// nothing.
+func TestSweepFinishingAStrandedDoneReleaseOnAParkedBeadWarns(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "")()
+	// Landed by this run, so sweep takes the landing ref for its own.
+	bd.beads["x-1"].Metadata = json.RawMessage(`{"bops":{"landed":[{"ref":"https://github.com/o/r/pull/1","sha":"abc1234","run":"` + a.env.Run.ID + `","at":"t"}]}}`)
+	before := len(bd.calls)
+	out, err := intent.Sweep(bg, a.env, parkingForge{bd: bd}, false)
+	if err != nil || len(out.Closed) != 0 || !parkedDoneWarned(out.Warnings, "blocked") {
+		t.Fatalf("%+v, %v; want nothing closed and the sweep-will-not-close warning", out, err)
+	}
+	givenBack(t, bd, before, "x-1", "blocked", "A")
+	claimRefDeleted(t, a, "x-1")
+}
+
+// A failed read after the push keeps the warning: only a close the read
+// shows drops it.
+func TestAStrandedDoneReleaseOnAParkedBeadWhoseReadAfterPushFailsWarns(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "")()
+	bd.beads["x-1"].Status = "blocked"
+	pushed := false
+	bd.fail = func(args []string) error {
+		switch {
+		case args[0] == "dolt" && args[1] == "push":
+			pushed = true
+		case pushed && args[0] == "show":
+			return errors.New("bd show: database is busy")
+		}
+		return nil
+	}
+	out, err := intent.Note(bg, a.env, "x-1", "NEXT: more")
+	if out == nil || !parkedDoneWarned(out.Warnings, "blocked") {
+		t.Fatalf("%+v, %v; want the sweep-will-not-close warning", out, err)
 	}
 	if _, ok := a.store.Entry("x-1"); ok {
 		t.Error("hold kept")
