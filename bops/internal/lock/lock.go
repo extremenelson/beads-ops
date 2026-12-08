@@ -1366,12 +1366,55 @@ func dropTrace2(stderr string) string {
 		if drop[i] == 0 {
 			continue
 		}
-		if drop[i] > 0 {
+		if drop[i] == keepPieces {
+			line = strings.Join(pastCutPieces(line), "\r")
+		} else if drop[i] > 0 {
 			line = strings.TrimSuffix(line[:drop[i]], "\r")
 		}
 		kept = append(kept, line)
 	}
 	return strings.Join(kept, "\n")
+}
+
+// keepPieces marks a traced line past git's cut of which only its
+// pastCutPieces stay.
+const keepPieces = -2
+
+// gitPrinted is s with every control rune but tab as ?, as git prints a
+// message, trimmed.
+func gitPrinted(s string) string {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r != '\t' && unicode.IsControl(r) {
+			return '?'
+		}
+		return r
+	}, s))
+}
+
+// pastCutPieces returns the pieces of line, between carriage returns, that
+// open as git's own text (gitsOwn) or as ssh's refusal of the key
+// (sshDenial): what stays of a traced line past git's cut, which git's own
+// line, printing a return as ?, cannot share with the traced copy's text.
+func pastCutPieces(line string) []string {
+	var pieces []string
+	for _, piece := range strings.Split(line, "\r") {
+		if p := gitPrinted(piece); gitsOwn(p) || sshDenial.MatchString(strings.ToLower(p)) {
+			pieces = append(pieces, piece)
+		}
+	}
+	return pieces
+}
+
+// opensPath reports whether a piece of git's own text opens a quoted path
+// it does not close, so a newline split it and the lines up to its closing
+// quote are the path's, as messages reads them.
+func opensPath(piece string) bool {
+	line := strings.ToLower(gitPrinted(piece))
+	if strings.HasPrefix(line, remoteError) {
+		return false
+	}
+	first := openingQuote(line)
+	return first >= 0 && closingQuote(line, first+1) < 0 && strings.LastIndexByte(line, '\'') <= first
 }
 
 // trace2Echo marks the lines of GIT_TRACE2's error events (trace2Error), with
@@ -1387,32 +1430,18 @@ func dropTrace2(stderr string) string {
 // or the next of the continuation lines git repeats after its own line, even
 // one that opens as git's own lines do. Where git's copy is cut at its buffer
 // (gitReportMax, gitCut), the traced lines past the cut have no copy and count
-// too, but for one with a piece, between carriage returns, that opens as
-// git's own or as ssh's refusal of the key (sshDenial), which stays: a server
-// can write a traced line and make git's copy that long. An event can follow
+// too, but for the pieces of one that open as git's own or as ssh's refusal
+// of the key (pastCutPieces), which stay (keepPieces), with the rest of a
+// quoted path such a piece opens (opensPath), whole: a server can write a
+// traced line and make git's copy that long. An event can follow
 // git's progress line, which a carriage return ends, on its line: it is read
 // from the first return it follows (trace2AfterReturn), as a later one can be
-// the message's own. It returns, for each line, -1 to keep it, or the byte at
-// which its tracing starts (0 for all of it). It reads each line a bounded
+// the message's own. It returns, for each line, -1 to keep it, keepPieces, or
+// the byte at which its tracing starts (0 for all of it). It reads each line a bounded
 // number of times, since a server's lines can open with "error " over ssh.
 func trace2Echo(lines []string) []int {
 	n := len(lines)
-	clean := func(s string) string { // masked as git prints it, then trimmed
-		return strings.TrimSpace(strings.Map(func(r rune) rune {
-			if r != '\t' && unicode.IsControl(r) {
-				return '?'
-			}
-			return r
-		}, s))
-	}
-	staysPastCut := func(line string) bool { // a piece between returns opens as git's own or ssh's refusal
-		for _, piece := range strings.Split(line, "\r") {
-			if p := clean(piece); gitsOwn(p) || sshDenial.MatchString(strings.ToLower(p)) {
-				return true
-			}
-		}
-		return false
-	}
+	clean := gitPrinted
 	drop := make([]int, n)
 	text := make([]string, n)   // as git prints it, to compare
 	cutKey := make([]string, n) // text with a split rune dropped (cutRune)
@@ -1459,9 +1488,9 @@ func trace2Echo(lines []string) []int {
 	}
 	printed := func(from, to int) int { return size[to+1] - size[from] - 1 } // the bytes of lines from to to
 
-	afterOf, k := -1, 0 // the git line after lists the lines after, read up to k
-	var after []int     // the lines after git's line afterOf, not blank
-	var stay []int      // lines past a cut that stay (git's own, ssh's)
+	afterOf, k := -1, 0   // the git line after lists the lines after, read up to k
+	var after []int       // the lines after git's line afterOf, not blank
+	var stay, whole []int // lines past a cut of which git's or ssh's pieces stay, or all, a path's
 	for i := 0; i < n; i++ {
 		if event[i] < 0 {
 			continue
@@ -1478,11 +1507,11 @@ func trace2Echo(lines []string) []int {
 		if afterOf != j {
 			afterOf, k, after = j, j+1, after[:0]
 		}
-		next, cut, x := 0, cutFirst, i+1
-		stay = stay[:0]
+		next, cut, inPath, x := 0, cutFirst, false, i+1
+		stay, whole = stay[:0], whole[:0]
 		for ; x < j; x++ {
 			if event[x] >= 0 && eventMsg[x] == msg {
-				next, cut = 0, cutFirst // another target's event: its continuation lines follow
+				next, cut, inPath = 0, cutFirst, false // another target's event: its continuation lines follow
 				continue
 			}
 			if _, kept := untraced(text[x]); text[x] == "" || !kept {
@@ -1502,14 +1531,22 @@ func trace2Echo(lines []string) []int {
 				if next > 0 {
 					last = after[next-1]
 				}
-				if p := printed(j, last); p != gitReportMax-1 && p != gitReportMax && (next == len(after) || printed(j, after[next]) != gitReportMax || !gitCut(cutKey[after[next]], text[x])) {
+				// x is the line git's copy cut short, which is the traced copy's.
+				inCut := next < len(after) && printed(j, after[next]) == gitReportMax && gitCut(cutKey[after[next]], text[x])
+				if p := printed(j, last); p != gitReportMax-1 && p != gitReportMax && !inCut {
 					break
 				}
-				cut = true
+				if cut = true; inCut {
+					continue
+				}
 			}
 			// Past the end of git's cut copy.
-			if staysPastCut(lines[x]) {
+			if inPath {
+				whole = append(whole, x)
+				inPath = closingQuote(strings.ToLower(text[x]), 0) < 0
+			} else if pieces := pastCutPieces(lines[x]); pieces != nil {
 				stay = append(stay, x)
+				inPath = opensPath(pieces[len(pieces)-1])
 			}
 		}
 		if x < j {
@@ -1524,6 +1561,9 @@ func trace2Echo(lines []string) []int {
 			}
 		}
 		for _, x := range stay {
+			drop[x] = keepPieces
+		}
+		for _, x := range whole {
 			drop[x] = -1
 		}
 		i = j

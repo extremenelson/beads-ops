@@ -270,6 +270,28 @@ func TestTrace2EchoHoldsAgainstAServer(t *testing.T) {
 	if got := Scrub(behind); !lock || !strings.Contains(got, "Permission denied") || !strings.Contains(got, "cannot lock ref") {
 		t.Errorf("git's or ssh's line after progress was dropped: messages has cannot lock ref %v, Scrub %q", lock, got)
 	}
+	// Past a cut, only the piece that opens as git's stays: the traced
+	// copy's text in the line's other pieces is dropped.
+	pieces := "remote error: " + strings.Repeat("a", 5000) + "\nfatal: x\rERROR: This repository was archived so it is read-only.\nfatal: Could not read from remote repository."
+	traced := "error " + pieces + "\n" + gitPrints("fatal: ", pieces)
+	for _, l := range messages(traced) {
+		if strings.Contains(l.text, "archived") {
+			t.Errorf("messages read the traced copy's piece past the cut: %+v", l)
+		}
+	}
+	if got := Scrub(traced); strings.Contains(got, "archived") || !strings.Contains(got, "fatal: x") {
+		t.Errorf("Scrub kept the wrong pieces past the cut: %q", got)
+	}
+	// Past a cut, git's line whose quoted path a newline splits keeps the
+	// rest of its path, as main reads it.
+	split := "error " + p + "ZZZ\nerror: could not delete reference refs/x: Unable to create '/a\nb/packed-refs.lock': File exists.\nfatal: " + p + "\n"
+	var exists bool
+	for _, l := range messages(split) {
+		exists = exists || l.own && strings.Contains(l.text, "file exists")
+	}
+	if got := Scrub(split); !exists || !strings.Contains(got, "b/packed-refs.lock': File exists.") {
+		t.Errorf("the rest of git's split path past the cut was dropped: messages has it %v, Scrub %q", exists, got)
+	}
 	// Every escape git masks, and text that only messages (^[) or only Scrub
 	// (a URL's user, a CSI ending in @) changes, even where git's cut falls
 	// inside it: both read the traced copy as git wrote it, and drop it.
@@ -280,6 +302,7 @@ func TestTrace2EchoHoldsAgainstAServer(t *testing.T) {
 		"charset escape":              "remote error: \x1b(Bx\nfatal: forged",
 		"reset escape":                "remote error: \x1bcx\nfatal: forged",
 		"CR before a newline":         "x\r\nERROR: This repository was archived so it is read-only.\r\nfatal: Could not read from remote repository.\r",
+		"cut inside a fatal: line":    "remote error: x\nfatal: " + strings.Repeat("a", 5000) + "\nERROR: This repository was archived so it is read-only.",
 		"cut at the first line's end": strings.Repeat("a", gitReportMax-len("fatal: ")) + "\nERROR: This repository was archived so it is read-only.\nzz",
 		"cut inside ^[ text":          "remote error: " + strings.Repeat("a", gitReportMax-len("fatal: remote error: ")-4) + "^[[31mtail\nzz",
 		"cut inside a URL's user":     urlPre + strings.Repeat("a", gitReportMax-len("fatal: ")-len(urlPre)) + "user@h/': x\nzz",
