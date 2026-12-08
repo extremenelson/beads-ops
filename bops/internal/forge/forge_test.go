@@ -504,16 +504,50 @@ func TestExecDoesNotWaitOnAChildHoldingOutput(t *testing.T) {
 }
 
 // Exec asks a cancelled command to stop with SIGTERM, which it can handle,
-// rather than killing it outright.
+// rather than killing it outright. It cancels only once the script has
+// created ready, after setting its trap: a cancel timed from the start races
+// the trap on a loaded machine. The paths reach the script through its
+// environment, not its text, so a temp path holding a quote or $ cannot break it.
 func TestExecSendsSIGTERMWhenCancelled(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("SIGTERM is POSIX; Windows kills the command")
 	}
-	mark := filepath.Join(t.TempDir(), "term")
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	dir := t.TempDir()
+	mark, ready := filepath.Join(dir, "term"), filepath.Join(dir, "ready")
+	t.Setenv("FORGE_TEST_MARK", mark)
+	t.Setenv("FORGE_TEST_READY", ready)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if _, err := Exec(ctx, "sh", "-c", `trap 'echo term > "`+mark+`"; exit 143' TERM
-while :; do sleep 0.05; done`); err == nil {
+	done := make(chan error, 1)
+	go func() {
+		_, err := Exec(ctx, "sh", "-c", `trap 'echo term > "$FORGE_TEST_MARK"; exit 143' TERM
+: > "$FORGE_TEST_READY"
+while :; do sleep 0.05; done`)
+		done <- err
+	}()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	wait := 30 * time.Second
+	if d, ok := t.Deadline(); ok {
+		wait = min(wait, time.Until(d)/2)
+	}
+	timeout := time.After(wait)
+	for {
+		select {
+		case err := <-done:
+			t.Fatalf("the command exited before it was ready: %v", err)
+		case <-timeout:
+			cancel()
+			<-done
+			t.Fatal("the command never became ready")
+		case <-tick.C:
+		}
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+	}
+	cancel()
+	if err := <-done; err == nil {
 		t.Fatal("a cancelled command returned no error")
 	}
 	if b, err := os.ReadFile(mark); err != nil || string(b) != "term\n" {
