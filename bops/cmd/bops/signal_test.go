@@ -108,8 +108,13 @@ func TestSIGTERMMidFetchLeavesNoRefLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	mark, pidFile := filepath.Join(hooks, "prepared"), filepath.Join(hooks, "pid")
+	// The paths reach the hook through bops's and git's inherited
+	// environment, not its text, so a temp directory holding ' or $ cannot
+	// break the hook.
+	t.Setenv("BOPS_TEST_HOOK_PID", pidFile)
+	t.Setenv("BOPS_TEST_HOOK_MARK", mark)
 	hook := "#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\ngrep -q refs/bops/seen/ || exit 0\n" +
-		"exec >/dev/null 2>&1 </dev/null\necho $$ > '" + pidFile + "'\n: > '" + mark + "'\nexec sleep 30\n"
+		"exec >/dev/null 2>&1 </dev/null\necho $$ > \"$BOPS_TEST_HOOK_PID\"\n: > \"$BOPS_TEST_HOOK_MARK\"\nexec sleep 30\n"
 	if err := os.WriteFile(filepath.Join(hooks, "reference-transaction"), []byte(hook), 0o755); err != nil {
 		t.Fatal(err)
 	}
