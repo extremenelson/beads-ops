@@ -348,6 +348,33 @@ func TestNextAvoidConflictsRetriesAContendedFetch(t *testing.T) {
 	}
 }
 
+// A claim-ref fetch that met a concurrent fetch --prune's packed-refs lock, or
+// the reftable backend's lock, is retried too, not read as a remote failure
+// that fails the screen closed at once; a second collision fails it closed.
+func TestNextAvoidConflictsRetriesAFetchThatMetARefStoreLock(t *testing.T) {
+	for name, stderr := range map[string]string{
+		"packed-refs": "error: could not delete reference refs/bops/seen/x-9: Unable to create '/w/.git/packed-refs.lock': File exists.\n\n" +
+			"Another git process seems to be running in this repository, or the lock file may be stale",
+		"reftable": "error: reftable: transaction prepare: data is locked",
+	} {
+		t.Run(name, func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			b := client(t, remote, "B", bd)
+			bd.ready = touchRows([]string{"x-2", "bops/"})
+			b.git.fetchLock, b.git.lockStderr = 1, stderr
+			out, err := intent.Next(bg, b.env, intent.NextOpts{N: 10, AvoidConflicts: true})
+			if err != nil || out.ScreenDown || !slices.Equal(workable(out), []string{"x-2"}) || len(out.Warnings) != 0 {
+				t.Fatalf("one collision: %+v, %v", out, err)
+			}
+			b.git.fetchLock = 2
+			out, err = intent.Next(bg, b.env, intent.NextOpts{N: 10, AvoidConflicts: true})
+			if err != nil || !out.ScreenDown || len(workable(out)) != 0 {
+				t.Fatalf("two collisions: %+v, %v", out, err)
+			}
+		})
+	}
+}
+
 // A screen that fails closed because the command ran out of time is the
 // command's error, not screen_down.
 func TestNextAvoidConflictsCancelledIsNoScreenDown(t *testing.T) {
