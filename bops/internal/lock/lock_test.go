@@ -1431,6 +1431,15 @@ func TestFailureReadsARealRetryAfter(t *testing.T) {
 	}
 }
 
+// fakeSSH has git run script as its ssh command. Git runs GIT_SSH_COMMAND
+// through the shell, so the path goes in the environment and the command
+// expands it quoted: a temp dir holding a quote or a $ stays one word.
+func fakeSSH(t *testing.T, script string) {
+	t.Helper()
+	t.Setenv("BOPS_TEST_SSH", script)
+	t.Setenv("GIT_SSH_COMMAND", `"$BOPS_TEST_SSH"`)
+}
+
 // Real git over an ssh command that writes what a server wrote before git
 // started (captured from gitolite and an sshd banner) and exits: the server's
 // lines reach stderr with no remote: prefix, beside git's own.
@@ -1459,10 +1468,11 @@ func TestFailureClassifiesRealGitSSHServerLines(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := os.WriteFile(script, []byte("#!/bin/sh\ncat '"+filepath.Join(dir, "stderr.txt")+"' >&2\ncat '"+filepath.Join(dir, "stdout.txt")+"'\nexit 1\n"), 0o700); err != nil {
+			if err := os.WriteFile(script, []byte("#!/bin/sh\ncat \"$BOPS_TEST_DIR/stderr.txt\" >&2\ncat \"$BOPS_TEST_DIR/stdout.txt\"\nexit 1\n"), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			t.Setenv("GIT_SSH_COMMAND", script)
+			fakeSSH(t, script)
+			t.Setenv("BOPS_TEST_DIR", dir)
 			repo := filepath.Join(dir, "repo")
 			sh(t, dir, "init", "-q", repo)
 			sh(t, repo, "remote", "add", "origin", "git@h:o/r.git")
@@ -1500,13 +1510,14 @@ func TestFailureReadsARealTracedSSHRefusal(t *testing.T) {
 			sh(t, repo, "remote", "add", "origin", "git@h:o/r.git")
 			body := "#!/bin/sh\necho '" + refusal + "' >&2\n"
 			if env != nil {
-				body += "git ls-remote '" + repo + "' >/dev/null\n"
+				body += "git ls-remote \"$BOPS_TEST_REPO\" >/dev/null\n"
 			}
 			script := filepath.Join(dir, "fake-ssh")
 			if err := os.WriteFile(script, []byte(body+"exit 1\n"), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			t.Setenv("GIT_SSH_COMMAND", script)
+			fakeSSH(t, script)
+			t.Setenv("BOPS_TEST_REPO", repo)
 			for _, k := range env {
 				t.Setenv(k, "1")
 			}
@@ -1571,11 +1582,13 @@ func TestFailureClassifiesRealGitSSHForgeRefusals(t *testing.T) {
 				refuse = "*git-receive-pack*"
 			}
 			script := filepath.Join(dir, "fake-ssh")
-			body := "#!/bin/sh\ncase \"$*\" in\n" + refuse + ") cat '" + text + "' >&2; exit 1;;\nesac\nexec git upload-pack '" + r + "'\n"
+			body := "#!/bin/sh\ncase \"$*\" in\n" + refuse + ") cat \"$BOPS_TEST_TEXT\" >&2; exit 1;;\nesac\nexec git upload-pack \"$BOPS_TEST_REPO\"\n"
 			if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			t.Setenv("GIT_SSH_COMMAND", script)
+			fakeSSH(t, script)
+			t.Setenv("BOPS_TEST_TEXT", text)
+			t.Setenv("BOPS_TEST_REPO", r)
 			sh(t, a.dir, "remote", "set-url", "origin", "git@h:o/r.git")
 
 			res, err := a.lock.Acquire(ctx, "x-1")
@@ -1626,9 +1639,10 @@ func TestFailureReadsColouredSideband(t *testing.T) {
 				t.Fatal(err)
 			}
 			hook := filepath.Join(r, "hooks", "pre-receive")
-			if err := os.WriteFile(hook, []byte("#!/bin/sh\ncat '"+text+"' >&2\nexit 1\n"), 0o755); err != nil {
+			if err := os.WriteFile(hook, []byte("#!/bin/sh\ncat \"$BOPS_TEST_TEXT\" >&2\nexit 1\n"), 0o755); err != nil {
 				t.Fatal(err)
 			}
+			t.Setenv("BOPS_TEST_TEXT", text) // the hook inherits the push's environment
 			// A leased replace the hook refuses leaves the ref as it was, so its
 			// stderr is classified; a create the hook refuses is lock_unsupported
 			// unless a remote: line names a forge's reason.
@@ -1849,9 +1863,10 @@ func TestFailureKeepsAServersControlSequencesOutOfTheError(t *testing.T) {
 				t.Fatal(err)
 			}
 			hook := filepath.Join(r, "hooks", "pre-receive")
-			if err := os.WriteFile(hook, []byte("#!/bin/sh\ncat '"+text+"' >&2\nexit 1\n"), 0o755); err != nil {
+			if err := os.WriteFile(hook, []byte("#!/bin/sh\ncat \"$BOPS_TEST_TEXT\" >&2\nexit 1\n"), 0o755); err != nil {
 				t.Fatal(err)
 			}
+			t.Setenv("BOPS_TEST_TEXT", text) // the hook inherits the push's environment
 			_, err := a.lock.Replace(ctx, "x-1", held, StateHeld)
 			if err == nil {
 				t.Fatal("the hook's refusal was not an error")
@@ -1891,9 +1906,12 @@ func TestFailureReadsAPathANewlineSplit(t *testing.T) {
 	} {
 		dir := t.TempDir()
 		sh(t, dir, "init", "-q")
+		// A local path stays relative to dir, where git runs, so git's
+		// message holds no temp path, whose quotes would end git's quote;
+		// ./ keeps git from reading the colon as an ssh host's.
 		url := path
 		if !strings.Contains(path, "://") {
-			url = filepath.Join(dir, path)
+			url = "./" + path
 		}
 		sh(t, dir, "remote", "add", "origin", url)
 		l := &Lock{Git: Exec{Dir: dir}}
