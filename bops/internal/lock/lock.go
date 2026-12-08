@@ -909,15 +909,22 @@ type stderrLine struct {
 // with ("remote: "). After a line naming the URL unquoted (bareURL), every line
 // up to git's next is the URL. A server's line is read whatever its quotes.
 // Git's tracing (GIT_TRACE, GIT_TRACE_PACKET, GIT_TRACE_CURL, and GIT_TRACE2's
-// timed formats) is neither git's message nor the server's, so its lines are
-// dropped as Scrub drops them (untraced), and the lines around them read as
-// they do untraced. Only a server's line is cut where tracing starts mid-line:
-// on git's own line, or a line of a path a newline split, the match may sit
-// inside git's quoted URL or path, and a cut there would leave the quote open.
+// normal, brief, perf and event forms) is neither git's message nor the
+// server's, so its lines, and the continuation lines of a traced error
+// (trace2Echo), are dropped as Scrub drops them (untraced), and the lines
+// around them read as they do untraced. Only a server's line is cut where
+// tracing starts mid-line: on git's own line, or a line of a path a newline
+// split, the match may sit inside git's quoted URL or path, and a cut there
+// would leave the quote open.
 func messages(stderr string) []stderrLine {
 	var out []stderrLine
 	inPath, inURL := false, false // inside a quoted path, or an unquoted URL, a newline split
-	for _, raw := range stderrLines(stderr) {
+	lines := stderrLines(stderr)
+	echo := trace2Echo(lines)
+	for i, raw := range lines {
+		if echo[i] {
+			continue
+		}
 		if !inPath { // a line inside git's quoted path is the path's, whatever it holds
 			cut, ok := untraced(raw)
 			if !ok {
@@ -1264,12 +1271,107 @@ var queryToken = regexp.MustCompile(`(?i)([?&](?:access_token|refresh_token|id_t
 // header and body; git redacts only Authorization, Proxy-Authorization and
 // Cookie request headers, not a Set-Cookie response header, which carries a
 // forge's session cookie. It is cut where it starts, also mid-line, where an
-// error that put git's raw stderr after its own text holds it. traceBare is a
-// bare GIT_TRACE or GIT_TRACE_PACKET line, dropped whole.
+// error that put git's raw stderr after its own text holds it. A
+// GIT_TRACE2_EVENT line, JSON that opens `{"event":"<name>","sid":"`, is cut
+// the same way. traceBare is a bare GIT_TRACE or GIT_TRACE_PACKET line, or a
+// line of GIT_TRACE2's normal target in its brief form (GIT_TRACE2_BRIEF),
+// which drops the time and source, dropped whole: "version 2.56.1", "start git
+// ls-remote origin", "cmd_name ls-remote (ls-remote)", "def_param
+// scope:command core.x=<value>", "child_start[1] ...", "exit elapsed:0.008109
+// code:128" and the rest of that target's events but its error, which
+// trace2Echo reads, and its printf, which has no shape. A line of the perf
+// target in its brief form (GIT_TRACE2_PERF_BRIEF), "d0 | main  | version |
+// ...", is dropped whole too.
 var (
-	traceCut  = regexp.MustCompile(`\d\d:\d\d:\d\d\.\d{6} +[\w./-]+\.c:\d+ |== Info: |(?:=> Send|<= Recv) (?:header|data|SSL data)[:,]`)
-	traceBare = regexp.MustCompile(`^\s*(?:trace|packet): `)
+	traceCut  = regexp.MustCompile(`\d\d:\d\d:\d\d\.\d{6} +[\w./-]+\.c:\d+ |== Info: |(?:=> Send|<= Recv) (?:header|data|SSL data)[:,]|\{"event":"\w+","sid":"`)
+	traceBare = regexp.MustCompile(`^\s*(?:(?:trace|packet): |version \d+\.\d+\S*$|start \S*git\b|cmd_(?:path|ancestry|name|mode) |alias \S+ -> |def_param (?:scope:\S+ )?\S+=|worktree (?:/|[A-Za-z]:)|(?:child_(?:start|exit|ready)|exec(?:_result)?)\[\d+\]|(?:at)?exit elapsed:\d|signal elapsed:\d|d\d+ \| [^|]*\| \w+ +\|)`)
 )
+
+// trace2Error is GIT_TRACE2's error event, as its normal target writes it
+// timed ("07:35:09.809558 usage.c:73   error <msg>") and brief ("error <msg>"),
+// and as its perf target does, timed or brief ("... usage.c:73   | d0 | main
+// | error   | | | | | <msg>", "d0 | main  | error | | | | | <msg>"), with the
+// first line of git's message.
+var trace2Error = regexp.MustCompile(`^(?:(?:\d\d:\d\d:\d\d\.\d{6} +[\w./-]+\.c:\d+ +)?\|?\s*d\d+\s*\|[^|]*\|\s*error +\|(?:[^|]*\|){4} ?|\d\d:\d\d:\d\d\.\d{6} +[\w./-]+\.c:\d+ +error |error )(.*)$`)
+
+// trace2Echo marks the lines of GIT_TRACE2's error events (trace2Error), with
+// the blank and continuation lines of their message ("Please make sure you
+// have the correct access rights"), which trace2 writes unprefixed. Git
+// traces an error just before it prints it, once for each target, so a line
+// counts only where git's own line for the same message ("fatal: <msg>" or
+// "error: <msg>") is the next of git's, and every line between is blank,
+// tracing (untraced), another target's error event for it, or the next of
+// the continuation lines git repeats after its own line. Lines are compared
+// with control runes but tab as ?, as git prints a message and trace2 does
+// not. It reads each line a bounded number of times, since a server's lines
+// can open with "error " over ssh.
+func trace2Echo(lines []string) []bool {
+	n := len(lines)
+	echo := make([]bool, n)
+	text := make([]string, n)
+	for i, line := range lines {
+		text[i] = strings.Map(func(r rune) rune {
+			if r != '\t' && unicode.IsControl(r) {
+				return '?'
+			}
+			return r
+		}, strings.TrimSpace(line))
+	}
+	nextOwn := make([]int, n+1) // the index of git's next own line from i on, or n
+	nextOwn[n] = n
+	for i := n - 1; i >= 0; i-- {
+		if nextOwn[i] = nextOwn[i+1]; gitsOwn(text[i]) {
+			nextOwn[i] = i
+		}
+	}
+	afterOf, k := -1, 0 // the git line after lists the lines after, read up to k
+	var after []int     // the lines after git's line afterOf, not blank
+	for i := 0; i < n; i++ {
+		m := trace2Error.FindStringSubmatch(text[i])
+		if m == nil {
+			continue
+		}
+		msg := strings.TrimSpace(m[1])
+		j := nextOwn[i+1]
+		if j == n || text[j] != "fatal: "+msg && text[j] != "error: "+msg {
+			continue
+		}
+		if afterOf != j {
+			afterOf, k, after = j, j+1, after[:0]
+		}
+		next, x := 0, i+1
+		for ; x < j; x++ {
+			if m := trace2Error.FindStringSubmatch(text[x]); m != nil && strings.TrimSpace(m[1]) == msg {
+				next = 0 // another target's event: its continuation lines follow
+				continue
+			}
+			if _, kept := untraced(text[x]); text[x] == "" || !kept {
+				continue
+			}
+			for ; next >= len(after) && k < n; k++ {
+				if text[k] != "" {
+					after = append(after, k)
+				}
+			}
+			if next < len(after) && text[x] == text[after[next]] {
+				next++
+				continue
+			}
+			break
+		}
+		if x < j {
+			// Every event for msg from here to x reaches x as this one did, at
+			// the same continuation line, and fails there too.
+			i = x - 1
+			continue
+		}
+		for x := i; x < j; x++ {
+			echo[x] = true
+		}
+		i = j
+	}
+	return echo
+}
 
 // untraced returns line without git's tracing (traceCut, traceBare), and
 // whether any of it is left to keep.
@@ -1298,9 +1400,9 @@ var secretHeader = regexp.MustCompile(func() string {
 // parameter queryToken names, written as ***), drops terminal control
 // sequences (controlSeq), which a server can send, turns a carriage return
 // into a line break, so later text cannot overwrite earlier, drops git's
-// tracing (traceCut, traceBare), writes the value of an Authorization,
-// Proxy-Authorization, Cookie, Set-Cookie, Private-Token or Job-Token header
-// anywhere else as ***, and writes every other control rune, and every rune
+// tracing (traceCut, traceBare, trace2Echo), writes the value of an
+// Authorization, Proxy-Authorization, Cookie, Set-Cookie, Private-Token or
+// Job-Token header anywhere else as ***, and writes every other control rune, and every rune
 // that hides or reorders text (HidesText), as ?, keeping line breaks and
 // tabs. Credentials are removed before the sequences and again after, as
 // removing one can join a URL split by it; a sequence leaves any @ it held,
@@ -1314,8 +1416,12 @@ func Scrub(s string) string {
 	})
 	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
 	lines := strings.Split(s, "\n")
-	kept := lines[:0]
-	for _, line := range lines {
+	echo := trace2Echo(lines)
+	var kept []string
+	for i, line := range lines {
+		if echo[i] {
+			continue
+		}
 		if line, ok := untraced(line); ok {
 			kept = append(kept, line)
 		}
