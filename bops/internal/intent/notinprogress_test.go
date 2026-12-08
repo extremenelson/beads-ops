@@ -1,11 +1,15 @@
 package intent_test
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/extremenelson/beads-ops/bops/internal/forge"
 	"github.com/extremenelson/beads-ops/bops/internal/intent"
 	"github.com/extremenelson/beads-ops/bops/internal/lock"
 )
@@ -43,7 +47,8 @@ func givenBack(t *testing.T, bd *fakeBD, before int, id, status, run string) {
 // parked after the release, gets no done display: bops:landing there is a
 // label sweep (in-progress beads only) would never take off. sync gives the
 // hold back (the claim taken off, the release's comment written, the status
-// left) and deletes the landing ref, which no landing shows any more.
+// left), deletes the landing ref, which no landing shows any more, and warns
+// that sweep will not close the bead.
 func TestReleaseDonePendingOnAParkedBeadWritesNoDisplay(t *testing.T) {
 	for _, status := range parkedStatuses {
 		t.Run(status, func(t *testing.T) {
@@ -54,8 +59,8 @@ func TestReleaseDonePendingOnAParkedBeadWritesNoDisplay(t *testing.T) {
 			bd.beads["x-1"].Status = status
 			before := len(bd.calls)
 			out, err := intent.Sync(bg, a.env, false)
-			if err != nil || len(out.LostClaims) != 0 || strings.Contains(strings.Join(out.Warnings, "\n"), "x-1") {
-				t.Fatalf("%+v, %v", out, err)
+			if err != nil || len(out.LostClaims) != 0 || len(out.Warnings) != 1 || !parkedDoneWarned(out.Warnings, status) {
+				t.Fatalf("%+v, %v; want only the sweep-will-not-close warning", out, err)
 			}
 			if _, ok := a.store.Entry("x-1"); ok {
 				t.Error("hold kept")
@@ -76,8 +81,8 @@ func TestReleaseDonePendingOnAParkedBeadIsReplayedByItsRepeat(t *testing.T) {
 	bd.beads["x-1"].Status = "blocked"
 	before := len(bd.calls)
 	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "done", "shipped")
-	if err != nil || out.Outcome != intent.OutcomeReleased || !out.Replayed || out.SavedTo != "" {
-		t.Fatalf("%+v, %v; want it replayed", out, err)
+	if err != nil || out.Outcome != intent.OutcomeReleased || !out.Replayed || out.SavedTo != "" || !parkedDoneWarnedBy(out.Warnings, "blocked", "this release --reason done") {
+		t.Fatalf("%+v, %v; want it replayed, with the sweep-will-not-close warning", out, err)
 	}
 	givenBack(t, bd, before, "x-1", "blocked", "A")
 	if c := bd.beads["x-1"].Comments; !strings.HasSuffix(c[len(c)-1], "op="+out.OpID+"\nshipped") {
@@ -207,7 +212,8 @@ func TestReleaseDoneOnAParkedBeadWithoutARefIsGivenBack(t *testing.T) {
 // With the lock off, sync gives back a done release still owed on a bead
 // set parked or reopened that still shows the hold's claim: its run label
 // and assignee taken off, so the ledger, the only lock, shows no holder and
-// another run's claim of the bead, once open, is not refused.
+// another run's claim of the bead, once open, is not refused. It warns, as
+// finishGivenOff does, that sweep will not close the bead.
 func TestLockOffSyncGivesBackAnOwedReleaseOnAParkedBead(t *testing.T) {
 	for _, status := range parkedStatuses {
 		t.Run(status, func(t *testing.T) {
@@ -219,6 +225,9 @@ func TestLockOffSyncGivesBackAnOwedReleaseOnAParkedBead(t *testing.T) {
 				t.Fatalf("%+v, %v", out, err)
 			}
 			noBeadWarning(t, out.Warnings)
+			if !parkedDoneWarned(out.Warnings, status) {
+				t.Errorf("warnings = %q; want the sweep-will-not-close warning", out.Warnings)
+			}
 			givenBack(t, r.bd, before, "x-1", status, "A")
 			if _, ok := r.store.Entry("x-1"); ok {
 				t.Error("hold not dropped")
@@ -434,7 +443,7 @@ func TestReleaseDonePendingOnAParkedBeadWhosePushFailsDeletesTheRefLater(t *test
 	}
 	before := len(bd.calls)
 	// sync's own push fails too, so it errs; the hold's warning says why.
-	if out, _ := intent.Sync(bg, a.env, false); out == nil || !strings.Contains(strings.Join(out.Warnings, "\n"), "x-1") {
+	if out, _ := intent.Sync(bg, a.env, false); out == nil || !parkedDoneWarned(out.Warnings, "blocked") {
 		t.Fatalf("%+v; want a warning", out)
 	}
 	givenBack(t, bd, before, "x-1", "blocked", "A")
@@ -442,12 +451,253 @@ func TestReleaseDonePendingOnAParkedBeadWhosePushFailsDeletesTheRefLater(t *test
 		t.Fatalf("journal = %+v, %v; want the hold kept, delete pending", e, ok)
 	}
 	pushFails = false
-	if out, err := intent.Sync(bg, a.env, false); err != nil {
-		t.Fatalf("%+v, %v", out, err)
+	if out, err := intent.Sync(bg, a.env, false); err != nil || parkedDoneWarned(out.Warnings, "blocked") {
+		t.Fatalf("%+v, %v; want the ref deleted with no second warning", out, err)
 	}
 	if _, ok := a.store.Entry("x-1"); ok {
 		t.Error("hold kept")
 	}
 	claimRefDeleted(t, a, "x-1")
 	givenBack(t, bd, before, "x-1", "blocked", "A")
+}
+
+// Whichever command finishes a done release stranded on a bead a person
+// parked meanwhile (doneOffProgress) says, as a first done release of a
+// parked bead does, that sweep will not close the bead: it got no
+// bops:landing, and its landing ref is deleted.
+func TestAStrandedDoneReleaseFinishedOnAParkedBeadWarns(t *testing.T) {
+	cmds := map[string]func(a *rig) ([]string, error){
+		"note": func(a *rig) ([]string, error) {
+			out, err := intent.Note(bg, a.env, "x-1", "NEXT: more")
+			return warningsOf(out, err, func() []string { return out.Warnings })
+		},
+		"renew": func(a *rig) ([]string, error) {
+			out, err := intent.Renew(bg, a.env, []string{"x-1"})
+			return warningsOf(out, err, func() []string { return out.Warnings })
+		},
+		"claim": func(a *rig) ([]string, error) {
+			out, err := intent.Claim(bg, a.env, "x-1", false)
+			return warningsOf(out, err, func() []string { return out.Warnings })
+		},
+		"land": func(a *rig) ([]string, error) {
+			out, err := intent.Land(bg, a.env, "x-1", intent.LandOpts{Ref: prRef, SHA: prSHA})
+			return warningsOf(out, err, func() []string { return out.Warnings })
+		},
+		"release": func(a *rig) ([]string, error) {
+			out, err := intent.Release(bg, a.env, "x-1", "scope")
+			return warningsOf(out, err, func() []string { return out.Warnings })
+		},
+		"sync": func(a *rig) ([]string, error) {
+			out, err := intent.Sync(bg, a.env, false)
+			return warningsOf(out, err, func() []string { return out.Warnings })
+		},
+	}
+	for name, run := range cmds {
+		t.Run(name, func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			doneDisplayFails(t, a, bd, "")()
+			bd.beads["x-1"].Status = "blocked"
+			before := len(bd.calls)
+			ws, err := run(a)
+			if err != nil {
+				t.Fatalf("%v; warnings %q", err, ws)
+			}
+			if !parkedDoneWarned(ws, "blocked") {
+				t.Errorf("warnings = %q; want the sweep-will-not-close warning", ws)
+			}
+			givenBack(t, bd, before, "x-1", "blocked", "A")
+			claimRefDeleted(t, a, "x-1")
+		})
+	}
+}
+
+// warningsOf is a command's warnings, or none for a nil result.
+func warningsOf[T any](out *T, err error, ws func() []string) ([]string, error) {
+	if out == nil {
+		return nil, err
+	}
+	return ws(), err
+}
+
+// parkedDoneWarned reports whether ws says x-1, set status, will not be
+// closed by sweep and is for a person to close, naming run A's release as
+// one this command finished.
+func parkedDoneWarned(ws []string, status string) bool {
+	return parkedDoneWarnedBy(ws, status, "the release --reason done by run A, which this command finished")
+}
+
+// parkedDoneWarnedBy is parkedDoneWarned naming the release as by.
+func parkedDoneWarnedBy(ws []string, status, by string) bool {
+	return slices.ContainsFunc(ws, func(w string) bool {
+		return strings.HasPrefix(w, "x-1 was set "+status+" on the ledger before "+by+", so it got no bops:landing") &&
+			strings.Contains(w, "will not be closed when its merge request merges: close it by hand once it does")
+	})
+}
+
+// A finished done release whose landing ref delete fails still warns, once:
+// the hold is kept delete pending, and the next sync deletes the ref
+// without saying it again.
+func TestAStrandedDoneReleaseOnAParkedBeadWhoseRefDeleteFailsWarnsOnce(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "")()
+	bd.beads["x-1"].Status = "blocked"
+	before := len(bd.calls)
+	a.env.Lock.Git = &deleteFails{Git: a.git}
+	out, _ := intent.Note(bg, a.env, "x-1", "NEXT: more")
+	if out == nil || !parkedDoneWarned(out.Warnings, "blocked") {
+		t.Fatalf("%+v; want the sweep-will-not-close warning", out)
+	}
+	if e, ok := a.store.Entry("x-1"); !ok || !e.DeletePending {
+		t.Fatalf("journal = %+v, %v; want the hold kept, delete pending", e, ok)
+	}
+	a.env.Lock.Git = a.git
+	sout, err := intent.Sync(bg, a.env, false)
+	if err != nil || parkedDoneWarned(sout.Warnings, "blocked") {
+		t.Fatalf("%+v, %v; want the ref deleted with no second warning", sout, err)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	claimRefDeleted(t, a, "x-1")
+	givenBack(t, bd, before, "x-1", "blocked", "A")
+}
+
+// stealBeforeDelete has another run take a bead's ref just before this
+// run's leased delete of it.
+type stealBeforeDelete struct {
+	lock.Git
+	thief *lock.Lock
+	id    string
+	done  bool
+}
+
+func (g *stealBeforeDelete) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
+	if !g.done && c.Args[0] == "push" && strings.HasPrefix(c.Args[len(c.Args)-1], ":") {
+		g.done = true
+		sha, found, err := g.thief.Live(ctx, g.id)
+		if err != nil || !found {
+			return lock.Output{}, fmt.Errorf("thief read: %v, %v", found, err)
+		}
+		if _, err := g.thief.Replace(ctx, g.id, sha, lock.StateHeld); err != nil {
+			return lock.Output{}, err
+		}
+	}
+	return g.Git.Run(ctx, c)
+}
+
+// One whose landing ref another run took before its delete gives the bead
+// back but does not warn: the bead is that run's, which the command names
+// as the holder, and the ref is left alone.
+func TestAStrandedDoneReleaseOnAParkedBeadWhoseRefWasTakenDoesNotWarn(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	b := client(t, remote, "B", newBD())
+	doneDisplayFails(t, a, bd, "")()
+	bd.beads["x-1"].Status = "blocked"
+	a.env.Lock.Git = &stealBeforeDelete{Git: a.git, thief: b.env.Lock, id: "x-1"}
+	out, err := intent.Sync(bg, a.env, false)
+	if err != nil || parkedDoneWarned(out.Warnings, "blocked") || len(out.LostClaims) != 1 {
+		t.Fatalf("%+v, %v; want x-1 lost to B and no sweep-will-not-close warning", out, err)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	if liveSHA(t, a, "x-1") == "" {
+		t.Error("B's ref was deleted")
+	}
+	a.env.Lock.Git = a.git
+	if out, err := intent.Sync(bg, a.env, false); err != nil || strings.Contains(strings.Join(out.Warnings, "\n"), "x-1") {
+		t.Fatalf("%+v, %v; want nothing more for x-1", out, err)
+	}
+	if liveSHA(t, a, "x-1") == "" {
+		t.Error("B's ref was deleted on retry")
+	}
+}
+
+// One whose push merges in a close made elsewhere meanwhile does not tell a
+// person to close the bead: it is closed.
+func TestAStrandedDoneReleaseOnAParkedBeadClosedElsewhereDoesNotWarn(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "")()
+	bd.beads["x-1"].Status = "blocked"
+	bd.fail = func(args []string) error {
+		if args[0] == "dolt" && args[1] == "push" {
+			bd.beads["x-1"].Status = "closed" // the pull before the push merged it in
+		}
+		return nil
+	}
+	out, err := intent.Note(bg, a.env, "x-1", "NEXT: more")
+	if err != nil || out == nil || strings.Contains(strings.Join(out.Warnings, "\n"), "close it by hand") {
+		t.Fatalf("%+v, %v; want no close-it-by-hand warning", out, err)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	claimRefDeleted(t, a, "x-1")
+}
+
+// parkingForge reports every ref merged and, asked, parks x-1 first: a
+// person sets it blocked between sweep's list read and its bead lock.
+type parkingForge struct {
+	mergedForge
+	bd *fakeBD
+}
+
+func (f parkingForge) IsMerged(ctx context.Context, ref string) forge.Merged {
+	f.bd.beads["x-1"].Status = "blocked"
+	return f.mergedForge.IsMerged(ctx, ref)
+}
+
+// Sweep, finishing a stranded done release of a bead parked after its list
+// read, gives the bead back and warns that it will not close it, and closes
+// nothing.
+func TestSweepFinishingAStrandedDoneReleaseOnAParkedBeadWarns(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "")()
+	// Landed by this run, so sweep takes the landing ref for its own.
+	bd.beads["x-1"].Metadata = json.RawMessage(`{"bops":{"landed":[{"ref":"https://github.com/o/r/pull/1","sha":"abc1234","run":"` + a.env.Run.ID + `","at":"t"}]}}`)
+	before := len(bd.calls)
+	out, err := intent.Sweep(bg, a.env, parkingForge{bd: bd}, false)
+	if err != nil || len(out.Closed) != 0 || !parkedDoneWarned(out.Warnings, "blocked") {
+		t.Fatalf("%+v, %v; want nothing closed and the sweep-will-not-close warning", out, err)
+	}
+	givenBack(t, bd, before, "x-1", "blocked", "A")
+	claimRefDeleted(t, a, "x-1")
+}
+
+// A failed read after the push keeps the warning: only a close the read
+// shows drops it.
+func TestAStrandedDoneReleaseOnAParkedBeadWhoseReadAfterPushFailsWarns(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "")()
+	bd.beads["x-1"].Status = "blocked"
+	pushed := false
+	bd.fail = func(args []string) error {
+		switch {
+		case args[0] == "dolt" && args[1] == "push":
+			pushed = true
+		case pushed && args[0] == "show":
+			return errors.New("bd show: database is busy")
+		}
+		return nil
+	}
+	out, err := intent.Note(bg, a.env, "x-1", "NEXT: more")
+	if out == nil || !parkedDoneWarned(out.Warnings, "blocked") {
+		t.Fatalf("%+v, %v; want the sweep-will-not-close warning", out, err)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	claimRefDeleted(t, a, "x-1")
 }
