@@ -666,8 +666,8 @@ func TestReapTimesConservatively(t *testing.T) {
 // naming a run with no claim on the bead (text anyone can write), the same
 // merge is an earlier claim's work.
 func TestReapTimesAResumedClaimFromTheResumedRunsClaim(t *testing.T) {
-	ids := []string{"x-resumed", "x-chain", "x-unknown", "x-plain", "x-after-release"}
-	kept := ids[:2]
+	ids := []string{"x-resumed", "x-chain", "x-repaired", "x-unknown", "x-plain", "x-after-release"}
+	kept := ids[:3]
 	_, b, bdB := reapWorld(t, ids...)
 	first := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
 	resume := first.Add(3 * time.Hour)
@@ -677,6 +677,11 @@ func TestReapTimesAResumedClaimFromTheResumedRunsClaim(t *testing.T) {
 	set("x-resumed", []string{"bops:claimed run=Z actor=tester machine=far", "bops:claimed run=A actor=tester machine=box resumed=Z"}, []time.Time{first, resume})
 	set("x-chain", []string{"bops:claimed run=Y actor=tester machine=far", "bops:claimed run=Z actor=tester machine=mid resumed=Y", "bops:claimed run=A actor=tester machine=box resumed=Z"},
 		[]time.Time{first, first.Add(2 * time.Hour), resume})
+	// The resume's ledger write failed and sync wrote its comment later, with
+	// claimed_at= the resume's time: a release of Z between the resume and the
+	// repair is not counted, as it came after the resume.
+	set("x-repaired", []string{"bops:claimed run=Z actor=tester machine=far", "bops:released run=Z reason=abandoned op=o1", "bops:claimed run=A actor=tester machine=box resumed=Z claimed_at=" + resume.Format(time.RFC3339)},
+		[]time.Time{first, resume.Add(time.Hour), resume.Add(2 * time.Hour)})
 	set("x-unknown", []string{"bops:claimed run=A actor=tester machine=box resumed=Q"}, []time.Time{resume})
 	set("x-plain", []string{"bops:claimed run=Z actor=tester machine=far", "bops:claimed run=A actor=tester machine=box"}, []time.Time{first, resume})
 	// The resumed run's own release floors its claim, as runClaimedAt does.

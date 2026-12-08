@@ -9,7 +9,7 @@ import (
 )
 
 // A resume chain that loops (resumed= is ledger text anyone can write) ends:
-// each run is timed once, and the earliest claim among them wins.
+// each run is timed once per cutoff, and the earliest claim among them wins.
 func TestResumedClaimedAtEndsALoop(t *testing.T) {
 	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	comments := []bdComment{
@@ -51,6 +51,155 @@ func TestResumedClaimedAtEndsALoop(t *testing.T) {
 	}
 	if got := resumedClaimedAt(late, "R1"); !got.Equal(at) {
 		t.Errorf("resumedClaimedAt after a later release of the resumed run = %v, want %v", got, at)
+	}
+}
+
+// A resumed run is timed from its comments written up to the claim time of
+// the comment naming it (commentClaimTime, floored), not that comment's
+// created_at: sync may write it late, repairing a resume whose ledger write
+// failed, and a release of the resumed run between the resume and the repair
+// does not hide the claim it had when it was resumed.
+func TestResumedClaimedAtCutsOffAtTheResumesClaimTime(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	resume := at.Add(3 * time.Hour)
+	repaired := []bdComment{
+		{Text: "bops:claimed run=R0 actor=a machine=box", CreatedAt: at},
+		{Text: "bops:released run=R0 reason=abandoned op=o1", CreatedAt: resume.Add(time.Hour)},
+		{Text: "bops:claimed run=R1 actor=a machine=far resumed=R0 claimed_at=" + resume.Format(time.RFC3339), CreatedAt: resume.Add(2 * time.Hour)},
+	}
+	if got := resumedClaimedAt(repaired, "R1"); !got.Equal(at) {
+		t.Errorf("resumedClaimedAt after a late repair = %v, want %v", got, at)
+	}
+}
+
+// A run named twice, whose first reference gives no time (its window holds
+// none of its comments), is still timed from a later, wider one.
+func TestResumedClaimedAtRetriesARunNamedTwice(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	h := func(n int) time.Time { return at.Add(time.Duration(n) * time.Hour) }
+	comments := []bdComment{
+		{Text: "bops:claimed run=R0 actor=a machine=box", CreatedAt: h(3)},
+		// RA's claim names R0 with a claimed_at before R0's claim: no time.
+		{Text: "bops:claimed run=RA actor=a machine=box resumed=R0 claimed_at=" + h(2).Format(time.RFC3339), CreatedAt: h(8)},
+		// RB's names it with a window that holds R0's claim.
+		{Text: "bops:claimed run=RB actor=a machine=box resumed=R0", CreatedAt: h(7)},
+		{Text: "bops:claimed run=R1 actor=a machine=far resumed=RA", CreatedAt: h(9)},
+		{Text: "bops:claimed run=R1 actor=a machine=far resumed=RB", CreatedAt: h(10)},
+	}
+	if got := resumedClaimedAt(comments, "R1"); !got.Equal(h(3)) {
+		t.Errorf("resumedClaimedAt = %v, want R0's claim %v", got, h(3))
+	}
+}
+
+// bd stores created_at to the second, so a claim of the resumed run written
+// in the same second as the comment naming it counts, as may the runs it
+// names in turn. A release in that second does not: it may have come after.
+func TestResumedClaimedAtCountsAClaimInTheSameSecond(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	resume := at.Add(3 * time.Hour)
+	comments := []bdComment{
+		{Text: "bops:claimed run=RZ actor=a machine=box", CreatedAt: at},
+		{Text: "bops:claimed run=R0 actor=a machine=box resumed=RZ", CreatedAt: resume},
+		{Text: "bops:claimed run=R1 actor=a machine=far resumed=R0", CreatedAt: resume},
+	}
+	if got := resumedClaimedAt(comments, "R1"); !got.Equal(at) {
+		t.Errorf("resumedClaimedAt with a claim in the resume's second = %v, want %v", got, at)
+	}
+	released := []bdComment{
+		{Text: "bops:claimed run=R0 actor=a machine=box", CreatedAt: at},
+		{Text: "bops:released run=R0 reason=abandoned op=o1", CreatedAt: resume},
+		{Text: "bops:claimed run=R1 actor=a machine=far resumed=R0", CreatedAt: resume},
+	}
+	if got := resumedClaimedAt(released, "R1"); !got.Equal(at) {
+		t.Errorf("resumedClaimedAt with a release in the resume's second = %v, want %v", got, at)
+	}
+	// A claimed_at= with a fraction of a second (bops writes none) is cut to
+	// its second, so the release in that second still does not count.
+	fraction := []bdComment{
+		{Text: "bops:claimed run=R0 actor=a machine=box", CreatedAt: at},
+		{Text: "bops:released run=R0 reason=abandoned op=o1", CreatedAt: resume},
+		{Text: "bops:claimed run=R1 actor=a machine=far resumed=R0 claimed_at=" + resume.Add(time.Second/2).Format(time.RFC3339Nano), CreatedAt: resume.Add(time.Hour)},
+	}
+	if got := resumedClaimedAt(fraction, "R1"); !got.Equal(at) {
+		t.Errorf("resumedClaimedAt with a fractional claimed_at = %v, want %v", got, at)
+	}
+	// A created_at with a fraction (bd writes none) is read to its second
+	// too: a claim at S.3 under a cutoff at S.7 counts.
+	sub := []bdComment{
+		{Text: "bops:claimed run=RZ actor=a machine=box", CreatedAt: at},
+		{Text: "bops:claimed run=R0 actor=a machine=box resumed=RZ", CreatedAt: resume.Add(300 * time.Millisecond)},
+		{Text: "bops:claimed run=R1 actor=a machine=far resumed=R0", CreatedAt: resume.Add(700 * time.Millisecond)},
+	}
+	if got := resumedClaimedAt(sub, "R1"); !got.Equal(at) {
+		t.Errorf("resumedClaimedAt with a fractional created_at = %v, want %v", got, at)
+	}
+}
+
+// A cutoff in the first second of year 1 is still a cutoff, not none: cut
+// to its second it is the zero time, which runClaim must not read as no
+// cutoff at all.
+func TestResumedClaimedAtKeepsAYearOneCutoff(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	h := func(n int) time.Time { return at.Add(time.Duration(n) * time.Hour) }
+	comments := []bdComment{
+		{Text: "bops:claimed run=X actor=a machine=box resumed=Y claimed_at=0001-01-01T00:00:00.5Z", CreatedAt: h(4)},
+		{Text: "bops:claimed run=Y actor=a machine=box claimed_at=" + h(1).Format(time.RFC3339), CreatedAt: h(5)},
+		{Text: "bops:claimed run=A actor=a machine=far resumed=X", CreatedAt: h(6)},
+	}
+	if got := resumedClaimedAt(comments, "A"); !got.Equal(h(4)) {
+		t.Errorf("resumedClaimedAt = %v, want X's claim %v (Y's comment is after the cutoff)", got, h(4))
+	}
+}
+
+// The resume's cutoff is its claim time floored as runClaimedAt floors it:
+// a claimed_at= before the naming run's own last release is moved up to
+// that release.
+func TestResumedClaimedAtFloorsTheResumesClaimTime(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	h := func(n int) time.Time { return at.Add(time.Duration(n) * time.Hour) }
+	comments := []bdComment{
+		{Text: "bops:claimed run=R0 actor=a machine=box", CreatedAt: h(2)},
+		{Text: "bops:released run=R1 reason=abandoned op=o1", CreatedAt: h(5)},
+		{Text: "bops:claimed run=R1 actor=a machine=far resumed=R0 claimed_at=" + h(1).Format(time.RFC3339), CreatedAt: h(6)},
+	}
+	if got := resumedClaimedAt(comments, "R1"); !got.Equal(h(2)) {
+		t.Errorf("resumedClaimedAt = %v, want R0's claim %v (cutoff floored to R1's release)", got, h(2))
+	}
+}
+
+// Two cutoffs that differ by a whole wrap of UnixNano (2^64 ns, about 585
+// years) are still two cutoffs: a forged claimed_at= that far back does not
+// hide a real reference to the same run.
+func TestResumedClaimedAtKeysCutoffsByTheirTime(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	h := func(n int) time.Time { return at.Add(time.Duration(n) * time.Hour) }
+	wrapped := h(3).Add(-time.Duration(1 << 62)).Add(-time.Duration(1 << 62)).Add(-time.Duration(1 << 62)).Add(-time.Duration(1 << 62))
+	comments := []bdComment{
+		{Text: "bops:claimed run=Y actor=a machine=box", CreatedAt: h(1)},
+		{Text: "bops:claimed run=Z actor=a machine=box resumed=Y", CreatedAt: h(3)},
+		{Text: "bops:claimed run=X actor=a machine=box resumed=Y claimed_at=" + wrapped.Format(time.RFC3339Nano), CreatedAt: h(4)},
+		{Text: "bops:claimed run=A actor=a machine=far resumed=X", CreatedAt: h(5)},
+		{Text: "bops:claimed run=A actor=a machine=far resumed=Z", CreatedAt: h(6)},
+	}
+	if got := resumedClaimedAt(comments, "A"); !got.Equal(h(1)) {
+		t.Errorf("resumedClaimedAt = %v, want Y's claim %v", got, h(1))
+	}
+}
+
+// The walk is bounded: past its budget of runs timed it stops and the time
+// is unknown (zero), which keeps the claim.
+func TestResumedClaimedAtStopsPastItsBudget(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	comments := []bdComment{
+		{Text: "bops:claimed run=R0 actor=a machine=box", CreatedAt: at},
+		{Text: "bops:claimed run=R1 actor=a machine=box resumed=R0", CreatedAt: at.Add(time.Hour)},
+		{Text: "bops:claimed run=R2 actor=a machine=far resumed=R1", CreatedAt: at.Add(2 * time.Hour)},
+	}
+	if got := resumedClaimedAtWithin(comments, "R2", 2); !got.Equal(at) {
+		t.Errorf("within budget: %v, want %v", got, at)
+	}
+	if got := resumedClaimedAtWithin(comments, "R2", 1); !got.IsZero() {
+		t.Errorf("past the budget: %v, want zero", got)
 	}
 }
 
