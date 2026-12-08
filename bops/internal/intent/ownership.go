@@ -3245,10 +3245,12 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 	if found {
 		live = ref.SHA
 	}
+	underLock := false // live read again under the bead lock, not from the fetch
 	if h.entry.Intended != "" || h.entry.Phase == runstate.PhasePushing {
 		// The refs were fetched before this bead's lock, while its writer
 		// may still have been pushing; a writer that died since freed the
 		// lock with its push landed. Settle against the ref as it is now.
+		underLock = true
 		now, err := e.Lock.Read(ctx, h.id)
 		if err != nil {
 			out.Warnings = append(out.Warnings, lock.ShowID(h.id)+": "+lock.Scrub(err.Error()))
@@ -3335,9 +3337,10 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 		var refp *lock.Ref
 		if found {
 			now, refp = e.holder(&ref), &ref
-		} else if h.entry.LedgerPending {
+		} else if h.entry.LedgerPending && !underLock {
 			// Not in the fetch, taken before the bead lock: read it again,
-			// so a part-way release is finished only when it is gone.
+			// so a part-way release is finished only when it is gone (a ref
+			// read under the lock above is not read twice).
 			r, err := e.Lock.Read(ctx, h.id)
 			if err != nil {
 				out.Warnings = append(out.Warnings, fmt.Sprintf("%s: its claim ref could not be read to check a release of it on this machine's ledger, so the hold is kept: %s", lock.ShowID(h.id), lock.Scrub(err.Error())))
@@ -3347,7 +3350,10 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 				return false // still the hold's own (missed by the fetch only): kept, for the next sync
 			}
 			if r != nil {
-				now, refp = e.holder(r), r
+				// Another run holds it: found after all, so the drop below
+				// does not clear the display as if the ref were gone.
+				ref, found, live = *r, true, r.SHA
+				now, refp = e.holder(&ref), &ref
 			}
 		}
 		// A release of this hold stopped part way is on this machine's

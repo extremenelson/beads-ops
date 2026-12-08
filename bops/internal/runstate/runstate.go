@@ -154,8 +154,9 @@ func (e Entry) Given() bool { return e.DeletePending || e.ReleasePending }
 // way: "" unless the hold is not given away and still ledger pending, at the
 // sha the record was made over. A write in flight (a refresh killed before
 // its confirm) does not hide it: a hold about to be dropped is judged
-// whatever write it had in flight, and the push check skips such a hold
-// itself (partialRelease).
+// whatever write it had in flight, and the push check finishes such a hold
+// once its ref is gone, leaving it otherwise to the command that settles the
+// write (mootCheck).
 func (e Entry) PartRelease() string {
 	if e.PartEvent == "" || e.PartSHA == "" || e.PartSHA != e.SHA || !e.LedgerPending || e.Given() {
 		return ""

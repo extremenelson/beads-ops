@@ -1475,6 +1475,32 @@ func TestSyncKeepsAPartReleaseWhoseRefIsStillItsOwn(t *testing.T) {
 	}
 }
 
+// Sync that misses a ledger-pending hold's ref in its fetch and reads it
+// again held by another run drops the hold as lost to that run, and does not
+// clear the bead's display as if the ref were gone.
+func TestSyncDoesNotClearADisplayWhoseRefIsHeldElsewhere(t *testing.T) {
+	s := stopRelease(t, true)
+	n := s.bd.beads["x-1"]
+	n.Assignee, n.Status = "alice", "in_progress"
+	n.Labels = append(slices.DeleteFunc(n.Labels, func(l string) bool { return l == "bops:hold" }), "run:A")
+	b := client(t, s.remote, "B", newBD())
+	b.env.Lock.Actor = "bob"
+	takeOver(t, b, "x-1")
+	git := s.a.env.Lock.Git
+	s.a.env.Lock.Git = hideSeen{git}
+	out, err := intent.Sync(bg, s.a.env, false)
+	s.a.env.Lock.Git = git
+	if err != nil || !slices.Equal(out.LostClaims, []string{"x-1"}) {
+		t.Fatalf("sync: %+v, %v; want x-1 lost", out, err)
+	}
+	if _, ok := s.a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	if n := s.bd.beads["x-1"]; n.Assignee != "alice" || n.Status != "in_progress" {
+		t.Errorf("x-1 = %+v; want the display left for the holder, not cleared", *n)
+	}
+}
+
 // Each command, and the push, on a part-way release whose ref is gone, in
 // each state its bead may be in: its comment written already (with its
 // text), the bead moved on to another run's claim and release, closed, with
@@ -1556,6 +1582,35 @@ func TestAPartReleaseWithARefreshInFlightIsFinished(t *testing.T) {
 				t.Error("hold kept")
 			}
 		})
+	}
+}
+
+// A hold with a release recorded but its bead showing the claim whole (its
+// update failed) and a refresh in flight, whose ref is then gone: another
+// bead's push leaves it, writing nothing, for sync, which drops it as lost and
+// clears the claim shown.
+func TestPushLeavesAClaimShownWithARefreshInFlightToSync(t *testing.T) {
+	s := stopRelease(t, true)
+	n := s.bd.beads["x-1"]
+	n.Assignee, n.Status = "alice", "in_progress"
+	n.Labels = append(slices.DeleteFunc(n.Labels, func(l string) bool { return l == "bops:hold" }), "run:A")
+	if err := s.a.store.Intend("x-1", "0123456789012345678901234567890123456789"); err != nil {
+		t.Fatal(err)
+	}
+	s.refGone(t)
+	s.pushX2(t)
+	if e, ok := s.a.store.Entry("x-1"); !ok || e.PartEvent == "" {
+		t.Fatalf("hold after the push = %+v, %v; want it left for sync", e, ok)
+	}
+	if got := s.run(t, "sync"); got != intent.OutcomeLost {
+		t.Fatalf("sync answered %q, want lost", got)
+	}
+	n = s.bd.beads["x-1"]
+	if c := releasedCount(*n); c != 0 || n.Assignee != "" || slices.Contains(n.Labels, "run:A") {
+		t.Errorf("x-1 after sync = %+v (%d bops:released); want the claim cleared, no release written", *n, c)
+	}
+	if _, ok := s.a.store.Entry("x-1"); ok {
+		t.Error("hold kept after sync")
 	}
 }
 

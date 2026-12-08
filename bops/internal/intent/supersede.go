@@ -213,9 +213,20 @@ func (e *Env) mootCheck(ctx context.Context, h cloneHold, heldBefore bool) (*moo
 	if !pending && !partial {
 		// A part-way release whose hold has a write in flight (a refresh
 		// whose outcome was never read) is finished once its ref is gone, as
-		// a drop finishes it; with the ref there it waits for the command
-		// that settles the write, as before.
+		// a drop finishes it; with the ref there, or a bead closed or showing
+		// the claim whole (which sync's drop clears), it waits for the
+		// command that settles the write, as before.
 		if _, ok := partEvent(h.entry); !ok {
+			return nil, nil
+		}
+		cur, err := e.show(ctx, h.id)
+		if err != nil {
+			if beadMissing(err) {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("%s: its ledger display could not be read to check for a release stopped part way, so the ledger is not pushed; %s: %w", lock.ShowID(h.id), e.clearsPending(h), err)
+		}
+		if cur.Status == "closed" || !halfReleased(cur, h.run) {
 			return nil, nil
 		}
 		ref, err := e.Lock.Read(ctx, h.id)
@@ -354,8 +365,8 @@ func partEvent(h runstate.Entry) (string, bool) {
 // claim left to show again, the release is the display, so its comment, the
 // event line recorded on the hold before its display (partEvent), is written
 // on this machine's ledger, with a warning. The release's text, if it had
-// any, is not on the hold: the failed release saved it to a file
-// (saved_to). Nothing is written for a hold with no such record (one from a
+// any, is not on the hold: a failed release that returned saved it to a file
+// it named (saved_to); one killed between its two writes lost it. Nothing is written for a hold with no such record (one from a
 // bops before it, which is published as it stands, as before), for a bead
 // closed or showing the claim of holder (the hold's run, which may not be
 // the releasing run's: a stranded hold released from another worktree)
@@ -418,7 +429,7 @@ func (e *Env) finishPartRelease(ctx context.Context, cmd, id, holder string, h r
 		return err
 	}
 	e.event(cmd, id, "release", "finished", h.SHA, nil)
-	e.warnTo(nil, fmt.Sprintf("%s: a release of it stopped part way (its update written, its bops:released comment not) and its claim ref is gone, so no claim is left to show again: the release is finished on this machine's ledger, its bops:released comment written now; any release text is not in it (the failed release saved it to a file)", lock.ShowID(id)))
+	e.warnTo(nil, fmt.Sprintf("%s: a release of it stopped part way (its update written, its bops:released comment not) and its claim ref is gone, so no claim is left to show again: the release is finished on this machine's ledger, its bops:released comment written now; any release text is not in it (a failed release that returned saved it to the file its saved_to named; one killed part way lost it)", lock.ShowID(id)))
 	return nil
 }
 
