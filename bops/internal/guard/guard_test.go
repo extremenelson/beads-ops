@@ -108,6 +108,140 @@ func TestCheckRefusesThroughShellSyntax(t *testing.T) {
 	}
 }
 
+// env -S, bundled sudo options ending in a valued one, function and coproc
+// NAME bodies, and runners outside the wrappers table (bops-csxs): each row
+// must be refused, and the second list allowed.
+func TestCheckRefusesThroughRunners(t *testing.T) {
+	// refused only by the bash 5.x reading, before bops-csxs as after
+	bash5 := "sh -c $'echo `echo \\'`; bd reclaim; echo \\'`\\''"
+	for cmd, want := range map[string]string{
+		// env -S: its value is the command
+		"env -S 'bd reclaim'":                      "bd reclaim",
+		"env -S'bd reclaim'":                       "bd reclaim",
+		"env --split-string='bd update x --claim'": "bd update --claim",
+		"env --split-string 'bd reclaim'":          "bd reclaim",
+		"env -iS 'bd reclaim'":                     "bd reclaim",
+		"env -S 'bd update x' --claim":             "bd update --claim",
+		"env -S '-i FOO=1 bd reclaim'":             "bd reclaim",
+		"env -S 'bops claim b-1 --force'":          "bops claim --force",
+		"env -S x bd reclaim":                      "bd reclaim", // as before: x is -S's value, bd the program
+		"env -S 'bd update x' 2>/dev/null --claim": "bd update --claim",
+		"mise -C dir exec -- bd reclaim":           "bd reclaim",
+		"coproc bd reclaim":                        "bd reclaim",
+		// sudo: bundled short options ending in a valued one
+		"sudo -iu bob bd reclaim":                "bd reclaim",
+		"sudo -Eu bob bd update x --claim":       "bd update --claim",
+		"sudo -nu bob bops reap --dry-run=false": "bops reap --dry-run=false",
+		"sudo -ubob bd reclaim":                  "bd reclaim",
+		"sudo -iu bd reclaim":                    "bd reclaim", // as before: bd is read as the program too
+		// function and coproc NAME bodies
+		"function f { bd reclaim; }":             "bd reclaim",
+		"function f() { bd reclaim; }":           "bd reclaim",
+		"function f { bd update x --claim; }":    "bd update --claim",
+		"function f\n{\nbd reclaim\n}":           "bd reclaim",
+		"coproc NAME { bd reclaim; }":            "bd reclaim",
+		"coproc worker { bd update x --claim; }": "bd update --claim",
+		// runners
+		"mise exec -- bd reclaim":                        "bd reclaim",
+		"mise exec node@20 -- bd update x --claim":       "bd update --claim",
+		"mise x -- bd reclaim":                           "bd reclaim",
+		"mise exec -c 'bd reclaim'":                      "bd reclaim",
+		"mise exec --command 'bd reclaim'":               "bd reclaim",
+		"flock /tmp/l bd reclaim":                        "bd reclaim",
+		"flock -w 5 /tmp/l bd update x --claim":          "bd update --claim",
+		"flock /tmp/l -c 'bd reclaim'":                   "bd reclaim",
+		"flock -x /tmp/l bops gc --dry-run=false":        "bops gc --dry-run=false",
+		"ionice -c 3 bd reclaim":                         "bd reclaim",
+		"ionice -c3 -n7 bd reclaim":                      "bd reclaim",
+		"caffeinate -i bd reclaim":                       "bd reclaim",
+		"caffeinate -t 60 bd update x --claim":           "bd update --claim",
+		"builtin command bd reclaim":                     "bd reclaim",
+		"builtin eval bd reclaim":                        "bd reclaim",
+		"script -q /dev/null bd reclaim":                 "bd reclaim",
+		"script -c 'bd reclaim'":                         "bd reclaim",
+		"script -qc 'bd reclaim' /dev/null":              "bd reclaim",
+		"script --command='bd reclaim' log":              "bd reclaim",
+		"watch bd reclaim":                               "bd reclaim",
+		"watch -n 5 'bd update x --claim'":               "bd update --claim",
+		"watch -n5 -d bd reclaim":                        "bd reclaim",
+		"find . -exec bd reclaim \\;":                    "bd reclaim",
+		"find . -name x -execdir bd update {} --claim +": "bd update --claim",
+		"find . -ok bd reclaim ';'":                      "bd reclaim",
+		"find . -exec true \\; -exec bd reclaim \\;":     "bd reclaim",
+		// review findings
+		"sudo -iu bob printf 'bd reclaim' | sh":                               "bd reclaim",
+		"sudo -iu bob <<EOF\nbd reclaim\nEOF":                                 "bd reclaim",
+		"sudo -iu bob <<<'bd reclaim'":                                        "bd reclaim",
+		"script -q /dev/null <<EOF\nbd reclaim\nEOF":                          "bd reclaim",
+		"script -q /dev/null <<<'bd reclaim'":                                 "bd reclaim",
+		"script -F /dev/null bd reclaim":                                      "bd reclaim", // BSD's -F takes no value
+		"script -- /dev/null bd reclaim":                                      "bd reclaim",
+		"flock -n -- /tmp/l bd reclaim":                                       "bd reclaim",
+		"env X=u timeout 5 sudo -iu bob bd reclaim":                           "bd reclaim", // X=u is no option
+		"watch -x sh -c 'bd reclaim'":                                         "bd reclaim", // -x: the words as they are
+		"watch --exec sh -c 'bd reclaim'":                                     "bd reclaim",
+		"bash -c \"$(sudo -iu root echo bd reclaim)\"":                        "bd reclaim",
+		strings.Repeat("find -exec ", 1500) + "true ';'; env -S 'bd reclaim'": "bd reclaim", // nested finds cannot drain the budget
+		// what the guard refused before is still refused: the new reading cannot hide it
+		strings.Repeat("find . -exec ", 200) + "true " + strings.Repeat("a ", 3000) + "\\; ; " + bash5:               "bd reclaim",
+		strings.Repeat("env -S a ", 20) + "true " + strings.Repeat(strings.Repeat("'", 50)+" ", 1200) + "; " + bash5: "bd reclaim",
+		"echo `echo '`; sudo -iu bd reclaim; echo '`'":                                                               "bd reclaim",
+		"env -S 'bd #' reclaim":                                                         "bd reclaim", // # ends -S's string, not env's words
+		"env -S $'bd\\n' reclaim":                                                       "bd reclaim",
+		"find . -exec sudo -p + bd reclaim \\;":                                         "bd reclaim", // + ends -exec only after {}
+		strings.Repeat("watch ", 40) + "true; sh -c \"sh -c 'bd reclaim x'\"":           "bd reclaim",
+		"sh -c '" + strings.Repeat("watch ", 80) + "true; sh -c \"bd reclaim x\"'":      "bd reclaim",
+		"flock f flock f flock f flock f bd reclaim":                                    "bd reclaim", // four runners deep is read
+		"sh -c 'sh -c \"sh -c \\\"flock f bd reclaim\\\"\"'":                            "bd reclaim",
+		"flock f flock f flock f env -S 'bd reclaim'":                                   "bd reclaim",
+		"sh -c 'sh -c \"sh -c \\\"sh -c \\\\\\\"sudo -iu bob bd reclaim\\\\\\\"\\\"\"'": "bd reclaim",
+		"env -S 2>/dev/null 'bd reclaim'":                                               "bd reclaim", // a redirect before an option's value
+		"env --split-string 2>/dev/null 'bd reclaim'":                                   "bd reclaim",
+		"flock /tmp/l -c 2>/dev/null 'bd reclaim'":                                      "bd reclaim",
+		"script -qc 2>/dev/null 'bd reclaim' /dev/null":                                 "bd reclaim",
+		"mise exec -c 2>/dev/null 'bd reclaim'":                                         "bd reclaim",
+		"a=(`\"`) flock l bd reclaim":                                                   "bd reclaim", // a command only the earlier reading sees
+		"a=(`\"`) env -S 'bd reclaim'":                                                  "bd reclaim",
+		"<<<`<<`E sudo -iu b bd reclaim":                                                "bd reclaim",
+		"<<<`<<`E find . -exec bd reclaim \\;":                                          "bd reclaim",
+		"echo \"$(cat <<EOF | sh; a=(\nEOF)\nEOF)\"\nfunction f { bd reclaim; }":        "bd reclaim",
+	} {
+		h, ok := Check(cmd)
+		if !ok || h.Matched != want {
+			t.Errorf("Check(%q) = %+v, %v; want %q", cmd, h, ok, want)
+		}
+	}
+	for _, cmd := range []string{
+		"env -S 'echo bd reclaim'",
+		"env -S 'bd list'",
+		"sudo -iu bob bd list",
+		"function f { echo bd reclaim; }",
+		"coproc worker { bd list; }",
+		"mise exec -- bd list",
+		"mise exec -c 'echo bd reclaim'",
+		"flock /tmp/l bd list",
+		"flock /tmp/l -c 'bd list'",
+		"ionice -c 3 bd list",
+		"caffeinate -i make",
+		"script -q /dev/null",
+		"script -q /dev/null bd list",
+		"watch -n 5 bd list",
+		"watch 'echo bd reclaim'",
+		"find . -name '*.go' -exec grep -l reclaim {} +",
+		"find . -name reclaim -print",
+		"sudo -iu bob true <<EOF\nbd reclaim\nEOF",
+		"script -q /dev/null true <<EOF\nbd reclaim\nEOF",
+		"script -c true /dev/null <<EOF\nbd reclaim\nEOF",
+		"find . -exec echo {} + -name 'bd reclaim'",
+		"watch -x echo 'bd reclaim'",
+		"watch -x 'bd reclaim'", // with -x the word is the program, not split as sh -c would
+	} {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+	}
+}
+
 func TestCheckAllowsEverythingElse(t *testing.T) {
 	for _, cmd := range []string{
 		"",
@@ -241,6 +375,10 @@ func TestCheckNestedHeredocsStayFast(t *testing.T) {
 		"substitution after delimiter":   strings.Repeat("bash <<E$(\n", 200),
 		"wide body":                      nestedBodies(20, strings.Repeat("x ", 50000)),
 		"one word of $'' quotes":         "bops claim " + strings.Repeat("x$''", 250000),
+		"chained watch":                  strings.Repeat("watch ", 1<<16/6) + "bd list",
+		"chained watch -x":               strings.Repeat("watch -x ", 1<<16/9) + "bd list",
+		"chained env -S":                 strings.Repeat("env -S x ", 1<<16/9) + "bd list",
+		"chained find -exec":             strings.Repeat("find -exec ", 1<<16/11) + "bd list",
 	} {
 		start := time.Now()
 		Check(cmd)
