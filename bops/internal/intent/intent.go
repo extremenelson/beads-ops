@@ -461,7 +461,7 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string, war
 				// which a release that was not a done one has taken off.
 				// Another run's claim shown (the bead reopened and claimed
 				// since) is never overwritten.
-				return e.finishDone(ctx, id, h, cur, op, text, warnings)
+				return e.finishDone(ctx, cmd, id, h, cur, op, text, warnings)
 			}
 			by, _ := e.owedDoneBy(id, h, holder)
 			if !h.LedgerPending && !foreign && (cur.HasLabel("bops:landing") || e.unjudged(cur, by)) {
@@ -470,7 +470,7 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string, war
 				// landing no sweep judged (unjudgedLanding), has not landed
 				// (a failed check after a pulling push): finishDone pushes,
 				// checks again and drops the hold.
-				return e.finishDone(ctx, id, h, cur, op, text, warnings)
+				return e.finishDone(ctx, cmd, id, h, cur, op, text, warnings)
 			}
 			// Nothing owed (sweep closed it after the display landed), or
 			// another run's claim since: the hold is only dropped, and
@@ -504,7 +504,7 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string, war
 			return true, holder, nil
 		}
 		if ref.State == lock.StateLanding {
-			return e.finishDone(ctx, id, h, nil, op, text, warnings)
+			return e.finishDone(ctx, cmd, id, h, nil, op, text, warnings)
 		}
 		if err := e.pushLedger(ctx); err != nil {
 			return false, nil, fmt.Errorf("a release of %s is on this machine's ledger but not on the remote yet, so its claim ref stays until a ledger push lands: %w: %w", lock.ShowID(id), errReleasePush, err)
@@ -643,8 +643,11 @@ func landingReleaser(id string, h runstate.Entry, ref *lock.Ref) (run, op string
 // under the op the release recorded, or else the op id of a release without
 // text. A display still owed on a bead this clone's ledger shows closed
 // meanwhile is written by doneOnClosed, without bops:landing (one a
-// half-written display left is taken off). A display already written is
-// pushed as before. cur is the bead as the caller read it, or nil.
+// half-written display left is taken off), unless that closed bead shows
+// another run's claim (foreignClaim), which is left alone: the hold is only
+// dropped, with a warning through warnings, and what the command found is
+// logged under cmd. A display already written is pushed as before. cur is
+// the bead as the caller read it, or nil.
 //
 // This clone's ledger may not have the close yet: no command but sync pulls
 // before it gets here, and the push's retry pull, or another process on
@@ -653,7 +656,7 @@ func landingReleaser(id string, h runstate.Entry, ref *lock.Ref) (run, op string
 // (closedSincePush): one local read, no pull. A failed check keeps the
 // hold, so the next command checks again. A display given back on a parked
 // bead instead (doneOffProgress) warns through warnings, which may be nil.
-func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, cur *ledger.Issue, op, text string, warnings *[]string) (bool, *Holder, error) {
+func (e *Env) finishDone(ctx context.Context, cmd, id string, h runstate.Entry, cur *ledger.Issue, op, text string, warnings *[]string) (bool, *Holder, error) {
 	closed := false
 	run, dop, dtext := e.owedDoneAs(id, h, "", op, text)
 	if h.LedgerPending {
@@ -662,6 +665,19 @@ func (e *Env) finishDone(ctx context.Context, id string, h runstate.Entry, cur *
 			if cur, err = e.show(ctx, id); err != nil {
 				return false, nil, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", lock.ShowID(id), errDoneUnfinished, err)
 			}
+		}
+		if cur.Status == "closed" && e.foreignClaim(cur, id, h, run) {
+			// Another run's claim shown (the bead reopened and claimed
+			// since, closed again) is never overwritten. Reached with the
+			// landing ref standing (settleReleaseAs drops a hold whose ref
+			// went before it gets here): the hold is only dropped, with a
+			// warning, and the landing ref, on a closed bead, left for gc.
+			if err := e.dropEntry(id, h); err != nil {
+				return false, nil, err
+			}
+			e.addWarning(warnings, foreignClosedWarning(id))
+			e.event(cmd, id, "ref_check", "closed", h.SHA, nil)
+			return true, nil, nil
 		}
 		var err error
 		if closed, err = e.doneOnClosed(ctx, id, h, cur, run, dop, dtext); err != nil {
@@ -793,6 +809,13 @@ func settledDoneBy(run string) string {
 		return "an earlier release --reason done, which this command finished"
 	}
 	return "the release --reason done by run " + ShowRun(run) + ", which this command finished"
+}
+
+// foreignClosedWarning is the warning that a done release's owed display was
+// not written because the bead, closed, shows another run's claim
+// (finishDone): its text, if any, is not on the ledger.
+func foreignClosedWarning(id string) string {
+	return lock.ShowID(id) + " is closed and shows another run's claim (reopened and claimed since), so the owed release --reason done display was not written and its hold is dropped; its landing ref is left for gc"
 }
 
 // addWarning is warnTo that leaves out a warning warnings already has.
