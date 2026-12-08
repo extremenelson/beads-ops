@@ -104,6 +104,8 @@ type HoldStore interface {
 	SetReleaseOwedOf(holder, id, run, op string) error
 	DropOf(holder, id string) error
 	SetReleaseIntent(id, run, op string) error
+	// SetPartReleaseOf is a release other than done's write-ahead.
+	SetPartReleaseOf(holder, id, event string) error
 	SetResumeHeld(id, run string) error
 	// ClaimNonce is the claim id a claim's bops:claimed comment carries.
 	ClaimNonce(id, run string) (string, error)
@@ -917,8 +919,7 @@ func (e *Env) giveBackShown(ctx context.Context, id string, h runstate.Entry, ho
 	// writing the comment twice; the other order would leave a closed bead
 	// showing nothing to tell a display owed from one never started.
 	if comment {
-		ev := fmt.Sprintf("%s run=%s reason=%s op=%s", evReleased, run, reason, op)
-		if err := e.addReleasedComment(ctx, id, ev, text); err != nil {
+		if err := e.addReleasedComment(ctx, id, releasedEvent(run, reason, op), text); err != nil {
 			return fmt.Errorf("the release --reason %s of %s is not on the ledger yet: %w: %w", reason, lock.ShowID(id), unfinished(reason), err)
 		}
 	}
@@ -1823,16 +1824,26 @@ func (e *Env) refreshRef(ctx context.Context, cmd, id, done string, warnings *[]
 	if res.Outcome == lock.Lost {
 		// A release of this hold stopped part way may be on this machine's
 		// ledger, which only the hold finds: superseded by the new holder's
-		// display before the hold goes, or the hold kept for the next command.
-		if err := e.supersedeBeforeDrop(ctx, cmd, id, e.holdRun(id), entry, res.Holder); err != nil {
+		// display before the hold goes (with no holder, finished), or the
+		// hold kept for the next command.
+		// No holder is a gone ref or one that could not be read: read it
+		// again, so a part-way release is finished only when it is gone.
+		ref := res.Holder
+		if ref == nil && entry.LedgerPending {
+			if ref, err = e.Lock.Read(ctx, id); err != nil {
+				*warnings = append(*warnings, fmt.Sprintf("%s: its claim ref could not be read to check a release of it on this machine's ledger, so the hold is kept: %s", lock.ShowID(id), lock.Scrub(err.Error())))
+				return lost(nil)
+			}
+		}
+		if err := e.supersedeBeforeDrop(ctx, cmd, id, e.holdRun(id), entry, ref); err != nil {
 			*warnings = append(*warnings, lock.Scrub(err.Error()))
-			return lost(e.holder(res.Holder))
+			return lost(e.holder(ref))
 		}
 		// Its write was abandoned (Replace's Lost): the hold is at its sha.
 		if err := e.Lock.Journal.DropAt(id, entry.SHA); err != nil {
 			*warnings = append(*warnings, lock.Scrub(err.Error()))
 		}
-		return lost(e.holder(res.Holder))
+		return lost(e.holder(ref))
 	}
 	e.event(cmd, id, "ref_refresh", done, res.SHA, nil)
 	return refreshResult{outcome: refreshDone}

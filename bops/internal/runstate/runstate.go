@@ -79,6 +79,22 @@ type Entry struct {
 	// landed, is not taken for the recorded release. Additive, as
 	// release_run is; an owed hold's record (SetReleaseOwed) has none.
 	ReleaseSHA string `json:"release_sha,omitempty"`
+	// PartEvent is the event line (run, reason and op) of a release other
+	// than done's bops:released comment, recorded with ledger_pending before
+	// its display (SetPartReleaseOf, write-ahead), and PartSHA the hold's sha
+	// it was recorded over. A release that stops between its two display
+	// writes (the update landed, the comment did not) whose claim ref is then
+	// gone is finished from it: no claim is left to show again. It is the
+	// hold's only while the hold is ledger pending at that sha (PartRelease),
+	// so a record a bops that does not know it keeps through a later claim,
+	// refresh or takeover (each a write to another sha) is seen as stale and
+	// not used; this bops's refresh of the hold carries it, but not a
+	// write that starts a claim (Confirm). One
+	// such a bops keeps past its own release of the hold at the same sha is
+	// not told apart: a limit of running two bops versions on one clone.
+	// Additive, as release_run is.
+	PartEvent string `json:"part_event,omitempty"`
+	PartSHA   string `json:"part_sha,omitempty"`
 	// Resumed is, on a claim --resume hold whose pull stopped on
 	// ledger_conflict and whose put-back of the replaced ref failed, that
 	// ref's run: the display owed carries resumed=<run>, as the resume's own
@@ -132,6 +148,24 @@ type Entry struct {
 // Given reports whether the hold was released and waits only on its ledger
 // push or ref delete: it is no claim of this run's any more.
 func (e Entry) Given() bool { return e.DeletePending || e.ReleasePending }
+
+// PartRelease returns the event line of a release other than done that was
+// recorded before its display (SetPartReleaseOf) and may have stopped part
+// way: "" unless the hold is not given away and still ledger pending, at the
+// sha the record was made over. A write in flight (a refresh killed before
+// its confirm) does not hide it: a hold about to be dropped is judged
+// whatever write it had in flight, and the push check finishes such a hold
+// once its ref is gone, leaving it otherwise to the command that settles the
+// write (mootCheck).
+func (e Entry) PartRelease() string {
+	if e.PartEvent == "" || e.PartSHA == "" || e.PartSHA != e.SHA || !e.LedgerPending || e.Given() {
+		return ""
+	}
+	return e.PartEvent
+}
+
+// clearPart drops a release's write-ahead record (PartRelease).
+func (e *Entry) clearPart() { e.PartEvent, e.PartSHA = "", "" }
 
 // Legacy reports whether the entry was taken before the lock existed.
 func (e Entry) Legacy() bool { return e.Phase == PhaseHeld && e.SHA == "" }
@@ -752,9 +786,10 @@ func (s *Store) Confirm(id, sha string) error {
 		// sync adopting the write long after. A later write on the same
 		// claim, or Settle adopting a sibling run's own refresh, carries a
 		// stamp good for the sha it replaces.
+		startsClaim := sha != "" && e.PendingClaimSHA == sha && e.PendingClaimAt != ""
 		switch {
 		case sha == "":
-		case e.PendingClaimSHA == sha && e.PendingClaimAt != "":
+		case startsClaim:
 			e.ClaimedAt, e.ClaimedSHA = e.PendingClaimAt, sha
 		case !held || (e.Phase == PhasePushing && e.SHA == "") || e.Given():
 			e.ClaimedAt, e.ClaimedSHA = "", ""
@@ -775,6 +810,17 @@ func (s *Store) Confirm(id, sha string) error {
 		}
 		if e.Given() || e.ReleaseSHA != e.SHA {
 			e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = "", "", ""
+		}
+		// A release's write-ahead is good for its own sha only: the hold's own
+		// refresh (confirmed by its run, or adopted by Settle in a sibling's)
+		// carries one current at the sha replaced to the new one; a write
+		// that starts a claim (a takeover, stamped by its Intend) or one over
+		// a sha it is stale at drops it.
+		switch {
+		case !startsClaim && e.PartEvent != "" && e.PartSHA == e.SHA && e.LedgerPending && !e.Given():
+			e.PartSHA = sha
+		case e.PartSHA != sha:
+			e.clearPart()
 		}
 		e.SHA, e.Intended, e.Phase, e.DeletePending, e.ReleasePending = sha, "", PhaseHeld, false, false
 		if r != s.run {
@@ -820,6 +866,7 @@ func (s *Store) IntendDelete(id, sha string) error {
 			if !e.Given() { // not a done release: drop a done release's write-ahead
 				e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = "", "", ""
 			}
+			e.clearPart()
 			e.DeletePending = true
 			r.Held[id] = e
 		}
@@ -841,10 +888,34 @@ func (s *Store) SetLedgerPendingOf(holder, id string, pending bool) error {
 			e.LedgerPending = pending
 			if !pending {
 				e.Resumed = ""
+				e.clearPart() // the claim is shown again, or the release whole
 			}
 			r.Held[id] = e
 		}
 	})
+}
+
+// SetPartReleaseOf is a release other than done's write-ahead, before its
+// display's two writes (the update, then the bops:released comment), on
+// holder's hold of id only (holderOf; "" is any run's): ledger_pending, with
+// the release's event line and the hold's sha (PartRelease), in one write.
+// SetReleasePendingOf clears it once the display is whole, and
+// SetLedgerPendingOf(false) once the claim is shown again.
+func (s *Store) SetPartReleaseOf(holder, id, event string) error {
+	found := false
+	err := s.update(func() {
+		r := s.holderOf(holder, id)
+		if e, ok := r.Held[id]; ok {
+			found = true
+			e.LedgerPending = true
+			e.PartEvent, e.PartSHA = event, e.SHA
+			r.Held[id] = e
+		}
+	})
+	if err == nil && !found {
+		err = fmt.Errorf("no hold of %s to record a release on", id)
+	}
+	return err
 }
 
 // ClaimNonce returns the claim id of run's hold of id (Entry.Claim), first
@@ -922,6 +993,9 @@ func (s *Store) SetReleasePendingOf(holder, id string, pending bool) error {
 				// Its display is written whole: the claim's display, and the
 				// release's write-ahead (ledger pending), are owed no more.
 				e.LedgerPending = false
+			}
+			if pending {
+				e.clearPart() // given away: no claim's release is owed any more
 			}
 			e.ReleasePending = pending
 			r.Held[id] = e
