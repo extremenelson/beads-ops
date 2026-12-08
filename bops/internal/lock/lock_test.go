@@ -599,6 +599,47 @@ func TestLocalContentionIsNotUnreachable(t *testing.T) {
 	}
 }
 
+// Another git process's ref lock on this clone (a worktree of it) is
+// contention, whichever ref backend took it: the files backend's packed-refs
+// lock that a concurrent fetch --prune holds (stderr captured from git 2.56),
+// a loose ref's lock, and the reftable backend's stack lock or its stack
+// moved under the write (git 2.56's own strings). The same words on a
+// server's line are the server's, not a local lock.
+func TestLocalLockCollisionsAreContention(t *testing.T) {
+	cases := map[string]struct {
+		stderr string
+		want   string
+	}{
+		"packed-refs.lock": {"error: could not delete reference refs/bops/seen/x-2: Unable to create '/w/.git/packed-refs.lock': File exists.\n\n" +
+			"Another git process seems to be running in this repository, or the lock file may be stale\n" +
+			"From ../remote\n - [deleted]         (none)     -> refs/bops/seen/x-2", CodeContention},
+		"loose ref lock": {"error: cannot lock ref 'refs/bops/seen/x-1': Unable to create '/w/.git/refs/bops/seen/x-1.lock': File exists.", CodeContention},
+		"reftable lock":  {"error: cannot lock references", CodeContention},
+		"reftable busy":  {"error: reftable: transaction prepare: data is locked", CodeContention},
+		"reftable moved": {"error: reftable: transaction prepare: data concurrently modified", CodeContention},
+		"server's lock line": {"remote: Unable to create '/srv/r.git/packed-refs.lock': File exists.\n" +
+			"fatal: unable to access 'https://example.invalid/r.git/': The requested URL returned error: 500", CodeUnreachable},
+		"server's ref line":              {"remote: error: cannot lock ref 'refs/bops/claims/x-1'\nfatal: the remote end hung up unexpectedly", CodeUnreachable},
+		"other create failure":           {"error: Unable to create '/w/.git/packed-refs.lock': Permission denied", CodeUnreachable},
+		"lock path split by a newline":   {"error: could not delete reference refs/bops/seen/x-2: Unable to create '/w/a\nb/.git/packed-refs.lock': File exists.", CodeContention},
+		"reftable words, not reftable's": {"fatal: credential helper: data is locked\nfatal: Authentication failed for 'https://example.invalid/r.git/'", CodeAuth},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			a := client(t, bare(t), "A")
+			a.git.before = func(cmd Cmd) (Output, error, bool) {
+				if cmd.Args[0] == "fetch" {
+					return Output{Stderr: c.stderr}, errors.New("exit status 1"), true
+				}
+				return Output{}, nil, false
+			}
+			if err := a.lock.Fetch(ctx); CodeOf(err) != c.want {
+				t.Errorf("Fetch: code %q, want %q: %v", CodeOf(err), c.want, err)
+			}
+		})
+	}
+}
+
 func TestFailingPrePushHookDoesNotAffectLockPushes(t *testing.T) {
 	r := bare(t)
 	a := client(t, r, "A")
