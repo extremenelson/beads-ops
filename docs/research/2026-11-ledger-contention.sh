@@ -61,8 +61,10 @@
 #       KILL) and delay in MEASURE_KILL_MS (milliseconds, default 50 150 250
 #       400 600 900 1300), on a new local bare remote and two clones, A and
 #       B each commit an edit to a different bead and B pushes, A's push is
-#       rejected, and A's bd dolt pull (a real merge) is killed that long
-#       after it starts. A copy of A's store is read for dolt_merge_status,
+#       rejected, and A's bd dolt pull (a real merge) is killed about that
+#       long after it starts; the row names the real time and whether bd
+#       had already exited. Either list may span lines; set empty, it is
+#       refused. A copy of A's store is read for dolt_merge_status,
 #       dolt_status and dolt_log, and the live store for LOCK files; then A
 #       pulls, commits and pushes again and B reads the remote. Needs dolt
 #       on PATH. Results: <workdir>/kill.tsv and <workdir>/cases/kill-*/.
@@ -831,33 +833,66 @@ kp_state() {
 		out="err: cannot copy A's store"
 	fi
 	rm -rf "$t"
-	locks=$(cd "$d/A/.beads" && find . -name LOCK -o -name '*.lock' | tr '\n' ' ') || locks="err: cannot list $d/A/.beads"
+	# find's own status, not a pipe's, so a failing find never reads as a
+	# short or empty list.
+	if locks=$(cd "$d/A/.beads" && find . -name LOCK -o -name '*.lock'); then
+		locks=$(printf '%s' "$locks" | tr '\n' ' ')
+	else
+		locks="err: cannot list $d/A/.beads"
+	fi
 	printf '%s | locks: %s\n' "$out" "${locks:-none}" >"$d/out"
 	pc_row "$d" "$2" "" A "$d/out"
 }
 
 # kp_case SIG MS: A commits a note on one bead and B a title on another and
 # pushes, so A's pull is a real merge; A's push is rejected; A's pull is
-# killed with SIG (TERM or KILL) MS milliseconds after it starts. Then A's
-# state is read, A pulls, commits and pushes again, and B reads the remote.
-# The killed pull runs the real bd, not the shim, so the signal reaches it.
+# killed with SIG (TERM or KILL) about MS milliseconds after it starts. Then
+# A's state is read, A pulls, commits and pushes again, and B reads the
+# remote. The killed pull runs the real bd, not the shim, so the signal
+# reaches it.
+#
+# The step names the real time from bd's start to the kill, read with now()
+# on each side (each read pays a perl start-up, so MS is a floor, not the
+# time), and the MS asked for. Where kill found no process, bd had exited
+# first and the step says "finished before the signal": the signal was sent,
+# not received. kill also finds a bd that has exited but is not yet reaped,
+# so a step without that tag shows bd's process was there, not that bd was
+# still working. A failure to reach A's clone is the exit "err: ...", never
+# a number a killed pull could also give.
 kp_case() {
-	local sig=$1 ms=$2 d="$W/cases/kill-$1-$2" id other pid rc
+	local sig=$1 ms=$2 d="$W/cases/kill-$1-$2" id other res rc found el step
 	case_init "$d" "kill-$sig-$ms"
 	id=$(cat "$d/id") other=$(cat "$d/other")
 	(cd "$d/A" && BEADS_ACTOR=devA q bd update "$id" --notes "committed on A") || exit 1
 	(cd "$d/B" && BEADS_ACTOR=devB q bd update "$other" --title "renamed on B" && BEADS_ACTOR=devB q bd dolt push) || exit 1
 	dc_step "$d" "A push" A bd dolt push
-	(
-		cd "$d/A" || exit 1
+	# One line out: "<exit> <sent|gone> <elapsed>ms", or "err: <why>".
+	res=$(
+		cd "$d/A" 2>/dev/null || { echo "err: cannot cd to $d/A"; exit 0; }
+		start=$(now)
 		BEADS_ACTOR=devA "$REAL_BD" dolt pull >"$d/killed.out" 2>&1 &
 		pid=$!
 		perl -MTime::HiRes=sleep -e 'sleep($ARGV[0] / 1000)' "$ms"
-		kill -"$sig" "$pid" 2>/dev/null
+		at=$(now)
+		if kill -"$sig" "$pid" 2>/dev/null; then found=sent; else found=gone; fi
 		wait "$pid"
+		rc=$?
+		if [ -n "$start" ] && [ -n "$at" ]; then
+			el=$(awk -v a="$at" -v s="$start" 'BEGIN { printf "%dms", (a - s) * 1000 + 0.5 }')
+		else
+			el="err: now() gave no time"
+		fi
+		echo "$rc $found $el"
 	)
-	rc=$?
-	pc_row "$d" "A pull killed ($sig at ${ms}ms)" "$rc" A "$d/killed.out"
+	read -r rc found el <<<"$res"
+	case $rc in
+	'' | err:*) rc=${res:-"err: the kill subshell printed nothing"} step="A pull killed ($sig, asked ${ms}ms)" ;;
+	*)
+		step="A pull killed ($sig at $el, asked ${ms}ms)"
+		[ "$found" = gone ] && step="A pull ($sig at $el, asked ${ms}ms): finished before the signal"
+		;;
+	esac
+	pc_row "$d" "$step" "$rc" A "$d/killed.out"
 	kp_state "$d" "A store after the kill"
 	dc_step "$d" "A pull again" A bd dolt pull
 	kp_state "$d" "A store after the next pull"
@@ -869,13 +904,15 @@ kp_case() {
 # killpull: seed one remote with two beads, then one case per signal in
 # MEASURE_KILL_SIGS (default TERM KILL) and delay in MEASURE_KILL_MS.
 killpull() {
-	local s m sigs mss seen
+	local s m sigs mss ms seen
 	command -v dolt >/dev/null || die "dolt not on PATH (killpull reads copies of a store with it)"
 	MEASURE_POLICY=on
-	# Split each list once (read does not glob), and check every value before
-	# seeding, so a typo costs nothing: at least one of each, none twice.
-	read -ra sigs <<<"${MEASURE_KILL_SIGS:-TERM KILL}"
-	read -ra mss <<<"${MEASURE_KILL_MS:-50 150 250 400 600 900 1300}"
+	# Split each list once (read does not glob; -d '' reads every line, with
+	# newlines splitting like spaces), and check every value before seeding,
+	# so a typo costs nothing: at least one of each, none twice. Only an unset
+	# variable takes the default; one set empty names nothing and is refused.
+	read -r -d '' -a sigs <<<"${MEASURE_KILL_SIGS-TERM KILL}"
+	read -r -d '' -a mss <<<"${MEASURE_KILL_MS-50 150 250 400 600 900 1300}"
 	[ "${#sigs[@]}" -gt 0 ] || die "MEASURE_KILL_SIGS names no signal"
 	[ "${#mss[@]}" -gt 0 ] || die "MEASURE_KILL_MS names no delay"
 	seen=" "
@@ -884,12 +921,21 @@ killpull() {
 		case $seen in *" $s "*) die "MEASURE_KILL_SIGS names $s twice" ;; esac
 		seen="$seen$s "
 	done
+	# Delays compare as numbers: 050 is 50, so "50 050" names 50 twice.
 	seen=" "
+	ms=()
 	for m in "${mss[@]}"; do
 		num MEASURE_KILL_MS "$m"
+		# Seven digits (under 3 hours), leading zeros aside, keeps the
+		# arithmetic far from overflow.
+		s=${m#"${m%%[!0]*}"}
+		[ "${#s}" -le 7 ] || die "MEASURE_KILL_MS takes at most 7 digits, not '$m'"
+		m=$((10#$m))
 		case $seen in *" $m "*) die "MEASURE_KILL_MS names $m twice" ;; esac
 		seen="$seen$m "
+		ms+=("$m")
 	done
+	mss=("${ms[@]}")
 	[ -e "$W/origin.git" ] && die "$W already holds a run: use a new directory"
 	q git init -q --bare "$W/origin.git"
 	(seed "$W/origin.git" 2) || exit 1
