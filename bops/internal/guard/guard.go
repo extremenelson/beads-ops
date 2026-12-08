@@ -37,7 +37,11 @@
 // number formatting; a precision cuts %s, %q quotes). Where bash's echo or
 // printf and zsh's differ (escapes in echo without -e or -E, \c in a
 // printf format), a shell after it reads each output as a script of its
-// own. An array assignment's words (name=( ... )) are not a command. A
+// own. An array assignment's words (name=( ... )) are not a command.
+// Inside arrays, $( ), ${ } and backticks the guard follows bash 5.x's
+// reading, not bash 3.2's or zsh's; it also reads each line as it read it
+// before it followed bash there, and refuses a hit in either reading (see
+// inspect). A
 // claim or real run spelled through any of these is not seen; the guard is
 // a reminder for an agent that forgot, not a sandbox.
 //
@@ -50,6 +54,7 @@ import (
 	"bytes"
 	"fmt"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -140,10 +145,42 @@ func InspectManifest(m *manifest.Manifest, cmd string) Result {
 	return inspect(cmd, commandsOf(m))
 }
 
+// A command line is read twice, each reading with its own budget, at most
+// twice hardFactor*total in all, and a hit in either is refused. The
+// first reading follows bash 5.x inside arrays, $( ), ${ } and backticks:
+// it reads the heredoc bodies pending on a line at a newline inside an
+// array (a body is the heredoc's, and ) closes no body in an array), and
+// again after the array, its owner reading the rest of the input; it reads
+// no pending body at a newline inside a $( ), <( ), >( ), (( )), ${ } or
+// $[ ] opened after the heredoc; an unquoted ; & | < > or ( among array
+// words (<<, $$( and a nested name=( included; not $( <( or >(, nor in a
+// ${ }; @( unless the line may turn extglob on; see arrayError) ends the
+// array and its line, as bash drops both after the syntax error and runs
+// the next line; << in a ${ } opens no heredoc; and backtick text is cut
+// at its first unescaped backtick and read on its own (see ticksEnd).
+// Where bash 5.x's reading is not settled
+// (inside $( ), a closing line that goes on with ), EOF), ends a body in
+// an array on some lines and not others), and where reading the text
+// right exposes a gap the guard has elsewhere that the earlier reading
+// happened to cover, the second reading (earlier) is the guard's reading
+// before it followed bash there: every line of an array is array words,
+// operators among them read as anywhere else (<< opens a heredoc whose
+// body starts after the array), and a backtick opens or closes backtick
+// text read in line. So whatever the earlier reading refused is still
+// refused.
 func inspect(cmd string, cmds map[string]bopsCmd) Result {
 	total := max(minWork, workPerByte*len(cmd))
-	b := &budget{left: hardFactor * total, total: total, cmds: cmds}
+	b := &budget{left: hardFactor * total, total: total, cmds: cmds, extglob: extglobOn.MatchString(cmd)}
 	h, ok := check([]rune(cmd), 0, b)
+	if !ok {
+		w := &budget{left: hardFactor * total, total: total, cmds: cmds, earlier: true}
+		h, ok = check([]rune(cmd), 0, w)
+		for _, bug := range w.bugs { // a bug both readings hit is one bug
+			if len(b.bugs) < maxBugs && !slices.Contains(b.bugs, bug) {
+				b.bugs = append(b.bugs, bug)
+			}
+		}
+	}
 	return Result{Hit: h, Found: ok, Bugs: b.bugs}
 }
 
@@ -154,7 +191,10 @@ func inspect(cmd string, cmds map[string]bopsCmd) Result {
 // (level 0) and what it runs directly (level 1: its substitutions and the
 // scripts its commands run) are always read in full, so reads beside each
 // other cannot hide a later one, and level n >= 2, a substitution or a
-// script read inside level n-1, may spend total>>n over the call. A nested
+// script read inside level n-1, may spend total>>n over the call, and splice
+// as much again of substitution output into words, from an allowance of
+// its own (see splice), so output cannot spend reading's share; what it
+// spliced widens that share by as much (see enter). A nested
 // read starts only while its level's share has room and the level is at
 // most maxLevel deep (a script only when the share has room for all of its
 // text); otherwise a
@@ -182,9 +222,16 @@ type budget struct {
 	total     int               // the work budget: level n > 0 may spend total>>n
 	level     int               // the nesting level being read
 	spent     []int             // work spent at each level
+	output    []int             // substitution output spliced at each level (see splice)
 	readStdin map[stdinKey]bool // the stdin texts a shell has read as its script
 	bugs      []Bug
 	cmds      map[string]bopsCmd // the bops rules, from the manifest
+	// earlier is the second reading (see inspect): arrays' lines are array
+	// words, and backtick text is read in line, not cut.
+	earlier bool
+	// extglob is set when the line may turn extglob on (see extglobOn):
+	// then @( among array words may be a pattern, not an error.
+	extglob bool
 }
 
 // bugQuote caps how much of a command, or of a panic's text, a Bug quotes,
@@ -236,7 +283,15 @@ func (b *budget) enter(n int) bool {
 	for len(b.spent) <= l {
 		b.spent = append(b.spent, 0)
 	}
-	if l >= 2 && (b.spent[l] >= b.total>>l || b.spent[l]+n > b.total>>l) {
+	// The output spliced at this level is paid for once already, from its
+	// own allowance, and a script built from it reads that text again: it
+	// widens the share by as much, so output never hides the script it
+	// builds, and the level still reads at most twice its share.
+	room := b.total >> l
+	if l < len(b.output) && !b.earlier { // the earlier reading charges output to the share
+		room += b.output[l]
+	}
+	if l >= 2 && (b.spent[l] >= room || b.spent[l]+n > room) {
 		return false
 	}
 	b.level = l
@@ -245,21 +300,38 @@ func (b *budget) enter(n int) bool {
 }
 
 // splice charges n runes of a substitution's known output, about to be
-// put in a word, to the share of the level the substitution was read at
-// (one below the current one), and reports whether that share had room
-// (level 1 has no share to run out of).
+// put in a word, to the output allowance of the level the substitution was
+// read at (one below the current one), and reports whether it had room
+// (level 1 has none to run out of). Level n >= 2's allowance is total>>n,
+// apart from its reading share: output spliced in, which can be several
+// times the text that printed it, must not spend the share a later
+// command at that level is read with.
 // Output past it is left out of the word, as unknown output is: nested
 // printfs can each multiply their text, so the output, not only the text
 // read, must be paid for, or a short line would take exponential time.
 func (b *budget) splice(n int) bool {
 	l := b.level + 1
-	for len(b.spent) <= l {
-		b.spent = append(b.spent, 0)
-	}
-	if l > maxLevel || (l >= 2 && b.spent[l]+n > b.total>>l) {
+	if l > maxLevel {
 		return false
 	}
-	b.spent[l] += n
+	if b.earlier { // as the guard did before: output spends the level's share
+		for len(b.spent) <= l {
+			b.spent = append(b.spent, 0)
+		}
+		if l >= 2 && b.spent[l]+n > b.total>>l {
+			return false
+		}
+		b.spent[l] += n
+		b.left -= n
+		return true
+	}
+	for len(b.output) <= l {
+		b.output = append(b.output, 0)
+	}
+	if l >= 2 && b.output[l]+n > b.total>>l {
+		return false
+	}
+	b.output[l] += n
 	b.left -= n
 	return true
 }
@@ -1373,10 +1445,18 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 		quotedAt = -1      // where the word's first quoted or escaped text starts in cur; -1 for none
 		raw      rune      // the last rune written unquoted, 0 after quoted text
 		heredocs []heredoc // pending: their bodies start at the next newline
-		parens   []byte    // open: 'a' (( )), 's' $( ), 'p' ( ), 'q' <( ) or >( ), 't' a backtick substitution, 'r' an array
+		parens   []byte    // open: 'a' (( )), 's' $( ), 'p' ( ), 'q' <( ) or >( ), 'r' an array, 't' backticks (the earlier reading)
 		arith    int       // how many of parens are arithmetic
 		groups   []openGroup
 		braces   int         // how many of groups are { }
+		params   int         // unquoted ${ or $[ open in the innermost of parens (or none)
+		pstack   []int       // params of each frame around it, one per parens entry
+		pall     int         // unquoted ${ or $[ open in all frames
+		popen    []rune      // their openers, { or [, innermost last
+		again    []heredoc   // bodies read inside an array, read again after it
+		restRead bool        // the rest after such an array was expanded: later rests are part of it
+		hmax     int         // the deepest depth among heredocs
+		deep     int         // how many of parens are $( ), <( ), >( ) or (( ))
 		pgroups  int         // how many of groups are ( )
 		opOnly   = true      // cur holds only unquoted fd digits and redirect runes
 		lead     = true      // every word of the command so far may come before { or }
@@ -1503,8 +1583,83 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 		cur.Truncate(cur.Len() - 1) // one byte: raw == '$' means it was the last write
 	}
 	inArray := func() bool { return len(parens) > 0 && parens[len(parens)-1] == 'r' }
+	// push and pop open and close a frame in parens. bash reads a pending
+	// heredoc body only at a newline outside every $( ), <( ), >( ), (( )),
+	// ${ } and $[ ] opened after it: depth counts those.
+	push := func(k byte) {
+		parens = append(parens, k)
+		pstack = append(pstack, params)
+		params = 0
+		if k == 's' || k == 'q' || k == 'a' {
+			deep++
+		}
+	}
+	pop := func() {
+		n := len(parens) - 1
+		if k := parens[n]; k == 's' || k == 'q' || k == 'a' {
+			deep--
+		}
+		parens = parens[:n]
+		pall -= params
+		popen = popen[:len(popen)-params]
+		params = pstack[n]
+		pstack = pstack[:n]
+	}
+	depth := func() int { return deep + pall }
 	isHeredoc := func(i int) bool { // << but not <<<
 		return r[i] == '<' && i+1 < len(r) && r[i+1] == '<' && (i+2 >= len(r) || r[i+2] != '<')
+	}
+	// bodies reads the bodies of the pending heredocs, which start at pos,
+	// the rune after a newline, and gives their owners their stdin: it
+	// returns where the line after them starts, and false past the hard
+	// budget.
+	bodies := func(pos int) (int, bool) {
+		// Inside $( ), a closing line may go on with the ) that closes it
+		// (`EOF)`). Inside an array, open in this scan or not, ) closes
+		// nothing. Backtick text is read cut (see ticksEnd), so a body in it
+		// ends where the text does; the earlier reading reads it in line,
+		// where a closing line may go on with the backtick (EOF`).
+		closer := stop
+		at := depth()
+		if n := len(parens); inArray() {
+			closer = 0
+		} else if n > 0 && (parens[n-1] == 's' || parens[n-1] == 'q') {
+			closer = ')'
+		} else if n > 0 && parens[n-1] == 't' {
+			closer = '`'
+		}
+		if !b.earlier && hmax < at { // every pending heredoc was opened outside a substitution this newline is in
+			return pos, true
+		}
+		var later []heredoc
+		hmax = 0
+		for _, h := range heredocs {
+			if !b.earlier && h.depth < at { // opened outside a substitution this newline is in
+				if !b.spend(1) {
+					return pos, false
+				}
+				later = append(later, h)
+				hmax = max(hmax, h.depth)
+				continue
+			}
+			end, next := h.skip(r, pos, closer)
+			if !b.spend(next - pos) {
+				return pos, false
+			}
+			body := r[pos:end:end] // a view of r, not a copy
+			if h.owner != nil {
+				h.owner.stdin, h.owner.stdinAt = body, h.at
+			}
+			if inArray() && !b.earlier {
+				again = append(again, h)
+			}
+			if !h.quoted { // the shell expands it before the command runs
+				cmds = append(cmds, substitutions(body, nest, b)...)
+			}
+			pos = next
+		}
+		heredocs = later
+		return pos, true
 	}
 	for i := start; i < len(r); i++ {
 		if !b.spend(1) {
@@ -1512,7 +1667,7 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 		}
 		c := r[i]
 		switch {
-		case stop != 0 && c == stop && (stop != ')' || len(parens) == 0):
+		case stop != 0 && c == stop && (stop != ')' || (len(parens) == 0 && (b.earlier || params == 0))): // a ) in a ${ } is part of the word
 			endCmd()
 			return cmds, i
 		case c == '\\' && i+1 < len(r):
@@ -1548,13 +1703,19 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 				dropDollar()
 			}
 			quoted()
+			inParam := 0 // ${ } open in the quotes: \" in backtick text there stays
 			for i++; i < len(r) && r[i] != '"'; i++ {
 				if !b.spend(1) {
 					return cmds, len(r)
 				}
+				if r[i] == '}' && inParam > 0 {
+					inParam--
+				} else if r[i] == '$' && i+1 < len(r) && r[i+1] == '{' {
+					inParam++
+				}
 				if r[i] == '\\' && i+1 < len(r) && strings.ContainsRune("\"\\$`", r[i+1]) {
 					i++
-				} else if sub, end, ok := substitution(r, i, nest, b); ok {
+				} else if sub, end, ok := substitution(r, i, nest, inParam == 0, b); ok {
 					cmds = append(cmds, sub...)
 					if out, alt := subOutput(sub); b.splice(len(out) + len(alt)) {
 						if alt != nil {
@@ -1569,23 +1730,64 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 				cur.WriteRune(r[i])
 			}
 			raw = 0
-		case c == '(' && inWord && raw == '=' && arith == 0 && quotedAt < 0 && arrayTarget(cur.String()):
+		case c == '(' && inWord && raw == '=' && arith == 0 && quotedAt < 0 && (b.earlier || (!inArray() && params == 0)) && arrayTarget(cur.String()):
 			// name=( ... ): an array's words are part of the assignment, not
 			// a subshell; quotes, comments and substitutions in it are read
-			// as anywhere else.
+			// as anywhere else. Among an array's words it is an error (see
+			// arrayError), the word glued to a substitution or not, and
+			// in a ${ } it opens none.
 			write(c)
-			parens = append(parens, 'r')
+			push('r')
+		case !b.earlier && params > 0 && (c == ')' || (c == '(' && !strings.ContainsRune("$<>", raw))):
+			write(c) // ( or ) in a ${ } or $[ ] is part of the word
 		case inArray() && c == ')':
 			write(c)
-			parens = parens[:len(parens)-1]
+			pop()
 			endWord() // zsh: a=(x)cmd runs cmd
 		case inArray() && (c == ' ' || c == '\t' || c == '\n'):
 			write(c)
-		case inArray() && c == '#' && (raw == ' ' || raw == '\t' || raw == '\n' || raw == '('):
+			if c == '\n' && !b.earlier { // the array goes on after the bodies, which end no command
+				next, ok := bodies(i + 1)
+				if !ok {
+					return cmds, len(r)
+				}
+				i = next - 1
+			}
+		case inArray() && c == '#' && (raw == ' ' || raw == '\t' || raw == '\n' || raw == '(') && (b.earlier || params == 0):
 			for i < len(r) && r[i] != '\n' { // a comment among the words
 				i++
 			}
 			i--
+		case inArray() && !b.earlier && arrayError(r, i, raw, b.extglob) && params == 0:
+			// An unquoted ; & | < > or ( among an array's words (but $( <(
+			// or >(), outside a ${ }: bash 5.x rejects the line, drops the
+			// array and the rest of the line, opening no heredoc, and runs
+			// the next line as a command. The earlier reading (see inspect)
+			// reads it as anywhere else.
+			pop()
+			cur.Reset()
+			inWord, quotedAt, opOnly, raw = false, -1, true, 0
+			words, redir, alts, spliced = nil, nil, nil, nil
+			heredocs, hmax = nil, 0
+			cmd, pipeFrom = nil, nil
+			lead = true
+			// bash looks one rune past it (for ;; || && >> and the
+			// like), so a \ newline there joins the next line to the one
+			// it drops.
+			k := i + 1
+			for k+1 < len(r) && r[k] == '\\' && r[k+1] == '\n' {
+				k += 2
+			}
+			if k < len(r) && strings.ContainsRune(";&|<>", r[k]) {
+				k++ // a two-rune operator: bash looks no further
+			}
+			for k < len(r) && r[k] != '\n' {
+				k++
+			}
+			if !b.spend(k - i) {
+				return cmds, len(r)
+			}
+			i = k - 1 // the newline is read next
 		case c == '(':
 			kind := byte('p')
 			switch raw {
@@ -1600,13 +1802,13 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 				i++
 				arith++
 			}
-			parens = append(parens, kind)
+			push(kind)
 			if kind == 'p' {
 				open('(')
 			}
 		case c == ')':
 			endCmd()
-			if n := len(parens); n > 0 && parens[n-1] != 't' { // a case pattern's ) inside backticks pops nothing (an array's ) is read above)
+			if n := len(parens); n > 0 && parens[n-1] != 't' { // in the earlier reading a case pattern's ) inside backticks pops nothing (an array's ) is read above)
 				kind := parens[n-1]
 				if kind == 'a' {
 					arith--
@@ -1614,18 +1816,34 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 						i++
 					}
 				}
-				parens = parens[:n-1]
+				pop()
 				if kind == 'p' {
 					cmd = closeGroup('(') // the redirects after it are the group's
 				}
 			}
 		case c == '`': // a backtick substitution outside expanded text
 			endCmd()
-			if n := len(parens); n > 0 && parens[n-1] == 't' {
-				parens = parens[:n-1]
-			} else {
-				parens = append(parens, 't')
+			// The shell cuts backtick text at its first unescaped backtick,
+			// quotes or not, and drops one level of escapes from it before
+			// parsing it, so nothing opened in it (a quote, a heredoc, an
+			// array, a $( )) outlives the cut. It is read cut, at this
+			// level and nesting, like the text around it: the text is
+			// shorter at each step, and only a \` left after the escapes
+			// drop opens a backtick inside it, so the depth stays
+			// logarithmic. The earlier reading (see inspect) reads it in
+			// line, a backtick opening or closing it.
+			if b.earlier {
+				if n := len(parens); n > 0 && parens[n-1] == 't' {
+					pop()
+				} else {
+					push('t')
+				}
+				break
 			}
+			end := ticksEnd(r, i)
+			sub, _ := scan(unescapeTicks(r[i+1:end], false), 0, 0, nest, b)
+			cmds = append(cmds, sub...)
+			i = end
 		case (c == '&' || c == '|') && raw == '>',
 			c == '&' && raw == '<',
 			c == '&' && !inWord && i+1 < len(r) && r[i+1] == '>':
@@ -1638,8 +1856,8 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			inWord = true
 			raw = 0
 			i += 2
-		case isHeredoc(i) && arith > 0:
-			cur.WriteString("<<") // a shift inside (( )), not a heredoc
+		case isHeredoc(i) && (arith > 0 || (params > 0 && !b.earlier)):
+			cur.WriteString("<<") // a shift inside (( )), or text in a ${ }, not a heredoc
 			inWord = true
 			raw = 0
 			i++
@@ -1696,6 +1914,10 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 						d.WriteRune(r[i])
 						i++
 					}
+				case q == '`' && !b.earlier: // <<`x y`: backtick text is part of the word, spaces and all
+					e := min(ticksEnd(r, i)+1, len(r))
+					d.WriteString(string(r[i:e]))
+					i = e
 				default:
 					d.WriteRune(q)
 					i++
@@ -1703,38 +1925,31 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			}
 			i--
 			if h.delim = d.String(); h.delim != "" || h.quoted { // <<'' ends at an empty line
+				h.depth = depth()
 				heredocs = append(heredocs, h)
+				hmax = max(hmax, h.depth)
 			}
 		case c == '\n':
 			endCmd()
-			pos := i + 1
-			// Inside $( ) or ` `, a closing line may go on with the rune that
-			// closes it (`EOF)`, "EOF`").
-			closer := stop
-			if n := len(parens); n > 0 {
-				switch parens[n-1] {
-				case 's', 'q':
-					closer = ')'
-				case 't':
-					closer = '`'
-				}
-			}
-			for _, h := range heredocs {
-				end, next := h.skip(r, pos, closer)
-				if !b.spend(next - pos) {
-					return cmds, len(r)
-				}
-				body := r[pos:end:end] // a view of r, not a copy
+			// bash reads a body it read inside an array again at the first
+			// newline after it, to a delimiter made of the body's own text:
+			// its owner reads the rest, as far as the guard can tell.
+			for _, h := range again {
+				rest := r[i+1:]
 				if h.owner != nil {
-					h.owner.stdin, h.owner.stdinAt = body, h.at
+					h.owner.stdin, h.owner.stdinAt = rest, h.at
 				}
-				if !h.quoted { // the shell expands it before the command runs
-					cmds = append(cmds, substitutions(body, nest, b)...)
+				if !h.quoted && !restRead { // once a scan: a later rest is part of this one
+					cmds = append(cmds, substitutions(rest, nest, b)...)
+					restRead = true
 				}
-				pos = next
 			}
-			i = pos - 1
-			heredocs = nil
+			again = nil
+			next, ok := bodies(i + 1)
+			if !ok {
+				return cmds, len(r)
+			}
+			i = next - 1
 		case c == '|' && i+1 < len(r) && r[i+1] == '|':
 			endCmd()
 			i++
@@ -1758,12 +1973,21 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 		case (c == '<' || c == '>') && arith == 0 && inWord && !opOnly:
 			endWord() // x>f: a redirect glued to a word is a word of its own
 			write(c)
-		case c == '#' && !inWord:
+		case c == '#' && !inWord && (b.earlier || ((i == start || r[i-1] != '`') && params == 0)): // `x`# goes on with the word, and # in a ${ } is in it: no comment
 			for i < len(r) && r[i] != '\n' {
 				i++
 			}
 			i--
 		default:
+			if (c == '{' || c == '[') && raw == '$' && dollarOpens(r, i) { // only an unquoted, unescaped ${ or $[ opens one
+				params++
+				pall++
+				popen = append(popen, c)
+			} else if params > 0 && ((c == '}' && popen[len(popen)-1] == '{') || (c == ']' && popen[len(popen)-1] == '[')) {
+				params--
+				pall--
+				popen = popen[:len(popen)-1]
+			}
 			write(c)
 		}
 	}
@@ -1974,7 +2198,7 @@ func substitutions(r []rune, nest int, b *budget) []*simpleCmd {
 	for i := 0; i < len(r) && b.spend(1); i++ {
 		if r[i] == '\\' {
 			i++
-		} else if sub, end, ok := substitution(r, i, nest, b); ok {
+		} else if sub, end, ok := substitution(r, i, nest, false, b); ok {
 			cmds = append(cmds, sub...)
 			i = end
 		}
@@ -1987,7 +2211,14 @@ func substitutions(r []rune, nest int, b *budget) []*simpleCmd {
 // It is false when none starts there, or past maxNest, where the text is
 // read as quoted. Past its level's share of the budget it is skipped to its
 // closing rune, its commands not kept, so quotes in it stay its own.
-func substitution(r []rune, i, nest int, b *budget) ([]*simpleCmd, int, bool) {
+//
+// The shell cuts backtick text at its first unescaped backtick, quotes or
+// not, and drops one level of \\, \` and \$ escapes before it parses it,
+// so a backtick substitution is read that way, as text of its own: a
+// heredoc in it ends where it ends, and \` in it opens a substitution. In
+// double quotes (dq) \" is dropped to " too. The earlier reading (see
+// inspect) reads it in line, to the next backtick.
+func substitution(r []rune, i, nest int, dq bool, b *budget) ([]*simpleCmd, int, bool) {
 	if nest >= maxNest {
 		return nil, i, false
 	}
@@ -1996,8 +2227,17 @@ func substitution(r []rune, i, nest int, b *budget) ([]*simpleCmd, int, bool) {
 	switch {
 	case r[i] == '$' && i+1 < len(r) && r[i+1] == '(' && (i+2 >= len(r) || r[i+2] != '('):
 		from, closer = i+2, ')'
-	case r[i] == '`':
+	case r[i] == '`' && b.earlier:
 		from, closer = i+1, '`'
+	case r[i] == '`':
+		end := ticksEnd(r, i)
+		if !b.enter(0) {
+			b.spend(end - i)
+			return nil, end, true
+		}
+		defer b.leave()
+		sub, _ := scan(unescapeTicks(r[i+1:end], dq), 0, 0, nest+1, b)
+		return sub, end, true
 	default:
 		return nil, i, false
 	}
@@ -2010,22 +2250,105 @@ func substitution(r []rune, i, nest int, b *budget) ([]*simpleCmd, int, bool) {
 	return sub, end, true
 }
 
+// arrayError reports whether the unquoted r[i] among an array's words is
+// one bash 5.x rejects there: ; & | < > or (, but not the < or > of <( or
+// >(, nor the ( of $( <( or >(; raw is the rune written before it. $$(
+// is an error, $$ being a parameter (\$ is a $ of its own). An extglob's
+// @( is an error too, extglob being off in a script, unless the line may
+// turn it on (extglob).
+func arrayError(r []rune, i int, raw rune, extglob bool) bool {
+	switch c := r[i]; c {
+	case ';', '&', '|':
+		return true
+	case '<', '>':
+		return i+1 >= len(r) || r[i+1] != '('
+	case '(':
+		switch {
+		case raw == '$':
+			return !dollarOpens(r, i)
+		case raw == '<' || raw == '>':
+			return false
+		case extglob && strings.ContainsRune("?*+@!", raw):
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// extglobOn matches a shopt command that sets extglob, or a shell started
+// with -O extglob.
+var extglobOn = regexp.MustCompile(`(?m)(?:^|[;&|({])\s*shopt(?:\s+-[a-zA-Z]+)*\s+-[a-zA-Z]*s[a-zA-Z]*(?:\s+[\w-]+)*\s+extglob\b|\b(?:ba)?sh(?:\s+-\S+)*\s+-O\s*extglob\b`)
+
+// dollarOpens reports whether the $ before r[i] opens an expansion with
+// it ($( ${ $[): an odd run of $ does, $$ being a parameter, and \$ is a
+// plain $. A \ newline in the run joins it.
+func dollarOpens(r []rune, i int) bool {
+	n, k := 0, i-1
+	for k >= 0 {
+		if r[k] == '$' {
+			n, k = n+1, k-1
+		} else if r[k] == '\n' && k > 0 && r[k-1] == '\\' {
+			k -= 2
+		} else {
+			break
+		}
+	}
+	esc := 0
+	for ; k >= 0 && r[k] == '\\'; k-- {
+		esc++
+	}
+	if esc%2 == 1 { // \$: the first $ is a plain rune
+		n--
+	}
+	return n%2 == 1
+}
+
+// ticksEnd is the index of the backtick that closes the backtick text
+// opened at r[i], its first unescaped backtick, or len(r) when none does.
+func ticksEnd(r []rune, i int) int {
+	end := i + 1
+	for end < len(r) && r[end] != '`' {
+		if r[end] == '\\' && end+1 < len(r) {
+			end++
+		}
+		end++
+	}
+	return min(end, len(r))
+}
+
+// unescapeTicks is backtick text as the shell parses it: a copy of r with
+// the backslash dropped before \, ` and $, and before " in double quotes
+// (dq); any other is kept.
+func unescapeTicks(r []rune, dq bool) []rune {
+	out := make([]rune, 0, len(r))
+	for k := 0; k < len(r); k++ {
+		if r[k] == '\\' && k+1 < len(r) && (r[k+1] == '\\' || r[k+1] == '`' || r[k+1] == '$' || (dq && r[k+1] == '"')) {
+			k++
+		}
+		out = append(out, r[k])
+	}
+	return out
+}
+
 type heredoc struct {
 	delim  string
 	tabs   bool       // <<- strips leading tabs from the closing line
 	quoted bool       // a quoted delimiter: the body is not expanded
 	owner  *simpleCmd // the command whose stdin it is; nil for another fd
 	at     int        // how many of owner's words came before it
+	depth  int        // the scan's depth where it was opened (see push)
 }
 
 // skip reads h's body, which starts at r[from]: it returns the index where
 // the closing line starts and the index just past it, both len(r) when the
-// body never closes. Inside $( ) or ` `, closer is the rune that ends the
-// substitution, and a closing line may go on with it (`EOF)`); next is
-// then that rune.
+// body never closes. Inside $( ), closer is the ) that ends the
+// substitution, and a closing line may go on with it (`EOF)`); in the
+// earlier reading's backticks it is the backtick (EOF`); next is then that
+// rune.
 func (h heredoc) skip(r []rune, from int, closer rune) (end, next int) {
 	delim := []rune(h.delim)
-	closing := h.delim + string(closer) // EOF) or EOF`
+	closing := h.delim + string(closer) // EOF)
 	i := from
 	for i < len(r) {
 		eol := i
