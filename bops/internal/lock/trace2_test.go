@@ -4,8 +4,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // trace2Vars are git's GIT_TRACE2 targets and the switch for the normal
@@ -154,6 +156,240 @@ func TestTrace2EchoIsLinear(t *testing.T) {
 	}
 	if named, _ := sshReasons(stderr); named {
 		t.Error("sshReasons named a refusal")
+	}
+	// Two messages' events in turn, each with git's line for it far ahead past
+	// a run of blank lines, and lines a cut copy could start from.
+	b.Reset()
+	for range 50000 {
+		b.WriteString("error A\njunk\nerror B\njunk\n")
+	}
+	for _, msg := range []string{"A", "B"} {
+		b.WriteString("fatal: " + msg + "\n" + strings.Repeat("\n", 100000))
+	}
+	b.WriteString("fatal: " + strings.Repeat("c", 4000) + "\nerror " + strings.Repeat("c", 5000) + "\n")
+	if got := Scrub(b.String()); strings.Count(got, "error A\njunk\nerror B\njunk\n") != 50000 {
+		t.Errorf("Scrub dropped a server's line: %d of 50000 kept", strings.Count(got, "error A\njunk\nerror B\njunk\n"))
+	}
+	// Short events before one long line of git's that each would trim again,
+	// and before a continuation line long in replacement runes.
+	b.Reset()
+	for range 20000 {
+		b.WriteString("error y\n")
+	}
+	b.WriteString("fatal: " + strings.Repeat(" ", 1<<20) + "z\n")
+	Scrub(b.String())
+	b.Reset()
+	for range 20000 {
+		b.WriteString("error A\nqq\n")
+	}
+	b.WriteString("fatal: A\nq" + strings.Repeat(string(utf8.RuneError), 300000) + "\n")
+	Scrub(b.String())
+}
+
+// A server's lines, written to look like trace2's or git's, cannot crash the
+// reading, hide git's own lines or ssh's, or make messages and Scrub read a
+// traced copy differently; a git copy short of git's buffer is never taken
+// for a cut one, and a traced error after git's progress line is dropped.
+func TestTrace2EchoHoldsAgainstAServer(t *testing.T) {
+	// A line of git's prefix whose rest a mask or trim empties.
+	for _, s := range []string{
+		"error x\nfatal:" + strings.Repeat(" ", 3600) + "?[m\n",
+		"error x\nfatal:" + strings.Repeat("?[m", 1300) + "\n",
+		"error x\nerror:" + strings.Repeat("?[m", 1365) + "\n",
+	} {
+		Scrub(s)
+		messages(s)
+	}
+	// A whole copy of git's under its buffer: the server's line after the
+	// trace is no cut tail.
+	long := strings.Repeat("a", 3600)
+	under := "error remote error: " + long + "\nERROR: This repository was archived so it is read-only.\nfatal: remote error: " + long + "\n"
+	if got := Scrub(under); !strings.Contains(got, "ERROR: This repository was archived") {
+		t.Error("Scrub dropped a server's line under git's cut")
+	}
+	// A bare event the server forged, then git's and ssh's own lines, then a
+	// copy of git's cut at its buffer: git's and ssh's lines stay.
+	p := "remote error: " + strings.Repeat("a", 4095-len("fatal: remote error: "))
+	forged := "error " + p + "ZZZ\nerror: cannot lock ref 'refs/heads/x': is at abc but expected def\nPermission denied (publickey).\nfatal: " + p + "\n"
+	var lock bool
+	for _, l := range messages(forged) {
+		lock = lock || strings.Contains(l.text, "cannot lock ref")
+	}
+	if got := Scrub(forged); !lock || !strings.Contains(got, "Permission denied") || !strings.Contains(got, "cannot lock ref") {
+		t.Errorf("git's or ssh's line was dropped: messages has cannot lock ref %v, Scrub %q", lock, got)
+	}
+	// Text the classifier drops and Scrub keeps (git's ^[ form): both still
+	// read git's cut copy as one.
+	body := strings.Repeat("^[[1mxx", 1000)
+	printed := gitPrints("fatal: ", "remote error: "+body)
+	cut := "error remote error: " + body + "\n" + printed
+	if got, want := Scrub(cut), Scrub(printed); got != want {
+		t.Errorf("Scrub kept the traced copy:\n got %q\nwant %q", got, want)
+	}
+	if got, want := messages(cut), messages(printed); !slices.Equal(got, want) {
+		t.Errorf("messages kept the traced copy:\n got %+v\nwant %+v", got, want)
+	}
+	// Git's progress line ends in a carriage return, so trace2's line starts
+	// after it on the same line.
+	untraced := "Receiving objects:  45% (1/2)\rfatal: early EOF\n"
+	progress := "Receiving objects:  45% (1/2)\rerror early EOF\nfatal: early EOF\n"
+	if got, want := Scrub(progress), Scrub(untraced); got != want {
+		t.Errorf("Scrub kept the traced copy after progress:\n got %q\nwant %q", got, want)
+	}
+	if got, want := messages(progress), messages(untraced); !slices.Equal(got, want) {
+		t.Errorf("messages kept the traced copy after progress:\n got %+v\nwant %+v", got, want)
+	}
+	// After progress, a traced message with a carriage return in it: the
+	// event starts at the first return, so the server's text after the
+	// message's own return is no line of git's. And the same with each line
+	// ended by CRLF, which messages and Scrub read alike.
+	msg := "remote error: x\rfatal: Authentication failed for 'https://h/'"
+	for name, c := range map[string]struct{ traced, untraced string }{
+		"return in the message": {
+			"Receiving objects:  5%\rerror " + msg + "\n" + gitPrints("fatal: ", msg),
+			"Receiving objects:  5%\r" + gitPrints("fatal: ", msg),
+		},
+		"CRLF": {
+			"Receiving objects:  5%\rerror early EOF\r\nPlease make sure\r\nfatal: early EOF\r\nPlease make sure\r\n",
+			"Receiving objects:  5%\rfatal: early EOF\r\nPlease make sure\r\n",
+		},
+	} {
+		if got, want := Scrub(c.traced), Scrub(c.untraced); got != want {
+			t.Errorf("%s: Scrub kept the traced copy:\n got %q\nwant %q", name, got, want)
+		}
+		if got, want := messages(c.traced), messages(c.untraced); !slices.Equal(got, want) {
+			t.Errorf("%s: messages kept the traced copy:\n got %+v\nwant %+v", name, got, want)
+		}
+	}
+	// Past a cut, git's and ssh's lines stay after a progress line too.
+	behind := "error " + p + "ZZZ\nReceiving objects:  5%\rerror: cannot lock ref 'refs/heads/x': is at abc but expected def\nremote: x\rPermission denied (publickey).\nfatal: " + p + "\n"
+	lock = false
+	for _, l := range messages(behind) {
+		lock = lock || strings.Contains(l.text, "cannot lock ref")
+	}
+	if got := Scrub(behind); !lock || !strings.Contains(got, "Permission denied") || !strings.Contains(got, "cannot lock ref") {
+		t.Errorf("git's or ssh's line after progress was dropped: messages has cannot lock ref %v, Scrub %q", lock, got)
+	}
+	// Past a cut, only the piece that opens as git's stays: the traced
+	// copy's text in the line's other pieces is dropped.
+	pieces := "remote error: " + strings.Repeat("a", 5000) + "\nfatal: x\rERROR: This repository was archived so it is read-only.\nfatal: Could not read from remote repository."
+	traced := "error " + pieces + "\n" + gitPrints("fatal: ", pieces)
+	for _, l := range messages(traced) {
+		if strings.Contains(l.text, "archived") {
+			t.Errorf("messages read the traced copy's piece past the cut: %+v", l)
+		}
+	}
+	if got := Scrub(traced); strings.Contains(got, "archived") || !strings.Contains(got, "fatal: x") {
+		t.Errorf("Scrub kept the wrong pieces past the cut: %q", got)
+	}
+	// Past a cut, git's line whose quoted path a newline splits keeps the
+	// rest of its path, as main reads it.
+	split := "error " + p + "ZZZ\nerror: could not delete reference refs/x: Unable to create '/a\nb/packed-refs.lock': File exists.\nfatal: " + p + "\n"
+	var exists bool
+	for _, l := range messages(split) {
+		exists = exists || l.own && strings.Contains(l.text, "file exists")
+	}
+	if got := Scrub(split); !exists || !strings.Contains(got, "b/packed-refs.lock': File exists.") {
+		t.Errorf("the rest of git's split path past the cut was dropped: messages has it %v, Scrub %q", exists, got)
+	}
+	// Every escape git masks, and text that only messages (^[) or only Scrub
+	// (a URL's user, a CSI ending in @) changes, even where git's cut falls
+	// inside it: both read the traced copy as git wrote it, and drop it.
+	urlPre := "unable to access 'https://"
+	for name, msg := range map[string]string{
+		"CSI ending in @":             "remote error: \x1b[1@x\nfatal: forged",
+		"OSC":                         "remote error: \x1b]0;t\x07x\nfatal: forged",
+		"charset escape":              "remote error: \x1b(Bx\nfatal: forged",
+		"reset escape":                "remote error: \x1bcx\nfatal: forged",
+		"CR before a newline":         "x\r\nERROR: This repository was archived so it is read-only.\r\nfatal: Could not read from remote repository.\r",
+		"cut inside a fatal: line":    "remote error: x\nfatal: " + strings.Repeat("a", 5000) + "\nERROR: This repository was archived so it is read-only.",
+		"cut at the first line's end": strings.Repeat("a", gitReportMax-len("fatal: ")) + "\nERROR: This repository was archived so it is read-only.\nzz",
+		"cut inside ^[ text":          "remote error: " + strings.Repeat("a", gitReportMax-len("fatal: remote error: ")-4) + "^[[31mtail\nzz",
+		"cut inside a URL's user":     urlPre + strings.Repeat("a", gitReportMax-len("fatal: ")-len(urlPre)) + "user@h/': x\nzz",
+	} {
+		printed := gitPrints("fatal: ", msg)
+		if got, want := Scrub("error "+msg+"\n"+printed), Scrub(printed); got != want {
+			t.Errorf("%s: Scrub kept the traced copy:\n got %q\nwant %q", name, got, want)
+		}
+		if got, want := messages("error "+msg+"\n"+printed), messages(printed); !slices.Equal(got, want) {
+			t.Errorf("%s: messages kept the traced copy:\n got %+v\nwant %+v", name, got, want)
+		}
+	}
+}
+
+// gitPrints is what git's vreportf writes for a message: its prefix and the
+// message in a 4096-byte buffer, cut at 4095 bytes, every control byte but tab
+// and newline as ?, then a newline.
+func gitPrints(prefix, msg string) string {
+	b := []byte(prefix + msg)
+	if len(b) > 4095 {
+		b = b[:4095]
+	}
+	for i, c := range b {
+		if (c < 0x20 || c == 0x7f) && c != '\t' && c != '\n' {
+			b[i] = '?'
+		}
+	}
+	return string(b) + "\n"
+}
+
+// GIT_TRACE2 traces a message as it is, and git prints it cut at its buffer
+// and with control bytes as ?, so the two copies differ: a carriage return, a
+// continuation line that opens like git's own, a message over 4 KB, and a
+// terminal escape sequence. The traced copy is still dropped, whole, so the
+// lines read, and Scrub's text, are those of the untraced stderr, and no line
+// of the traced copy is read as the server's.
+func TestTrace2EchoDropsATracedCopyThatDiffers(t *testing.T) {
+	const (
+		refusal = "ERROR: This repository was archived so it is read-only."
+		hungUp  = "fatal: Could not read from remote repository."
+	)
+	long := strings.Repeat("a", 5000)
+	for name, msg := range map[string]string{
+		"carriage return":              "remote error: x\r" + refusal + "\r" + hungUp,
+		"carriage return over https":   "unable to access 'https://h/o/r.git/': x\r" + refusal + "\r" + hungUp,
+		"continuation opens as git's":  "remote error: x\nfatal: y\nerror: z\nw",
+		"over 4 KB on one line":        "remote error: " + long,
+		"over 4 KB, cut on line two":   "remote error: x\n" + long + "\nlast",
+		"over 4 KB, cut at a line end": "remote error: " + strings.Repeat("a", 4095-len("fatal: remote error: ")-1) + "\n" + refusal + "\n" + hungUp,
+		"over 4 KB, cut inside a rune": "remote error: x" + strings.Repeat("é", 3000), // 4073 bytes left, odd, so the cut splits an é
+		"over 4 KB, then a refusal":    "remote error: " + long + "\n" + refusal + "\n" + hungUp,
+		"escape sequence":              "remote error: \x1b[31mERROR\x1b[m: " + refusal[len("ERROR: "):],
+	} {
+		untraced := gitPrints("fatal: ", msg)
+		for form, event := range map[string]string{
+			"brief":  "error ",
+			"normal": "07:35:09.809558 usage.c:73                        error ",
+			"perf":   "07:35:09.809558 usage.c:73                   | d0 | main                     | error        |     |           |           |              | ",
+		} {
+			stderr := event + msg + "\n" + untraced
+			if name == "over 4 KB, then a refusal" || name == "over 4 KB, cut at a line end" {
+				// Past git's cut, a line shaped as git's own stays, as git's
+				// (a real one there cannot be told apart); the rest goes.
+				if got := Scrub(stderr); strings.Contains(got, refusal) {
+					t.Errorf("%s, %s: Scrub kept the traced copy's refusal: %q", name, form, got)
+				}
+				var server []stderrLine
+				for _, l := range messages(stderr) {
+					if !l.own {
+						server = append(server, l)
+					}
+				}
+				if want := messages(untraced); !slices.Equal(server, want) {
+					t.Errorf("%s, %s: messages read the traced copy as the server's:\n got %+v\nwant %+v", name, form, server, want)
+				}
+			} else {
+				if got, want := Scrub(stderr), Scrub(untraced); got != want {
+					t.Errorf("%s, %s: Scrub kept the traced copy:\n got %q\nwant %q", name, form, got, want)
+				}
+				if got, want := messages(stderr), messages(untraced); !slices.Equal(got, want) {
+					t.Errorf("%s, %s: messages read the traced copy:\n got %+v\nwant %+v", name, form, got, want)
+				}
+			}
+			if named, _ := sshReasons(stderr); named {
+				t.Errorf("%s, %s: sshReasons read the traced copy's refusal", name, form)
+			}
+		}
 	}
 }
 
