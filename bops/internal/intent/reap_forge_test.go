@@ -659,6 +659,48 @@ func TestReapTimesConservatively(t *testing.T) {
 	}
 }
 
+// A claim --resume by a new run is a new claim, written at the resume with
+// resumed=<old run>, but its work began with the resumed run's claim: it is
+// timed from the earliest of the two (and down a chain of resumes), so a merge
+// between the original claim and the resume keeps it. Without resumed=, or
+// naming a run with no claim on the bead (text anyone can write), the same
+// merge is an earlier claim's work.
+func TestReapTimesAResumedClaimFromTheResumedRunsClaim(t *testing.T) {
+	ids := []string{"x-resumed", "x-chain", "x-unknown", "x-plain", "x-after-release"}
+	kept := ids[:2]
+	_, b, bdB := reapWorld(t, ids...)
+	first := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	resume := first.Add(3 * time.Hour)
+	set := func(id string, comments []string, times []time.Time) {
+		bdB.beads[id].Comments, bdB.beads[id].CommentTimes = comments, times
+	}
+	set("x-resumed", []string{"bops:claimed run=Z actor=tester machine=far", "bops:claimed run=A actor=tester machine=box resumed=Z"}, []time.Time{first, resume})
+	set("x-chain", []string{"bops:claimed run=Y actor=tester machine=far", "bops:claimed run=Z actor=tester machine=mid resumed=Y", "bops:claimed run=A actor=tester machine=box resumed=Z"},
+		[]time.Time{first, first.Add(2 * time.Hour), resume})
+	set("x-unknown", []string{"bops:claimed run=A actor=tester machine=box resumed=Q"}, []time.Time{resume})
+	set("x-plain", []string{"bops:claimed run=Z actor=tester machine=far", "bops:claimed run=A actor=tester machine=box"}, []time.Time{first, resume})
+	// The resumed run's own release floors its claim, as runClaimedAt does.
+	set("x-after-release", []string{"bops:claimed run=Z actor=tester machine=far", "bops:released run=Z reason=abandoned op=o1", "bops:claimed run=A actor=tester machine=box resumed=Z"},
+		[]time.Time{first, first.Add(2 * time.Hour), resume})
+	f := &searchForge{mrs: map[string][]forge.MR{}}
+	for k, id := range ids {
+		f.mrs[id] = []forge.MR{{URL: fmt.Sprintf("https://github.com/o/r/pull/%d", k+1), Title: id, State: "merged", MergedAt: first.Add(time.Hour)}}
+	}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reapIDs(out.WouldRelease); got != "x-after-release,x-plain,x-unknown" {
+		t.Errorf("would_release = %q, want x-after-release,x-plain,x-unknown: %+v", got, out)
+	}
+	ev := keptEvidence(out)
+	for k, id := range kept {
+		if want := fmt.Sprintf("mr https://github.com/o/r/pull/%d (merged, found on the forge)", k+1) + override(id); ev[id] != want {
+			t.Errorf("%s evidence = %q, want %q", id, ev[id], want)
+		}
+	}
+}
+
 // A merge request that names the bead only in its source branch (from a fork,
 // or merged with its branch deleted) is not found by the forge's search of
 // titles and descriptions, but by the run's listing of its newest merge

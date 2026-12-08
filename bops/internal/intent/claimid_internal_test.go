@@ -8,6 +8,52 @@ import (
 	"github.com/extremenelson/beads-ops/bops/internal/runstate"
 )
 
+// A resume chain that loops (resumed= is ledger text anyone can write) ends:
+// each run is timed once, and the earliest claim among them wins.
+func TestResumedClaimedAtEndsALoop(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	comments := []bdComment{
+		{Text: "bops:claimed run=R0 actor=a machine=box resumed=R1", CreatedAt: at},
+		{Text: "bops:claimed run=R1 actor=a machine=far resumed=R0", CreatedAt: at.Add(time.Hour)},
+		{Text: "bops:claimed run=R1 actor=a machine=far resumed=R1", CreatedAt: at.Add(2 * time.Hour)},
+	}
+	if got := resumedClaimedAt(comments, "R1"); !got.Equal(at) {
+		t.Errorf("resumedClaimedAt = %v, want %v", got, at)
+	}
+	if got, resumed := runClaimedAt(comments, "R1"); !got.Equal(at.Add(time.Hour)) || len(resumed) != 1 || resumed[0].run != "R0" {
+		t.Errorf("runClaimedAt = %v, %+v, want its own claim only and R0 (never itself)", got, resumed)
+	}
+	// A resumed run with no claim of its own on the bead adds nothing: the
+	// claim is timed as if it named none, not as unknown.
+	ghost := []bdComment{{Text: "bops:claimed run=R1 actor=a machine=far resumed=R9", CreatedAt: at}}
+	if got := resumedClaimedAt(ghost, "R1"); !got.Equal(at) {
+		t.Errorf("resumedClaimedAt with an unknown resumed run = %v, want %v", got, at)
+	}
+	// A forged chain reaches back no further than its own comments: a
+	// claimed comment of the named run counts only if written before the
+	// comment naming it, and by its created_at, not its claimed_at=.
+	forged := []bdComment{
+		{Text: "bops:claimed run=R1 actor=a machine=far", CreatedAt: at},
+		{Text: "bops:claimed run=zz actor=a machine=far claimed_at=1970-01-02T00:00:00Z", CreatedAt: at.Add(time.Hour)},
+		{Text: "bops:claimed run=R1 actor=a machine=far resumed=zz", CreatedAt: at.Add(2 * time.Hour)},
+		{Text: "bops:claimed run=R1 actor=a machine=far resumed=yy", CreatedAt: at.Add(3 * time.Hour)},
+		{Text: "bops:claimed run=yy actor=a machine=far", CreatedAt: at.Add(4 * time.Hour)},
+	}
+	if got := resumedClaimedAt(forged, "R1"); !got.Equal(at) {
+		t.Errorf("resumedClaimedAt with a forged chain = %v, want %v", got, at)
+	}
+	// A release of the resumed run written after the resume does not hide
+	// the claim it had then.
+	late := []bdComment{
+		{Text: "bops:claimed run=R0 actor=a machine=box", CreatedAt: at},
+		{Text: "bops:claimed run=R1 actor=a machine=far resumed=R0", CreatedAt: at.Add(3 * time.Hour)},
+		{Text: "bops:released run=R0 reason=abandoned op=o1", CreatedAt: at.Add(4 * time.Hour)},
+	}
+	if got := resumedClaimedAt(late, "R1"); !got.Equal(at) {
+		t.Errorf("resumedClaimedAt after a later release of the resumed run = %v, want %v", got, at)
+	}
+}
+
 // Every reader of bops:claimed comments reads one carrying claim=<id> as it
 // reads one without: its run, machine and time.
 func TestClaimedCommentReadersParseTheClaimID(t *testing.T) {
@@ -22,7 +68,7 @@ func TestClaimedCommentReadersParseTheClaimID(t *testing.T) {
 	if !anyClaimedHere(comments, []string{"R1"}, "box") || !anyClaimedHere(comments, []string{"R1"}, "far") || anyClaimedHere(comments, []string{"R1"}, "elsewhere") {
 		t.Error("claimed here misread a comment with a claim id")
 	}
-	if got := runClaimedAt(comments, "R1"); !got.Equal(at) {
+	if got := resumedClaimedAt(comments, "R1"); !got.Equal(at) {
 		t.Errorf("runClaimedAt = %v", got)
 	}
 	if id := claimID(comments[1].Text); id != "ba9876543210" {
@@ -84,7 +130,7 @@ func TestClaimedCommentReadersParseAClaimedAtField(t *testing.T) {
 	if k, f := eventFields(text); k != evClaimed || f["run"] != "R1" || f["machine"] != "box" || f["claim"] != "0123456789ab" || f["resumed"] != "R0" {
 		t.Errorf("eventFields = %q, %v", k, f)
 	}
-	if got := runClaimedAt(comments, "R1"); !got.Equal(at.Add(-3 * time.Hour)) {
+	if got := resumedClaimedAt(comments, "R1"); !got.Equal(at.Add(-3 * time.Hour)) {
 		t.Errorf("runClaimedAt = %v, want the claimed_at", got)
 	}
 }
@@ -115,7 +161,7 @@ func TestRunClaimedAtTrustsClaimedAtOnlyBeforeItsComment(t *testing.T) {
 		{"next line", "\nclaimed_at=2026-12-01T10:00:00Z", made},
 	} {
 		c := bdComment{Text: "bops:claimed run=R1 actor=a machine=box" + tc.fields, CreatedAt: made}
-		if got := runClaimedAt([]bdComment{c}, "R1"); !got.Equal(tc.want) {
+		if got := resumedClaimedAt([]bdComment{c}, "R1"); !got.Equal(tc.want) {
 			t.Errorf("%s: runClaimedAt = %v, want %v", tc.name, got, tc.want)
 		}
 	}
@@ -125,24 +171,24 @@ func TestRunClaimedAtTrustsClaimedAtOnlyBeforeItsComment(t *testing.T) {
 	released := bdComment{Text: "bops:released run=R1 op=o1 reason=stale", CreatedAt: made.Add(-time.Hour)}
 	old := bdComment{Text: "bops:claimed run=R1 actor=a machine=box", CreatedAt: made.Add(-4 * time.Hour)}
 	late := bdComment{Text: "bops:claimed run=R1 actor=a machine=box claimed_at=2026-12-01T10:00:00Z", CreatedAt: made}
-	if got := runClaimedAt([]bdComment{old, released, late}, "R1"); !got.Equal(made.Add(-time.Hour)) {
+	if got := resumedClaimedAt([]bdComment{old, released, late}, "R1"); !got.Equal(made.Add(-time.Hour)) {
 		t.Errorf("after a release: runClaimedAt = %v, want the release", got)
 	}
 	// Nor before the run began, less claimSkew: a run id carries its start.
 	run := runstate.NewID()
 	born, _ := runstate.IDTime(run)
 	c := bdComment{Text: "bops:claimed run=" + run + " actor=a machine=box claimed_at=2000-01-01T00:00:01Z", CreatedAt: born.Add(time.Hour)}
-	if got := runClaimedAt([]bdComment{c}, run); !got.Equal(born.Add(-claimSkew)) {
+	if got := resumedClaimedAt([]bdComment{c}, run); !got.Equal(born.Add(-claimSkew)) {
 		t.Errorf("before the run: runClaimedAt = %v, want %v", got, born.Add(-claimSkew))
 	}
 	c.Text = "bops:claimed run=" + run + " actor=a machine=box claimed_at=" + born.Add(-time.Minute).UTC().Format(time.RFC3339)
-	if got := runClaimedAt([]bdComment{c}, run); !got.Equal(born.Add(-time.Minute).Truncate(time.Second)) {
+	if got := resumedClaimedAt([]bdComment{c}, run); !got.Equal(born.Add(-time.Minute).Truncate(time.Second)) {
 		t.Errorf("within claimSkew of the run's start: runClaimedAt = %v", got)
 	}
 	// A comment itself written before the floor (a clock behind the run's)
 	// is timed by its created_at, not moved past it.
 	early := bdComment{Text: "bops:claimed run=" + run + " actor=a machine=box claimed_at=2000-01-01T00:00:01Z", CreatedAt: born.Add(-claimSkew - time.Minute)}
-	if got := runClaimedAt([]bdComment{early}, run); !got.Equal(early.CreatedAt) {
+	if got := resumedClaimedAt([]bdComment{early}, run); !got.Equal(early.CreatedAt) {
 		t.Errorf("a comment before the floor: runClaimedAt = %v, want its created_at", got)
 	}
 	// status's age takes the same run-start floor.
@@ -210,7 +256,7 @@ func TestRunClaimedAtIgnoresAZeroClaimedAt(t *testing.T) {
 		{Text: "bops:claimed run=R1 actor=a machine=box claimed_at=0001-01-01T00:00:00Z", CreatedAt: t1.Add(time.Hour)},
 		{Text: "bops:claimed run=R1 actor=a machine=box", CreatedAt: t1.Add(2 * time.Hour)},
 	}
-	if got := runClaimedAt(comments, "R1"); !got.Equal(t1) {
+	if got := resumedClaimedAt(comments, "R1"); !got.Equal(t1) {
 		t.Errorf("runClaimedAt = %v, want %v", got, t1)
 	}
 	if _, when := claimedBy(comments[1:2], "R1"); !when.Equal(t1.Add(time.Hour)) {
