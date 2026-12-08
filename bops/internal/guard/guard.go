@@ -8,19 +8,38 @@
 //
 // It reads the command the way a shell splits it into simple commands, well
 // enough for what an agent types: quotes ($'...' and $"..." too), escapes,
-// `;`, `&&`, `||`, `|`, subshells, command substitution, arithmetic
-// expansion, leading assignments and wrappers such as env, command and
-// timeout, `sh -c` and eval. A heredoc or here-string body is data, except
-// where a shell runs it: a body on the stdin of a shell with no -c (`bash
-// <<EOF`, `sh -s <<EOF`, `cat <<EOF | sh`, `sudo -s <<EOF`) is read as a
-// script, and command substitutions in an unquoted heredoc body are read
-// wherever it is. It does
-// not expand variables, aliases or brace lists, or read sourced scripts,
-// script files, a program that runs bops itself (the Clojure binding), a
-// script a substitution builds (`bash -c "$(cat <<EOF ...)"`, `(cat <<EOF)
-// | sh`), one another program pipes in (`echo ... | sh`) or a heredoc on a
-// group (`{ sh; } <<EOF`), so a claim or real run spelled through one is not
-// seen; the guard is a reminder for an agent that forgot, not a sandbox.
+// `;`, `&&`, `||`, `|`, subshells and { } groups, command substitution,
+// arithmetic expansion, leading assignments and wrappers such as env,
+// command and timeout, `sh -c` and eval. A redirect is an unquoted operator:
+// a quoted word that looks like one (`sh -c '2>/dev/null bd reclaim'`) is a
+// word. A heredoc or here-string body is data, except where a shell runs it:
+// what a shell with no -c reads on stdin is read as a script, whether a
+// heredoc or here-string gives it (`bash <<EOF`, `sh -s <<EOF`, `sudo -s
+// <<EOF`), a group's redirect or pipe does (`{ sh; } <<EOF`, `cat <<EOF |
+// (cd x && sh)`), or an earlier stage of a pipe writes it: a plain cat or
+// tee copying its stdin, or echo or printf printing their arguments (`cat
+// <<EOF | tee log | sh`, `echo ... | sh`). A command substitution in double
+// quotes whose one command is such a cat, tee, echo or printf stands for its
+// output, so `bash -c "$(cat <<'EOF' ... EOF)"` runs the body; and command
+// substitutions in an unquoted heredoc body are read wherever it is.
+//
+// It does not expand variables, aliases or brace lists, or run anything
+// else, so it does not read sourced scripts, script files, a program that
+// runs bops itself (the Clojure binding), the output of any other program or
+// of a group or function (`(cat <<EOF) | sh`, `f | sh`), or an unquoted
+// substitution's output, which the shell splits into words: each needs a
+// shell, or the program, to run. Nor does it hand the stdin of a loop or of
+// an if or case body to the commands in it (`while ...; do sh; done <<EOF`,
+// `echo ... | while read l; do sh; done`), which needs a parser of compound
+// commands. A group's stdin goes to each command in it, though in a shell
+// the first that reads it consumes it, and a shell reads a given stdin text
+// once. printf prints each conversion's argument as it is (no width or
+// number formatting; a precision cuts %s, %q quotes). Where bash's echo or
+// printf and zsh's differ (escapes in echo without -e or -E, \c in a
+// printf format), a shell after it reads each output as a script of its
+// own. An array assignment's words (name=( ... )) are not a command. A
+// claim or real run spelled through any of these is not seen; the guard is
+// a reminder for an agent that forgot, not a sandbox.
 //
 // A bug in the guard fails open for the least it can: a panic while reading
 // one simple command counts as no hit for that command only, and the
@@ -36,6 +55,7 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/extremenelson/beads-ops/bops"
 	"github.com/extremenelson/beads-ops/bops/internal/manifest"
@@ -81,8 +101,9 @@ type Result struct {
 
 // Bug is a panic the guard recovered from: a bug in the guard, not in the
 // command. Step is where: StepSplit (Command is the text it was splitting
-// into simple commands), StepPipe (settling a simple command's stdin and
-// what a plain cat hands the next stage; Command is its words) or StepWords
+// into simple commands), StepPipe (settling a simple command's stdin,
+// handing a group's to the commands in it, and handing what a cat, tee,
+// echo or printf writes to the next stage; Command is its words) or StepWords
 // (reading a simple command's words). Command and Panic are cut to bugQuote
 // runes. A call keeps its first maxBugs.
 type Bug struct {
@@ -103,9 +124,10 @@ const (
 // only, together with any script it runs that is read through it (an sh -c
 // string, eval, or the heredoc or here-string a shell reads on stdin): the
 // rest of the line is still read, so a bug cannot hide a later raw claim.
-// Handing a plain cat's stdin to the next stage is a step of its own, so a
-// panic reading cat does not lose the script `cat <<EOF | sh` feeds sh;
-// a panic in that step loses it. A panic while splitting text into simple
+// Settling stdin is a step of its own (handing a group's stdin to its
+// commands, and what a cat, tee, echo or printf writes to the next stage),
+// so a panic reading cat does not lose the script `cat <<EOF | sh` feeds
+// sh; a panic in that step loses it. A panic while splitting text into simple
 // commands counts as no hit for that text (the whole line, or one script),
 // since its commands are not known.
 func Inspect(cmd string) Result {
@@ -119,28 +141,50 @@ func InspectManifest(m *manifest.Manifest, cmd string) Result {
 }
 
 func inspect(cmd string, cmds map[string]bopsCmd) Result {
-	b := &budget{left: max(minWork, workPerByte*len(cmd)), cmds: cmds}
+	total := max(minWork, workPerByte*len(cmd))
+	b := &budget{left: hardFactor * total, total: total, cmds: cmds}
 	h, ok := check([]rune(cmd), 0, b)
 	return Result{Hit: h, Found: ok, Bugs: b.bugs}
 }
 
 // Reading a command may cost workPerByte runes read per byte of input (at
-// least minWork): a heredoc body can be read both for its substitutions and
-// as a shell's script, at every nesting level. Past the budget the guard
-// stops reading and allows what it has not seen, a command cut off part-way
-// included; it runs before every shell call, so it must stay fast on any
-// input.
+// least minWork), its total: a heredoc body can be read both for its
+// substitutions and as a shell's script, at every nesting level. Each
+// nesting level below the first has its own share of it: the command line
+// (level 0) and what it runs directly (level 1: its substitutions and the
+// scripts its commands run) are always read in full, so reads beside each
+// other cannot hide a later one, and level n >= 2, a substitution or a
+// script read inside level n-1, may spend total>>n over the call. A nested
+// read starts only while its level's share has room and the level is at
+// most maxLevel deep (a script only when the share has room for all of its
+// text); otherwise a
+// substitution is skipped to its closing rune, its commands not kept, and a
+// script is not read, and both are allowed. A substitution that runs out of
+// share part-way still finishes its own text, without starting new nested
+// reads at its level, so the level around it keeps its place: nested reads
+// spending theirs cannot hide a later command at an outer level. hardFactor*total is a
+// safety net past which the guard stops reading altogether and allows what
+// it has not seen, a command cut off part-way included; the shares keep the
+// reading under it. The guard runs before every shell call, so it must stay
+// fast on any input.
 const (
 	workPerByte = 16
 	minWork     = 1 << 16
+	hardFactor  = 4
+	maxLevel    = 20
 )
 
-// budget is one Inspect call's state: the work it has left, the guard bugs
-// it recovered from, and the bops rules it reads commands by.
+// budget is one Inspect call's state: the work it has left, each nesting
+// level's spending, the guard bugs it recovered from, and the bops rules it
+// reads commands by.
 type budget struct {
-	left int
-	bugs []Bug
-	cmds map[string]bopsCmd // the bops rules, from the manifest
+	left      int               // hard: past it nothing more is read
+	total     int               // the work budget: level n > 0 may spend total>>n
+	level     int               // the nesting level being read
+	spent     []int             // work spent at each level
+	readStdin map[stdinKey]bool // the stdin texts a shell has read as its script
+	bugs      []Bug
+	cmds      map[string]bopsCmd // the bops rules, from the manifest
 }
 
 // bugQuote caps how much of a command, or of a panic's text, a Bug quotes,
@@ -171,10 +215,58 @@ func cut(s string) string {
 // Bug) with its text or space-joined words, so a test can make one panic.
 var testHook func(at, text string)
 
-// spend takes n units, and reports whether any were left.
+// spend takes n units at the current level, and reports whether any were
+// left under the hard limit.
 func (b *budget) spend(n int) bool {
 	b.left -= n
+	if b.level < len(b.spent) {
+		b.spent[b.level] += n
+	}
 	return b.left >= 0
+}
+
+// enter starts a nested read one level down, of n runes when it knows
+// them (a script), when that level's share has room: it reports whether it
+// did. Each enter that did is paired with a leave.
+func (b *budget) enter(n int) bool {
+	l := b.level + 1
+	if l > maxLevel {
+		return false
+	}
+	for len(b.spent) <= l {
+		b.spent = append(b.spent, 0)
+	}
+	if l >= 2 && (b.spent[l] >= b.total>>l || b.spent[l]+n > b.total>>l) {
+		return false
+	}
+	b.level = l
+	b.spend(1)
+	return true
+}
+
+// splice charges n runes of a substitution's known output, about to be
+// put in a word, to the share of the level the substitution was read at
+// (one below the current one), and reports whether that share had room
+// (level 1 has no share to run out of).
+// Output past it is left out of the word, as unknown output is: nested
+// printfs can each multiply their text, so the output, not only the text
+// read, must be paid for, or a short line would take exponential time.
+func (b *budget) splice(n int) bool {
+	l := b.level + 1
+	for len(b.spent) <= l {
+		b.spent = append(b.spent, 0)
+	}
+	if l > maxLevel || (l >= 2 && b.spent[l]+n > b.total>>l) {
+		return false
+	}
+	b.spent[l] += n
+	b.left -= n
+	return true
+}
+
+// leave ends the nested read enter started.
+func (b *budget) leave() {
+	b.level--
 }
 
 // maxDepth bounds `sh -c` nesting.
@@ -189,6 +281,17 @@ func check(cmd []rune, depth int, b *budget) (Hit, bool) {
 		}
 	}
 	return Hit{}, false
+}
+
+// script reads text, a script the current command runs (an sh -c string,
+// eval's words, or what a shell reads on stdin), one nesting level down;
+// when that level's share has no room for it, it is not read (see budget).
+func script(text []rune, depth int, b *budget) (Hit, bool) {
+	if !b.enter(len(text)) {
+		return Hit{}, false
+	}
+	defer b.leave()
+	return check(text, depth, b)
 }
 
 // splitCommands is simpleCommands, with a panic recovered as none.
@@ -208,6 +311,9 @@ func splitCommands(cmd []rune, b *budget) (cmds []*simpleCmd) {
 // checkCmd reads one simple command: it settles its stdin, then reads its
 // words, each step with a panic recovered as no hit.
 func checkCmd(c *simpleCmd, depth int, b *budget) (h Hit, found bool) {
+	saved := b.level
+	b.level = c.level
+	defer func() { b.level = saved }()
 	pipeStdin(c, b)
 	defer func() {
 		if v := recover(); v != nil {
@@ -218,11 +324,15 @@ func checkCmd(c *simpleCmd, depth int, b *budget) (h Hit, found bool) {
 	if testHook != nil {
 		testHook(StepWords, strings.Join(c.words, " "))
 	}
-	return checkWords(c.words, c.stdin, depth, b)
+	if h, ok := checkWords(c.words, c.redir, c.stdin, c.alt, depth, b); ok || c.altWords == nil {
+		return h, ok
+	}
+	return checkWords(c.altWords, c.redir, c.stdin, c.alt, depth, b)
 }
 
-// pipeStdin settles c's stdin and hands a plain cat's on to the next stage.
-// A panic stops it where it was: the next stage may not get cat's stdin.
+// pipeStdin settles c's stdin, hands a group's on to the commands in it,
+// and hands what c writes, when the guard knows it, to the next stage. A
+// panic stops it where it was: the next stage may not get c's output.
 func pipeStdin(c *simpleCmd, b *budget) {
 	defer func() {
 		if v := recover(); v != nil {
@@ -234,21 +344,49 @@ func pipeStdin(c *simpleCmd, b *budget) {
 	}
 	// The last redirect of fd 0 wins: a here-string, or a file (nil), after
 	// the heredoc.
-	if text, at, ok := stdinRedirect(c.words); ok && (c.stdin == nil || at >= c.stdinAt) {
+	if text, at, ok := stdinRedirect(c.words, c.redir); ok && (c.stdin == nil || at >= c.stdinAt) {
 		c.stdin = text
 	}
-	// `cat <<EOF | sh`: cat hands its stdin to the next stage. The next
-	// stage comes later in the list, so it sees it.
-	if c.next != nil && c.stdin != nil && c.next.stdin == nil && isPlainCat(c.words) {
-		c.next.stdin = c.stdin
+	// `{ sh; } <<EOF`, `cat <<EOF | (cd x && sh)`: a group's stdin is that of
+	// each command in it that no pipe feeds and that has none of its own; a
+	// redirect of its own still wins (stdinAt -1). The group comes before
+	// its commands in the list, so they see it.
+	for _, m := range c.members {
+		if !m.piped && m.stdin == nil {
+			m.stdin, m.alt, m.stdinAt = c.stdin, c.alt, -1
+		}
+	}
+	// `cat <<EOF | sh`, `echo ... | sh`: what c writes is the next stage's
+	// stdin. The next stage comes later in the list, so it sees it.
+	if n := c.next; n != nil && n.stdin == nil {
+		out, alt, ok := output(c, c.stdin, c.alt)
+		if c.altWords != nil { // echo "$(echo 'x\c')": bash's words write bash's output
+			a := *c
+			a.words = c.altWords
+			if aout, aalt, aok := output(&a, c.stdin, c.alt); aok {
+				if aalt != nil { // bash's echo of bash's words
+					aout = aalt
+				}
+				switch {
+				case !ok:
+					out, ok = aout, true
+				case !slices.Equal(out, aout): // bash's text, not bash's echo of zsh's words
+					alt = aout
+				}
+			}
+		}
+		if ok {
+			n.stdin, n.alt = out, alt
+		}
 	}
 }
 
 // stdinRedirect reads the last redirect of fd 0 in w (heredocs are not in
-// w): a here-string's text, or nil for a file; at is its word's index.
-func stdinRedirect(w []string) (text []rune, at int, ok bool) {
+// w; op says which words are redirects): a here-string's text, or nil for
+// a file; at is its word's index.
+func stdinRedirect(w []string, op []bool) (text []rune, at int, ok bool) {
 	for j := 0; j < len(w); j++ {
-		if !isRedirect(w[j]) {
+		if !op[j] {
 			continue
 		}
 		t := strings.TrimLeft(w[j], "0123456789")
@@ -275,10 +413,431 @@ func stdinRedirect(w []string) (text []rune, at int, ok bool) {
 	return text, at, ok
 }
 
-// onlyRedirects reports that w holds nothing but redirects.
-func onlyRedirects(w []string) bool {
+// operands drops the redirects, and their targets, from w.
+func operands(w []string, op []bool) []string {
+	var out []string
 	for j := 0; j < len(w); j++ {
-		if !isRedirect(w[j]) {
+		switch {
+		case !op[j]:
+			out = append(out, w[j])
+		case redirectNeedsTarget(w[j]):
+			j++
+		}
+	}
+	return out
+}
+
+// stdoutRedirected reports a redirect of fd 1 in w: the command's output
+// goes to a file (or another fd), not down the pipe.
+func stdoutRedirected(w []string, op []bool) bool {
+	for j, a := range w {
+		if !op[j] {
+			continue
+		}
+		t := strings.TrimLeft(a, "0123456789")
+		fd := a[:len(a)-len(t)]
+		if !strings.HasPrefix(t, "&>") && !(strings.HasPrefix(t, ">") && (fd == "" || fd == "1")) {
+			continue
+		}
+		target := strings.TrimLeft(t, "&>|")
+		if target == "" && j+1 < len(w) {
+			target = w[j+1]
+		}
+		if (strings.HasPrefix(t, ">&") && target == "1") || target == "/dev/stdout" {
+			continue // >&1, >/dev/stdout: still down the pipe
+		}
+		return true
+	}
+	return false
+}
+
+// output is what c writes to its stdout when the guard knows it: stdin
+// (and alt), which a plain cat or tee copies, or what echo or printf
+// prints, after any wrappers (command, env, nohup, ...). Where bash's echo
+// or printf and zsh's print different text, out is zsh's and alt bash's;
+// alt is nil otherwise. It is false for any other command, when c's
+// output goes to a file, and for printf output far longer than its words
+// (printfLimit).
+func output(c *simpleCmd, stdin, alt []rune) (out, outAlt []rune, ok bool) {
+	w, op := c.words, c.redir
+	i := 0
+	skip := func() { // redirects, assignments and keywords (then echo, ! echo)
+		for i < len(w) && (op[i] || isAssignment(w[i]) || keywords[w[i]]) {
+			if op[i] && redirectNeedsTarget(w[i]) {
+				i++
+			}
+			i++
+		}
+	}
+	skip()
+	for i < len(w) { // wrappers run the rest as the command
+		prog := path.Base(w[i])
+		if _, ok := wrappers[prog]; !ok || prog == "xargs" {
+			break
+		}
+		if prog == "command" && i+1 < len(w) && (w[i+1] == "-v" || w[i+1] == "-V") {
+			return nil, nil, false
+		}
+		i = skipWrapper(w, i)
+		skip() // command 2>/dev/null echo
+	}
+	if i >= len(w) || stdoutRedirected(w, op) {
+		return nil, nil, false
+	}
+	args := operands(w[i+1:], op[i+1:])
+	switch path.Base(w[i]) {
+	case "cat":
+		return stdin, alt, stdin != nil && plainCat(args)
+	case "tee":
+		return stdin, alt, stdin != nil && plainTee(args)
+	case "echo":
+		out, alt := echoOutput(args)
+		return out, alt, true
+	case "printf":
+		limit := printfLimit
+		for j := i + 1; j < len(w); j++ { // its arguments: own text 4 times, spliced text once
+			if op[j] {
+				if redirectNeedsTarget(w[j]) {
+					j++
+				}
+				continue
+			}
+			sp := 0
+			if j < len(c.spliced) {
+				sp = c.spliced[j]
+			}
+			limit += 4*(len(w[j])-sp) + sp
+		}
+		out, ok, formatC := printfOutput(args, limit, false)
+		if ok && formatC { // zsh's printf ends at \c in the format, bash's prints it
+			if bash, ok, _ := printfOutput(args, limit, true); ok {
+				return out, bash, true
+			}
+		}
+		return out, nil, ok
+	}
+	return nil, nil, false
+}
+
+// skipWrapper returns the index of the word after wrapper w[i]'s options,
+// their values, env's assignments and timeout's duration: the command it
+// runs.
+func skipWrapper(w []string, i int) int {
+	prog := path.Base(w[i])
+	valued := wrappers[prog]
+	for i++; i < len(w) && (strings.HasPrefix(w[i], "-") || (prog == "env" && isAssignment(w[i]))); i++ {
+		if w[i] == "--" {
+			return i + 1
+		}
+		if valued[w[i]] && i+1 < len(w) { // its value, when it has one
+			i++
+		}
+	}
+	if prog == "timeout" && i < len(w) { // its duration
+		i++
+	}
+	return i
+}
+
+// printfLimit, plus 4 bytes per byte of its arguments' own text and 1 per
+// byte substitutions put in them (so nested printfs add, not multiply), is the most printf
+// output the guard builds: a format reused for many arguments could
+// otherwise grow without bound.
+const printfLimit = 256
+
+// plainCat reports cat arguments with no file operand and no option but -u,
+// so cat copies its stdin unchanged.
+func plainCat(args []string) bool {
+	ended := false // after --, every word is a file operand
+	for _, a := range args {
+		switch {
+		case a == "--" && !ended:
+			ended = true
+		case a != "-" && (a != "-u" || ended): // a file, or an option that edits
+			return false
+		}
+	}
+	return true
+}
+
+// plainTee reports tee arguments with no option but -a, -i, -p and their
+// long forms: tee copies its stdin to its stdout as well as to its files.
+func plainTee(args []string) bool {
+	for _, a := range args {
+		switch {
+		case a == "--":
+			return true
+		case a == "--append", a == "--ignore-interrupts", a == "--output-error", strings.HasPrefix(a, "--output-error="):
+		case len(a) > 1 && a[0] == '-':
+			if strings.Trim(a[1:], "aip") != "" {
+				return false // --help, --version, or one it does not know
+			}
+		}
+	}
+	return true
+}
+
+// echoOutput is what echo prints for args: its words joined by spaces and
+// a newline, which -n drops. With -e escapes are decoded, with -E they are
+// kept; with neither, zsh's and dash's echo decode them (out) and bash's
+// keeps them (alt, nil when the two are the same).
+func echoOutput(args []string) (out, alt []rune) {
+	nl, mode := true, byte(0)
+	for len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' && strings.Trim(args[0][1:], "neE") == "" {
+		for _, f := range args[0][1:] {
+			switch f {
+			case 'n':
+				nl = false
+			case 'e', 'E':
+				mode = byte(f)
+			}
+		}
+		args = args[1:]
+	}
+	s := strings.Join(args, " ")
+	var dec strings.Builder
+	stopped := escapes(s, styleEcho, &dec)
+	decoded := dec.String()
+	if nl && !stopped {
+		decoded += "\n"
+	}
+	kept := s
+	if nl {
+		kept += "\n"
+	}
+	switch {
+	case mode == 'e':
+		return []rune(decoded), nil
+	case mode == 'E' || decoded == kept:
+		return []rune(kept), nil
+	}
+	return []rune(decoded), []rune(kept)
+}
+
+// printfOutput is what printf prints for args, the format reused while
+// arguments are left, as printf does: escapes and %b are decoded, a
+// precision cuts %s, and every other conversion prints its argument as it
+// is (no width or number formatting). \c in the format ends the output, as
+// zsh's printf does, or with bashC is kept, as bash's does; formatC
+// reports one was seen. It is false for printf -v, which prints nothing,
+// and for output past limit bytes.
+func printfOutput(args []string, limit int, bashC bool) (out []rune, ok, formatC bool) {
+	if len(args) > 0 && args[0] == "--" {
+		args = args[1:]
+	}
+	if len(args) == 0 || (strings.HasPrefix(args[0], "-") && args[0] != "-") {
+		return nil, false, false
+	}
+	format, args := args[0], args[1:]
+	var b strings.Builder
+	next := func() string {
+		if len(args) == 0 {
+			return ""
+		}
+		a := args[0]
+		args = args[1:]
+		return a
+	}
+	for {
+		used := false
+		for j := 0; j < len(format); j++ {
+			if b.Len() > limit {
+				return nil, false, formatC
+			}
+			switch ch := format[j]; {
+			case ch == '\\':
+				n, stopped := escape(format, j, styleFormat, &b)
+				if stopped {
+					formatC = true
+					if !bashC {
+						return []rune(b.String()), true, true
+					}
+					b.WriteString(`\c`)
+				}
+				j = n - 1
+			case ch == '%' && j+1 < len(format) && format[j+1] == '%':
+				b.WriteByte('%')
+				j++
+			case ch == '%':
+				k, prec := j+1, -1
+				for k < len(format) && strings.IndexByte("-+ #0123456789*'", format[k]) >= 0 {
+					if format[k] == '*' {
+						next()
+						used = true
+					}
+					k++
+				}
+				if k < len(format) && format[k] == '.' {
+					prec = 0
+					for k++; k < len(format) && format[k] >= '0' && format[k] <= '9'; k++ {
+						prec = prec*10 + int(format[k]-'0')
+						if prec > limit {
+							prec = limit
+						}
+					}
+					if k < len(format) && format[k] == '*' {
+						prec = -1 // its value is an argument
+						next()
+						used = true
+						k++
+					}
+				}
+				for k < len(format) && strings.IndexByte("hlLjzt", format[k]) >= 0 {
+					k++
+				}
+				if k >= len(format) {
+					b.WriteString(format[j:])
+					j = k
+					continue
+				}
+				used = true
+				switch a := next(); format[k] {
+				case 'b':
+					if escapes(a, styleB, &b) {
+						return []rune(b.String()), true, formatC
+					}
+				case 'c':
+					if a != "" {
+						b.WriteString(string([]rune(a)[:1]))
+					}
+				case 'q': // quoted, one word for the shell
+					b.WriteString("'" + strings.ReplaceAll(a, "'", `'\''`) + "'")
+				case 's':
+					if prec >= 0 && prec < len(a) {
+						a = a[:prec]
+					}
+					b.WriteString(a)
+				default:
+					b.WriteString(a)
+				}
+				j = k
+			default:
+				b.WriteByte(ch)
+			}
+		}
+		if !used || len(args) == 0 {
+			break
+		}
+	}
+	if b.Len() > limit {
+		return nil, false, formatC
+	}
+	return []rune(b.String()), true, formatC
+}
+
+// The escape styles: echo's (octal \0NNN), a printf format's (octal \NNN,
+// and \", \' and \?), and printf's %b (octal either way).
+const (
+	styleEcho = iota
+	styleFormat
+	styleB
+)
+
+// escapes writes s to out with the backslash escapes of style decoded, and
+// reports a \c, which ends all output.
+func escapes(s string, style int, out *strings.Builder) bool {
+	for j := 0; j < len(s); j++ {
+		if s[j] != '\\' {
+			out.WriteByte(s[j])
+			continue
+		}
+		n, stopped := escape(s, j, style, out)
+		if stopped {
+			return true
+		}
+		j = n - 1
+	}
+	return false
+}
+
+// escape decodes the escape at s[j] (a backslash) to out, as style reads
+// it, and returns the index past it, and whether it was \c. \xHH is hex,
+// \uHHHH and \UHHHHHHHH a code point; an unknown escape, or a backslash at
+// the end, is kept as it is.
+func escape(s string, j int, style int, out *strings.Builder) (int, bool) {
+	if j+1 >= len(s) {
+		out.WriteByte('\\')
+		return j + 1, false
+	}
+	e := s[j+1]
+	switch e {
+	case 'a':
+		out.WriteByte('\a')
+	case 'b':
+		out.WriteByte('\b')
+	case 'e', 'E':
+		out.WriteByte(0x1b)
+	case 'f':
+		out.WriteByte('\f')
+	case 'n':
+		out.WriteByte('\n')
+	case 'r':
+		out.WriteByte('\r')
+	case 't':
+		out.WriteByte('\t')
+	case 'v':
+		out.WriteByte('\v')
+	case '\\':
+		out.WriteByte('\\')
+	case 'c':
+		return j + 2, true
+	case '"', '\'', '?':
+		if style != styleFormat {
+			out.WriteByte('\\')
+			return j + 1, false
+		}
+		out.WriteByte(e)
+	default:
+		return escapeValue(s, j, style, out), false
+	}
+	return j + 2, false
+}
+
+// escapeValue decodes a numeric escape at s[j]: \xHH, \uHHHH, \UHHHHHHHH
+// or octal, and returns the index past it; anything else keeps its
+// backslash.
+func escapeValue(s string, j int, style int, out *strings.Builder) int {
+	digits := func(from, n int, set string, base int) (int, int) {
+		v, k := 0, from
+		for ; k < len(s) && k-from < n && strings.IndexByte(set, s[k]) >= 0; k++ {
+			d, _ := strconv.ParseInt(s[k:k+1], base, 8)
+			v = v*base + int(d)
+		}
+		return v, k
+	}
+	const hex, oct = "0123456789abcdefABCDEF", "01234567"
+	switch e := s[j+1]; {
+	case e == 'x':
+		if v, k := digits(j+2, 2, hex, 16); k > j+2 {
+			out.WriteByte(byte(v))
+			return k
+		}
+	case e == 'u' || e == 'U':
+		n := 4
+		if e == 'U' {
+			n = 8
+		}
+		if v, k := digits(j+2, n, hex, 16); k > j+2 {
+			out.WriteRune(rune(v))
+			return k
+		}
+	case e == '0' && style != styleFormat:
+		v, k := digits(j+2, 3, oct, 8)
+		out.WriteByte(byte(v))
+		return k
+	case e >= '0' && e <= '7' && style != styleEcho:
+		v, k := digits(j+1, 3, oct, 8)
+		out.WriteByte(byte(v))
+		return k
+	}
+	out.WriteByte('\\')
+	return j + 1
+}
+
+// onlyRedirects reports that w holds nothing but redirects.
+func onlyRedirects(w []string, op []bool) bool {
+	for j := 0; j < len(w); j++ {
+		if !op[j] {
 			return false
 		}
 		if redirectNeedsTarget(w[j]) {
@@ -288,37 +847,9 @@ func onlyRedirects(w []string) bool {
 	return true
 }
 
-// isPlainCat reports `cat` with no file operands, no option but -u and its
-// output not redirected, which copies its stdin unchanged down the pipe.
-func isPlainCat(w []string) bool {
-	i := 0
-	for i < len(w) && isAssignment(w[i]) {
-		i++
-	}
-	if i >= len(w) || path.Base(w[i]) != "cat" {
-		return false
-	}
-	ended := false // after --, every word is a file operand
-	for j := i + 1; j < len(w); j++ {
-		a := w[j]
-		switch {
-		case a == "--" && !ended:
-			ended = true
-		case isRedirect(a):
-			t := strings.TrimLeft(a, "0123456789")
-			fd := a[:len(a)-len(t)]
-			if strings.HasPrefix(t, "&>") || (strings.HasPrefix(t, ">") && (fd == "" || fd == "1")) {
-				return false // its output goes to a file
-			}
-			if redirectNeedsTarget(a) {
-				j++
-			}
-		case a != "-" && (a != "-u" || ended): // a file, or an option that edits
-			return false
-		}
-	}
-	return true
-}
+// compoundEnds end a compound command: a } may follow them, and { may
+// follow time.
+var compoundEnds = map[string]bool{"fi": true, "done": true, "esac": true, "time": true}
 
 // keywords may start a simple command before the program word.
 var keywords = map[string]bool{"coproc": true, "!": true, "{": true, "}": true, "if": true, "then": true, "else": true, "elif": true, "do": true, "while": true, "until": true}
@@ -336,6 +867,7 @@ var wrappers = map[string]map[string]bool{
 	"timeout": {"-s": true, "--signal": true, "-k": true, "--kill-after": true},
 	"xargs":   {"-I": true, "-n": true, "-P": true, "-L": true, "-d": true, "-E": true, "-s": true},
 	"stdbuf":  {"-i": true, "-o": true, "-e": true, "--input": true, "--output": true, "--error": true},
+	"builtin": {},
 }
 
 // shells take a command string after -c, or read a script on stdin when
@@ -345,22 +877,23 @@ var shells = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true
 // bdValued are bd's global flags that take a separate value word.
 var bdValued = map[string]bool{"--actor": true, "--database": true, "--db": true, "-C": true, "--directory": true, "--dolt-auto-commit": true, "--mem-profile": true}
 
-// checkWords reads one simple command; stdin is the text on its standard
-// input (a heredoc or here-string body, or one a plain cat pipes in), or
-// nil.
-func checkWords(w []string, stdin []rune, depth int, b *budget) (Hit, bool) {
+// checkWords reads one simple command; op says which words are redirect
+// operators, and stdin is the text on its standard input (a heredoc or
+// here-string body, or what the stage before it writes), or nil; alt is
+// the other shell's version of what that stage writes, when it differs.
+func checkWords(w []string, op []bool, stdin, alt []rune, depth int, b *budget) (Hit, bool) {
 	i := 0
 	for i < len(w) {
 		word := w[i]
 		switch {
-		case keywords[word], isAssignment(word):
-			i++
-			continue
-		case isRedirect(word):
+		case op[i]:
 			i++
 			if redirectNeedsTarget(word) { // the target is the next word
 				i++
 			}
+			continue
+		case keywords[word], isAssignment(word):
+			i++
 			continue
 		}
 		prog := path.Base(word)
@@ -369,63 +902,55 @@ func checkWords(w []string, stdin []rune, depth int, b *budget) (Hit, bool) {
 				return Hit{}, false // looks the program up, runs nothing
 			}
 			if prog == "xargs" { // xargs reads stdin itself
-				stdin = nil
+				stdin, alt = nil, nil
 			}
+			at := i
+			i = skipWrapper(w, i)
 			shell := false // sudo -s or -i: a shell, given no command, reads stdin
-			i++
-			for i < len(w) && (strings.HasPrefix(w[i], "-") || (prog == "env" && isAssignment(w[i]))) {
-				if w[i] == "--" {
-					i++
-					break
-				}
-				if prog == "sudo" && (w[i] == "--shell" || w[i] == "--login" || (!strings.HasPrefix(w[i], "--") && strings.ContainsAny(w[i], "si"))) {
+			for j := at + 1; prog == "sudo" && j < i; j++ {
+				a := w[j]
+				if a == "--shell" || a == "--login" || (!strings.HasPrefix(a, "--") && strings.HasPrefix(a, "-") && strings.ContainsAny(a, "si") && !valued[w[j-1]]) {
 					shell = true
 				}
-				if valued[w[i]] && i+1 < len(w) { // its value, when it has one
-					i++
-				}
-				i++
 			}
-			if prog == "timeout" && i < len(w) { // its duration
-				i++
-			}
-			if shell && onlyRedirects(w[i:]) && depth < maxDepth {
-				return checkShell(nil, stdin, depth, b)
+			if shell && onlyRedirects(w[i:], op[i:]) && depth < maxDepth {
+				return checkShell(nil, nil, stdin, alt, depth, b)
 			}
 			continue
 		}
 		if prog == "eval" && depth < maxDepth {
-			return check([]rune(strings.Join(w[i+1:], " ")), depth+1, b)
+			return script([]rune(strings.Join(w[i+1:], " ")), depth+1, b)
 		}
 		if shells[prog] && depth < maxDepth {
-			return checkShell(w[i+1:], stdin, depth, b)
+			return checkShell(w[i+1:], op[i+1:], stdin, alt, depth, b)
 		}
-		if prog == "go" { // go run ./cmd/bops reap ..., go -C bops run ./cmd/bops ...
-			if args, ok := goRunBops(w[i+1:]); ok {
+		args := operands(w[i+1:], op[i+1:]) // bd 2>/dev/null reclaim
+		if prog == "go" {                   // go run ./cmd/bops reap ..., go -C bops run ./cmd/bops ...
+			if args, ok := goRunBops(args); ok {
 				return checkBops(args, b.cmds)
 			}
 			return Hit{}, false
 		}
 		switch prog {
 		case "bd":
-			return checkBD(w[i+1:])
+			return checkBD(args)
 		case "bops":
-			return checkBops(w[i+1:], b.cmds)
+			return checkBops(args, b.cmds)
 		}
 		return Hit{}, false
 	}
 	return Hit{}, false
 }
 
-// checkShell reads a shell's arguments: with -c it checks the command
-// string, its first operand; otherwise, unless a script file operand comes
-// first (without -s), it checks the script on its stdin, from a heredoc or a
-// here-string. -n, --help and --version run nothing.
-func checkShell(args []string, stdin []rune, depth int, b *budget) (Hit, bool) {
+// checkShell reads a shell's arguments (op says which are redirects): with
+// -c it checks the command string, its first operand; otherwise, unless a
+// script file operand comes first (without -s), it checks the script on its
+// stdin. -n, --help and --version run nothing.
+func checkShell(args []string, op []bool, stdin, alt []rune, depth int, b *budget) (Hit, bool) {
 	opts, cflag, sflag := true, false, false
 	for j := 0; j < len(args); j++ {
 		a := args[j]
-		if isRedirect(a) { // a here-string is already in stdin
+		if op[j] { // a here-string is already in stdin
 			if redirectNeedsTarget(a) {
 				j++
 			}
@@ -459,7 +984,7 @@ func checkShell(args []string, stdin []rune, depth int, b *budget) (Hit, bool) {
 		}
 		opts = false
 		if cflag && depth < maxDepth {
-			return check([]rune(a), depth+1, b)
+			return script([]rune(a), depth+1, b)
 		}
 		if !sflag { // a script file (or -c's string past maxDepth)
 			return Hit{}, false
@@ -468,7 +993,37 @@ func checkShell(args []string, stdin []rune, depth int, b *budget) (Hit, bool) {
 	if cflag || stdin == nil {
 		return Hit{}, false
 	}
-	return check(stdin, depth+1, b)
+	if h, ok := stdinScript(stdin, depth, b); ok {
+		return h, true
+	}
+	if alt != nil { // the other shell's echo or printf output
+		return stdinScript(alt, depth, b)
+	}
+	return Hit{}, false
+}
+
+// stdinScript reads text, a shell's stdin, as its script. A shell reads a
+// given stdin once: a group's many shells, or a pipe's, share one text,
+// which the first that reads it consumes.
+func stdinScript(text []rune, depth int, b *budget) (Hit, bool) {
+	if len(text) > 0 {
+		key := stdinKey{&text[0], len(text)}
+		if b.readStdin[key] {
+			return Hit{}, false
+		}
+		if b.readStdin == nil {
+			b.readStdin = map[stdinKey]bool{}
+		}
+		b.readStdin[key] = true
+	}
+	return script(text, depth+1, b)
+}
+
+// stdinKey names a stdin text by where it lies in memory: a heredoc body is
+// a view of the command, the same for each command it is handed to.
+type stdinKey struct {
+	start *rune
+	n     int
 }
 
 // checkBD reads bd's arguments: global flags, then the subcommand. A call
@@ -756,15 +1311,26 @@ func redirectNeedsTarget(w string) bool {
 	return t == ""
 }
 
-// simpleCmd is one simple command: its words, the text on its standard
-// input (nil when none; scan sets a heredoc body, check a here-string or
-// what a plain cat pipes in), how many words came before the heredoc, and
-// the command it pipes into.
+// simpleCmd is one simple command: its words, which of them are redirect
+// operators, the text on its standard input (nil when none; scan sets a
+// heredoc body, check a here-string, a group's stdin or what the stage
+// before it writes), how many words came before the heredoc, and the
+// command it pipes into. A ( ) or { } group is one too, listed before the
+// commands in it: its words are the redirects after it, and its stdin is
+// theirs.
 type simpleCmd struct {
-	words   []string
-	stdin   []rune
-	stdinAt int
-	next    *simpleCmd
+	words    []string
+	redir    []bool // redir[j]: words[j] is a redirect, not quoted text that looks like one
+	stdin    []rune
+	stdinAt  int
+	alt      []rune       // the other shell's version of what the stage before writes, when it differs
+	altWords []string     // words with bash's output of a substitution in place of zsh's, when they differ
+	spliced  []int        // per word, the bytes substitutions' output put there; nil for none
+	next     *simpleCmd   // the command it pipes into
+	piped    bool         // a pipe feeds its stdin
+	level    int          // the nesting level it was read at: a script it runs is one down
+	group    bool         // a ( ) or { } group
+	members  []*simpleCmd // a group's commands
 }
 
 // simpleCommands splits r into its simple commands. Quotes group words; an
@@ -772,7 +1338,8 @@ type simpleCmd struct {
 // as commands but kept as its command's stdin (fd 0 only), with the
 // command substitutions of an unquoted body appended; a << inside (( )) is a
 // shift. A command substitution inside double quotes is read by the same
-// rules up to its closing ) or `, and its commands are appended.
+// rules up to its closing ) or `, and its commands are appended; when the
+// guard knows its output (subOutput), that is the text it puts in the word.
 func simpleCommands(r []rune, b *budget) []*simpleCmd {
 	cmds, _ := scan(r, 0, 0, 0, b)
 	return cmds
@@ -783,29 +1350,105 @@ func simpleCommands(r []rune, b *budget) []*simpleCmd {
 // quoted text.
 const maxNest = 16
 
+// openGroup is a group scan has read the start of: ( or {.
+type openGroup struct {
+	g    *simpleCmd
+	kind rune
+}
+
 // scan reads r from start. With stop set to ')' or '`', it returns at the
 // unquoted stop rune that closes a substitution opened in expanded text,
 // with the index of that rune; otherwise it reads to the end and returns
-// len(r). Out of budget, it returns what it read in full, without the
-// command it was in (or the one a cut substitution was in).
+// len(r). Past the hard budget, it returns what it read in full, without
+// the command it was in (or the one a cut substitution was in).
 func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, int) {
 	var (
 		cmds     []*simpleCmd
-		cmd      *simpleCmd // the command being read, once a heredoc names it
+		cmd      *simpleCmd // the command being read, once a heredoc names it, or the group just closed
 		pipeFrom *simpleCmd // the command whose | waits for its next stage
 		words    []string
+		redir    []bool
 		cur      bytes.Buffer
 		inWord   bool
+		quotedAt = -1      // where the word's first quoted or escaped text starts in cur; -1 for none
 		raw      rune      // the last rune written unquoted, 0 after quoted text
 		heredocs []heredoc // pending: their bodies start at the next newline
-		parens   []byte    // open parentheses: 'a' (( )), 's' $( ), 'p' ( )
+		parens   []byte    // open: 'a' (( )), 's' $( ), 'p' ( ), 'q' <( ) or >( ), 't' a backtick substitution, 'r' an array
 		arith    int       // how many of parens are arithmetic
+		groups   []openGroup
+		braces   int         // how many of groups are { }
+		pgroups  int         // how many of groups are ( )
+		opOnly   = true      // cur holds only unquoted fd digits and redirect runes
+		lead     = true      // every word of the command so far may come before { or }
+		alts     []altSplice // where bash's output of a substitution differs from zsh's
+		spliced  []altSplice // the words' substitutions' output: word and n only
 	)
+	add := func(c *simpleCmd) {
+		c.level = b.level
+		cmds = append(cmds, c)
+		if pipeFrom != nil && pipeFrom != c {
+			pipeFrom.next, c.piped = c, true
+			pipeFrom = nil
+		}
+		if n := len(groups); n > 0 {
+			groups[n-1].g.members = append(groups[n-1].g.members, c)
+		}
+	}
+	open := func(kind rune) {
+		g := &simpleCmd{group: true}
+		add(g)
+		groups = append(groups, openGroup{g, kind})
+		if kind == '{' {
+			braces++
+		} else {
+			pgroups++
+		}
+	}
+	closeGroup := func(kind rune) *simpleCmd { // the innermost open group of kind, or nil
+		if (kind == '{' && braces == 0) || (kind == '(' && pgroups == 0) {
+			return nil // none open: no walk
+		}
+		for k := len(groups) - 1; k >= 0; k-- {
+			if groups[k].kind == kind {
+				g := groups[k].g
+				for _, o := range groups[k:] {
+					if o.kind == '{' {
+						braces--
+					} else {
+						pgroups--
+					}
+				}
+				groups = groups[:k]
+				return g
+			}
+		}
+		return nil
+	}
 	endWord := func() {
 		if inWord {
-			words = append(words, cur.String())
+			w := cur.String()
+			bare := quotedAt < 0
+			start := bare && lead && cmd == nil // a keyword's place
+			switch {
+			case start && w == "{":
+				words, redir, alts, spliced = nil, nil, nil, nil // then { ...: the keywords before it run nothing
+				open('{')
+			case bare && lead && w == "}" && braces > 0 && (cmd == nil || (cmd.group && len(words) == 0)):
+				if len(words) > 0 { // fi }: the words before it end a command in the group
+					add(&simpleCmd{words: words, redir: redir})
+					words, redir, alts, spliced = nil, nil, nil, nil
+				}
+				cmd = closeGroup('{') // the redirects after it are the group's
+			default:
+				words = append(words, w)
+				// A redirect's operator is unquoted; its target may be quoted.
+				redir = append(redir, isRedirect(w) && (bare || quotedAt > len(w)-len(strings.TrimLeft(w, "0123456789"))))
+				lead = lead && (keywords[w] || compoundEnds[w])
+			}
 			cur.Reset()
 			inWord = false
+			quotedAt = -1
+			opOnly = true
 		}
 		raw = 0
 	}
@@ -817,26 +1460,49 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 	}
 	endCmd := func() {
 		endWord()
-		if len(words) > 0 {
+		switch {
+		case cmd != nil && cmd.group:
+			cmd.words = append(cmd.words, words...)
+			cmd.redir = append(cmd.redir, redir...)
+		case len(words) > 0:
 			c := current()
-			c.words = words
-			cmds = append(cmds, c)
-			words = nil
-			if pipeFrom != nil && pipeFrom != c {
-				pipeFrom.next = c
-				pipeFrom = nil
+			c.words, c.redir = words, redir
+			if alts != nil {
+				c.altWords = spliceAlts(words, alts)
 			}
+			if spliced != nil {
+				c.spliced = make([]int, len(words))
+				for _, sp := range spliced {
+					if sp.word < len(words) {
+						c.spliced[sp.word] += sp.n
+					}
+				}
+			}
+			add(c)
 		}
+		words, redir, alts, spliced = nil, nil, nil, nil
+		lead = true
 		cmd = nil
 	}
 	write := func(c rune) {
+		if !strings.ContainsRune("0123456789&<>|", c) {
+			opOnly = false
+		}
 		cur.WriteRune(c)
 		inWord = true
 		raw = c
 	}
+	quoted := func() { // quoted or escaped text follows in the word
+		opOnly = false
+		if quotedAt < 0 {
+			quotedAt = cur.Len()
+		}
+		inWord = true
+	}
 	dropDollar := func() { // the $ before $'...' or $"..." is not part of the word
 		cur.Truncate(cur.Len() - 1) // one byte: raw == '$' means it was the last write
 	}
+	inArray := func() bool { return len(parens) > 0 && parens[len(parens)-1] == 'r' }
 	isHeredoc := func(i int) bool { // << but not <<<
 		return r[i] == '<' && i+1 < len(r) && r[i+1] == '<' && (i+2 >= len(r) || r[i+2] != '<')
 	}
@@ -852,40 +1518,81 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 		case c == '\\' && i+1 < len(r):
 			i++
 			if r[i] != '\n' { // a line continuation joins lines
+				quoted()
 				write(r[i])
 				raw = 0 // an escaped rune starts nothing: \$'x' is $ and x
 			}
 		case c == '\'' && raw == '$': // $'...': ANSI-C quoting, its escapes decoded
 			dropDollar()
-			i = ansiC(r, i+1, &cur)
-			inWord = true
+			quoted()
+			end := ansiC(r, i+1, &cur)
+			if !b.spend(end - i) {
+				return cmds, len(r)
+			}
+			i = end
 			raw = 0
 		case c == '\'':
-			inWord = true
-			for i++; i < len(r) && r[i] != '\''; i++ {
-				cur.WriteRune(r[i])
+			quoted()
+			end := i + 1
+			for end < len(r) && r[end] != '\'' {
+				end++
 			}
+			if !b.spend(end - i) {
+				return cmds, len(r)
+			}
+			cur.WriteString(string(r[i+1 : end]))
+			i = end
 			raw = 0
 		case c == '"':
 			if raw == '$' { // $"...": locale quoting, read as "..."
 				dropDollar()
 			}
-			inWord = true
+			quoted()
 			for i++; i < len(r) && r[i] != '"'; i++ {
+				if !b.spend(1) {
+					return cmds, len(r)
+				}
 				if r[i] == '\\' && i+1 < len(r) && strings.ContainsRune("\"\\$`", r[i+1]) {
 					i++
 				} else if sub, end, ok := substitution(r, i, nest, b); ok {
 					cmds = append(cmds, sub...)
+					if out, alt := subOutput(sub); b.splice(len(out) + len(alt)) {
+						if alt != nil {
+							alts = append(alts, altSplice{len(words), cur.Len(), len(string(out)), string(alt)})
+						}
+						cur.WriteString(string(out))
+						spliced = append(spliced, altSplice{word: len(words), n: len(string(out))})
+					}
 					i = end
 					continue
 				}
 				cur.WriteRune(r[i])
 			}
 			raw = 0
+		case c == '(' && inWord && raw == '=' && arith == 0 && quotedAt < 0 && arrayTarget(cur.String()):
+			// name=( ... ): an array's words are part of the assignment, not
+			// a subshell; quotes, comments and substitutions in it are read
+			// as anywhere else.
+			write(c)
+			parens = append(parens, 'r')
+		case inArray() && c == ')':
+			write(c)
+			parens = parens[:len(parens)-1]
+			endWord() // zsh: a=(x)cmd runs cmd
+		case inArray() && (c == ' ' || c == '\t' || c == '\n'):
+			write(c)
+		case inArray() && c == '#' && (raw == ' ' || raw == '\t' || raw == '\n' || raw == '('):
+			for i < len(r) && r[i] != '\n' { // a comment among the words
+				i++
+			}
+			i--
 		case c == '(':
 			kind := byte('p')
-			if raw == '$' {
+			switch raw {
+			case '$':
 				kind = 's'
+			case '<', '>':
+				kind = 'q' // <( ) or >( ): process substitution, not a group
 			}
 			endCmd()
 			if i+1 < len(r) && r[i+1] == '(' {
@@ -894,16 +1601,30 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 				arith++
 			}
 			parens = append(parens, kind)
+			if kind == 'p' {
+				open('(')
+			}
 		case c == ')':
 			endCmd()
-			if n := len(parens); n > 0 {
-				if parens[n-1] == 'a' {
+			if n := len(parens); n > 0 && parens[n-1] != 't' { // a case pattern's ) inside backticks pops nothing (an array's ) is read above)
+				kind := parens[n-1]
+				if kind == 'a' {
 					arith--
 					if i+1 < len(r) && r[i+1] == ')' {
 						i++
 					}
 				}
 				parens = parens[:n-1]
+				if kind == 'p' {
+					cmd = closeGroup('(') // the redirects after it are the group's
+				}
+			}
+		case c == '`': // a backtick substitution outside expanded text
+			endCmd()
+			if n := len(parens); n > 0 && parens[n-1] == 't' {
+				parens = parens[:n-1]
+			} else {
+				parens = append(parens, 't')
 			}
 		case (c == '&' || c == '|') && raw == '>',
 			c == '&' && raw == '<',
@@ -927,7 +1648,15 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			if inWord && raw != 0 && strings.Trim(cur.String(), "0123456789") == "" {
 				fd = cur.String() // 3<<EOF: the digits name the fd, not a word
 				cur.Reset()
+				for len(alts) > 0 && alts[len(alts)-1].word == len(words) {
+					alts = alts[:len(alts)-1] // splices into the digits
+				}
+				for len(spliced) > 0 && spliced[len(spliced)-1].word == len(words) {
+					spliced = spliced[:len(spliced)-1]
+				}
 				inWord = false
+				quotedAt = -1
+				opOnly = true
 			}
 			endWord()
 			i += 2
@@ -979,9 +1708,19 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 		case c == '\n':
 			endCmd()
 			pos := i + 1
-			inSub := stop == ')' || (len(parens) > 0 && parens[len(parens)-1] == 's')
+			// Inside $( ) or ` `, a closing line may go on with the rune that
+			// closes it (`EOF)`, "EOF`").
+			closer := stop
+			if n := len(parens); n > 0 {
+				switch parens[n-1] {
+				case 's', 'q':
+					closer = ')'
+				case 't':
+					closer = '`'
+				}
+			}
 			for _, h := range heredocs {
-				end, next := h.skip(r, pos, inSub)
+				end, next := h.skip(r, pos, closer)
 				if !b.spend(next - pos) {
 					return cmds, len(r)
 				}
@@ -1000,8 +1739,9 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			endCmd()
 			i++
 		case c == '|':
+			endWord() // {...}| : a glued } closes its group first
 			var from *simpleCmd
-			if len(words) > 0 || inWord {
+			if len(words) > 0 || (cmd != nil && cmd.group) {
 				from = current()
 			}
 			endCmd()
@@ -1011,10 +1751,13 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			if i+1 < len(r) && r[i+1] == '&' { // |& pipes stderr too
 				i++
 			}
-		case c == ';' || c == '&' || c == '`':
+		case c == ';' || c == '&':
 			endCmd()
 		case c == ' ' || c == '\t':
 			endWord()
+		case (c == '<' || c == '>') && arith == 0 && inWord && !opOnly:
+			endWord() // x>f: a redirect glued to a word is a word of its own
+			write(c)
 		case c == '#' && !inWord:
 			for i < len(r) && r[i] != '\n' {
 				i++
@@ -1028,6 +1771,92 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 		endCmd()
 	}
 	return cmds, len(r)
+}
+
+// subOutput is the text a command substitution expands to, when the guard
+// knows it: the output (see output) of its one command, trailing newlines
+// dropped, as $( ) drops them. `bash -c "$(cat <<'EOF' ... EOF)"` runs
+// the heredoc body. The commands of substitutions nested in it (read at a
+// deeper level) do not count. It is nil otherwise. Where bash's echo or
+// printf prints other text than zsh's, out is zsh's and alt bash's.
+func subOutput(sub []*simpleCmd) (out, alt []rune) {
+	var c *simpleCmd
+	for _, s := range sub {
+		if c == nil || s.level < c.level {
+			c = s
+		}
+	}
+	if c == nil {
+		return nil, nil
+	}
+	for _, s := range sub { // one command at the outermost level, not a list
+		if s != c && s.level == c.level {
+			return nil, nil
+		}
+	}
+	stdin := c.stdin
+	if text, at, ok := stdinRedirect(c.words, c.redir); ok && (stdin == nil || at >= c.stdinAt) {
+		stdin = text
+	}
+	out, alt, ok := output(c, stdin, nil)
+	if !ok {
+		return nil, nil
+	}
+	trim := func(t []rune) []rune {
+		for len(t) > 0 && t[len(t)-1] == '\n' {
+			t = t[:len(t)-1]
+		}
+		return t
+	}
+	if alt != nil {
+		alt = trim(alt)
+	}
+	return trim(out), alt
+}
+
+// altSplice is where a substitution's output went into a word: the word's
+// index, its byte offset and length there, and bash's text in its place.
+type altSplice struct {
+	word, at, n int
+	alt         string
+}
+
+// spliceAlts is words with each splice's bash text in place of zsh's.
+func spliceAlts(words []string, alts []altSplice) []string {
+	w := slices.Clone(words)
+	for k := 0; k < len(alts); { // alts come in order of word, then offset
+		j, word := k, alts[k].word
+		for j < len(alts) && alts[j].word == word {
+			j++
+		}
+		if word < len(w) {
+			var sb strings.Builder
+			s, pos := w[word], 0
+			for _, a := range alts[k:j] {
+				if a.at < pos || a.at+a.n > len(s) {
+					continue
+				}
+				sb.WriteString(s[pos:a.at])
+				sb.WriteString(a.alt)
+				pos = a.at + a.n
+			}
+			sb.WriteString(s[pos:])
+			w[word] = sb.String()
+		}
+		k = j
+	}
+	return w
+}
+
+// arrayTarget reports that w, the start of a word, is an assignment's name
+// and = (name=, name+= or name[i]=), after which ( starts an array.
+func arrayTarget(w string) bool {
+	name, ok := strings.CutSuffix(w, "=")
+	name = strings.TrimSuffix(name, "+")
+	if k := strings.IndexByte(name, '['); k > 0 && strings.HasSuffix(name, "]") {
+		name = name[:k]
+	}
+	return ok && !strings.Contains(name, "=") && isAssignment(name+"=")
 }
 
 // ansiC reads the body of $'...' from r[i], writing its text to cur with
@@ -1090,13 +1919,25 @@ func ansiC(r []rune, i int, cur *bytes.Buffer) int {
 				j++
 				continue
 			}
-			x, k := unicode.ToUpper(s[j+2]), j+2
+			x, k := s[j+2], j+2
+			if x < utf8.RuneSelf {
+				x = unicode.ToUpper(x)
+			}
 			if x == '\\' && k+1 < len(s) && s[k+1] == '\\' {
 				k++
 			}
-			if x == '?' {
+			switch {
+			case x == '?':
 				put(0x7f, false)
-			} else {
+			case x >= utf8.RuneSelf: // bash takes the lead byte, and keeps the rest
+				enc := utf8.AppendRune(nil, s[j+2])
+				for n, c := range enc {
+					if n == 0 {
+						c &= 0x1f
+					}
+					put(rune(c), true)
+				}
+			default:
 				put(x&0x1f, false)
 			}
 			j = k
@@ -1141,22 +1982,32 @@ func substitutions(r []rune, nest int, b *budget) []*simpleCmd {
 	return cmds
 }
 
-// substitution reads the $( ) or ` ` that starts at r[i] in expanded text:
-// its commands and the index of its closing rune. It is false when none
-// starts there, or past maxNest, where the text is read as quoted.
+// substitution reads the $( ) or ` ` that starts at r[i] in expanded text,
+// one nesting level down: its commands and the index of its closing rune.
+// It is false when none starts there, or past maxNest, where the text is
+// read as quoted. Past its level's share of the budget it is skipped to its
+// closing rune, its commands not kept, so quotes in it stay its own.
 func substitution(r []rune, i, nest int, b *budget) ([]*simpleCmd, int, bool) {
 	if nest >= maxNest {
 		return nil, i, false
 	}
+	var from int
+	var closer rune
 	switch {
 	case r[i] == '$' && i+1 < len(r) && r[i+1] == '(' && (i+2 >= len(r) || r[i+2] != '('):
-		sub, end := scan(r, i+2, ')', nest+1, b)
-		return sub, end, true
+		from, closer = i+2, ')'
 	case r[i] == '`':
-		sub, end := scan(r, i+1, '`', nest+1, b)
-		return sub, end, true
+		from, closer = i+1, '`'
+	default:
+		return nil, i, false
 	}
-	return nil, i, false
+	if !b.enter(0) {
+		_, end := scan(r, from, closer, nest+1, b)
+		return nil, end, true
+	}
+	defer b.leave()
+	sub, end := scan(r, from, closer, nest+1, b)
+	return sub, end, true
 }
 
 type heredoc struct {
@@ -1169,10 +2020,12 @@ type heredoc struct {
 
 // skip reads h's body, which starts at r[from]: it returns the index where
 // the closing line starts and the index just past it, both len(r) when the
-// body never closes. Inside $( ), a closing line may go on with the ) that
-// ends the substitution (`EOF)`); next is then that ).
-func (h heredoc) skip(r []rune, from int, inSub bool) (end, next int) {
+// body never closes. Inside $( ) or ` `, closer is the rune that ends the
+// substitution, and a closing line may go on with it (`EOF)`); next is
+// then that rune.
+func (h heredoc) skip(r []rune, from int, closer rune) (end, next int) {
 	delim := []rune(h.delim)
+	closing := h.delim + string(closer) // EOF) or EOF`
 	i := from
 	for i < len(r) {
 		eol := i
@@ -1187,7 +2040,7 @@ func (h heredoc) skip(r []rune, from int, inSub bool) (end, next int) {
 		if line == h.delim {
 			return i, min(eol+1, len(r))
 		}
-		if inSub && strings.HasPrefix(line, h.delim+")") {
+		if closer != 0 && strings.HasPrefix(line, closing) {
 			return i, j + len(delim)
 		}
 		i = eol + 1
