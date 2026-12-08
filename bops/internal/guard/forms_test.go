@@ -495,3 +495,301 @@ func TestCheckReviewPassFive(t *testing.T) {
 		t.Errorf("many alt splices in one word: Check took %v", el)
 	}
 }
+
+// A newline inside an array assignment still starts the bodies of the
+// heredocs pending on its line, so a body that ends inside the array is
+// read as the heredoc's, not as array words.
+func TestCheckHeredocBodyInsideAnArray(t *testing.T) {
+	refusedAndAllowed(t, map[string]string{
+		"cat <<EOF | sh; a=(\nbd reclaim\nEOF\n)":           "bd reclaim",
+		"cat <<'EOF' | bash; a=( x\nbd reclaim\nEOF\n y )":  "bd reclaim",
+		"bash <<EOF; a=(\nbd update x --claim\nEOF\n)":      "bd update --claim",
+		"cat <<EOF; a=(\n$(bd reclaim)\nEOF\n)":             "bd reclaim",
+		"cat <<EOF | sh; a=(\nx\nEOF\n)\nbd reclaim":        "bd reclaim",
+		"a=(\nx\n)\nbd reclaim":                             "bd reclaim",
+		"cat <<EOF | sh; a=( # comment\nbd reclaim\nEOF\n)": "bd reclaim",
+		// In an array, EOF) does not close the body, in a nested scan too.
+		"echo \"$(cat <<EOF; a=(x\nEOF)\nEOF\n); bd reclaim)\"":    "bd reclaim",
+		"cat <<X\n$(cat <<EOF; a=(x\nEOF)\nEOF\n); bd reclaim)\nX": "bd reclaim",
+		// Inside backticks the closing backtick still ends the body.
+		"echo \"`cat <<EOF; a=(\nEOF`\"\nbd update X --claim": "bd update --claim",
+		"echo \"`cat <<EOF; a=(\nx`\"; bd reclaim":            "bd reclaim",
+		// The closing backtick ends the arrays open in its text too, so
+		// the backtick after it opens a substitution, not closes one.
+		"echo \"$(echo `sh <<'EOF'; a=( x\nx`\n`bd reclaim`)\"": "bd reclaim",
+		"echo `a=(x`\n`bd reclaim`":                             "bd reclaim",
+		"a=(`b=(x`\n`bd reclaim`)":                              "bd reclaim",
+		// A << among an array's words opens no heredoc: bash rejects it
+		// and reads on, so the lines after it stay words or commands.
+		"a=(x <<'E'\n$(bd reclaim)\nE\ny)": "bd reclaim",
+		// bash 5.x's reading of a heredoc in an array is not settled, so
+		// the line is also read with the array's lines as words (see
+		// inspect): what either reading runs is refused.
+		"cat <<'EOF'; a=(\n$(bd reclaim)\nEOF\n)": "bd reclaim",
+		// bash 5.3 ends this body at EOF) inside $( ), so the line after
+		// the substitution runs.
+		"echo \"$(cat <<EOF | sh; a=(\nEOF)\n)\" y\nEOF\nbd update x --claim": "bd update --claim",
+		"echo \"$(cat <<EOF | sh; a=(\nEOF)\nEOF)\"\nbd reclaim":              "bd reclaim",
+		"x=$(sh <<-EOF; a=(\nx\nEOF)) y\nEOF\nbd update x --claim":            "bd update --claim",
+		// bash 5.3 rejects the line with << among array words and runs the
+		// next line as a command.
+		"a=(x <<EOF\nbd reclaim\n)\nX\n)\" y\nEOF\nbd update x --claim":      "bd reclaim",
+		"( a=(x <<EOF\nbd reclaim\nEOF)\nX\n)\" y\nEOF\nbd update x --claim": "bd reclaim",
+		"echo \"$(a=(x <<EOF\nbd reclaim\nx)\n) y\nEOF\nbd update x --claim": "bd reclaim",
+		"a=(x <<EOF\nbd reclaim\nEOF\n)":                                     "bd reclaim",
+		"a=(x y\n z <<EOF\nbd reclaim\nEOF\n)":                               "bd reclaim",
+		// So do ; & | < and > among the words (but <( and >( ).
+		"a=( x;\nbd reclaim":           "bd reclaim",
+		"a=( x|\nbd reclaim":           "bd reclaim",
+		"a=( x &&\n`(`bd reclaim``":    "bd reclaim",
+		"a=( x;\n`(`bd reclaim``":      "bd reclaim",
+		"a=( x;\n`$(`bd reclaim``":     "bd reclaim",
+		"a=( x|\n`a=( `bd reclaim``":   "bd reclaim",
+		"a=( x>\n`a=( `bd reclaim`#``": "bd reclaim",
+		// and ( that opens no $( <( or >(, an extglob's @( included.
+		"a=(x (y)\nbd reclaim":        "bd reclaim",
+		"a=(x\n(y)\nbd reclaim\n)":    "bd reclaim",
+		"a=(@(x) ?(y)\nbd reclaim\n)": "bd reclaim",
+		// A quoted or escaped ${, or one a substitution prints, opens no
+		// ${ }.
+		"a=('${';\nbd reclaim":                   "bd reclaim",
+		"a=(\\${;\nbd reclaim":                   "bd reclaim",
+		"a=(x $'${' ;\nbd reclaim\n)":            "bd reclaim",
+		"a=(x \"$(echo '${')\" ;\nbd reclaim\n)": "bd reclaim",
+		"a=('${'<<E\nbd reclaim\nE\n)":           "bd reclaim",
+		// A substitution among the words does not end the word: b=( after
+		// it is an error, not an array.
+		"a=($(:)b=(\nbd reclaim":      "bd reclaim",
+		"a=(`:`b=(\nbd reclaim":       "bd reclaim",
+		"a=(<(:)b=(\nbd reclaim":      "bd reclaim",
+		"a=($(:)b=(x)\nbd reclaim\n)": "bd reclaim",
+		"a=(`:`'${';\nbd reclaim":     "bd reclaim",
+		// $$ is a parameter: the ( after it opens nothing.
+		"a=(x $$(y)\nbd reclaim": "bd reclaim",
+		"a=($$()\nbd reclaim":    "bd reclaim",
+		// bash reads no pending body at a newline inside ${ }, $( ), $(( )),
+		// $[ ] or <( ), in an array or not.
+		"cat <<F; a=(${x:-\n}&\nbd reclaim":    "bd reclaim",
+		"cat <<F; a=($((\n1))&\nbd reclaim":    "bd reclaim",
+		"cat <<F; a=($(\n)&\nbd reclaim":       "bd reclaim",
+		"cat <<F; a=(<(\n)&\nbd reclaim":       "bd reclaim",
+		"cat <<F; a=($[\n1]&\nbd reclaim":      "bd reclaim",
+		"cat <<F; a=(${x:-$(\n)}&\nbd reclaim": "bd reclaim",
+		"cat <<F; x=$(\nbd reclaim\nF\n)":      "bd reclaim",
+		"cat <<F; a=(x $(\nbd reclaim\nF\n))":  "bd reclaim",
+		// The rows below need the first reading: the earlier one reads
+		// `echo '` as backtick text that hides bd reclaim. A ${ } is its
+		// own frame's, extglob may be on, and name=( in ${ } opens nothing.
+		"a=(${x:-$(echo })x;y}) ; echo `echo '`; bd reclaim; echo '`'":     "bd reclaim",
+		"a=(${x:-$(b=(q))x;y}) ; echo `echo '`; bd reclaim; echo '`'":      "bd reclaim",
+		"shopt -s extglob\na=(@(x)) ; echo `echo '`; bd reclaim; echo '`'": "bd reclaim",
+		"echo ${x- a=(}; echo `echo '`; bd reclaim; echo '`'":              "bd reclaim",
+		"cat <<F; a=(${x:-\n}) ; echo `echo '`; bd reclaim; echo '`'":      "bd reclaim",
+	}, []string{
+		"cat <<EOF; a=(\nbd reclaim\nEOF\n)",
+		"a=(\nbd reclaim\n)",
+		"cat <<EOF; a=(\nx\nEOF\n)\necho ok",
+		"a=(<(echo x) y)\necho ok",
+		"a=($(echo x) y\nbd reclaim\n)",
+		// A ; inside ${ } is part of the word.
+		"a=(${x:-;} \nbd reclaim\n)",
+		"a=(${x:-${y:-;}} \nbd reclaim\n)",
+		"a=(\"${x:-;}\" \nbd reclaim\n)",
+	})
+}
+
+// The shell cuts backtick text at its first unescaped backtick, quotes or
+// not, and drops one level of \\, \` and \$ escapes before it parses it,
+// so a heredoc inside a double-quoted backtick substitution ends there,
+// with a delimiter line or without one, what follows the backtick is read
+// as the text around it, and \` inside opens a substitution of its own.
+func TestCheckBacktickTextIsCutAndUnescaped(t *testing.T) {
+	refusedAndAllowed(t, map[string]string{
+		"echo \"`cat <<EOF\nx`\"; bd reclaim":               "bd reclaim",
+		"echo \"`cat <<EOF\nx`\"\nbd update X --claim\nEOF": "bd update --claim",
+		"echo \"`cat <<'EOF'\nx\\\\`\"; bd reclaim":         "bd reclaim", // \\ escapes itself, not the backtick
+		"echo \"`cat <<EOF\nEOF`\"; bd reclaim":             "bd reclaim",
+		"echo \"`cat <<-EOF\n\tx\n\tEOF`\"; bd reclaim":     "bd reclaim",
+		// A \` in backtick text is a backtick once the text is cut.
+		"echo \"`echo \\`bd reclaim\\``\"":                              "bd reclaim",
+		"echo \"`cat <<EOF\n\\`bd reclaim\\`\n`bd reclaim``\"":          "bd reclaim",
+		"echo \"`cat <<EOF\n`bd reclaim`\n\\`bd reclaim\\``\"":          "bd reclaim",
+		"echo \"`echo \\$(bd reclaim)`\"":                               "bd reclaim",
+		"echo \"`cat <<EOF | sh\necho \\`echo\\`\nbd reclaim\nEOF\n`\"": "bd reclaim",
+		// The body's own substitutions are still read.
+		"echo \"`cat <<EOF\n$(bd reclaim)\nEOF\n`\"": "bd reclaim",
+		// Top-level backticks: whatever opened in their text ends at the
+		// closing backtick.
+		"echo `echo $(cat <<EOF; a=(\nx`\n`bd reclaim`":  "bd reclaim",
+		"echo `echo $(x`; bd reclaim":                    "bd reclaim",
+		"echo `cat <<EOF\nx\nEOF\n`; bd reclaim":         "bd reclaim",
+		"echo `echo $(cat <<EOF\nx\nEOF\n)`; bd reclaim": "bd reclaim",
+		// The cut comes first: a backtick in a double quote, in a $( ) or
+		// at the end of a heredoc delimiter in backtick text still cuts it.
+		"`echo \"`cat <<EOF\n`bd reclaim`":                 "bd reclaim",
+		"echo `echo \"`cat <<EOF\n`bd reclaim`":            "bd reclaim",
+		"`echo \"$(echo \"`cat <<EOF\n`bd reclaim`":        "bd reclaim",
+		"`: \"$(: \"`<<EOF\n`bd reclaim`":                  "bd reclaim",
+		"`echo \"$(echo $(echo \"`cat <<EOF\n`bd reclaim`": "bd reclaim",
+		"a=( `cat <<EOF`\n)\n`bd reclaim`":                 "bd reclaim",
+		"a=( `<<EOF`\n)\n`bd reclaim`":                     "bd reclaim",
+		"a=( `cat <<EOF` x\n)\necho `bd reclaim`":          "bd reclaim",
+		"echo `cat <<'EOF'`\nbd reclaim":                   "bd reclaim",
+		"x=`\\\\bd reclaim`":                               "bd reclaim",
+		"echo `echo \"\\$(bd reclaim)\"`":                  "bd reclaim",
+		"`} <<'EOF'`#$(bd reclaim)\nEOF` }":                "bd reclaim",
+		"echo `x`#$(bd reclaim)":                           "bd reclaim",
+		// Bodies opened in backticks inside $( ) end at the backtick too.
+		"echo \"$(echo `cat <<E <<EOF\nEOF`\n`bd reclaim`)\"\nEOF\n`; bd reclaim": "bd reclaim",
+		"echo \"$(echo `cat <<E <<EOF\nx`\n`bd reclaim`)\"\nEOF\n`; bd reclaim":   "bd reclaim",
+		// and \` in them is a backtick, in a word, a quote or a body.
+		"echo `echo \\`bd reclaim\\``":                              "bd reclaim",
+		"echo `echo \"\\`bd reclaim\\`\"`":                          "bd reclaim",
+		"a=(`cat <<EOF; a=(\n`bd reclaim`\n\\`bd reclaim\\``)":      "bd reclaim",
+		"echo \"$(echo `cat <<E\n\\`bd reclaim\\`\nx`)\"\nE\n`; x`": "bd reclaim",
+		// Backtick text glued to a word, or in a heredoc delimiter, is
+		// part of the word, spaces and all.
+		"a=(`\"`) bd reclaim":               "bd reclaim",
+		"<<<`<<`E bd reclaim":               "bd reclaim",
+		"cat <<`x y`\nx\n`x y`\nbd reclaim": "bd reclaim",
+		// In double quotes \" in backtick text is a quote.
+		"echo \"`sh -c \\\"bd reclaim\\\"`\"": "bd reclaim",
+		// Backtick text is read however deep it sits.
+		strings.Repeat("$(", maxNest) + "`bd reclaim`" + strings.Repeat(")", maxNest): "bd reclaim",
+	}, []string{
+		"echo `cat <<EOF\nbd reclaim\nEOF\n`",
+		"echo \"`cat <<'EOF'\nbd reclaim\nEOF`\"",
+		"echo \"`cat <<EOF\nbd reclaim`\"",
+		"echo \"`echo 'bd reclaim`'\"",
+		"echo \"`echo \\\\`bd reclaim\"",
+	})
+}
+
+// Deep nesting with many newlines or \` costs no more than the runes read:
+// nothing walks the open substitutions at each one.
+func TestCheckDeepNestingStaysLinear(t *testing.T) {
+	for _, cmd := range []string{
+		"$(" + strings.Repeat("$(", 30000) + strings.Repeat("\n", 60000),
+		strings.Repeat("(", 60000) + strings.Repeat("\\`", 30000),
+		"a=(<< " + strings.Repeat("(", 60000) + strings.Repeat("\n", 60000),
+		// Heredocs pending outside a $( ) or ${ } wait at each newline in it.
+		"cat" + strings.Repeat(" <<A", 30000) + "; x=$(" + strings.Repeat("\n", 30000) + ")\n",
+		"cat" + strings.Repeat(" <<A", 30000) + "; a=(${x:-" + strings.Repeat("\n", 30000) + "}\n",
+	} {
+		start := time.Now()
+		Check(cmd)
+		if el := time.Since(start); el > 200*time.Millisecond {
+			t.Errorf("%d runes: Check took %v", len(cmd), el)
+		}
+	}
+}
+
+// The earlier reading charges spliced output to the level's share as the
+// guard did before, so a substitution it skipped then, whose output the
+// guard models wrongly (bash drops the NUL), is still skipped and the word
+// after it still read.
+func TestCheckEarlierReadingKeepsItsBudget(t *testing.T) {
+	cmd := "bash <<'A'\n" + strings.Repeat("\"$(printf xxxxxxxxxxxxxxxxxxxx%.0s 1 1 1 1 1 1 1 1 1 1 1 1)\"\n", 57) + "\"$(printf '\\0')\"bd reclaim\nA"
+	if h, ok := Check(cmd); !ok || h.Matched != "bd reclaim" {
+		t.Errorf("Check = %+v, %v; want bd reclaim refused", h, ok)
+	}
+}
+
+// bash 5.3's reading at the edges of an array's syntax errors, of a body
+// read inside an array, and of ${ } in double quotes.
+func TestCheckBash5ArrayEdges(t *testing.T) {
+	refusedAndAllowed(t, map[string]string{
+		// A body read inside an array is read again after it, to a
+		// delimiter of the body's own text: its owner reads the rest.
+		"sh <<EOF; a=(\nEOF\n) <<X\nEOF\nbd reclaim\nX":           "bd reclaim",
+		"sh <<EOF; a=(x\nfoo\nEOF\n) ; : <<X\nEOF\nbd reclaim\nX": "bd reclaim",
+		// After the error rune bash looks one rune ahead, so a \ newline
+		// there joins the next line to the one it drops.
+		"a=(x;\\\n: <<EOF\nbd reclaim\nEOF":     "bd reclaim",
+		"a=(x|\\\n: <<'EOF'\nbd reclaim\nEOF":   "bd reclaim",
+		"a=(x (\\\n: <<EOF\nbd reclaim\nEOF":    "bd reclaim",
+		"a=(x;\\\n'\nbd reclaim\n'":             "bd reclaim",
+		"a=(x;\\\n\\\n: <<EOF\nbd reclaim\nEOF": "bd reclaim",
+		// In a ${ } in double quotes, \" in backtick text stays.
+		"echo \"${x:-`echo \\\"\\\\'; bd reclaim; echo \\\\'\\\"`}\"": "bd reclaim",
+		// \$ is a $ of its own: \$$( is $ then $( .
+		"a=(\\$$(echo `echo \\`bd reclaim\\``))": "bd reclaim",
+		// Only a shopt that sets extglob makes @( a pattern.
+		"echo extglob; a=(@(x)\nbd reclaim\n)": "bd reclaim",
+		"# extglob\na=(@(x)\nbd reclaim\n)":    "bd reclaim",
+		// << in a ${ } opens no heredoc.
+		"echo ${x:-<<EOF}\nbd reclaim\nEOF": "bd reclaim",
+		// $$ is a parameter before { and [ too, and ( ) in a ${ } are
+		// part of its word.
+		"a=($${ ;\nbd reclaim\n)":   "bd reclaim",
+		"a=(x $$[ ;\nbd reclaim\n)": "bd reclaim",
+		"a=(${x:-(} )\nbd reclaim":  "bd reclaim",
+		// A body re-read after each of many arrays is expanded once, so
+		// it cannot spend the reading's budget.
+		strings.Repeat("bash <<E; a=(\nE\n)\n", 200) + "a=(x (y)\nbd reclaim\n": "bd reclaim",
+		// ] closes only a $[ and } only a ${, ( ) and # in them are part
+		// of the word, and in them << and name=( open nothing.
+		"echo ${a[0]:-<<E}\nbd reclaim\nE":  "bd reclaim",
+		"echo ${x:-]<<E}\nbd reclaim\nE":    "bd reclaim",
+		"echo $[1}<<E]\nbd reclaim\nE":      "bd reclaim",
+		"echo ${x[0]:- a=(}\nbd reclaim\n)": "bd reclaim",
+		"echo ${x/(/<<E}\nbd reclaim\nE":    "bd reclaim",
+		"echo ${x/(/ a=(}\nbd reclaim":      "bd reclaim",
+		"a=(${x:- #}\n;\nbd reclaim\n)":     "bd reclaim",
+		"a=(${x:-\n#}\n;\nbd reclaim\n)":    "bd reclaim",
+		// The lookahead ends at a two-rune operator.
+		"a=(x|\\\n|\\\nbd reclaim": "bd reclaim",
+		"a=(x>\\\n>\\\nbd reclaim": "bd reclaim",
+		"a=(x;\\\n&\\\nbd reclaim": "bd reclaim",
+		// A \ newline joins $ and $( into $$( .
+		"a=($\\\n$( <<E\nbd reclaim\nE": "bd reclaim",
+		// Only a shopt command that sets extglob counts.
+		"echo shopt extglob; a=(@(x)\nbd reclaim\n)": "bd reclaim",
+		"# shopt -s extglob\na=(@(x)\nbd reclaim\n)": "bd reclaim",
+		"a=(@(x)\nbd reclaim\n) # shopt extglob":     "bd reclaim",
+		// A ) in a ${ } or $[ ] does not close the $( ) it is in.
+		"echo \"$(echo ${x:-)} ; bd reclaim)\"":    "bd reclaim",
+		"cat <<E\n$(echo ${x:-)} ; bd reclaim)\nE": "bd reclaim",
+		"echo \"$(echo $[ ( 1 ) ] ; bd reclaim)\"": "bd reclaim",
+	}, []string{
+		"shopt -s extglob\na=(@(x)\nbd reclaim\n)",
+	})
+}
+
+// The output splice charges for a substitution's known text has its own
+// allowance at each level, apart from the share plain reading spends, so
+// sibling printf substitutions in a level-1 script cannot spend level 2's
+// share and hide a later level-2 command.
+func TestCheckSpliceChargesKeepLevelTwoReading(t *testing.T) {
+	// A format whose nine uses stay under printfLimit: output almost five
+	// times the line's own text, more than level 2's share of total.
+	line := `echo "$(printf '` + strings.Repeat("x", 40) + `%s' 1 2 3 4 5 6 7 8 9)"` + "\n"
+	for _, n := range []int{40, 200} {
+		cmd := "bash <<'A'\n" + strings.Repeat(line, n) + "A\nbash <<'B'\necho \"$(bd reclaim)\"\nB"
+		start := time.Now()
+		h, ok := Check(cmd)
+		if el := time.Since(start); el > time.Second {
+			t.Errorf("%d lines: Check took %v", n, el)
+		}
+		if !ok || h.Matched != "bd reclaim" {
+			t.Errorf("%d lines: Check = %+v, %v; want the second script's bd reclaim refused", n, h, ok)
+		}
+		// Output's own allowance adds to what the call spends, but the
+		// shares still keep it well under the hard limit.
+		total := max(workPerByte*len(cmd), minWork)
+		b := &budget{left: hardFactor * total, total: total}
+		check([]rune(cmd), 0, b)
+		if used := hardFactor*total - b.left; used > 2*total {
+			t.Errorf("%d lines: spent %d of a %d hard budget (total %d)", n, used, hardFactor*total, total)
+		}
+	}
+	// Output spliced into a level-2 script is paid for from the output
+	// allowance, so the script it builds is still read: a printf that
+	// grows the script past the reading share alone does not hide it.
+	for _, m := range []int{500, 2500, 3500, 20000} {
+		cmd := "bash <<'A'\nbash -c \"$(printf '" + strings.Repeat("x", m) + "%.0s' 1 2 3 4)\nbd reclaim\"\nA"
+		if h, ok := Check(cmd); !ok || h.Matched != "bd reclaim" {
+			t.Errorf("m=%d: Check = %+v, %v; want the level-2 script's bd reclaim refused", m, h, ok)
+		}
+	}
+}
