@@ -198,18 +198,32 @@ func InspectManifest(m *manifest.Manifest, cmd string) Result {
 // refuse. The fourth reads them too, with the earlier reading's text, for
 // a runner on a line only the earlier reading sees as a command (a=(`"`)
 // flock l bd reclaim); it runs only when the first three find nothing.
+// The third and fourth each run only when the reading they add runners to
+// met something they read differently (see budget.differ): otherwise they
+// would read the line as it did, and find nothing it did not.
 func inspect(cmd string, cmds map[string]bopsCmd) Result {
 	total := max(minWork, workPerByte*len(cmd))
 	extglob := extglobOn.MatchString(cmd)
 	b := &budget{left: hardFactor * total, total: total, cmds: cmds, extglob: extglob}
 	h, ok := check([]rune(cmd), 0, b)
+	differ := [2]bool{b.differ} // the first and second readings' differ: may the third and fourth read more?
 	for _, next := range []budget{{earlier: true}, {runners: true, extglob: extglob}, {earlier: true, runners: true}} {
 		if ok {
 			break
 		}
+		was := 0 // the reading next adds runners to
+		if next.earlier {
+			was = 1
+		}
+		if next.runners && !differ[was] { // it would read the line as that reading did
+			continue
+		}
 		w := &next
 		w.left, w.total, w.cmds = hardFactor*total, total, cmds
 		h, ok = check([]rune(cmd), 0, w)
+		if !next.runners {
+			differ[was] = w.differ
+		}
 		for _, bug := range w.bugs { // a bug two readings hit is one bug
 			if len(b.bugs) < maxBugs && !slices.Contains(b.bugs, bug) {
 				b.bugs = append(b.bugs, bug)
@@ -276,6 +290,11 @@ type budget struct {
 	// runs bd), the word after coproc is its program and function is a
 	// program, as the guard read them before.
 	runners bool
+	// differ is set when a reading without runners meets what the runners
+	// reading reads differently (see reads, wrapperDiffers): until then the
+	// two read alike, the same work spent, so inspect runs the runners
+	// reading only when the reading it adds to set differ.
+	differ bool
 	// extglob is set when the line may turn extglob on (see extglobOn):
 	// then @( among array words may be a pattern, not an error.
 	extglob bool
@@ -478,11 +497,11 @@ func pipeStdin(c *simpleCmd, b *budget) {
 	// `cat <<EOF | sh`, `echo ... | sh`: what c writes is the next stage's
 	// stdin. The next stage comes later in the list, so it sees it.
 	if n := c.next; n != nil && n.stdin == nil {
-		out, alt, ok := output(c, c.stdin, c.alt, b.runners)
+		out, alt, ok := output(c, c.stdin, c.alt, b.runners, &b.differ)
 		if c.altWords != nil { // echo "$(echo 'x\c')": bash's words write bash's output
 			a := *c
 			a.words = c.altWords
-			if aout, aalt, aok := output(&a, c.stdin, c.alt, b.runners); aok {
+			if aout, aalt, aok := output(&a, c.stdin, c.alt, b.runners, &b.differ); aok {
 				if aalt != nil { // bash's echo of bash's words
 					aout = aalt
 				}
@@ -577,8 +596,9 @@ func stdoutRedirected(w []string, op []bool) bool {
 // alt is nil otherwise. It is false for any other command, when c's
 // output goes to a file, and for printf output far longer than its words
 // (printfLimit). current reads wrappers as the runners reading does (see
-// wrapperOpts); without it they are read as the guard read them before.
-func output(c *simpleCmd, stdin, alt []rune, current bool) (out, outAlt []rune, ok bool) {
+// wrapperOpts); without it they are read as the guard read them before,
+// and *differ is set at a wrapper the runners reading reads differently.
+func output(c *simpleCmd, stdin, alt []rune, current bool, differ *bool) (out, outAlt []rune, ok bool) {
 	w, op := c.words, c.redir
 	i := 0
 	skip := func() { // redirects, assignments and keywords (then echo, ! echo)
@@ -592,6 +612,9 @@ func output(c *simpleCmd, stdin, alt []rune, current bool) (out, outAlt []rune, 
 	skip()
 	for i < len(w) { // wrappers run the rest as the command
 		prog := path.Base(w[i])
+		if !current && !*differ && prog != "xargs" && wrapperDiffers(w, i) {
+			*differ = true
+		}
 		if _, ok := wrapperOpts(prog, current); !ok || prog == "xargs" {
 			break
 		}
@@ -1021,6 +1044,32 @@ func wrapperOpts(prog string, current bool) (map[string]bool, bool) {
 	return nil, false
 }
 
+// wrapperDiffers reports whether the runners reading reads the wrapper at
+// w[i] other than the readings without it: one of runnerWrappers, or a
+// wrapper whose bundled options end in a valued one (see skipWrapper).
+func wrapperDiffers(w []string, i int) bool {
+	prog := path.Base(w[i])
+	if _, ok := runnerWrappers[prog]; ok {
+		return true
+	}
+	_, ok := wrappers[prog]
+	return ok && skipWrapper(w, i, true) != skipWrapper(w, i, false)
+}
+
+// hasSplit reports an env -S at w[i] (see splitAt).
+func hasSplit(w []string, op []bool, i int) bool {
+	_, _, ok := splitAt(w, op, i)
+	return ok
+}
+
+// reads reports whether b is a runners reading, and notes (differ) that
+// a runners reading would read what the caller met differently: callers
+// ask it only once all else that the runners branch needs holds.
+func (b *budget) reads() bool {
+	b.differ = true
+	return b.runners
+}
+
 // readOpt reads option word a against valued, the options that take a
 // value: the valued option it is or ends with (-u, -iu's -u, -n5's -n,
 // --command=x's --command), its value when attached, and next when the
@@ -1058,6 +1107,20 @@ func readOpt(a string, valued map[string]bool) (name, val string, next bool) {
 // it, quoted, redirects dropped. It is false when env has no -S before its
 // command.
 func envSplit(w []string, op []bool, i int) (string, bool) {
+	val, j, ok := splitAt(w, op, i)
+	if !ok {
+		return "", false
+	}
+	words := []string{"env", envString(val)}
+	for _, r := range operands(w[j+1:], op[j+1:]) {
+		words = append(words, shellQuote(r))
+	}
+	return strings.Join(words, " "), true
+}
+
+// splitAt finds the -S (--split-string) of the env at w[i] before its
+// command: its string, and the index of the word that ends it.
+func splitAt(w []string, op []bool, i int) (val string, at int, ok bool) {
 	valued := map[string]bool{"-S": true, "--split-string": true, "-u": true, "--unset": true, "-C": true, "--chdir": true}
 	for j := i + 1; j < len(w); j++ {
 		a := w[j]
@@ -1068,25 +1131,20 @@ func envSplit(w []string, op []bool, i int) (string, bool) {
 			continue
 		}
 		if a == "--" || !(strings.HasPrefix(a, "-") || isAssignment(a)) {
-			return "", false
+			return "", 0, false
 		}
 		name, val, next := readOpt(a, valued)
 		if next {
 			if j = valueAt(w, op, j); j >= len(w) {
-				return "", false
+				return "", 0, false
 			}
 			val = w[j]
 		}
-		if name != "-S" && name != "--split-string" {
-			continue
+		if name == "-S" || name == "--split-string" {
+			return val, j, true
 		}
-		words := []string{"env", envString(val)}
-		for _, r := range operands(w[j+1:], op[j+1:]) {
-			words = append(words, shellQuote(r))
-		}
-		return strings.Join(words, " "), true
 	}
-	return "", false
+	return "", 0, false
 }
 
 // envString is env -S's string as shell text: env ends the string, not
@@ -1283,17 +1341,20 @@ func checkWords(w []string, op []bool, stdin, alt []rune, depth int, b *budget) 
 				i++
 			}
 			continue
-		case word == "coproc" && b.runners && i+2 < len(w) && compoundStarts[w[i+2]]:
+		case word == "coproc" && i+2 < len(w) && compoundStarts[w[i+2]] && b.reads():
 			i += 2 // coproc NAME { ...; }: NAME names the coprocess
 			continue
 		case keywords[word], isAssignment(word):
 			i++
 			continue
-		case word == "function" && b.runners: // function NAME { ...; }: the body is read as commands
+		case word == "function" && b.reads(): // function NAME { ...; }: the body is read as commands
 			i += 2
 			continue
 		}
 		prog := path.Base(word)
+		if !b.runners && !b.differ && (wrapperDiffers(w, i) || prog == "env" && hasSplit(w, op, i)) {
+			b.differ = true
+		}
 		if valued, ok := wrapperOpts(prog, b.runners); ok {
 			if prog == "command" && i+1 < len(w) && (w[i+1] == "-v" || w[i+1] == "-V") {
 				return Hit{}, false // looks the program up, runs nothing
@@ -1323,7 +1384,7 @@ func checkWords(w []string, op []bool, stdin, alt []rune, depth int, b *budget) 
 			}
 			continue
 		}
-		if b.runners {
+		if _, runner := runnerValued[prog]; (runner || prog == "find") && b.reads() {
 			if h, ok, handled := checkRunner(prog, w[i+1:], op[i+1:], stdin, alt, depth, b); handled {
 				return h, ok
 			}
@@ -2055,7 +2116,7 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 					i++
 				} else if sub, end, ok := substitution(r, i, nest, inParam == 0, b); ok {
 					cmds = append(cmds, sub...)
-					if out, alt := subOutput(sub, b.runners); b.splice(len(out) + len(alt)) {
+					if out, alt := subOutput(sub, b.runners, &b.differ); b.splice(len(out) + len(alt)) {
 						if alt != nil {
 							alts = append(alts, altSplice{len(words), cur.Len(), len(string(out)), string(alt)})
 						}
@@ -2341,8 +2402,9 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 // the heredoc body. The commands of substitutions nested in it (read at a
 // deeper level) do not count. It is nil otherwise. Where bash's echo or
 // printf prints other text than zsh's, out is zsh's and alt bash's.
-// runners reads its wrappers as the runners reading does (see output).
-func subOutput(sub []*simpleCmd, runners bool) (out, alt []rune) {
+// runners reads its wrappers as the runners reading does, and without it
+// differ is set as output sets it.
+func subOutput(sub []*simpleCmd, runners bool, differ *bool) (out, alt []rune) {
 	var c *simpleCmd
 	for _, s := range sub {
 		if c == nil || s.level < c.level {
@@ -2361,7 +2423,7 @@ func subOutput(sub []*simpleCmd, runners bool) (out, alt []rune) {
 	if text, at, ok := stdinRedirect(c.words, c.redir); ok && (stdin == nil || at >= c.stdinAt) {
 		stdin = text
 	}
-	out, alt, ok := output(c, stdin, nil, runners)
+	out, alt, ok := output(c, stdin, nil, runners, differ)
 	if !ok {
 		return nil, nil
 	}
