@@ -1,8 +1,10 @@
 package intent_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -981,11 +983,22 @@ func TestPushFinishesAPartReleaseWhoseRefIsGone(t *testing.T) {
 	}
 }
 
-// Sync, the rerun and note on a part-way release whose ref is gone finish the
-// release rather than drop its hold with the release half written, and
-// answer lost, naming no holder.
+// releasedCount counts n's bops:released comments.
+func releasedCount(n bead) int {
+	c := 0
+	for _, x := range n.Comments {
+		if strings.HasPrefix(x, "bops:released ") {
+			c++
+		}
+	}
+	return c
+}
+
+// Sync, the rerun, note and land on a part-way release whose ref is gone
+// finish the release rather than drop its hold with the release half
+// written, and answer lost, naming no holder.
 func TestCommandsOnAPartReleaseWhoseRefIsGone(t *testing.T) {
-	for _, cmd := range []string{"sync", "rerun", "note"} {
+	for _, cmd := range []string{"sync", "rerun", "note", "land"} {
 		t.Run(cmd, func(t *testing.T) {
 			s := stopRelease(t, true)
 			s.refGone(t)
@@ -1006,11 +1019,569 @@ func TestCommandsOnAPartReleaseWhoseRefIsGone(t *testing.T) {
 				n = (*s.at)[0]
 			}
 			showsRelease(t, "after "+cmd, n)
+			if c := releasedCount(n); c != 1 {
+				t.Errorf("after %s: %d bops:released comments, want 1", cmd, c)
+			}
 			if _, ok := s.a.store.Entry("x-1"); ok {
 				t.Error("hold kept")
 			}
 			if liveSHA(t, s.a, "x-1") != "" {
 				t.Error("ref back")
+			}
+		})
+	}
+}
+
+// A part-way release whose bops:released comment landed after all (the
+// hold's mark then failed) is not written twice when its ref is gone: the
+// push finds the comment and only drops the hold.
+func TestPushDoesNotWriteAFinishedPartReleaseTwice(t *testing.T) {
+	s := stopRelease(t, true)
+	e, ok := s.a.store.Entry("x-1")
+	if !ok || e.PartEvent == "" {
+		t.Fatalf("hold = %+v, %v; want the release recorded", e, ok)
+	}
+	n := s.bd.beads["x-1"]
+	n.Comments = append(n.Comments, e.PartEvent)
+	s.refGone(t)
+	at := s.pushX2(t)
+	showsRelease(t, "at the push", at)
+	if c := releasedCount(at); c != 1 {
+		t.Errorf("%d bops:released comments at the push, want 1: %q", c, at.Comments)
+	}
+	if _, ok := s.a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
+
+// A part-way release whose ref is gone and whose comment cannot be written
+// fails the push and keeps its hold; sync, once the write works, finishes it.
+func TestAPartReleaseThatCannotBeFinishedIsNotPushed(t *testing.T) {
+	s := stopRelease(t, true)
+	s.refGone(t)
+	failing := true
+	*s.at = nil
+	s.at = shownAtPush(s.bd, "x-1", s.down, func(args []string) error {
+		if failing && args[0] == "comments" && args[1] == "add" && args[2] == "x-1" {
+			return errors.New("dolt: database is locked")
+		}
+		return nil
+	})
+	out, err := intent.Release(bg, s.a.env, "x-2", "scope")
+	if err != nil || !out.LedgerPending || !warned(out.Warnings, "x-1: a release on this machine's ledger stopped part way and its claim ref is gone") {
+		t.Fatalf("release x-2: %+v, %v", out, err)
+	}
+	if len(*s.at) != 0 {
+		t.Fatalf("pushed %+v", *s.at)
+	}
+	if e, ok := s.a.store.Entry("x-1"); !ok || !e.LedgerPending || e.PartEvent == "" {
+		t.Fatalf("hold = %+v, %v; want it kept, its release recorded", e, ok)
+	}
+	failing = false
+	if _, err := intent.Sync(bg, s.a.env, false); err != nil {
+		t.Fatal(err)
+	}
+	if len(*s.at) == 0 {
+		t.Fatal("sync pushed nothing")
+	}
+	showsRelease(t, "at sync's push", (*s.at)[0])
+	if _, ok := s.a.store.Entry("x-1"); ok {
+		t.Error("hold kept after sync")
+	}
+}
+
+// A part-way release with no record it can finish from (a hold from a bops
+// before the record, or a record that is not a release's own line) is
+// published as it stands when its ref is gone, as before the record: no
+// comment is written for it and no warning given.
+func TestAPartReleaseWithNoUsableRecordIsPublishedAsItStands(t *testing.T) {
+	for _, tc := range []struct{ name, event string }{
+		{"none", ""},
+		{"done", "bops:released run=A reason=done op=o-1"},
+		{"bad reason", "bops:released run=A reason=gone op=o-1"},
+		{"bad op", "bops:released run=A reason=scope op=a;b"},
+		{"no run", "bops:released run=- reason=scope op=o-1"},
+		{"another kind", "bops:claimed run=A reason=scope op=o-1"},
+		{"extra field", "bops:released run=A reason=scope op=o-1 x=y"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := stopRelease(t, true)
+			// Clear the record (ledger pending kept), then write tc's.
+			if err := s.a.store.SetLedgerPending("x-1", false); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.a.store.SetLedgerPending("x-1", true); err != nil {
+				t.Fatal(err)
+			}
+			if tc.event != "" {
+				if err := s.a.store.SetPartReleaseOf("", "x-1", tc.event); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s.refGone(t)
+			at := s.pushX2(t)
+			if releasedCount(at) != 0 || at.Assignee != "" || !slices.Contains(at.Labels, "bops:hold") {
+				t.Errorf("at the push: %+v, want the half release as written", at)
+			}
+			if warned(*s.ws, "x-1:") {
+				t.Errorf("warnings = %q", *s.ws)
+			}
+			// The next command on the bead drops the hold, writing nothing.
+			if got := s.run(t, "sync"); got != intent.OutcomeLost {
+				t.Fatalf("sync answered %q, want lost", got)
+			}
+			if c := releasedCount(*s.bd.beads["x-1"]); c != 0 {
+				t.Errorf("sync wrote %d bops:released comments", c)
+			}
+			if _, ok := s.a.store.Entry("x-1"); ok {
+				t.Error("hold kept")
+			}
+		})
+	}
+}
+
+// A release of another run's stranded hold whose first display write failed
+// leaves the bead showing that run's claim: with the ref gone, the rerun
+// finishes nothing over it (no bops:released comment), answers lost and
+// drops the hold.
+func TestAPartReleaseWhoseUpdateFailedIsNotFinished(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	git(t, a.dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init")
+	wt := filepath.Join(t.TempDir(), "wt")
+	git(t, a.dir, "worktree", "add", "-q", wt, "-b", "wt")
+	mustClaim(t, rigAt(t, wt, "SIB", bd), "x-1")
+	git(t, a.dir, "worktree", "remove", "--force", wt)
+	failing := true
+	bd.fail = func(args []string) error {
+		if failing && args[0] == "update" && args[1] == "x-1" && slices.Contains(args, "bops:hold") {
+			return errors.New("dolt: database is locked")
+		}
+		return nil
+	}
+	main := rigAt(t, a.dir, "A", bd)
+	if out, err := intent.Release(bg, main.env, "x-1", "scope"); err == nil {
+		t.Fatalf("release answered %+v", out)
+	}
+	failing = false
+	if e, ok := main.store.Entry("x-1"); !ok || !e.LedgerPending || !strings.Contains(e.PartEvent, "run=A") {
+		t.Fatalf("hold = %+v, %v; want SIB's hold recorded as A's release", e, ok)
+	}
+	if n := bd.beads["x-1"]; !slices.Contains(n.Labels, "run:SIB") || slices.Contains(n.Labels, "bops:hold") {
+		t.Fatalf("x-1 = %+v, want SIB's claim still shown", n)
+	}
+	git(t, main.dir, "push", "-q", "origin", ":refs/bops/claims/x-1")
+	if out, err := intent.Release(bg, main.env, "x-1", "scope"); err != nil || out.Outcome != intent.OutcomeLost {
+		t.Fatalf("rerun: %+v, %v", out, err)
+	}
+	if c := releasedCount(*bd.beads["x-1"]); c != 0 {
+		t.Errorf("%d bops:released comments written over SIB's claim: %q", c, bd.beads["x-1"].Comments)
+	}
+	if _, ok := main.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
+
+// A part-way release whose bead has moved on since the hold's claim (another
+// run claimed and released it, as a reap and a later claim elsewhere would)
+// is not finished when its ref is gone: its comment would come after that
+// run's, a release no longer the bead's. The hold is dropped, nothing
+// written.
+func TestAPartReleaseOverABeadMovedOnIsNotFinished(t *testing.T) {
+	s := stopRelease(t, true)
+	n := s.bd.beads["x-1"]
+	n.Comments = append(n.Comments, "bops:claimed run=B actor=b", "bops:released run=B reason=abandoned op=o-b")
+	s.refGone(t)
+	at := s.pushX2(t)
+	for _, c := range at.Comments {
+		if strings.HasPrefix(c, "bops:released run=A ") {
+			t.Errorf("A's release written after B's: %q", at.Comments)
+		}
+	}
+	if _, ok := s.a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
+
+// An earlier hold's release by the same run, with the same event line (a
+// derived op repeats for the same text), does not stand in for this hold's:
+// only what follows the hold's own claim comment counts.
+func TestAnEarlierHoldsReleaseDoesNotStandInForAPartRelease(t *testing.T) {
+	s := stopRelease(t, true)
+	e, _ := s.a.store.Entry("x-1")
+	n := s.bd.beads["x-1"]
+	n.Comments = append([]string{e.PartEvent}, n.Comments...)
+	s.refGone(t)
+	at := s.pushX2(t)
+	if c := releasedCount(at); c != 2 {
+		t.Errorf("%d bops:released comments at the push, want the earlier one and this one: %q", c, at.Comments)
+	}
+}
+
+// A claim of a bead whose release by this run stopped part way, or is pending
+// its push, with the ref gone since: the release is whole (finished first,
+// when part way) before the new claim's display, written once.
+func TestClaimOverAReleaseWhoseRefIsGone(t *testing.T) {
+	for _, partial := range []bool{true, false} {
+		t.Run(fmt.Sprintf("partial=%v", partial), func(t *testing.T) {
+			s := stopRelease(t, partial)
+			s.refGone(t)
+			out, err := intent.Claim(bg, s.a.env, "x-1", false)
+			if err != nil || out.Outcome != intent.OutcomeClaimed {
+				t.Fatalf("claim: %+v, %v", out, err)
+			}
+			n := *s.bd.beads["x-1"]
+			if c := releasedCount(n); c != 1 {
+				t.Errorf("%d bops:released comments, want 1: %q", c, n.Comments)
+			}
+			if last := n.Comments[len(n.Comments)-1]; !strings.HasPrefix(last, "bops:claimed run=A ") {
+				t.Errorf("last comment %q, want the new claim's", last)
+			}
+			if partial && !warned(out.Warnings, "x-1: a release of it stopped part way") && !warned(*s.ws, "x-1: a release of it stopped part way") {
+				t.Errorf("warnings = %q, %q", out.Warnings, *s.ws)
+			}
+		})
+	}
+}
+
+// try runs cmd on x-1 as run does, its error returned, not fatal.
+func (s *stopped) try(cmd string) error {
+	var err error
+	switch cmd {
+	case "sync":
+		_, err = intent.Sync(bg, s.a.env, false)
+	case "rerun":
+		_, err = intent.Release(bg, s.a.env, "x-1", "scope")
+	case "note":
+		_, err = intent.Note(bg, s.a.env, "x-1", "progress")
+	case "land":
+		_, err = intent.Land(bg, s.a.env, "x-1", intent.LandOpts{Ref: "https://github.com/o/r/pull/1", SHA: "abc1234"})
+	case "claim":
+		_, err = intent.Claim(bg, s.a.env, "x-1", false)
+	}
+	return err
+}
+
+// Each command on a part-way release whose ref is gone and whose comment
+// cannot be written keeps the hold, its release recorded, and writes no
+// comment; sync, once the write works, finishes it.
+func TestCommandsKeepAPartReleaseTheyCannotFinish(t *testing.T) {
+	for _, cmd := range []string{"sync", "rerun", "note", "land", "claim"} {
+		t.Run(cmd, func(t *testing.T) {
+			s := stopRelease(t, true)
+			s.refGone(t)
+			failing := true
+			s.at = shownAtPush(s.bd, "x-1", s.down, func(args []string) error {
+				if failing && args[0] == "comments" && args[1] == "add" && args[2] == "x-1" {
+					return errors.New("dolt: database is locked")
+				}
+				return nil
+			})
+			_ = s.try(cmd) // an error or a warning: either way the hold stays
+			if e, ok := s.a.store.Entry("x-1"); !ok || e.PartEvent == "" {
+				t.Fatalf("hold after %s = %+v, %v; want it kept, its release recorded", cmd, e, ok)
+			}
+			if c := releasedCount(*s.bd.beads["x-1"]); c != 0 {
+				t.Fatalf("%d bops:released comments after a failed write", c)
+			}
+			failing = false
+			if got := s.run(t, "sync"); got != intent.OutcomeLost {
+				t.Fatalf("sync answered %q, want lost", got)
+			}
+			if c := releasedCount(*s.bd.beads["x-1"]); c != 1 {
+				t.Errorf("%d bops:released comments after sync, want 1", c)
+			}
+			if _, ok := s.a.store.Entry("x-1"); ok {
+				t.Error("hold kept after sync")
+			}
+		})
+	}
+}
+
+// Each command on a part-way release with no record (a hold from a bops
+// before it) whose ref is gone drops the hold and writes nothing, as before.
+func TestCommandsOnAPartReleaseWithNoRecord(t *testing.T) {
+	for _, cmd := range []string{"rerun", "note", "land", "claim"} {
+		t.Run(cmd, func(t *testing.T) {
+			s := stopRelease(t, true)
+			if err := s.a.store.SetLedgerPending("x-1", false); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.a.store.SetLedgerPending("x-1", true); err != nil {
+				t.Fatal(err)
+			}
+			s.refGone(t)
+			if err := s.try(cmd); err != nil {
+				t.Fatalf("%s: %v", cmd, err)
+			}
+			if c := releasedCount(*s.bd.beads["x-1"]); c != 0 {
+				t.Errorf("%s wrote %d bops:released comments", cmd, c)
+			}
+			if warned(*s.ws, "x-1: a release of it stopped part way") {
+				t.Errorf("warnings = %q", *s.ws)
+			}
+			if e, ok := s.a.store.Entry("x-1"); ok && e.LedgerPending {
+				t.Errorf("hold %+v kept", e)
+			}
+		})
+	}
+}
+
+// A part-way release of a bead closed since, with its ref gone, is not
+// finished: sync drops the hold, writing nothing.
+func TestAPartReleaseOfAClosedBeadIsNotFinished(t *testing.T) {
+	s := stopRelease(t, true)
+	s.bd.beads["x-1"].Status = "closed"
+	s.refGone(t)
+	if got := s.run(t, "sync"); got != intent.OutcomeLost {
+		t.Fatalf("sync answered %q, want lost", got)
+	}
+	if c := releasedCount(*s.bd.beads["x-1"]); c != 0 {
+		t.Errorf("%d bops:released comments on a closed bead", c)
+	}
+	if _, ok := s.a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
+
+// goneAtRefresh deletes x-1's claim ref just before the first push that
+// writes it (a refresh), so that push loses its lease; with failRead, every
+// ls-remote and fetch after the push's own re-read (which finds it lost)
+// fails, so the ref's holder, and the ref, cannot be read.
+type goneAtRefresh struct {
+	lock.Git
+	failRead, fired bool
+	reads           int
+}
+
+func (g *goneAtRefresh) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
+	if c.Args[0] == "push" && !g.fired && slices.ContainsFunc(c.Args, func(a string) bool {
+		return strings.HasSuffix(a, ":refs/bops/claims/x-1") && !strings.HasPrefix(a, ":")
+	}) {
+		g.fired = true
+		if _, err := g.Git.Run(ctx, lock.Cmd{Args: []string{"push", "-q", "origin", ":refs/bops/claims/x-1"}}); err != nil {
+			return lock.Output{}, err
+		}
+	}
+	if g.fired && g.failRead && (c.Args[0] == "fetch" || c.Args[0] == "ls-remote") {
+		if g.reads++; g.reads > 1 {
+			return lock.Output{}, errors.New("fatal: unable to access the remote")
+		}
+	}
+	return g.Git.Run(ctx, c)
+}
+
+// A refresh of a part-way release's hold that loses its ref finishes the
+// release only once the ref reads as gone: a ref that cannot be read keeps
+// the hold, its release recorded, and writes nothing.
+func TestRefreshFinishesAPartReleaseOnlyWhenItsRefIsGone(t *testing.T) {
+	for _, failRead := range []bool{true, false} {
+		t.Run(fmt.Sprintf("failRead=%v", failRead), func(t *testing.T) {
+			s := stopRelease(t, true)
+			s.a.env.Lock.Git = &goneAtRefresh{Git: s.a.env.Lock.Git, failRead: failRead}
+			out, _ := intent.Note(bg, s.a.env, "x-1", "progress")
+			e, kept := s.a.store.Entry("x-1")
+			c := releasedCount(*s.bd.beads["x-1"])
+			if failRead {
+				if out == nil || !warned(out.Warnings, "x-1: its claim ref could not be read to check a release") {
+					t.Errorf("note: %+v", out)
+				}
+				if !kept || e.PartEvent == "" || c != 0 {
+					t.Errorf("hold %+v, %v; %d bops:released comments; want it kept, nothing written", e, kept, c)
+				}
+				return
+			}
+			if kept || c != 1 {
+				t.Errorf("hold %+v, %v; %d bops:released comments; want it dropped, the release finished once", e, kept, c)
+			}
+		})
+	}
+}
+
+// unreadableRef fails every single-ref read (ls-remote, fetch) of x-1's claim
+// ref, as a remote that cannot be reached for it would.
+type unreadableRef struct{ lock.Git }
+
+func (u unreadableRef) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
+	if (c.Args[0] == "ls-remote" || c.Args[0] == "fetch") && slices.ContainsFunc(c.Args, func(a string) bool {
+		return strings.HasSuffix(a, "refs/bops/claims/x-1") || strings.Contains(a, "refs/bops/claims/x-1:")
+	}) {
+		return lock.Output{}, errors.New("fatal: unable to access the remote")
+	}
+	return u.Git.Run(ctx, c)
+}
+
+// Sync does not take a ref missing from its fetch for gone without reading
+// it again: one it cannot read keeps the part-way release's hold, writing
+// nothing; the next sync that reads it gone finishes the release.
+func TestSyncReadsAPartReleasesRefAgainBeforeFinishing(t *testing.T) {
+	s := stopRelease(t, true)
+	s.refGone(t)
+	git := s.a.env.Lock.Git
+	s.a.env.Lock.Git = unreadableRef{git}
+	_, _ = intent.Sync(bg, s.a.env, false) // a warning or an error: the hold stays
+	if e, ok := s.a.store.Entry("x-1"); !ok || e.PartEvent == "" {
+		t.Fatalf("hold = %+v, %v; want it kept, its release recorded", e, ok)
+	}
+	if c := releasedCount(*s.bd.beads["x-1"]); c != 0 {
+		t.Fatalf("%d bops:released comments over a ref not read", c)
+	}
+	s.a.env.Lock.Git = git
+	if got := s.run(t, "sync"); got != intent.OutcomeLost {
+		t.Fatalf("sync answered %q, want lost", got)
+	}
+	if c := releasedCount(*s.bd.beads["x-1"]); c != 1 {
+		t.Errorf("%d bops:released comments after sync, want 1", c)
+	}
+}
+
+// hideSeen drops x-1 from the local copy of the claims sync lists after its
+// fetch, as a fetch that missed it would.
+type hideSeen struct{ lock.Git }
+
+func (h hideSeen) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
+	out, err := h.Git.Run(ctx, c)
+	if err == nil && c.Args[0] == "for-each-ref" && !strings.HasSuffix(c.Args[len(c.Args)-1], "/x-1") {
+		var kept []string
+		for _, rec := range strings.Split(out.Stdout, "\x00") {
+			if !strings.Contains(rec, "/x-1\t") {
+				kept = append(kept, rec)
+			}
+		}
+		out.Stdout = strings.Join(kept, "\x00")
+	}
+	return out, err
+}
+
+// Sync that misses a part-way release's ref in its fetch, but reads it again
+// still at the hold's sha, keeps the hold: the release is neither finished
+// nor dropped, and the ref stays.
+func TestSyncKeepsAPartReleaseWhoseRefIsStillItsOwn(t *testing.T) {
+	s := stopRelease(t, true)
+	sha := liveSHA(t, s.a, "x-1")
+	git := s.a.env.Lock.Git
+	s.a.env.Lock.Git = hideSeen{git}
+	_, _ = intent.Sync(bg, s.a.env, false) // a warning or a push failure: either way the hold stays
+	s.a.env.Lock.Git = git
+	if e, ok := s.a.store.Entry("x-1"); !ok || e.PartEvent == "" || e.SHA != sha {
+		t.Fatalf("hold = %+v, %v; want it kept, its release recorded", e, ok)
+	}
+	if c := releasedCount(*s.bd.beads["x-1"]); c != 0 {
+		t.Errorf("%d bops:released comments over a ref still the hold's", c)
+	}
+	if liveSHA(t, s.a, "x-1") != sha {
+		t.Error("ref moved")
+	}
+}
+
+// Each command, and the push, on a part-way release whose ref is gone, in
+// each state its bead may be in: its comment written already (with its
+// text), the bead moved on to another run's claim and release, closed, with
+// the hold's own claim comment missing, or taken since with bd alone (an
+// assignee, in progress, no claim comment). Only the first is whole, its
+// comment once; none of the others gets this release's comment; the hold
+// owes nothing after a command that reads the ref.
+func TestCommandsOnAPartReleaseInEachBeadState(t *testing.T) {
+	for _, st := range []string{"written", "moved on", "closed", "no claim comment", "taken with bd"} {
+		for _, cmd := range []string{"push", "sync", "rerun", "note", "land", "claim"} {
+			t.Run(st+"/"+cmd, func(t *testing.T) {
+				s := stopRelease(t, true)
+				e, _ := s.a.store.Entry("x-1")
+				n := s.bd.beads["x-1"]
+				switch st {
+				case "written":
+					n.Comments = append(n.Comments, e.PartEvent+"\nsome release text")
+				case "moved on":
+					n.Comments = append(n.Comments, "bops:claimed run=B actor=b", "bops:released run=B reason=abandoned op=o-b")
+				case "closed":
+					n.Status = "closed"
+				case "no claim comment":
+					n.Comments = slices.DeleteFunc(n.Comments, func(c string) bool { return strings.HasPrefix(c, "bops:claimed run=A ") })
+				case "taken with bd":
+					n.Assignee, n.Status = "carol", "in_progress"
+				}
+				s.refGone(t)
+				got := *n
+				if cmd == "push" {
+					got = s.pushX2(t)
+				} else {
+					_ = s.try(cmd) // its answer is not this test's: what it writes is
+					got = *s.bd.beads["x-1"]
+				}
+				ours := 0
+				for _, c := range got.Comments {
+					if strings.HasPrefix(c, e.PartEvent) {
+						ours++
+					}
+				}
+				if want := map[bool]int{true: 1, false: 0}[st == "written"]; ours != want {
+					t.Errorf("%d of this release's bops:released comments, want %d: %q", ours, want, got.Comments)
+				}
+				// The push leaves a hold it writes nothing for to the next
+				// command, and note and land refuse a closed bead before its ref.
+				if h, ok := s.a.store.Entry("x-1"); ok && h.PartEvent != "" && cmd != "push" && (st != "closed" || cmd != "note" && cmd != "land") {
+					t.Errorf("hold %+v still owes the release", h)
+				}
+			})
+		}
+	}
+}
+
+// A part-way release finished while a refresh of its hold was in flight
+// (killed before its confirm): the record still counts once the ref is gone.
+func TestAPartReleaseWithARefreshInFlightIsFinished(t *testing.T) {
+	for _, cmd := range []string{"push", "sync", "rerun", "note", "land"} {
+		t.Run(cmd, func(t *testing.T) {
+			s := stopRelease(t, true)
+			if err := s.a.store.Intend("x-1", "0123456789012345678901234567890123456789"); err != nil {
+				t.Fatal(err)
+			}
+			s.refGone(t)
+			var n bead
+			if cmd == "push" {
+				n = s.pushX2(t) // another bead's push: never the release half-done
+			} else {
+				_ = s.try(cmd)
+				n = *s.bd.beads["x-1"]
+			}
+			if cmd == "sync" && len(*s.at) > 0 {
+				n = (*s.at)[0]
+			}
+			showsRelease(t, "after "+cmd, n)
+			if c := releasedCount(n); c != 1 {
+				t.Errorf("%d bops:released comments, want 1", c)
+			}
+			if _, ok := s.a.store.Entry("x-1"); ok {
+				t.Error("hold kept")
+			}
+		})
+	}
+}
+
+// Each command on a part-way release whose ref cannot be read keeps the
+// hold, its release recorded, and writes no comment; sync, once the ref
+// reads as gone, finishes it.
+func TestCommandsKeepAPartReleaseWhoseRefCannotBeRead(t *testing.T) {
+	for _, cmd := range []string{"rerun", "note", "land", "claim"} {
+		t.Run(cmd, func(t *testing.T) {
+			s := stopRelease(t, true)
+			s.refGone(t)
+			git := s.a.env.Lock.Git
+			s.a.env.Lock.Git = unreadableRef{git}
+			_ = s.try(cmd)
+			s.a.env.Lock.Git = git
+			if e, ok := s.a.store.Entry("x-1"); !ok || e.PartEvent == "" {
+				t.Fatalf("hold after %s = %+v, %v; want it kept, its release recorded", cmd, e, ok)
+			}
+			if c := releasedCount(*s.bd.beads["x-1"]); c != 0 {
+				t.Fatalf("%d bops:released comments over a ref not read", c)
+			}
+			if got := s.run(t, "sync"); got != intent.OutcomeLost {
+				t.Fatalf("sync answered %q, want lost", got)
+			}
+			if c := releasedCount(*s.bd.beads["x-1"]); c != 1 {
+				t.Errorf("%d bops:released comments after sync, want 1", c)
 			}
 		})
 	}

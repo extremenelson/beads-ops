@@ -87,8 +87,12 @@ type Entry struct {
 	// gone is finished from it: no claim is left to show again. It is the
 	// hold's only while the hold is ledger pending at that sha (PartRelease),
 	// so a record a bops that does not know it keeps through a later claim,
-	// refresh or takeover is seen as stale and not used. Additive, as
-	// release_run is.
+	// refresh or takeover (each a write to another sha) is seen as stale and
+	// not used; this bops's refresh of the hold carries it, but not a
+	// write that starts a claim (Confirm). One
+	// such a bops keeps past its own release of the hold at the same sha is
+	// not told apart: a limit of running two bops versions on one clone.
+	// Additive, as release_run is.
 	PartEvent string `json:"part_event,omitempty"`
 	PartSHA   string `json:"part_sha,omitempty"`
 	// Resumed is, on a claim --resume hold whose pull stopped on
@@ -147,10 +151,13 @@ func (e Entry) Given() bool { return e.DeletePending || e.ReleasePending }
 
 // PartRelease returns the event line of a release other than done that was
 // recorded before its display (SetPartReleaseOf) and may have stopped part
-// way: "" unless the hold is not given away, still ledger pending, with no
-// write in flight, at the sha the record was made over.
+// way: "" unless the hold is not given away and still ledger pending, at the
+// sha the record was made over. A write in flight (a refresh killed before
+// its confirm) does not hide it: a hold about to be dropped is judged
+// whatever write it had in flight, and the push check skips such a hold
+// itself (partialRelease).
 func (e Entry) PartRelease() string {
-	if e.PartEvent == "" || e.PartSHA == "" || e.PartSHA != e.SHA || e.Intended != "" || !e.LedgerPending || e.Given() {
+	if e.PartEvent == "" || e.PartSHA == "" || e.PartSHA != e.SHA || !e.LedgerPending || e.Given() {
 		return ""
 	}
 	return e.PartEvent
@@ -778,9 +785,10 @@ func (s *Store) Confirm(id, sha string) error {
 		// sync adopting the write long after. A later write on the same
 		// claim, or Settle adopting a sibling run's own refresh, carries a
 		// stamp good for the sha it replaces.
+		startsClaim := sha != "" && e.PendingClaimSHA == sha && e.PendingClaimAt != ""
 		switch {
 		case sha == "":
-		case e.PendingClaimSHA == sha && e.PendingClaimAt != "":
+		case startsClaim:
 			e.ClaimedAt, e.ClaimedSHA = e.PendingClaimAt, sha
 		case !held || (e.Phase == PhasePushing && e.SHA == "") || e.Given():
 			e.ClaimedAt, e.ClaimedSHA = "", ""
@@ -802,7 +810,15 @@ func (s *Store) Confirm(id, sha string) error {
 		if e.Given() || e.ReleaseSHA != e.SHA {
 			e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = "", "", ""
 		}
-		if e.PartSHA != sha { // a release's write-ahead is good for its own sha only
+		// A release's write-ahead is good for its own sha only: the hold's own
+		// refresh (confirmed by its run, or adopted by Settle in a sibling's)
+		// carries one current at the sha replaced to the new one; a write
+		// that starts a claim (a takeover, stamped by its Intend) or one over
+		// a sha it is stale at drops it.
+		switch {
+		case !startsClaim && e.PartEvent != "" && e.PartSHA == e.SHA && e.LedgerPending && !e.Given():
+			e.PartSHA = sha
+		case e.PartSHA != sha:
 			e.clearPart()
 		}
 		e.SHA, e.Intended, e.Phase, e.DeletePending, e.ReleasePending = sha, "", PhaseHeld, false, false

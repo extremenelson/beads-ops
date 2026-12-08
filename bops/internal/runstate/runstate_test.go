@@ -740,7 +740,6 @@ func TestSetPartReleaseIsTheHoldsOnlyAtItsSHA(t *testing.T) {
 	}{
 		{"release whole", func(s *Store) error { return s.SetReleasePendingOf("", "x-1", true) }},
 		{"claim shown again", func(s *Store) error { return s.SetLedgerPendingOf("", "x-1", false) }},
-		{"ref moved", func(s *Store) error { return s.Confirm("x-1", "bbb") }},
 		{"delete", func(s *Store) error { return s.IntendDelete("x-1", "aaa") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -763,6 +762,66 @@ func TestSetPartReleaseIsTheHoldsOnlyAtItsSHA(t *testing.T) {
 			}
 		})
 	}
+	// The hold's own refresh carries it to the new sha; another run's
+	// takeover does not.
+	t.Run("refresh then takeover", func(t *testing.T) {
+		root, _ := repo(t)
+		s := open(t, root, Read)
+		if err := s.Confirm("x-1", "aaa"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetPartReleaseOf("", "x-1", ev); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Intend("x-1", "bbb"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Confirm("x-1", "bbb"); err != nil {
+			t.Fatal(err)
+		}
+		if e, _ := open(t, root, Read).Entry("x-1"); e.PartRelease() != ev || e.PartSHA != "bbb" {
+			t.Fatalf("after the hold's refresh: %+v", e)
+		}
+		t.Setenv("BOPS_RUN", "other")
+		other := open(t, root, Read)
+		t.Setenv("BOPS_RUN", "")
+		if err := other.Intend("x-1", "ccc"); err != nil {
+			t.Fatal(err)
+		}
+		if err := other.Confirm("x-1", "ccc"); err != nil {
+			t.Fatal(err)
+		}
+		if e, _ := open(t, root, Read).Entry("x-1"); e.PartEvent != "" || e.PartSHA != "" {
+			t.Fatalf("after a takeover: %+v", e)
+		}
+	})
+	// A sibling run's own refresh, its confirm never journaled, adopted by
+	// Settle in this run (a confirm with no claim stamp) carries it too; a
+	// refresh in flight does not hide it.
+	t.Run("sibling refresh adopted", func(t *testing.T) {
+		root, _ := repo(t)
+		t.Setenv("BOPS_RUN", "sib")
+		sib := open(t, root, Read)
+		t.Setenv("BOPS_RUN", "")
+		if err := sib.Confirm("x-1", "aaa"); err != nil {
+			t.Fatal(err)
+		}
+		if err := sib.SetPartReleaseOf("", "x-1", ev); err != nil {
+			t.Fatal(err)
+		}
+		if err := sib.Intend("x-1", "bbb"); err != nil {
+			t.Fatal(err)
+		}
+		if e, _ := open(t, root, Read).Entry("x-1"); e.Intended != "bbb" || e.PartRelease() != ev {
+			t.Fatalf("with its refresh in flight: %+v", e)
+		}
+		if err := open(t, root, Read).Confirm("x-1", "bbb"); err != nil {
+			t.Fatal(err)
+		}
+		if e, _ := open(t, root, Read).Entry("x-1"); e.PartRelease() != ev || e.PartSHA != "bbb" {
+			t.Fatalf("after Settle adopted the sibling's refresh: %+v", e)
+		}
+	})
 	// Kept by a bops that does not know it, through a write to another sha,
 	// it is stale.
 	if e := (Entry{SHA: "bbb", Phase: PhaseHeld, LedgerPending: true, PartEvent: ev, PartSHA: "aaa"}); e.PartRelease() != "" {

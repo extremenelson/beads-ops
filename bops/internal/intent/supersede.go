@@ -102,7 +102,8 @@ func (e *Env) clearsPending(h cloneHold) string {
 }
 
 // mootAction is what supersedeIfMoot writes for a hold: ref's holder's
-// display over cur, which shows the hold's release.
+// display over cur, which shows the hold's release, or, with finish and no
+// ref left, the hold's own release finished (finishPartRelease).
 type mootAction struct {
 	cur    *ledger.Issue
 	ref    *lock.Ref
@@ -111,7 +112,8 @@ type mootAction struct {
 }
 
 // supersedeIfMoot checks h and, when its release must be superseded, does so
-// under h's bead lock. The check is made first without the lock (it only
+// under h's bead lock; a part-way release whose ref is gone is finished
+// instead, and its hold dropped. The check is made first without the lock (it only
 // reads), so a push never waits on another bead's lock for a hold that
 // needs nothing: two processes of this clone, each pushing while holding
 // its own bead's lock, never wait on each other. Only a hold that needs a
@@ -151,8 +153,8 @@ func (e *Env) supersedeIfMoot(ctx context.Context, h cloneHold) error {
 		h = fresh
 	}
 	if act.finish {
-		if _, err := e.finishPartRelease(ctx, cmd, h.id, h.entry); err != nil {
-			return fmt.Errorf("%s: a release on this machine's ledger stopped part way and its claim ref is gone, and its bops:released comment could not be written to finish it, so the ledger is not pushed; bops sync from this checkout finishes it once that works: %w", lock.ShowID(h.id), err)
+		if err := e.finishPartRelease(ctx, cmd, h.id, h.run, h.entry); err != nil {
+			return fmt.Errorf("%s: a release on this machine's ledger stopped part way and its claim ref is gone, and it could not be finished (its bead read, or its bops:released comment written), so the ledger is not pushed; bops sync from this checkout finishes it once that works: %w", lock.ShowID(h.id), err)
 		}
 		// Its display is whole and its ref gone: the hold owes nothing, and
 		// is dropped, as sync would drop it. Should this push fail, sync's
@@ -205,7 +207,24 @@ func (e *Env) cloneHoldOf(run, id string) (cloneHold, bool) {
 // naming the bead and what clears it.
 func (e *Env) mootCheck(ctx context.Context, h cloneHold, heldBefore bool) (*mootAction, error) {
 	pending, partial := pendingRelease(h.entry), partialRelease(h.entry)
-	if !pending && !partial || pending && heldBefore {
+	if pending && heldBefore {
+		return nil, nil
+	}
+	if !pending && !partial {
+		// A part-way release whose hold has a write in flight (a refresh
+		// whose outcome was never read) is finished once its ref is gone, as
+		// a drop finishes it; with the ref there it waits for the command
+		// that settles the write, as before.
+		if _, ok := partEvent(h.entry); !ok {
+			return nil, nil
+		}
+		ref, err := e.Lock.Read(ctx, h.id)
+		if err != nil {
+			return nil, fmt.Errorf("%s: a release on this machine's ledger stopped part way, and its claim ref could not be read to check whether it is gone, so the ledger is not pushed; %s: %w", lock.ShowID(h.id), e.clearsPending(h), err)
+		}
+		if ref == nil || ref.Run == "" {
+			return &mootAction{finish: true}, nil
+		}
 		return nil, nil
 	}
 	var cur *ledger.Issue
@@ -231,7 +250,7 @@ func (e *Env) mootCheck(ctx context.Context, h cloneHold, heldBefore bool) (*moo
 		// No one holds the claim: a pending release shows the bead as it
 		// is, and a part-way one, with no claim to show again, is finished.
 		if _, ok := partEvent(h.entry); partial && ok {
-			return &mootAction{cur: cur, finish: true}, nil
+			return &mootAction{finish: true}, nil
 		}
 		return nil, nil
 	}
@@ -282,7 +301,7 @@ func (e *Env) supersedeBeforeDrop(ctx context.Context, cmd, id, run string, h ru
 		return nil
 	}
 	if ref == nil || ref.Run == "" {
-		if _, err := e.finishPartRelease(ctx, cmd, id, h); err != nil {
+		if err := e.finishPartRelease(ctx, cmd, id, run, h); err != nil {
 			return fmt.Errorf("the claim ref of %s is gone, and a release of it on this machine's ledger stopped part way could not be finished, so the hold is kept: %w", lock.ShowID(id), err)
 		}
 		return nil
@@ -338,44 +357,69 @@ func partEvent(h runstate.Entry) (string, bool) {
 // any, is not on the hold: the failed release saved it to a file
 // (saved_to). Nothing is written for a hold with no such record (one from a
 // bops before it, which is published as it stands, as before), for a bead
-// closed or showing the claim whole, or when that run's latest release or
-// claim event on the bead is the comment already. A failed read or write is
-// an error. It reports whether it wrote.
-func (e *Env) finishPartRelease(ctx context.Context, cmd, id string, h runstate.Entry) (bool, error) {
+// closed or showing the claim of holder (the hold's run, which may not be
+// the releasing run's: a stranded hold released from another worktree)
+// whole, for one no longer as the release's update left it (an assignee, or
+// a status other than open or blocked: taken since with bd alone), for a hold
+// whose claim comment (by its claim id) is not on the bead,
+// when the comment follows that claim comment already, or when another claim
+// or release does (the bead moved on). A failed read or write is an error.
+func (e *Env) finishPartRelease(ctx context.Context, cmd, id, holder string, h runstate.Entry) error {
 	ev, ok := partEvent(h)
 	if !ok {
-		return false, nil
+		return nil
 	}
-	_, f := eventFields(ev)
 	cur, err := e.show(ctx, id)
 	if err != nil {
 		if beadMissing(err) {
-			return false, nil
+			return nil
 		}
-		return false, err
+		return err
 	}
-	if cur.Status == "closed" || !halfReleased(cur, f["run"]) {
-		return false, nil
+	if cur.Status == "closed" || !halfReleased(cur, holder) {
+		return nil
+	}
+	if cur.Assignee != "" || cur.Status != "open" && cur.Status != "blocked" {
+		// Not as the release's update left it (no assignee, open or blocked):
+		// taken since with bd alone, which writes no claim comment.
+		return nil
+	}
+	if h.Claim == "" {
+		return nil // no claim id to find the hold's comment by: as it stands
 	}
 	comments, err := e.comments(ctx, id)
 	if err != nil {
-		return false, err
+		return err
 	}
-	last := ""
+	// Only what follows the hold's own claim comment (its claim id, as
+	// findOp reads it) is this hold's: an earlier hold's release with the
+	// same line (a derived op repeats) is not this one, and a claim or
+	// release by anyone after it but this one means the bead moved on (a
+	// reap, then a claim elsewhere), which this release must not follow.
+	claimed := evClaimed + " run=" + holder + " "
+	seen, moved := false, false
 	for _, c := range comments {
-		if k, cf := eventFields(c.Text); (k == evReleased || k == evClaimed) && cf["run"] == f["run"] {
-			last, _, _ = strings.Cut(c.Text, "\n")
+		if strings.HasPrefix(c.Text, claimed) && claimID(c.Text) == h.Claim {
+			seen, moved = true, false
+			continue
 		}
+		if k, _ := eventFields(c.Text); !seen || k != evReleased && k != evClaimed {
+			continue
+		}
+		if first, _, _ := strings.Cut(c.Text, "\n"); strings.TrimSpace(first) == ev {
+			return nil // written already: only the hold's mark was owed
+		}
+		moved = true
 	}
-	if strings.TrimSpace(last) == ev {
-		return false, nil // written already: only the hold's mark was owed
+	if !seen || moved {
+		return nil // not this hold's bead to finish: as it stands
 	}
 	if err := e.addReleasedComment(ctx, id, ev, ""); err != nil {
-		return false, err
+		return err
 	}
 	e.event(cmd, id, "release", "finished", h.SHA, nil)
 	e.warnTo(nil, fmt.Sprintf("%s: a release of it stopped part way (its update written, its bops:released comment not) and its claim ref is gone, so no claim is left to show again: the release is finished on this machine's ledger, its bops:released comment written now; any release text is not in it (the failed release saved it to a file)", lock.ShowID(id)))
-	return true, nil
+	return nil
 }
 
 // showRefHolder writes, over a release on this machine's ledger, what ref's
