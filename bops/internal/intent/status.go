@@ -107,15 +107,20 @@ type ResumeHold struct {
 // worktree is gone is left to stranded_holds (session-start, sync), and one
 // whose ref refs shows landing now, or at another commit than the hold's
 // (the put-back landed after all, or the bead was taken), is no claim to
-// resume.
-func (e *Env) resumeHolds(refs map[string]lock.Ref, warnings *[]string) []ResumeHold {
+// resume. Nor is one whose ref is missing from refs when fetched says they
+// were fetched just now (deleted remotely: reaped, or gc'd).
+func (e *Env) resumeHolds(refs map[string]lock.Ref, fetched bool, warnings *[]string) []ResumeHold {
 	var out []ResumeHold
 	for _, h := range e.holds() {
 		if h.Entry.Resumed == "" || !h.Entry.LedgerPending || h.Entry.Given() || h.Stranded {
 			continue
 		}
-		if r, ok := refs[h.ID]; ok && (r.State == lock.StateLanding || r.SHA != "" && r.SHA != h.Entry.SHA) {
+		r, ok := refs[h.ID]
+		if ok && (r.State == lock.StateLanding || r.SHA != "" && r.SHA != h.Entry.SHA) {
 			continue // landed since, or no longer this hold's ref: sync reports it lost
+		}
+		if !ok && fetched && lock.ValidateID(h.ID) == nil {
+			continue // deleted remotely: sync reports it lost
 		}
 		steps := e.invalidHoldAdvice(h.ID) // no bops command takes such an id
 		if lock.ValidateID(h.ID) == nil {
@@ -171,7 +176,7 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 	if err != nil {
 		return nil, err
 	}
-	out.ResumeHolds = env.resumeHolds(refs, &out.Warnings)
+	out.ResumeHolds = env.resumeHolds(refs, fetched, &out.Warnings)
 	out.InvalidIDs, out.InvalidIDsTotal = invalid.list(), invalid.total()
 	out.LedgerPublish = env.ledgerPublish(ctx, fetched, &out.Warnings) // fetches the Dolt remote; merges nothing
 	now := env.now()
