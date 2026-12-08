@@ -151,6 +151,26 @@ func TestResumedClaimedAtKeepsAYearOneCutoff(t *testing.T) {
 	}
 }
 
+// A cutoff that floors to exactly the zero time is still a cutoff: a run id
+// not shaped as bops writes them, with no counted release, has a zero floor,
+// so a claimed_at= before year 1 on its claimed comment is moved up to the
+// zero time itself, and the run it names is timed by none of its comments
+// written after that.
+func TestResumedClaimedAtKeepsAZeroCutoff(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	h := func(n int) time.Time { return at.Add(time.Duration(n) * time.Hour) }
+	for _, stamp := range []string{"0000-06-01T00:00:00Z", "0001-01-01T00:00:00+01:00"} {
+		comments := []bdComment{
+			{Text: "bops:claimed run=X actor=a machine=box resumed=Y claimed_at=" + stamp, CreatedAt: h(4)},
+			{Text: "bops:claimed run=Y actor=a machine=box claimed_at=" + h(1).Format(time.RFC3339), CreatedAt: h(5)},
+			{Text: "bops:claimed run=A actor=a machine=far resumed=X", CreatedAt: h(6)},
+		}
+		if got := resumedClaimedAt(comments, "A"); !got.Equal(h(4)) {
+			t.Errorf("claimed_at=%s: resumedClaimedAt = %v, want X's claim %v (Y's comment is after the cutoff)", stamp, got, h(4))
+		}
+	}
+}
+
 // The resume's cutoff is its claim time floored as runClaimedAt floors it:
 // a claimed_at= before the naming run's own last release is moved up to
 // that release.
