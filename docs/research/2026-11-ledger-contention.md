@@ -883,7 +883,10 @@ bash docs/research/2026-11-ledger-contention.sh dirty /tmp/dirty-s notes-samecel
 > case. A's edit and the killed pull ran under bd's default auto-commit
 > policy (the script unsets every `BD_*` variable and sets none for them);
 > A's later pull, commit and push ran with `dolt.auto-commit` on. The Dolt
-> CLI 2.7.8 only read copies of a store (bops-ube2).
+> CLI 2.7.8 only read copies of a store (bops-ube2). Re-run the same day
+> with a script that records whether each signal found bd and the real
+> time from bd's start to the kill (bops-qy2c); the Answer and Results
+> are from that run.
 
 ### Question
 
@@ -901,33 +904,52 @@ What does a killed pull leave, and does the next `bd dolt pull` go through?
 ### Answer
 
 - **No kill left the store mid-merge, and every next pull went through.**
-  In 24 cases, a SIGTERM or SIGKILL landed from 50 ms to 1.3 s into a pull
-  that had to merge (A and B had each committed an edit to a different
-  bead). After every one, a copy of A's store read `is_merging` 0 in
-  `dolt_merge_status` and nothing in `dolt_status`; A's next `bd dolt pull`
-  exited 0, `bd dolt commit` printed `Nothing to commit.`, A's push went
-  through and B read A's note from the remote.
+  In 24 cases, a SIGTERM or SIGKILL was sent from 63 ms to 1.32 s into a
+  pull that had to merge (A and B had each committed an edit to a
+  different bead). In 16 `kill` found bd's process; in the other 8 bd had
+  already exited, so the signal was only sent. After every one, a copy of
+  A's store read `is_merging` 0 in `dolt_merge_status` and nothing in
+  `dolt_status`; A's next `bd dolt pull` exited 0, `bd dolt commit`
+  printed `Nothing to commit.`, A's push went through and B read A's note
+  from the remote.
 - **A SIGKILL leaves the store either before the merge or after it, never
-  between.** Killed up to 350 ms in (on the second run; 250 ms on the
-  first), A's head was still its own `bd: update` commit; from 370 ms (400
+  between.** Killed up to 353 ms in (on the second run; 261 ms on the
+  first), A's head was still its own `bd: update` commit; from 363 ms (418
   ms on the first run) it was the `Merge branch 'origin/main' into main`
-  commit, even where bd was still running and died with 137. A 20 ms grid
-  over 270-500 ms found no third state. The merge and its commit land
-  together.
+  commit, even where bd was still running and died with 137 (up to 441
+  ms). Kills 10 to 37 ms apart over 283-441 ms, 10 ms apart across the
+  change (353 and 363 ms), found no third state. The merge and its commit
+  land together.
 - **In these runs a SIGTERM stopped bd only while it opened the store.**
-  At 50 ms the pull exited 1 with `failed to open database: ... context
-  canceled` and the store was as before. At 150, 250 and 400 ms, bd ran on
-  to `Pull complete.` and exited 0: it did not stop a pull it had started.
-  (At 600 ms and later the SIGKILL rows show the pull had already
-  finished, so those SIGTERMs most likely reached no process; the script
-  does not record whether `kill` found one.) These pulls finished well
-  inside the 5 s grace before the SIGKILL; a slow pull, the kind a
-  deadline cuts off, was not measured. bops still
-  counts it as failed: Go's `os/exec` returns the context's error once its
-  cancel (bdx's SIGTERM) has been sent, even when bd then exits 0 (read in
-  Go 1.27.4's `exec.go`, `watchCtx`, not measured). So the merge commit is
-  in the store, but `pushLedger` logs `ledger_push` failed and the commit
-  waits for the next command's push.
+  At 70 ms the pull exited 1 with `failed to open database: ... context
+  canceled` and the store was as before. At 165, 267 and 418 ms `kill`
+  found bd, which ran on to `Pull complete.` and exited 0. `kill` also
+  finds a bd that has exited but is not yet reaped, so only the 165 ms
+  case shows a SIGTERM not stopping a pull bd had started: the SIGKILL at
+  167 ms died with 137 and left A's own commit. At 267 ms the nearest
+  SIGKILL that left A's own commit is run 2's at 283 ms, another run; at
+  418 ms the SIGKILL found the merge already committed. At 619 ms and
+  later bd had exited before the signal. These pulls finished well inside
+  the 5 s grace before the SIGKILL; a slow pull, the kind a deadline cuts
+  off, was not measured. bops still counts it as failed: Go's `os/exec`
+  returns the context's error once its cancel (bdx's SIGTERM) has been
+  sent, even when bd then exits 0 (read in Go 1.27.4's `exec.go`,
+  `watchCtx`, not measured). So the merge commit is in the store, but
+  `pushLedger` logs `ledger_push` failed and the commit waits for the next
+  command's push.
+- **Session-start reports such a pull as one that did not finish.** When
+  its pull reserve ends the pull, `pull` in
+  `bops/internal/intent/ownership.go` wraps the context's error as ``bd
+  dolt pull did not finish in the <n>s session-start gives it; run `bops
+  sync`, which allows 2 minutes``, and session-start returns `ok: false`
+  with `sync failed; the facts below are from this machine's last copy`,
+  even where bd went on to merge and exit 0, so the store already holds
+  the remote's changes. `doltPull` clears a recorded claim-path pull
+  failure (`ledger_pull_failed` in `bops status`) only on a pull that
+  returns no error, so an earlier record stays until a later pull
+  succeeds, such as the `bops sync` the message names. Read in the code,
+  not measured. Telling this case apart (bd exited 0 after the SIGTERM)
+  would be a code change with its own test; none was made.
 - **The store's lock files are not a sign of a stuck store.**
   `.beads/embeddeddolt.gate.lock`, `.dolt/noms/LOCK` and the git remote
   cache's `init.lock` and `.dolt-gc.lock` were there after every kill and
@@ -944,21 +966,28 @@ What does a killed pull leave, and does the next `bd dolt pull` go through?
 ### Results
 
 `kill.tsv`, per case: A's push before the pull was rejected
-(non-fast-forward) in all 24. "Head after the kill" is A's newest Dolt
-commit, from a copy of its store. Every case then read `is_merging` 0 and
-nothing uncommitted, A's next pull, commit and push exited 0 (the commit
-with `Nothing to commit.`), and B's pull read A's note.
+(non-fast-forward) in all 24. "Killed at" is the real time from just
+before bd started to just before the kill, read with the script's `now()`
+on each side, with the delay asked for in brackets; it ran 11 to 23 ms
+past the delay asked, time the old "Killed at" left out (the sleeping
+perl's start-up among it). "Found" is whether `kill` found bd's process,
+which it does for a bd that has exited but is not yet reaped too.
+"Head after the kill" is A's newest Dolt commit, from a copy of its
+store. Every case then read `is_merging` 0 and nothing uncommitted, A's
+next pull, commit and push exited 0 (the commit with `Nothing to
+commit.`), and B's pull read A's note.
 
-| Run | Signal | Killed at (ms) | Killed pull exit | Head after the kill |
-|---|---|---|---|---|
-| 1 | TERM | 50 | 1 (`context canceled` opening the store) | A's own commit |
-| 1 | TERM | 150, 250, 400, 600, 900, 1300 | 0 (`Pull complete.`) | merge |
-| 1 | KILL | 50, 150, 250 | 137 | A's own commit |
-| 1 | KILL | 400 | 137 | merge |
-| 1 | KILL | 600, 900, 1300 | 0 (finished first) | merge |
-| 2 | KILL | 270, 290, 310, 330, 350 | 137 | A's own commit |
-| 2 | KILL | 370, 390, 420, 450 | 137 | merge |
-| 2 | KILL | 500 | 0 (finished first) | merge |
+| Run | Signal | Killed at, ms (asked) | Found | Killed pull exit | Head after the kill |
+|---|---|---|---|---|---|
+| 1 | TERM | 70 (50) | found bd | 1 (`context canceled` opening the store) | A's own commit |
+| 1 | TERM | 165 (150), 267 (250), 418 (400) | found bd | 0 (`Pull complete.`) | merge |
+| 1 | TERM | 619 (600), 916 (900), 1316 (1300) | finished before the signal | 0 (`Pull complete.`) | merge |
+| 1 | KILL | 63 (50), 167 (150), 261 (250) | found bd | 137 | A's own commit |
+| 1 | KILL | 418 (400) | found bd | 137 | merge |
+| 1 | KILL | 614 (600), 911 (900), 1319 (1300) | finished before the signal | 0 | merge |
+| 2 | KILL | 283 (270), 307 (290), 321 (310), 353 (330) | found bd | 137 | A's own commit |
+| 2 | KILL | 363 (350), 381 (370), 404 (390), 441 (420) | found bd | 137 | merge |
+| 2 | KILL | 468 (450), 521 (500) | finished before the signal | 0 | merge |
 
 ### Method
 
@@ -966,18 +995,27 @@ with `Nothing to commit.`), and B's pull read A's note.
 
 ```sh
 bash docs/research/2026-11-ledger-contention.sh killpull /tmp/kill1     # TERM and KILL, 50-1300 ms
-MEASURE_KILL_SIGS=KILL MEASURE_KILL_MS="270 290 310 330 350 370 390 420 450 500" \
+MEASURE_KILL_SIGS=KILL MEASURE_KILL_MS="0270 290 310 330 350
+370 390 420 450 500" \
   bash docs/research/2026-11-ledger-contention.sh killpull /tmp/kill2
 ```
 
-The killed pull runs the real bd, not the script's shim, so the signal
-reaches bd itself. Each case starts from its own copy of the seeded remote.
+The second run's list spans two lines and starts with `0270`, which runs
+as 270, to check the script reads every line and compares delays as
+numbers. The killed pull runs the real bd, not the script's shim, so the
+signal reaches bd itself. Each case starts from its own copy of the seeded
+remote. The script refuses a list set empty, a signal or a delay named
+twice (`50 050` included) and a value that is not TERM, KILL or a whole
+number, before it seeds anything.
 
 ### Limits
 
 - bd 1.3.4 only, one host, a local remote, a two-bead ledger: the merge
   took tens of milliseconds. A larger merge, or one over a slow link, has
-  a longer window, and a kill inside it was not landed on a grid of 20 ms.
+  a longer window, and no kill landed inside it with kills 10 ms apart
+  across the change. A signal `kill` found bd for may still have arrived
+  after bd's work was done, or after bd exited and before the shell
+  reaped it; the script does not tell those apart.
   Why no kill was seen part way was not read from Dolt's source: that the
   merge and its commit land together is what the results show, not a
   guarantee.

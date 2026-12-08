@@ -5506,7 +5506,8 @@ func TestReleaseDonePendingWithoutAnOpWhoseRefWentOnAClosedBeadIsCleanedUp(t *te
 
 // A done release whose display is still owed, whose landing ref went and
 // whose bead was reopened, claimed by another run and closed again, leaves
-// that run's claim display alone: the hold is only dropped.
+// that run's claim display alone: the hold is only dropped, with a warning
+// that names no landing ref.
 func TestReleaseDonePendingWhoseRefWentLeavesAnotherRunsClaimOnAClosedBead(t *testing.T) {
 	remote, bd := bareRemote(t), newBD()
 	bd.add("x-1")
@@ -5516,16 +5517,154 @@ func TestReleaseDonePendingWhoseRefWentLeavesAnotherRunsClaimOnAClosedBead(t *te
 	n := bd.beads["x-1"]
 	n.Status, n.Assignee, n.Labels = "closed", "someone", []string{"run:B"}
 	before := len(bd.calls)
-	if out, err := intent.Sync(bg, a.env, false); err != nil || len(out.LostClaims) != 0 {
+	out, err := intent.Sync(bg, a.env, false)
+	if err != nil || len(out.LostClaims) != 0 {
 		t.Fatalf("%+v, %v", out, err)
 	}
-	for _, c := range bd.calls[before:] {
-		if (c[0] == "update" || c[0] == "comments") && slices.Contains(c, "x-1") {
-			t.Errorf("wrote over another run's claim: bd %v", c)
-		}
+	foreignClaimLeft(t, a, bd, before, out.Warnings, "sync", false)
+}
+
+// A repeat of the done release itself, its landing ref gone, leaves another
+// run's claim shown on the closed bead as sync does, and answers refused
+// with a detail that says its display was not written, as the warning does,
+// not that the earlier release is done now.
+func TestReleaseDoneRepeatWhoseRefWentLeavesAnotherRunsClaimOnAClosedBead(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "shipped")()
+	git(t, a.dir, "push", "-q", "origin", "--delete", "refs/bops/claims/x-1")
+	n := bd.beads["x-1"]
+	n.Status, n.Assignee, n.Labels = "closed", "someone", []string{"run:B"}
+	before := len(bd.calls)
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "done", "shipped")
+	if err != nil || out.Outcome != intent.OutcomeRefused || out.Replayed {
+		t.Fatalf("%+v, %v", out, err)
 	}
-	if _, ok := a.store.Entry("x-1"); ok {
-		t.Error("hold kept")
+	foreignClaimLeft(t, a, bd, before, out.Warnings, "release", false)
+	foreignClaimDetail(t, out.Detail)
+}
+
+// A release of another reason meets the dropped display as a repeat of the
+// done release does, landing ref gone or standing: another run's claim left,
+// the hold dropped with the warning, and the same refused detail.
+func TestReleaseScopeOfAPendingDoneLeavesAnotherRunsClaimOnAClosedBead(t *testing.T) {
+	for _, ref := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ref=%v", ref), func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			doneDisplayFails(t, a, bd, "shipped")()
+			if !ref {
+				git(t, a.dir, "push", "-q", "origin", "--delete", "refs/bops/claims/x-1")
+			}
+			n := bd.beads["x-1"]
+			n.Status, n.Assignee, n.Labels = "closed", "someone", []string{"run:B"}
+			before := len(bd.calls)
+			out, err := intent.Release(bg, a.env, "x-1", "scope")
+			if err != nil || out.Outcome != intent.OutcomeRefused || out.Replayed {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			foreignClaimLeft(t, a, bd, before, out.Warnings, "release", ref)
+			foreignClaimDetail(t, out.Detail)
+		})
+	}
+}
+
+// A done release marked owed with no op (an older bops), its landing ref
+// gone, on a bead closed showing another run's claim cannot be told from a
+// release that was not a done one: the hold is dropped and nothing written,
+// with no warning of a done display and no detail claiming one, whatever
+// the command. A documented limit of the warning.
+func TestReleaseDonePendingWithoutAnOpBesideAnotherRunsClaimIsNotWarnedOf(t *testing.T) {
+	for _, c := range []struct{ name, reason string }{{"sync", ""}, {"release", "done"}, {"release", "scope"}} {
+		t.Run(c.name+"/"+c.reason, func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			mustClaim(t, a, "x-1")
+			markLanded(bd.beads["x-1"])
+			if err := a.store.SetReleaseOwed("x-1", "", ""); err != nil {
+				t.Fatal(err)
+			}
+			git(t, a.dir, "push", "-q", "origin", "--delete", "refs/bops/claims/x-1")
+			n := bd.beads["x-1"]
+			n.Status, n.Assignee, n.Labels = "closed", "someone", []string{"run:B"}
+			before := len(bd.calls)
+			var warnings []string
+			if c.name == "sync" {
+				out, err := intent.Sync(bg, a.env, false)
+				if err != nil || len(out.LostClaims) != 0 {
+					t.Fatalf("%+v, %v", out, err)
+				}
+				warnings = out.Warnings
+			} else {
+				out, err := intent.Release(bg, a.env, "x-1", c.reason)
+				if err != nil || out.Outcome != intent.OutcomeRefused || strings.Contains(out.Detail, "was not written") {
+					t.Fatalf("%+v, %v", out, err)
+				}
+				warnings = out.Warnings
+			}
+			for _, call := range bd.calls[before:] {
+				if slices.Contains([]string{"update", "label", "close", "reopen"}, call[0]) && slices.Contains(call, "x-1") {
+					t.Errorf("wrote over another run's claim: bd %v", call)
+				}
+			}
+			if _, ok := a.store.Entry("x-1"); ok {
+				t.Error("hold kept")
+			}
+			if slices.ContainsFunc(warnings, func(w string) bool { return strings.Contains(w, "release --reason done") }) {
+				t.Errorf("warnings = %q; want none naming a done display", warnings)
+			}
+		})
+	}
+}
+
+// The same no-op done release whose own claim the closed bead still shows,
+// beside another run's, is read as a done release, as finishDone reads it:
+// warned of, and refused with the detail that says so, whatever the
+// release's own reason.
+func TestReleaseDonePendingWithoutAnOpShowingItsClaimBesideAnotherRunsIsWarnedOf(t *testing.T) {
+	for _, c := range []struct{ cmd, reason string }{{"sync", ""}, {"release", "done"}, {"release", "scope"}} {
+		t.Run(c.cmd+"/"+c.reason, func(t *testing.T) {
+			cmd := c.cmd
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			mustClaim(t, a, "x-1")
+			markLanded(bd.beads["x-1"])
+			if err := a.store.SetReleaseOwed("x-1", "", ""); err != nil {
+				t.Fatal(err)
+			}
+			git(t, a.dir, "push", "-q", "origin", "--delete", "refs/bops/claims/x-1")
+			n := bd.beads["x-1"]
+			n.Status, n.Assignee, n.Labels = "closed", "someone", []string{"run:" + a.env.Run.ID, "run:B"}
+			before := len(bd.calls)
+			if cmd == "sync" {
+				out, err := intent.Sync(bg, a.env, false)
+				if err != nil || len(out.LostClaims) != 0 {
+					t.Fatalf("%+v, %v", out, err)
+				}
+				foreignClaimLeft(t, a, bd, before, out.Warnings, cmd, false)
+				return
+			}
+			out, err := intent.Release(bg, a.env, "x-1", c.reason)
+			if err != nil || out.Outcome != intent.OutcomeRefused || out.Replayed {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			foreignClaimLeft(t, a, bd, before, out.Warnings, cmd, false)
+			foreignClaimDetail(t, out.Detail)
+		})
+	}
+}
+
+// foreignClaimDetail checks a release's refused detail for a hold dropped
+// beside another run's claim on a closed bead: it says the display was not
+// written, never that the earlier release is done now.
+func foreignClaimDetail(t *testing.T, detail string) {
+	t.Helper()
+	if strings.Contains(detail, "that is done now") || !strings.Contains(detail, "was not written") || !strings.Contains(detail, "another run's claim") {
+		t.Errorf("detail = %q; want it to say the display was not written beside another run's claim", detail)
 	}
 }
 
@@ -5547,7 +5686,7 @@ func TestReleaseDonePendingWhoseRefStandsLeavesAnotherRunsClaimOnAClosedBead(t *
 	if err != nil || len(out.LostClaims) != 0 {
 		t.Fatalf("%+v, %v", out, err)
 	}
-	foreignClaimLeft(t, a, bd, before, out.Warnings)
+	foreignClaimLeft(t, a, bd, before, out.Warnings, "sync", true)
 }
 
 // A repeat of the done release itself, with its landing ref still standing,
@@ -5566,14 +5705,17 @@ func TestReleaseDoneRepeatLeavesAnotherRunsClaimOnAClosedBead(t *testing.T) {
 	if err != nil || out.Outcome != intent.OutcomeRefused || out.Replayed {
 		t.Fatalf("%+v, %v", out, err)
 	}
-	foreignClaimLeft(t, a, bd, before, out.Warnings)
+	foreignClaimLeft(t, a, bd, before, out.Warnings, "release", true)
+	foreignClaimDetail(t, out.Detail)
 }
 
 // foreignClaimLeft checks that x-1, closed with run B's claim shown, got no
 // ledger write (update, label, close, reopen or a comment) since call
 // before, keeps that claim, and that a's hold is dropped with a warning
-// saying so.
-func foreignClaimLeft(t *testing.T, a *rig, bd *fakeBD, before int, warnings []string) {
+// saying so, logged as ref_check closed under cmd only. With ref, the hold's
+// landing ref still stands, left for gc, and the warning says so; without,
+// the ref is gone and the warning names none.
+func foreignClaimLeft(t *testing.T, a *rig, bd *fakeBD, before int, warnings []string, cmd string, ref bool) {
 	t.Helper()
 	for _, c := range bd.calls[before:] {
 		write := slices.Contains([]string{"update", "label", "close", "reopen"}, c[0]) || c[0] == "comments" && slices.Contains(c, "add")
@@ -5587,8 +5729,25 @@ func foreignClaimLeft(t *testing.T, a *rig, bd *fakeBD, before int, warnings []s
 	if _, ok := a.store.Entry("x-1"); ok {
 		t.Error("hold kept")
 	}
-	if !slices.ContainsFunc(warnings, func(w string) bool { return strings.Contains(w, "shows another run's claim") }) {
+	i := slices.IndexFunc(warnings, func(w string) bool { return strings.Contains(w, "shows another run's claim") })
+	if i < 0 {
 		t.Errorf("warnings = %q; want the dropped display named", warnings)
+	} else if strings.Contains(warnings[i], "landing ref") != ref {
+		t.Errorf("warning = %q; want the landing ref named only while it stands (%v)", warnings[i], ref)
+	}
+	if ref {
+		landingStays(t, a, "x-1")
+	} else if live := liveSHA(t, a, "x-1"); live != "" {
+		t.Errorf("landing ref at %s; want it gone", live)
+	}
+	var by []string
+	for _, ev := range eventsAt(t, "ref_check") {
+		if ev.Outcome == "closed" {
+			by = append(by, ev.Command)
+		}
+	}
+	if !slices.Equal(by, []string{cmd}) {
+		t.Errorf("ref_check closed logged by %q; want %q, the command that found it", by, cmd)
 	}
 }
 
@@ -5620,6 +5779,35 @@ func TestReleaseDonePendingWhoseClosedCheckFailsKeepsTheHold(t *testing.T) {
 	}
 	noLandingAdded(t, bd, before, "x-1")
 	closedReleased(t, bd.beads["x-1"], "A")
+}
+
+// The same reap's release on a bead closed showing another run's claim is
+// dropped with no warning of a done display: it never owed one.
+func TestReapPendingReleaseBesideAnotherRunsClaimOnAClosedBeadWarnsOfNoDoneDisplay(t *testing.T) {
+	a, b, bdB := reapWorld(t, "x-1")
+	down := true
+	var refAtPush []string
+	pushFails(t, bdB, a, "x-1", &down, &refAtPush)
+	if out, err := intent.Reap(bg, b.env, intent.ReapOpts{}); err != nil || len(out.Released) != 1 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if err := b.store.SetLedgerPending("x-1", true); err != nil {
+		t.Fatal(err)
+	}
+	git(t, a.dir, "push", "-q", "origin", "--delete", "refs/bops/claims/x-1")
+	n := bdB.beads["x-1"]
+	n.Status, n.Assignee, n.Labels = "closed", "someone", []string{"run:Z"}
+	down = false
+	s, err := intent.Sync(bg, b.env, false)
+	if err != nil || len(s.LostClaims) != 0 {
+		t.Fatalf("%+v, %v", s, err)
+	}
+	if _, ok := b.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	if slices.ContainsFunc(s.Warnings, func(w string) bool { return strings.Contains(w, "release --reason done") }) {
+		t.Errorf("warnings = %q; want none naming a done display a reap never owed", s.Warnings)
+	}
 }
 
 // A reap's pending release whose ref went because the bead was closed is no
