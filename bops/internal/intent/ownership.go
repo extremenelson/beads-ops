@@ -2370,8 +2370,10 @@ func (e *Env) refuseUnlanded(cur *ledger.Issue, id, reason, sha string, out *Rel
 
 // releaseSettled is the release's answer once settleReleaseAs has finished
 // an earlier release of the bead (finished) or found its ref another run's
-// (lost): lost, a replay of this release, or refused. It reports whether the
-// release ends there.
+// (lost): lost, a replay of this release, or refused. An earlier done
+// release whose owed display was dropped beside another run's claim on the
+// closed bead (droppedForeign) is refused saying so, as its warning does,
+// since it was never finished. It reports whether the release ends there.
 func (e *Env) releaseSettled(ctx context.Context, out *ReleaseOut, text string, finished bool, lost *Holder) bool {
 	id, op := out.ID, out.OpID
 	if lost != nil {
@@ -2382,6 +2384,10 @@ func (e *Env) releaseSettled(ctx context.Context, out *ReleaseOut, text string, 
 		return false
 	}
 	if e.replayRelease(ctx, id, op, text, out) || e.replayFinishedDone(ctx, id, text, op, out) {
+		return true
+	}
+	if droppedForeign(out.Warnings, id) {
+		out.Outcome, out.Detail = OutcomeRefused, "an earlier release --reason done of "+id+" had not finished, and its display was not written: the bead is closed and shows another run's claim, and this run no longer holds it"
 		return true
 	}
 	out.Outcome, out.Detail = OutcomeRefused, "an earlier release of "+id+" had not finished; that is done now, and this run no longer holds it"
