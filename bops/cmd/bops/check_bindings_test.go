@@ -145,13 +145,23 @@ func TestCheckBindingsStale(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	shimDir := t.TempDir()
-	shim := "#!/bin/sh\nif [ \"$*\" = '. -type f' ]; then exit 1; fi\nexec '" + realFind + "' \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(shimDir, "find"), []byte(shim), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := run("PATH=" + shimDir + string(os.PathListSeparator) + os.Getenv("PATH")); err == nil || !strings.Contains(out, "bops gen mcp: cannot list its output") {
-		t.Errorf("find failing on the generator's output: want failure naming it, got %v\n%s", err, out)
+	// The same shim, failing only stale()'s main listing (its second argument
+	// is "!") or only its newline scan (its second argument is -name), shows
+	// which of the two failed (bops-tikp).
+	for _, c := range []struct{ cond, want, notWant string }{
+		{`[ "$*" = '. -type f' ]`, "bops gen mcp: cannot list its output", ""},
+		{`[ "$2" = '!' ]`, "bindings/mcp: cannot list it\n", "cannot scan it for names with a newline"},
+		{`[ "$2" = -name ]`, "bindings/mcp: cannot scan it for names with a newline", "cannot list it\n"},
+	} {
+		shimDir := t.TempDir()
+		shim := "#!/bin/sh\nif " + c.cond + "; then exit 1; fi\nexec '" + realFind + "' \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(shimDir, "find"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		out, err := run("PATH=" + shimDir + string(os.PathListSeparator) + os.Getenv("PATH"))
+		if err == nil || !strings.Contains(out, c.want) || (c.notWant != "" && strings.Contains(out, c.notWant)) {
+			t.Errorf("find failing when %s: want failure naming %q and not %q, got %v\n%s", c.cond, c.want, c.notWant, err, out)
+		}
 	}
 
 	// A stray generated-looking file the generator never writes.
@@ -233,7 +243,10 @@ func TestCheckBindingsTrackedDSStore(t *testing.T) {
 		}
 	}
 	git("init", "-q")
-	ds := []string{"bindings/mcp/.DS_Store", "bindings/codex/old/.DS_Store", ".claude/skills/bops/.DS_Store"}
+	// The last four sit directly in an ancestor of a checked directory, which
+	// the listing never enters (bops-tikp).
+	ds := []string{"bindings/mcp/.DS_Store", "bindings/codex/old/.DS_Store", ".claude/skills/bops/.DS_Store",
+		"bindings/.DS_Store", ".claude/.DS_Store", ".claude/skills/.DS_Store", ".agents/.DS_Store"}
 	for _, p := range ds {
 		if err := os.MkdirAll(filepath.Dir(filepath.Join(root, p)), 0o755); err != nil {
 			t.Fatal(err)
@@ -250,16 +263,21 @@ func TestCheckBindingsTrackedDSStore(t *testing.T) {
 	if err == nil {
 		t.Fatalf("check-bindings.sh passed with committed .DS_Store files\n%s", out)
 	}
+	// Each is named once, though bindings and .claude sit above more than
+	// one checked directory.
 	for _, p := range ds {
-		if !strings.Contains(out, p+": a tracked .DS_Store") {
-			t.Errorf("output does not name %s:\n%s", p, out)
+		if n := strings.Count(out, p+": a tracked .DS_Store"); n != 1 {
+			t.Errorf("output names %s %d times, want 1:\n%s", p, n, out)
 		}
 	}
 	// GIT_LITERAL_PATHSPECS=1 in the caller's environment would read the
-	// glob as a literal path that matches nothing.
-	out, err = run("GIT_LITERAL_PATHSPECS=1")
-	if err == nil || !strings.Contains(out, "bindings/mcp/.DS_Store: a tracked .DS_Store") {
-		t.Errorf("GIT_LITERAL_PATHSPECS=1: want failure naming the tracked .DS_Store, got %v\n%s", err, out)
+	// glob as a literal path that matches nothing, and GIT_GLOB_PATHSPECS=1
+	// with GIT_NOGLOB_PATHSPECS=1 would make git refuse to run.
+	for _, env := range [][]string{{"GIT_LITERAL_PATHSPECS=1"}, {"GIT_GLOB_PATHSPECS=1", "GIT_NOGLOB_PATHSPECS=1"}} {
+		out, err = run(env...)
+		if err == nil || !strings.Contains(out, "bindings/mcp/.DS_Store: a tracked .DS_Store") || strings.Contains(out, "cannot list its tracked files") {
+			t.Errorf("%v: want failure naming the tracked .DS_Store, got %v\n%s", env, err, out)
+		}
 	}
 
 	// In a checkout, a git that cannot read the repo fails the check rather
@@ -268,6 +286,89 @@ func TestCheckBindingsTrackedDSStore(t *testing.T) {
 	if out, err := run(); err != nil {
 		t.Fatalf("check-bindings.sh failed once the .DS_Store files were untracked: %v\n%s", err, out)
 	}
+
+	// An ancestor is checked non-recursively: a tracked .DS_Store in a
+	// directory beside the checked ones, under an ancestor, is not this
+	// script's to report (bops-tikp).
+	beside := ".claude/other/.DS_Store"
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(root, beside)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, beside), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "-f", "--", beside)
+	if out, err := run(); err != nil {
+		t.Fatalf("check-bindings.sh failed on a tracked %s beside the checked directories: %v\n%s", beside, err, out)
+	}
+	git("rm", "-q", "--cached", "--", beside)
+
+	// The repo root holds far more than the bindings, so a tracked .DS_Store
+	// there is not this script's to report either.
+	if err := os.WriteFile(filepath.Join(root, ".DS_Store"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "-f", "--", ".DS_Store")
+	if out, err := run(); err != nil {
+		t.Fatalf("check-bindings.sh failed on a tracked .DS_Store at the repo root: %v\n%s", err, out)
+	}
+	git("rm", "-q", "--cached", "--", ".DS_Store")
+
+	// git quotes a path holding a double quote even with core.quotePath
+	// off; a tracked .DS_Store under such a directory is still reported.
+	quoted := "bindings/mcp/a\"b/.DS_Store"
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(root, quoted)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, quoted), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "-f", "--", quoted)
+	out, err = run()
+	if err == nil || !strings.Contains(out, `a\"b/.DS_Store": a tracked .DS_Store`) {
+		t.Errorf("tracked %s: want failure naming it, got %v\n%s", quoted, err, out)
+	}
+	git("rm", "-q", "--cached", "--", quoted)
+
+	// A tracked directory named .DS_Store above a checked directory is not a
+	// tracked .DS_Store file, and holds nothing the listing sees.
+	dsDir := ".agents/.DS_Store"
+	if err := os.Remove(filepath.Join(root, dsDir)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, dsDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, dsDir, "x"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "-f", "--", dsDir+"/x")
+	if out, err := run(); err != nil {
+		t.Fatalf("check-bindings.sh failed on a tracked directory %s: %v\n%s", dsDir, err, out)
+	}
+	git("rm", "-q", "--cached", "--", dsDir+"/x")
+
+	// GIT_ICASE_PATHSPECS=1 in the caller's environment would let
+	// bindings/.DS_Store match a directory named .ds_store, so a .DS_Store in
+	// it, beside the checked directories, would be reported (bops-tikp). The
+	// untracked bindings/.DS_Store file goes first: on a case-insensitive
+	// file system the two names are one.
+	if err := os.Remove(filepath.Join(root, "bindings/.DS_Store")); err != nil {
+		t.Fatal(err)
+	}
+	lower := "bindings/.ds_store/.DS_Store"
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(root, lower)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, lower), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "-f", "--", lower)
+	if out, err := run("GIT_ICASE_PATHSPECS=1"); err != nil || strings.Contains(out, "a tracked .DS_Store") {
+		t.Errorf("GIT_ICASE_PATHSPECS=1: want %s left alone, got %v\n%s", lower, err, out)
+	}
+	git("rm", "-q", "--cached", "--", lower)
+
 	out, err = run("GIT_DIR=" + filepath.Join(root, "no-such-git-dir"))
 	if err == nil || !strings.Contains(out, "bindings/mcp: cannot list its tracked files") {
 		t.Errorf("git failing in a checkout: want failure naming it, got %v\n%s", err, out)
