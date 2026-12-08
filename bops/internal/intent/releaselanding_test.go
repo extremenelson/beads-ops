@@ -135,6 +135,9 @@ func TestReleaseScopeFinishesALandingItsFirstReadMissedOnAParkedBead(t *testing.
 	if r.git.failReads != 0 {
 		t.Fatal("the first ref read did not fail")
 	}
+	if !parkedDoneWarned(out.Warnings, "blocked") {
+		t.Errorf("warnings = %q; want the sweep-will-not-close warning", out.Warnings)
+	}
 	b := bd.beads["x-1"]
 	comments := strings.Join(b.Comments, "\n")
 	if b.Status != "blocked" || slices.Contains(b.Labels, "bops:landing") || !strings.Contains(comments, "bops:released run=A reason=done") || strings.Contains(comments, "reason=scope") {
