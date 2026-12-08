@@ -1002,7 +1002,7 @@ func (e *Env) claimedAt(ctx context.Context, c StaleClaim) func() time.Time {
 // resumed=<run>, each with the claim time of the comment naming it
 // (resumeRef, resumedClaimedAt).
 func runClaimedAt(comments []bdComment, run string) (time.Time, []resumeRef) {
-	return runClaim(comments, run, time.Time{})
+	return runClaim(comments, run, false, time.Time{})
 }
 
 // resumeRef is a run a bops:claimed comment names as resumed=<run>, and
@@ -1013,20 +1013,21 @@ type resumeRef struct {
 	at  time.Time
 }
 
-// runClaim is runClaimedAt, or with before set, run's claim as it stood
-// then: only comments written by then count, and each claimed comment's own
+// runClaim is runClaimedAt, or when bounded, run's claim as it stood at
+// before: only comments written by then count, and each claimed comment's own
 // time is its created_at alone, not its claimed_at= (resumedClaimedAt),
 // though its claimed_at= (floored) is still the cutoff for the run it names
 // in turn (resumeRef). bd stores created_at to the second, so before and
 // each created_at are read to their second (a claimed_at= may carry a
 // fraction), a claimed comment written in before's second counts, and a
 // release only if written before it: of the two, keeping the claim is the
-// safe way to err. A before that cuts to the zero time is still a cutoff.
-func runClaim(comments []bdComment, run string, before time.Time) (time.Time, []resumeRef) {
+// safe way to err. bounded, not a zero before, says there is a cutoff: a
+// before that is, or cuts to, the zero time is still one (a claimed_at=
+// before year 1 on a run with no floor is floored to exactly zero).
+func runClaim(comments []bdComment, run string, bounded bool, before time.Time) (time.Time, []resumeRef) {
 	if noRun(run) {
 		return time.Time{}, nil
 	}
-	bounded := !before.IsZero()
 	before = before.Truncate(time.Second)
 	releaseCounts := func(cm bdComment) bool { return !bounded || cm.CreatedAt.Truncate(time.Second).Before(before) }
 	claimCounts := func(cm bdComment) bool { return !bounded || !cm.CreatedAt.Truncate(time.Second).After(before) }
@@ -1136,7 +1137,7 @@ func resumedClaimedAtWithin(comments []bdComment, run string, budget int) time.T
 	for len(todo) > 0 {
 		ref := todo[0]
 		todo = todo[1:]
-		t, resumed := runClaim(comments, ref.run, ref.at)
+		t, resumed := runClaim(comments, ref.run, true, ref.at)
 		if t.IsZero() {
 			continue
 		}
