@@ -967,12 +967,14 @@ func TestCommandsOnAPendingReleaseWhoseRefIsGone(t *testing.T) {
 // claim to show again, the release is finished (its bops:released comment
 // written) before the push, and no hold is left owing it.
 func TestPushFinishesAPartReleaseWhoseRefIsGone(t *testing.T) {
-	t.Skip("bops-cqqz: a part-way release whose ref is gone is pushed half-done")
 	s := stopRelease(t, true)
 	s.refGone(t)
 	showsRelease(t, "at the push", s.pushX2(t))
-	if e, ok := s.a.store.Entry("x-1"); ok && e.LedgerPending {
-		t.Errorf("hold %+v still owes its display", e)
+	if e, ok := s.a.store.Entry("x-1"); ok {
+		t.Errorf("hold %+v kept", e)
+	}
+	if !warned(*s.ws, "x-1: a release of it stopped part way") {
+		t.Errorf("warnings = %q", *s.ws)
 	}
 	if liveSHA(t, s.a, "x-1") != "" {
 		t.Error("ref back")
@@ -980,14 +982,22 @@ func TestPushFinishesAPartReleaseWhoseRefIsGone(t *testing.T) {
 }
 
 // Sync, the rerun and note on a part-way release whose ref is gone finish the
-// release rather than drop its hold with the release half written.
+// release rather than drop its hold with the release half written, and
+// answer lost, naming no holder.
 func TestCommandsOnAPartReleaseWhoseRefIsGone(t *testing.T) {
-	t.Skip("bops-cqqz: a part-way release whose ref is gone is pushed half-done")
 	for _, cmd := range []string{"sync", "rerun", "note"} {
 		t.Run(cmd, func(t *testing.T) {
 			s := stopRelease(t, true)
 			s.refGone(t)
-			s.run(t, cmd)
+			if got := s.run(t, cmd); got != intent.OutcomeLost {
+				t.Fatalf("%s answered %q, want lost", cmd, got)
+			}
+			if s.holder != nil && (s.holder.Run != "" || s.holder.Actor != "") {
+				t.Errorf("%s names holder %+v, want none", cmd, s.holder)
+			}
+			if !warned(*s.ws, "x-1: a release of it stopped part way") {
+				t.Errorf("warnings = %q", *s.ws)
+			}
 			n := *s.bd.beads["x-1"]
 			if cmd == "sync" {
 				if len(*s.at) == 0 {

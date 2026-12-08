@@ -104,6 +104,8 @@ type HoldStore interface {
 	SetReleaseOwedOf(holder, id, run, op string) error
 	DropOf(holder, id string) error
 	SetReleaseIntent(id, run, op string) error
+	// SetPartReleaseOf is a release other than done's write-ahead.
+	SetPartReleaseOf(holder, id, event string) error
 	SetResumeHeld(id, run string) error
 	// ClaimNonce is the claim id a claim's bops:claimed comment carries.
 	ClaimNonce(id, run string) (string, error)

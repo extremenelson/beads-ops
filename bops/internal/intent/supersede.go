@@ -3,6 +3,7 @@ package intent
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/extremenelson/beads-ops/bops/internal/ledger"
 	"github.com/extremenelson/beads-ops/bops/internal/lock"
@@ -33,7 +34,12 @@ import (
 //     claim again while the ref is still the hold's, or the run that took it
 //     since. Its rerun releases. A hold whose claim display was never
 //     written (a claim's whose write failed) looks the same here, and is
-//     shown as the claim too, as sync would show it.
+//     shown as the claim too, as sync would show it. With the ref gone (a
+//     reap, gc or forced release elsewhere) there is no claim to show
+//     again, so the release is finished instead: its bops:released comment,
+//     recorded on the hold before its display, is written, and the hold
+//     dropped (finishPartRelease). A hold with no such record
+//     (a bops before it) is published as it stands.
 //
 // Each such hold is checked against its claim ref read now (mootCheck), and
 // one that needs a write is checked again and written under its bead's lock
@@ -98,9 +104,10 @@ func (e *Env) clearsPending(h cloneHold) string {
 // mootAction is what supersedeIfMoot writes for a hold: ref's holder's
 // display over cur, which shows the hold's release.
 type mootAction struct {
-	cur *ledger.Issue
-	ref *lock.Ref
-	own bool // the ref is still the hold's: a release stopped part way
+	cur    *ledger.Issue
+	ref    *lock.Ref
+	own    bool // the ref is still the hold's: a release stopped part way
+	finish bool // the ref is gone: a release stopped part way, finished (finishPartRelease)
 }
 
 // supersedeIfMoot checks h and, when its release must be superseded, does so
@@ -142,6 +149,19 @@ func (e *Env) supersedeIfMoot(ctx context.Context, h cloneHold) error {
 			return err
 		}
 		h = fresh
+	}
+	if act.finish {
+		if _, err := e.finishPartRelease(ctx, cmd, h.id, h.entry); err != nil {
+			return fmt.Errorf("%s: a release on this machine's ledger stopped part way and its claim ref is gone, and its bops:released comment could not be written to finish it, so the ledger is not pushed; bops sync from this checkout finishes it once that works: %w", lock.ShowID(h.id), err)
+		}
+		// Its display is whole and its ref gone: the hold owes nothing, and
+		// is dropped, as sync would drop it. Should this push fail, sync's
+		// publishes the release, as for any local write.
+		if err := e.dropHold(h); err != nil {
+			return &lock.Error{Code: lock.CodeJournal, Err: err}
+		}
+		e.event(cmd, h.id, "ref_check", OutcomeLost, "", nil)
+		return nil
 	}
 	wrote, err := e.showRefHolder(ctx, act.cur, act.ref)
 	if err != nil {
@@ -208,7 +228,12 @@ func (e *Env) mootCheck(ctx context.Context, h cloneHold, heldBefore bool) (*moo
 		return nil, fmt.Errorf("%s: a release on this machine's ledger is not on the remote yet, and its claim ref could not be read to check who holds the bead, so the ledger is not pushed; %s: %w", lock.ShowID(h.id), e.clearsPending(h), err)
 	}
 	if ref == nil || ref.Run == "" {
-		return nil, nil // no one holds the claim: the release shows the bead as it is
+		// No one holds the claim: a pending release shows the bead as it
+		// is, and a part-way one, with no claim to show again, is finished.
+		if _, ok := partEvent(h.entry); partial && ok {
+			return &mootAction{cur: cur, finish: true}, nil
+		}
+		return nil, nil
 	}
 	own := ref.SHA == h.entry.SHA
 	switch {
@@ -247,10 +272,19 @@ func supersededWarning(id string, ref *lock.Ref) string {
 // what only that hold finds, so its display is superseded by ref's
 // holder's first (showRefHolder), with a warning. A hold that is neither,
 // or a part-way one whose bead shows its claim whole, is left to be dropped
-// as it was. A failed read or write is an error, and the caller keeps the
-// hold for the next command. cmd names the command in the event.
+// as it was. With no ref (ref nil, or naming no run) no one holds the bead:
+// a part-way release is finished instead (finishPartRelease), and a pending
+// one shows the bead as it is. A failed read or write is an error, and the
+// caller keeps the hold for the next command. cmd names the command in the
+// event.
 func (e *Env) supersedeBeforeDrop(ctx context.Context, cmd, id, run string, h runstate.Entry, ref *lock.Ref) error {
-	if e.LockOff || ref == nil || ref.Run == "" || ref.SHA == h.SHA {
+	if e.LockOff || ref != nil && ref.SHA == h.SHA {
+		return nil
+	}
+	if ref == nil || ref.Run == "" {
+		if _, err := e.finishPartRelease(ctx, cmd, id, h); err != nil {
+			return fmt.Errorf("the claim ref of %s is gone, and a release of it on this machine's ledger stopped part way could not be finished, so the hold is kept: %w", lock.ShowID(id), err)
+		}
 		return nil
 	}
 	// Not partialRelease: a hold about to be dropped is judged by what its
@@ -278,6 +312,70 @@ func (e *Env) supersedeBeforeDrop(ctx context.Context, cmd, id, run string, h ru
 		e.warnTo(nil, supersededWarning(id, ref))
 	}
 	return nil
+}
+
+// partEvent returns the event line of h's release recorded before its
+// display (runstate.Entry.PartRelease), when h may be that release stopped
+// part way and the line is one release writes: a bops:released line naming a
+// run, a reason other than done and an op, and nothing else.
+func partEvent(h runstate.Entry) (string, bool) {
+	ev := h.PartRelease()
+	if ev == "" || h.Legacy() {
+		return "", false
+	}
+	kind, f := eventFields(ev)
+	if kind != evReleased || !validRun(f["run"]) || f["reason"] == "done" || !contains(ReleaseReasons, f["reason"]) || !opIDPattern.MatchString(f["op"]) {
+		return "", false
+	}
+	return ev, releasedEvent(f["run"], f["reason"], f["op"]) == ev
+}
+
+// finishPartRelease finishes a release of id stopped part way (its update
+// written, its bops:released comment not) whose claim ref is gone: with no
+// claim left to show again, the release is the display, so its comment, the
+// event line recorded on the hold before its display (partEvent), is written
+// on this machine's ledger, with a warning. The release's text, if it had
+// any, is not on the hold: the failed release saved it to a file
+// (saved_to). Nothing is written for a hold with no such record (one from a
+// bops before it, which is published as it stands, as before), for a bead
+// closed or showing the claim whole, or when that run's latest release or
+// claim event on the bead is the comment already. A failed read or write is
+// an error. It reports whether it wrote.
+func (e *Env) finishPartRelease(ctx context.Context, cmd, id string, h runstate.Entry) (bool, error) {
+	ev, ok := partEvent(h)
+	if !ok {
+		return false, nil
+	}
+	_, f := eventFields(ev)
+	cur, err := e.show(ctx, id)
+	if err != nil {
+		if beadMissing(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if cur.Status == "closed" || !halfReleased(cur, f["run"]) {
+		return false, nil
+	}
+	comments, err := e.comments(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	last := ""
+	for _, c := range comments {
+		if k, cf := eventFields(c.Text); (k == evReleased || k == evClaimed) && cf["run"] == f["run"] {
+			last, _, _ = strings.Cut(c.Text, "\n")
+		}
+	}
+	if strings.TrimSpace(last) == ev {
+		return false, nil // written already: only the hold's mark was owed
+	}
+	if err := e.addReleasedComment(ctx, id, ev, ""); err != nil {
+		return false, err
+	}
+	e.event(cmd, id, "release", "finished", h.SHA, nil)
+	e.warnTo(nil, fmt.Sprintf("%s: a release of it stopped part way (its update written, its bops:released comment not) and its claim ref is gone, so no claim is left to show again: the release is finished on this machine's ledger, its bops:released comment written now; any release text is not in it (the failed release saved it to a file)", lock.ShowID(id)))
+	return true, nil
 }
 
 // showRefHolder writes, over a release on this machine's ledger, what ref's
