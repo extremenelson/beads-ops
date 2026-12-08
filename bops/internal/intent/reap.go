@@ -930,8 +930,9 @@ func withOverride(ev []string, mergedOnly bool, id, run string) []string {
 	return append(ev, "if a merged merge request above finished this claim's work, a person releases it with bops reap --dry-run=false --forge none --only "+only)
 }
 
-// claimedAt returns, once asked, when the claim c was made: runClaimedAt of
-// its run, or for a claim with no ref the earliest of any of its run: labels
+// claimedAt returns, once asked, when the claim c was made: resumedClaimedAt
+// of its run (its own claim, or a claim it resumed), or for a claim with no
+// ref the earliest of any of its run: labels
 // (any of them holds it, see heldBy), zero if any of those is unknown; zero
 // when there is none,
 // or the comments cannot be read, which counts the merge. The earliest
@@ -967,7 +968,7 @@ func (e *Env) claimedAt(ctx context.Context, c StaleClaim) func() time.Time {
 			runs = c.issue.LabelsWithPrefix("run:")
 		}
 		for _, run := range runs {
-			t := runClaimedAt(comments, run)
+			t := resumedClaimedAt(comments, run)
 			if t.IsZero() {
 				return time.Time{} // a run of unknown time may be the earliest
 			}
@@ -996,16 +997,36 @@ func (e *Env) claimedAt(ctx context.Context, c StaleClaim) func() time.Time {
 // (commentClaimTime), though never before the run began or its last
 // release; which comments count is still judged by created_at, when the
 // comment was written.
-func runClaimedAt(comments []bdComment, run string) time.Time {
+//
+// It also returns the runs those counted claimed comments name as
+// resumed=<run>, each with the time of the comment naming it
+// (resumedClaimedAt).
+func runClaimedAt(comments []bdComment, run string) (time.Time, []resumeRef) {
+	return runClaim(comments, run, time.Time{})
+}
+
+// resumeRef is a run a bops:claimed comment names as resumed=<run>, and
+// that comment's created_at.
+type resumeRef struct {
+	run string
+	at  time.Time
+}
+
+// runClaim is runClaimedAt, or with before set, run's claim as it stood
+// before then: only comments written before it count, releases included,
+// and each claimed comment is timed by its created_at alone, never its
+// claimed_at= (resumedClaimedAt).
+func runClaim(comments []bdComment, run string, before time.Time) (time.Time, []resumeRef) {
 	if noRun(run) {
-		return time.Time{}
+		return time.Time{}, nil
 	}
+	counts := func(cm bdComment) bool { return before.IsZero() || cm.CreatedAt.Before(before) }
 	prefix := "bops:claimed run=" + run + " "
 	var released time.Time
 	for _, cm := range comments {
 		// Only a release as bops writes it (with its op): a bare one moves
 		// the floor later, and so drops merges, on anyone's say.
-		if k, f := eventFields(cm.Text); k == evReleased && f["run"] == run && f["op"] != "" && f["reason"] != "" && f["reason"] != "done" && cm.CreatedAt.After(released) {
+		if k, f := eventFields(cm.Text); k == evReleased && f["run"] == run && f["op"] != "" && f["reason"] != "" && f["reason"] != "done" && cm.CreatedAt.After(released) && counts(cm) {
 			released = cm.CreatedAt
 		}
 	}
@@ -1015,15 +1036,65 @@ func runClaimedAt(comments []bdComment, run string) time.Time {
 	// run's or an earlier claim's.
 	floor := claimFloor(run, released)
 	var at time.Time
+	var resumed []resumeRef
 	for _, cm := range comments {
-		if strings.HasPrefix(cm.Text, prefix) && !cm.CreatedAt.IsZero() && !cm.CreatedAt.Before(released) {
-			if t := flooredClaimTime(cm, floor); !t.IsZero() && (at.IsZero() || t.Before(at)) {
+		if strings.HasPrefix(cm.Text, prefix) && !cm.CreatedAt.IsZero() && !cm.CreatedAt.Before(released) && counts(cm) {
+			t := cm.CreatedAt
+			if before.IsZero() {
+				t = flooredClaimTime(cm, floor)
+			}
+			if !t.IsZero() && (at.IsZero() || t.Before(at)) {
 				at = t
+			}
+			if _, f := eventFields(cm.Text); !noRun(f["resumed"]) && f["resumed"] != run {
+				resumed = append(resumed, resumeRef{f["resumed"], cm.CreatedAt})
 			}
 		}
 	}
 	if at.IsZero() {
-		return released
+		return released, resumed
+	}
+	return at, resumed
+}
+
+// resumedClaimedAt is when run's claim was made, counting the claims it
+// resumed: a claim --resume by a new run writes its own bops:claimed comment
+// at the resume, carrying resumed=<old run>, but the work it holds began with
+// that run's claim. So the earliest of runClaimedAt of run and of each run
+// its counted claimed comments name as resumed, followed down a chain of
+// resumes. Zero when run's own time is unknown.
+//
+// resumed= is ledger text anyone can write, and so is a claimed comment of
+// the run it names, claimed_at= included. So a resumed run is timed only by
+// runClaim before the comment that names it: from the created_at (bd's own
+// clock, which no comment text sets) of its claimed and released comments
+// written before that one. A forged chain then reaches back no further than
+// the forger's own comments, and a later release of the resumed run does
+// not hide the claim it had when it was resumed. A resumed run with no such
+// comment adds nothing, so the claim is timed as if it named none. A
+// claimed comment of the resumed run that sync repaired late is timed by
+// the repair, its claimed_at= unread.
+func resumedClaimedAt(comments []bdComment, run string) time.Time {
+	at, todo := runClaimedAt(comments, run)
+	if at.IsZero() {
+		return at
+	}
+	seen := map[string]bool{run: true}
+	for len(todo) > 0 {
+		ref := todo[0]
+		todo = todo[1:]
+		if seen[ref.run] {
+			continue
+		}
+		seen[ref.run] = true
+		t, resumed := runClaim(comments, ref.run, ref.at)
+		if t.IsZero() {
+			continue
+		}
+		if t.Before(at) {
+			at = t
+		}
+		todo = append(todo, resumed...)
 	}
 	return at
 }
