@@ -10,10 +10,10 @@
 // enough for what an agent types: quotes ($'...' and $"..." too), escapes,
 // `;`, `&&`, `||`, `|`, subshells and { } groups, command substitution,
 // arithmetic expansion, leading assignments and wrappers such as env (its
-// -S string too), command, timeout and sudo (a bundle of short options
-// ending in one that takes a value, `sudo -iu bob`, included), runners such
-// as flock, script (and the shell it starts with no command, on stdin),
-// watch, ionice, caffeinate, `mise exec` (after -- or -c) and find's
+// -S string too), command, timeout, ionice, caffeinate and sudo (a bundle
+// of short options ending in one that takes a value, `sudo -iu bob`,
+// included), runners such as flock, script (and the shell it starts with
+// no command, on stdin), watch, `mise exec` (after -- or -c) and find's
 // -exec, -execdir, -ok and -okdir, the bodies of `function NAME` and
 // `coproc NAME`, `sh -c` and eval. A redirect is an unquoted operator:
 // a quoted word that looks like one (`sh -c '2>/dev/null bd reclaim'`) is a
@@ -43,7 +43,9 @@
 // printf and zsh's differ (escapes in echo without -e or -E, \c in a
 // printf format), a shell after it reads each output as a script of its
 // own. An array assignment's words (name=( ... )) are not a command. env
-// -S's string is read as shell words: its own escapes and ${VAR} are not
+// -S's string is read as a shell script, so a ; | $( ) or backtick in it
+// is read as shell syntax, though env only splits it into words (env -S
+// 'echo a; bd reclaim' is refused); its own escapes and ${VAR} are not
 // decoded, and a # inside its quotes is read as a comment. Wrapper and
 // runner options are read by tables, so one the table does not list that
 // takes a value (sudo --user bob, mise --log-level debug exec, BSD env's
@@ -57,12 +59,13 @@
 // Inside arrays, $( ), ${ } and backticks the guard follows bash 5.x's
 // reading, not bash 3.2's or zsh's; it also reads each line as it read it
 // before it followed bash there, and refuses a hit in either reading (see
-// inspect). What the guard did not read before (env -S, bundled wrapper
-// options, function and coproc NAME bodies, the runners) is read in a
-// third and fourth reading of their own, as each of the first two reads
-// the line, so it cannot hide what the first two refuse. A
-// claim or real run spelled through any of these is not seen; the guard is
-// a reminder for an agent that forgot, not a sandbox.
+// inspect). A claim or real run spelled through any of these is not seen;
+// the guard is a reminder for an agent that forgot, not a sandbox.
+//
+// What the guard did not read before (env -S, bundled wrapper options,
+// ionice and caffeinate, function and coproc NAME bodies, the runners) is
+// read in a third and fourth reading of their own, as each of the first
+// two reads the line, so it cannot hide what the first two refuse.
 //
 // A bug in the guard fails open for the least it can: a panic while reading
 // one simple command counts as no hit for that command only, and the
@@ -189,8 +192,8 @@ func InspectManifest(m *manifest.Manifest, cmd string) Result {
 // text read in line. So whatever the earlier reading refused is still
 // refused. The third reading (runners) is the first one that also reads
 // what the guard did not read before it (see budget.runners): env -S,
-// bundled wrapper options, function and coproc NAME bodies and the
-// runners. It runs only when the first two find nothing, on a budget of
+// bundled wrapper options, ionice and caffeinate, function and coproc NAME
+// bodies and the runners. It runs only when the first two find nothing, on a budget of
 // its own, so nothing it skips or spends can hide what the first two
 // refuse. The fourth reads them too, with the earlier reading's text, for
 // a runner on a line only the earlier reading sees as a command (a=(`"`)
@@ -258,12 +261,13 @@ type budget struct {
 	readStdin map[stdinKey]bool // the stdin texts a shell has read as its script
 	bugs      []Bug
 	cmds      map[string]bopsCmd // the bops rules, from the manifest
-	// earlier is the second reading (see inspect): arrays' lines are array
-	// words, and backtick text is read in line, not cut.
+	// earlier marks the second and fourth readings (see inspect): arrays'
+	// lines are array words, and backtick text is read in line, not cut.
 	earlier bool
 	// runners marks the third and fourth readings (see inspect), the first
-	// and the second one's reading plus what the guard did not read before: env -S (envSplit), a
-	// bundle of wrapper options ending in a valued one (sudo -iu bob),
+	// and the second one's reading plus what the guard did not read before:
+	// env -S (envSplit), a bundle of wrapper options ending in a valued one
+	// (sudo -iu bob),
 	// function and coproc NAME bodies, runnerWrappers and checkRunner's
 	// runners. In what a pipe stage or substitution prints (output) it
 	// reads only runnerWrappers and bundled options: a runner's output, or

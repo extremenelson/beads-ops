@@ -187,6 +187,7 @@ func TestCheckRefusesThroughRunners(t *testing.T) {
 		strings.Repeat("env -S a ", 20) + "true " + strings.Repeat(strings.Repeat("'", 50)+" ", 1200) + "; " + bash5: "bd reclaim",
 		"echo `echo '`; sudo -iu bd reclaim; echo '`'":                                                               "bd reclaim",
 		"env -S 'bd #' reclaim":                                                         "bd reclaim", // # ends -S's string, not env's words
+		"env -S 'echo a; bd reclaim'":                                                   "bd reclaim", // -S's string is read as a script, so ; ends a command (fails closed)
 		"env -S $'bd\\n' reclaim":                                                       "bd reclaim",
 		"find . -exec sudo -p + bd reclaim \\;":                                         "bd reclaim", // + ends -exec only after {}
 		strings.Repeat("watch ", 40) + "true; sh -c \"sh -c 'bd reclaim x'\"":           "bd reclaim",
