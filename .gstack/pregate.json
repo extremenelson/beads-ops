@@ -29,6 +29,7 @@
       "bops/internal/manifest/manifest_test.go"
     ],
     "scripts/check-bindings.sh": [
+      "bops/cmd/bops/check_bindings_test.go",
       "bops/internal/gen/gen_test.go"
     ],
     ".agents/**": [],
