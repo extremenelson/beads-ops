@@ -7,6 +7,7 @@ import (
 
 	"github.com/extremenelson/beads-ops/bops/internal/ledger"
 	"github.com/extremenelson/beads-ops/bops/internal/lock"
+	"github.com/extremenelson/beads-ops/bops/internal/runstate"
 )
 
 // argvBD records every bd call and answers none.
@@ -45,6 +46,8 @@ func TestShowRunAndActor(t *testing.T) {
 		"":                           "",
 		"a:$(id)":                    `invalid-run:a\x3a\x24\x28id\x29`,
 		"x y`z`":                     `invalid-run:x\x20y\x60z\x60`,
+		"-R":                         "invalid-run:-R", // read as an option
+		"--force":                    "invalid-run:--force",
 	} {
 		if got := ShowRun(run); got != want {
 			t.Errorf("ShowRun(%q) = %s, want %s", run, got, want)
@@ -73,6 +76,9 @@ func TestShowRunAndActor(t *testing.T) {
 		"\u0301a":              `invalid-actor:\xcc\x81a`,
 		"Nguye\u0302\u0303n":   "Nguye\u0302\u0303n",
 		"a\U00016fe4":          `invalid-actor:a\xf0\x96\xbf\xa4`,
+		"-x":                   "invalid-actor:-x", // read as an option
+		"--help me":            `invalid-actor:--help\x20me`,
+		"a-b":                  "a-b",
 	} {
 		if got := ShowActor(actor); got != want {
 			t.Errorf("ShowActor(%q) = %s, want %s", actor, got, want)
@@ -228,5 +234,24 @@ func TestSweepCloseReasonShowsTheRef(t *testing.T) {
 	plain := ledger.Landed{Ref: "https://github.com/o/r/pull/1", SHA: "abc1234"}
 	if got := sweepCloseReason(plain); got != "merged via https://github.com/o/r/pull/1 (abc1234)" {
 		t.Errorf("plain close reason = %q", got)
+	}
+}
+
+// A run starting '-' shows escaped but stays pinnable, so an existing hold
+// it has can be reaped as id@run; every run bops creates is pinnable and
+// never starts '-'.
+func TestDashRunStaysPinnableAndNoCreatedRunStartsWithDash(t *testing.T) {
+	if got := OnlyEntry("x-1", "-R"); got != "x-1@-R" {
+		t.Errorf("OnlyEntry(x-1, -R) = %q", got)
+	}
+	for i := 0; i < 1000; i++ {
+		id := runstate.NewID()
+		if !runstate.IsID(id) || strings.HasPrefix(id, "-") || OnlyEntry("x-1", id) != "x-1@"+id || ShowRun(id) != id {
+			t.Fatalf("NewID() = %q: not a plain, pinnable run", id)
+		}
+	}
+	t.Setenv("BOPS_RUN", "-orch")
+	if _, err := runstate.RunName(); err == nil {
+		t.Error("BOPS_RUN -orch accepted")
 	}
 }
