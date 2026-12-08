@@ -1268,14 +1268,18 @@ const (
 )
 
 // fetchContentionWait is how long next waits before its one retry of a
-// claim-ref fetch that met ref_contention: another bops process on this
-// clone (a worktree of it) was fetching the same refs.
+// claim-ref fetch that met ref_contention: another git process on this clone
+// (a worktree of it) held a ref's lock, the packed-refs lock or the reftable
+// stack's. It is not jittered, as SPEC.md §5 names the half second: with
+// three or more fetches colliding, the losers retry in step and can collide
+// again, and a stale lock file, left by a git that died, is met again. Either
+// way the screen then fails closed.
 const fetchContentionWait = 500 * time.Millisecond
 
 // fetchClaims refreshes the local copy of the claim refs, retrying once a
-// fetch that met another process's fetch on this clone, so parallel runs
-// racing for beads do not fail the --avoid-conflicts screen closed on each
-// other.
+// fetch that met another git process's lock on this clone's ref store
+// (ref_contention), so parallel runs racing for beads do not fail the
+// --avoid-conflicts screen closed on each other.
 func (e *Env) fetchClaims(ctx context.Context) error {
 	err := e.Lock.Fetch(ctx)
 	if lock.CodeOf(err) == lock.CodeContention && ctx.Err() == nil {
