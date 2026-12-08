@@ -17,16 +17,32 @@ import (
 // 100-bead ledger); Prime is bd's own minimal text, capped.
 type SessionStartOut struct {
 	// Mine is what this worktree's run holds: resume these before new work.
-	Mine []string `json:"mine"`
+	Mine IDList `json:"mine"`
 	// LostClaims and StrandedHolds come from the sync (see SyncOut).
-	LostClaims    []string `json:"lost_claims"`
-	StrandedHolds []string `json:"stranded_holds"`
-	Deferred      []string `json:"deferred"`    // holds the sync left for the next one
-	Stale         int      `json:"stale"`       // idle claims and orphans, all machines
-	ReadyCount    int      `json:"ready_count"` // workable candidates for this run
-	Synced        bool     `json:"synced"`
-	Prime         string   `json:"prime"`
-	Warnings      []string `json:"warnings"`
+	LostClaims IDList `json:"lost_claims"`
+	// LostClaimsDetail is sync's, cut to each id and the generation of the
+	// ref now holding it: this document goes into an agent's context, and a
+	// claim ref's actor and run are free text anyone with push access writes.
+	LostClaimsDetail []LostGeneration `json:"lost_claims_detail,omitempty"`
+	StrandedHolds    IDList           `json:"stranded_holds"`
+	// PendingReleases are removed worktrees' holds already given back, whose
+	// ledger push or ref delete is unfinished, or whose ref is a done
+	// release's landing it never marked: run bops sync to finish them.
+	PendingReleases IDList   `json:"pending_releases"`
+	Deferred        IDList   `json:"deferred"`    // holds the sync left for the next one
+	Stale           int      `json:"stale"`       // idle claims and orphans, all machines; a parked claim is not counted (an old ref whose bead was not read is, with a warning)
+	ReadyCount      int      `json:"ready_count"` // workable candidates for this run
+	Synced          bool     `json:"synced"`
+	Prime           string   `json:"prime"`
+	Warnings        []string `json:"warnings"`
+}
+
+// LostGeneration is one of session-start's lost_claims_detail.
+type LostGeneration struct {
+	ID string `json:"id"`
+	// Generation is the gen= of the claim ref now holding the bead; omitted
+	// when no ref does or it records none. Display only.
+	Generation int `json:"generation,omitempty"`
 }
 
 // primeMax caps the prime text, which a PRIME.md override can make any size.
@@ -42,6 +58,13 @@ var primeArgs = []string{"prime", "--mcp", "--max-memory-chars", "600"}
 // (bops-9rb).
 const DefaultPullReserve = 25 * time.Second
 
+// sessionParkedClock bounds session-start's reads of old refs' beads, which
+// keep a parked claim out of its stale count; a ref not read by then is
+// counted, with a warning. A bd stopped at the clock may take up to
+// bdx.TermGrace more to exit, so the reads take at most about 8 s of the
+// DefaultPullReserve that next and bd prime share.
+const sessionParkedClock = 3 * time.Second
+
 func (e *Env) pullReserve() time.Duration {
 	if e.PullReserve > 0 {
 		return e.PullReserve
@@ -55,9 +78,9 @@ func (e *Env) pullReserve() time.Duration {
 // step is a warning and the rest still runs, so a hook always gets a
 // document; a failed sync makes the result ok:false.
 func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
-	out := &SessionStartOut{Mine: []string{}, LostClaims: []string{}, StrandedHolds: []string{}, Deferred: []string{}, Warnings: []string{}}
+	out := &SessionStartOut{Mine: []string{}, LostClaims: []string{}, StrandedHolds: []string{}, PendingReleases: []string{}, Deferred: []string{}, Warnings: []string{}}
 	warn := func(what string, err error) {
-		out.Warnings = append(out.Warnings, what+": "+firstLine(err.Error()))
+		out.Warnings = append(out.Warnings, what+": "+firstLine(lock.Scrub(err.Error())))
 	}
 
 	if env.LockOff { // said here too, because a failed sync drops its warnings
@@ -65,12 +88,13 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 	}
 	var syncErr error
 	if s, err := syncAs(ctx, env, syncOpts{noPush: true, name: "session-start", ownOnly: true, pullReserve: env.pullReserve()}); err != nil {
-		syncErr = errors.New("sync failed; the facts below are from this machine's last copy: " + firstLine(err.Error()))
+		syncErr = errors.New("sync failed; the facts below are from this machine's last copy: " + firstLine(lock.Scrub(err.Error())))
 		if code := lock.CodeOf(err); code != "" { // e.g. remote_mismatch with no Dolt remote
 			syncErr = &lock.Error{Code: code, Err: syncErr}
 		}
 		if s != nil { // what it still settled, such as a pending ref delete on a stuck ledger
 			out.Deferred, out.StrandedHolds = s.Deferred, s.StrandedHolds
+			out.PendingReleases = append(out.PendingReleases, s.pendingReleases...)
 			for _, w := range s.Warnings {
 				if w != lock.OffWarning {
 					out.Warnings = append(out.Warnings, w)
@@ -80,6 +104,14 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 	} else {
 		out.Synced = true
 		out.LostClaims, out.StrandedHolds, out.Deferred = s.LostClaims, s.StrandedHolds, s.Deferred
+		for _, l := range s.LostClaimsDetail {
+			g := LostGeneration{ID: l.ID}
+			if l.Holder != nil {
+				g.Generation = l.Holder.Generation
+			}
+			out.LostClaimsDetail = append(out.LostClaimsDetail, g)
+		}
+		out.PendingReleases = append(out.PendingReleases, s.pendingReleases...)
 		for _, w := range s.Warnings {
 			if w != lock.OffWarning {
 				out.Warnings = append(out.Warnings, w)
@@ -94,10 +126,29 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 	}
 	sort.Strings(out.Mine)
 
-	if st, err := Stale(ctx, env, StaleOpts{AllMachines: true}); err != nil {
+	// A count: the old refs' beads are read in a few batched calls, under
+	// a short clock so next and bd prime keep most of the reserve, and a
+	// parked claim is not counted.
+	if st, err := Stale(ctx, env, StaleOpts{AllMachines: true, readClock: sessionParkedClock}); err != nil {
 		warn("stale", err)
 	} else {
 		out.Stale = len(st.Stale) + len(st.Orphans)
+		unread := 0
+		for _, o := range st.Orphans {
+			if o.Unread {
+				unread++
+			}
+		}
+		if unread > 0 {
+			why := "bops stale says why"
+			for _, w := range st.Warnings {
+				if strings.Contains(w, "parked (blocked or deferred) claim") { // the first read failure, or the time running out
+					why = firstLine(w)
+					break
+				}
+			}
+			out.Warnings = append(out.Warnings, "stale: the count includes "+strconv.Itoa(unread)+" old claim refs whose beads were not read, so some may be parked claims: "+why)
+		}
 	}
 
 	if n, err := Next(ctx, env, NextOpts{N: 1 << 20, Local: syncErr == nil}); err != nil { // a sync that worked just fetched the refs

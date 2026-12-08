@@ -17,6 +17,7 @@ import (
 
 	"github.com/extremenelson/beads-ops/bops/internal/bdx"
 	"github.com/extremenelson/beads-ops/bops/internal/ledger"
+	"github.com/extremenelson/beads-ops/bops/internal/runstate"
 )
 
 // The two-replica suite runs the built binary and the real bd against one bare
@@ -59,7 +60,8 @@ type replica struct {
 	dir   string
 	state string
 	actor string
-	path  string // prepended to PATH, for stubs
+	path  string   // prepended to PATH, for stubs
+	extra []string // more environment, after the rest
 }
 
 func (r *replica) env() []string {
@@ -69,6 +71,7 @@ func (r *replica) env() []string {
 	if r.path != "" {
 		env = append(env, "PATH="+r.path+string(os.PathListSeparator)+os.Getenv("PATH"))
 	}
+	env = append(env, r.extra...)
 	// The suite runs bd directly as well as through bops; both must keep git
 	// maintenance in the foreground, or a detached repack in the Dolt cache
 	// races the next read (bops-3tm).
@@ -797,4 +800,281 @@ func TestReplicaSweep(t *testing.T) {
 	if v := b.show(done); v.Status != "closed" {
 		t.Errorf("%+v", v)
 	}
+}
+
+// land warns, and never refuses, when the checked-out branch holding the
+// landed commit does not carry the bead id as reap reads it; on a branch that
+// does, or from a checkout whose HEAD is another commit, it says nothing.
+func TestReplicaLandWarnsOfABranchReapCannotSee(t *testing.T) {
+	a, b := replicas(t, "actor-a", "actor-b")
+	id := beads(t, a, b, 1)[0]
+	if x := a.bops("claim", id); x.outcome() != "claimed" {
+		t.Fatal(x.Raw, x.Err)
+	}
+	a.must("git", "checkout", "-q", "-b", "feat/login")
+	head := a.must("git", "rev-parse", "HEAD")
+	x := a.bops("land", id, "--ref", "https://github.com/o/r/pull/1", "--sha", head)
+	if x.outcome() != "landed" || x.Exit != 0 || !strings.Contains(x.str("next"), "keep the bead id "+id+" verbatim in the branch name") {
+		t.Fatalf("%d %s", x.Exit, x.Raw)
+	}
+	if !slices.ContainsFunc(x.list("warnings"), func(w string) bool { return strings.HasPrefix(w, "branch feat/login does not carry "+id) }) {
+		t.Errorf("no branch warning: %s", x.Raw)
+	}
+	// Another commit than HEAD: this checkout is not the work's, so no check.
+	x = a.bops("land", id, "--ref", "https://github.com/o/r/pull/2", "--sha", "abc1234")
+	if x.outcome() != "landed" || x.str("next") != "" || strings.Contains(x.Raw, "does not carry") {
+		t.Errorf("judged a checkout that does not hold the landed commit: %s", x.Raw)
+	}
+	a.must("git", "checkout", "-q", "-b", "work/"+id)
+	x = a.bops("land", id, "--ref", "https://github.com/o/r/pull/3", "--sha", head)
+	if x.outcome() != "landed" || x.str("next") != "" || strings.Contains(x.Raw, "does not carry") {
+		t.Errorf("warned on a branch that carries the id: %s", x.Raw)
+	}
+}
+
+// A command that pushes the ledger warns, once, when the auto-commit policy
+// its own bd calls run under is batch or off: here BD_DOLT_AUTO_COMMIT set
+// only in the environment of the bops call, which doctor run elsewhere would
+// not see. The push still happens. A command under on says nothing.
+func TestReplicaPushWarnsUnderBatchAutoCommit(t *testing.T) {
+	a, b := replicas(t, "actor-a", "actor-b")
+	ids := beads(t, a, b, 2)
+	for _, id := range ids {
+		if x := a.bops("claim", id); x.outcome() != "claimed" {
+			t.Fatal(x.Raw, x.Err)
+		}
+	}
+	autoCommit := func(ws []string) []string {
+		var out []string
+		for _, w := range ws {
+			if strings.HasPrefix(w, "dolt.auto-commit") {
+				out = append(out, w)
+			}
+		}
+		return out
+	}
+	if x := a.bops("sync"); x.Exit != 0 || len(autoCommit(x.list("warnings"))) != 0 {
+		t.Fatalf("sync under on: %s %s", x.Raw, x.Err)
+	}
+	a.extra = []string{"BD_DOLT_AUTO_COMMIT=batch"}
+	x := a.bops("release", ids[0], "--reason", "scope")
+	if x.Exit != 0 || x.Out["ledger_pending"] == true {
+		t.Fatalf("release under batch: %s %s", x.Raw, x.Err)
+	}
+	if ws := autoCommit(x.list("warnings")); len(ws) != 1 || !strings.HasPrefix(ws[0], "dolt.auto-commit is batch, not on") {
+		t.Errorf("release under batch warned %q", ws)
+	}
+	a.extra = []string{"BD_DOLT_AUTO_COMMIT=off"}
+	if x := a.bops("sync"); x.Exit != 0 || len(autoCommit(x.list("warnings"))) != 1 {
+		t.Errorf("sync under off: %s %s", x.Raw, x.Err)
+	}
+	a.extra = nil
+	if x := a.bops("release", ids[1], "--reason", "scope"); x.Exit != 0 || len(autoCommit(x.list("warnings"))) != 0 {
+		t.Errorf("release under on: %s %s", x.Raw, x.Err)
+	}
+	b.must("bd", "dolt", "pull")
+	if v := b.show(ids[0]); v.Status == "in_progress" {
+		t.Errorf("the release under batch was not published: %+v", v)
+	}
+}
+
+// A retried push keeps both sides of a same-row merge. A and B each set the
+// assignee of one bead and add a label to it; A's push lands just before B's
+// sync pushes, so B's first push is rejected and pushLedger pulls and pushes
+// again. That pull settles the issue row field by field, and on bd 1.3.4 it
+// leaves A's unioned label in B's working set only, so the merge commit lacks
+// it: only the commit each try makes before it pushes publishes it. A fresh
+// clone must see both labels. Labels alone, with no field both sides
+// changed, merge committed and would not show the gap.
+func TestReplicaRetriedPushKeepsSameRowMergedLabels(t *testing.T) {
+	a, b := replicas(t, "actor-a", "actor-b")
+	id := beads(t, a, b, 1)[0]
+	realBD, err := exec.LookPath("bd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A's label is committed locally and published only from inside B's
+	// first push, after B's sync has pulled: that push is then rejected.
+	a.must("bd", "update", id, "--assignee", "dev-a", "--add-label", "from-a")
+	// The stub reads its paths and A's identity from the environment, so no
+	// value is pasted into shell source. It marks A's push only once that push
+	// succeeded, so a failed injection is told apart from a lost label.
+	stubs, marks := t.TempDir(), t.TempDir()
+	raced, injected, pushes, aLog := filepath.Join(marks, "raced"), filepath.Join(marks, "injected"), filepath.Join(marks, "pushes"), filepath.Join(marks, "a-push.log")
+	script := `#!/bin/sh
+case " $* " in *" dolt push "*|*" dolt "*" push "*)
+  echo push >> "$SUITE_PUSHES"
+  if [ ! -e "$SUITE_RACED" ]; then
+    : > "$SUITE_RACED"
+    (cd "$SUITE_A_DIR" && BEADS_ACTOR="$SUITE_A_ACTOR" XDG_STATE_HOME="$SUITE_A_STATE" BOPS_MACHINE="$SUITE_A_MACHINE" "$SUITE_BD" dolt push) > "$SUITE_A_LOG" 2>&1 && : > "$SUITE_INJECTED"
+  fi;;
+esac
+exec "$SUITE_BD" "$@"
+`
+	if err := os.WriteFile(filepath.Join(stubs, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// updated_at has one-second resolution, and bd settles the row by it: a
+	// tie stops the pull for a person instead.
+	time.Sleep(1500 * time.Millisecond)
+	b.must("bd", "update", id, "--assignee", "dev-b", "--add-label", "from-b")
+	b.path = stubs
+	b.extra = []string{"SUITE_BD=" + realBD, "SUITE_PUSHES=" + pushes, "SUITE_RACED=" + raced, "SUITE_INJECTED=" + injected, "SUITE_A_LOG=" + aLog,
+		"SUITE_A_DIR=" + a.dir, "SUITE_A_ACTOR=" + a.actor, "SUITE_A_STATE=" + a.state, "SUITE_A_MACHINE=" + filepath.Base(a.dir)}
+	x := b.bops("sync")
+	if x.Exit != 0 || x.Out["pushed"] != true {
+		t.Fatalf("sync: %d %s %s", x.Exit, x.Raw, x.Err)
+	}
+	if _, err := os.Stat(raced); err != nil {
+		t.Fatalf("the bd stub never saw B's push: %v", err)
+	}
+	if _, err := os.Stat(injected); err != nil {
+		out, _ := os.ReadFile(aLog)
+		t.Fatalf("A's push from inside B's first push failed, so nothing was injected: %v\n%s", err, out)
+	}
+	if n := pushCount(t, pushes); n < 2 {
+		t.Fatalf("B's first push was not rejected and retried: %d pushes", n)
+	}
+
+	bare := strings.TrimSpace(a.must("git", "remote", "get-url", "origin"))
+	root := filepath.Dir(a.dir)
+	c := &replica{t: t, dir: filepath.Join(root, "c"), state: filepath.Join(root, "state-c"), actor: "actor-c"}
+	(&replica{t: t, dir: root, state: c.state, actor: "seed"}).must("git", "clone", "-q", bare, c.dir)
+	c.identify()
+	c.must("bd", "bootstrap", "--yes")
+	v := c.show(id)
+	if v.Assignee != "dev-b" {
+		t.Errorf("B's later update did not win the row, so the pull did not settle it last-write-wins as measured: %+v", v)
+	}
+	if !slices.Contains(v.Labels, "from-a") || !slices.Contains(v.Labels, "from-b") {
+		t.Errorf("a fresh clone must see both labels: %+v", v)
+	}
+}
+
+// A claim whose local display write fails still holds the bead by its ref,
+// with ledger_pending set on the hold; the next sync must show the bead with
+// comments, write the display and the one bops:claimed comment it owes, and
+// clear the flag. The failure is injected at the claim's own `bd update`.
+func TestReplicaClaimDisplayFailureThenSyncRepairs(t *testing.T) {
+	a, b := replicas(t, "actor-a", "actor-b")
+	id := beads(t, a, b, 1)[0]
+	realBD, err := exec.LookPath("bd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The stub reads its paths and the bead id from the environment, so no
+	// value is pasted into shell source. A global flag placed first cannot
+	// slip the update past it.
+	stubs, marks := t.TempDir(), t.TempDir()
+	flag, updates := filepath.Join(marks, "fail"), filepath.Join(marks, "updates")
+	script := `#!/bin/sh
+case " $* " in *" update $SUITE_ID "*)
+  echo update >> "$SUITE_UPDATES"
+  if [ -e "$SUITE_FAIL" ]; then echo injected >&2; exit 1; fi;;
+esac
+exec "$SUITE_BD" "$@"
+`
+	if err := os.WriteFile(filepath.Join(stubs, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(flag, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.path = stubs
+	a.extra = []string{"SUITE_BD=" + realBD, "SUITE_ID=" + id, "SUITE_FAIL=" + flag, "SUITE_UPDATES=" + updates}
+
+	x := a.bops("claim", id)
+	run := x.str("run")
+	if x.outcome() != "claimed" || x.Out["ledger_pending"] != true || x.Exit != 0 || run == "" {
+		t.Fatalf("a claim whose display write fails must hold the bead with ledger_pending: %d %s %s", x.Exit, x.Raw, x.Err)
+	}
+	if _, err := os.Stat(updates); err != nil {
+		t.Fatalf("the failure was not injected at the claim's update: %v", err)
+	}
+	if !a.refExists(id) {
+		t.Fatal("the claim ref must exist")
+	}
+	if e, ok := a.hold(id); !ok || !e.LedgerPending {
+		t.Fatalf("the hold must record ledger_pending: %+v %v", e, ok)
+	}
+	if v := a.show(id); v.Assignee != "" || countPrefix(v.Labels, "run:") != 0 {
+		t.Fatalf("the failed write must leave no display: %+v", v)
+	}
+	if n := a.claimedComments(id, run); n != 0 {
+		t.Fatalf("the failed claim wrote %d bops:claimed comments", n)
+	}
+
+	if err := os.Remove(flag); err != nil {
+		t.Fatal(err)
+	}
+	if y := a.bops("sync"); y.Exit != 0 || y.Out["pushed"] != true {
+		t.Fatalf("sync: %d %s %s", y.Exit, y.Raw, y.Err)
+	}
+	if v := a.show(id); v.Status != "in_progress" || v.Assignee != "actor-a" || countPrefix(v.Labels, "run:") != 1 {
+		t.Errorf("display after sync: %+v", v)
+	}
+	if n := a.claimedComments(id, run); n != 1 {
+		t.Errorf("sync must write the owed claim comment once: %d", n)
+	}
+	if e, ok := a.hold(id); !ok || e.LedgerPending {
+		t.Errorf("sync must keep the hold and clear ledger_pending: %+v %v", e, ok)
+	}
+	b.must("bd", "dolt", "pull")
+	if v := b.show(id); v.Status != "in_progress" || v.Assignee != "actor-a" || countPrefix(v.Labels, "run:") != 1 {
+		t.Errorf("the repaired display was not published: %+v", v)
+	}
+	if n := b.claimedComments(id, run); n != 1 {
+		t.Errorf("the other replica must see one claim comment: %d", n)
+	}
+
+	// A second sync has nothing owed: no second comment.
+	if y := a.bops("sync"); y.Exit != 0 {
+		t.Fatalf("second sync: %d %s %s", y.Exit, y.Raw, y.Err)
+	}
+	if n := a.claimedComments(id, run); n != 1 {
+		t.Errorf("a second sync must not add a claim comment: %d", n)
+	}
+}
+
+// claimedComments counts the bead's bops:claimed comments naming run.
+func (r *replica) claimedComments(id, run string) int {
+	r.t.Helper()
+	var comments []ledger.Comment
+	if err := json.Unmarshal([]byte(r.must("bd", "comments", id, "--json")), &comments); err != nil {
+		r.t.Fatalf("comments %s: %v", id, err)
+	}
+	n := 0
+	for _, c := range comments {
+		if strings.HasPrefix(c.Text, "bops:claimed run="+run+" ") {
+			n++
+		}
+	}
+	return n
+}
+
+// hold reads id's hold from this replica's run state, from any run.
+func (r *replica) hold(id string) (runstate.Entry, bool) {
+	r.t.Helper()
+	files, err := filepath.Glob(filepath.Join(r.state, "bops", "*", "state.json"))
+	if err != nil || len(files) != 1 {
+		r.t.Fatalf("state files under %s: %v %v", r.state, files, err)
+	}
+	b, err := os.ReadFile(files[0])
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	var st struct {
+		Runs map[string]struct {
+			Held runstate.Held `json:"held"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(b, &st); err != nil {
+		r.t.Fatalf("%s: %v", files[0], err)
+	}
+	for _, run := range st.Runs {
+		if e, ok := run.Held[id]; ok {
+			return e, true
+		}
+	}
+	return runstate.Entry{}, false
 }

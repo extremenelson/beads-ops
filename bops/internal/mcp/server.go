@@ -79,25 +79,52 @@ const (
 // is done. Requests are answered one at a time, in order. Notifications
 // (requests without an id) get no response.
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
-	br := bufio.NewReader(r)
+	// Reading happens apart, so a done ctx ends Serve while it waits for a
+	// request, not only between requests. The reader stays blocked on r if r
+	// never ends; the process is stopping by then.
+	type read struct {
+		line []byte
+		err  error
+	}
+	reads, quit := make(chan read), make(chan struct{})
+	defer close(quit)
+	go func() {
+		br := bufio.NewReader(r)
+		for {
+			line, err := br.ReadBytes('\n')
+			select {
+			case reads <- read{line, err}:
+			case <-quit:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
 	enc := json.NewEncoder(w)
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		line, err := br.ReadBytes('\n')
-		if len(strings.TrimSpace(string(line))) > 0 {
-			if resp := s.handle(ctx, line); resp != nil {
+		var in read
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case in = <-reads:
+		}
+		if len(strings.TrimSpace(string(in.line))) > 0 {
+			if resp := s.handle(ctx, in.line); resp != nil {
 				if werr := enc.Encode(resp); werr != nil {
 					return werr
 				}
 			}
 		}
-		if err == io.EOF {
+		if in.err == io.EOF {
 			return nil
 		}
-		if err != nil {
-			return err
+		if in.err != nil {
+			return in.err
 		}
 	}
 }

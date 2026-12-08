@@ -7,15 +7,18 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	bops "github.com/extremenelson/beads-ops/bops"
 	"github.com/extremenelson/beads-ops/bops/internal/bdx"
 	"github.com/extremenelson/beads-ops/bops/internal/gen"
+	"github.com/extremenelson/beads-ops/bops/internal/lock"
 	"github.com/extremenelson/beads-ops/bops/internal/manifest"
 )
 
@@ -31,12 +34,56 @@ const (
 	exitNegative = 3
 )
 
-func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "guard" {
+		// A hook on every Bash and Monitor call: local, fails open, nothing to stop
+		// gently, so a signal ends it at once as before.
+		os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	}
+	ctx, stop := interruptible(os.Stderr)
+	code := runIn(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
+}
 
+// interruptible returns a context the first SIGINT or SIGTERM cancels. Every
+// git and bd call runs under it through proc.Stop, so it gets SIGTERM and can
+// clean up (git removes the ref *.lock files it holds) rather than run on
+// orphaned, past the deadline that died with bops. The command then reports
+// what it got done. A section that finishes a write once started runs
+// detached from this context, under its own deadline.
+//
+// It is signal.NotifyContext with one change: the signals' default action
+// is restored before the context is cancelled, not after, so a second
+// signal, however soon, ends bops at once.
+func interruptible(stderr *os.File) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		select {
+		case <-sig:
+			signal.Stop(sig)
+			if isTerminal(stderr) {
+				fmt.Fprintln(stderr, "bops: stopping; interrupt again to end it at once")
+			}
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, func() { signal.Stop(sig); cancel() }
+}
+
+// run runs one command with no signal handling, as tests call it.
 func run(args []string, stdout, stderr *os.File) int {
+	return runIn(context.Background(), args, stdout, stderr)
+}
+
+// runIn runs one command under root, which a signal cancels.
+func runIn(root context.Context, args []string, stdout, stderr *os.File) int {
 	m, err := manifest.Parse(bops.ManifestJSON)
 	if err != nil {
-		fmt.Fprintln(stderr, "bops: embedded manifest invalid:", err)
+		fmt.Fprintln(stderr, "bops: embedded manifest invalid:", errLine(err))
 		return exitCantRun
 	}
 	if len(args) == 0 {
@@ -50,11 +97,12 @@ func run(args []string, stdout, stderr *os.File) int {
 			wantJSON = true
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), budget(name))
+	ctx, cancel := context.WithTimeout(root, budget(name))
 	defer cancel()
-	gateWarnings = nil
+	gateWarnings, pushWarnings, belowMinBops = nil, nil, false
+	signalled = root
 	commandName = name
-	if name == "guard" { // a hook on every Bash call: no gate, no network, fails open
+	if name == "guard" { // a hook on every Bash and Monitor call: no gate, no network, fails open
 		return cmdGuard(m, rest, wantJSON, os.Stdin, isTerminal(os.Stdin), stdout, stderr)
 	}
 	if c, ok := m.Lookup(name); ok && name != "doctor" {
@@ -64,9 +112,9 @@ func run(args []string, stdout, stderr *os.File) int {
 			}
 			return emit(m, name, wantJSON, nil, err, stdout, stderr)
 		} else if warn != "" {
-			gateWarnings = []string{warn}
+			gateWarnings, belowMinBops = []string{warn}, true
 			if !wantJSON {
-				fmt.Fprintln(stderr, "warning:", warn)
+				fmt.Fprintln(stderr, "warning:", oneLine(warn))
 			}
 		}
 	}
@@ -89,7 +137,7 @@ func run(args []string, stdout, stderr *os.File) int {
 	case "gen":
 		return cmdGen(m, rest, stdout, stderr)
 	case "serve-mcp":
-		return cmdServeMCP(m, rest, os.Stdin, stdout, stderr)
+		return cmdServeMCP(root, m, rest, os.Stdin, stdout, stderr)
 	case "help", "-h", "--help":
 		usage(stdout, m)
 		return exitVerdict
@@ -204,7 +252,7 @@ func cmdVersion(ctx context.Context, m *manifest.Manifest, asJSON bool, stdout, 
 	case errors.Is(err, bdx.ErrNotFound):
 		out.Bd, out.Warning = "", "bd not found on PATH"
 	case err != nil:
-		out.Bd, out.Warning = "", err.Error()
+		out.Bd, out.Warning = "", lock.Scrub(err.Error())
 	default:
 		out.Bd, out.Backend = v.Version, v.Backend
 		if !strings.HasPrefix(strings.TrimPrefix(v.Version, "v"), "1.") {
@@ -216,9 +264,10 @@ func cmdVersion(ctx context.Context, m *manifest.Manifest, asJSON bool, stdout, 
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(out)
 	} else {
-		fmt.Fprintf(stdout, "bops=%s\ncontract=%d\nbd=%s\nbackend=%s\nrevision=%s\nmodified=%t\nrevision_time=%s\n", out.Bops, out.Contract, out.Bd, out.Backend, out.Revision, out.Modified, out.RevisionTime)
+		line := textLine // bd and backend are bd's own output: one line each
+		fmt.Fprintf(stdout, "bops=%s\ncontract=%d\nbd=%s\nbackend=%s\nrevision=%s\nmodified=%t\nrevision_time=%s\n", line(out.Bops), out.Contract, line(out.Bd), line(out.Backend), line(out.Revision), out.Modified, line(out.RevisionTime))
 		if out.Warning != "" {
-			fmt.Fprintln(stderr, "warning:", out.Warning)
+			fmt.Fprintln(stderr, "warning:", oneLine(out.Warning))
 		}
 	}
 	return exitVerdict
@@ -256,7 +305,7 @@ func cmdGen(m *manifest.Manifest, rest []string, stdout, stderr *os.File) int {
 	if target == "cc" || target == "codex" {
 		cfg, err := loadConfig()
 		if err != nil {
-			fmt.Fprintln(stderr, "bops gen:", err)
+			fmt.Fprintln(stderr, "bops gen:", errLine(err))
 			return exitCantRun
 		}
 		o := gen.Options{Branch: cfg.BranchPattern}
@@ -268,7 +317,7 @@ func cmdGen(m *manifest.Manifest, rest []string, stdout, stderr *os.File) int {
 	}
 	files, err := g(m)
 	if err != nil {
-		fmt.Fprintln(stderr, "bops gen:", err)
+		fmt.Fprintln(stderr, "bops gen:", errLine(err))
 		return exitCantRun
 	}
 	if out == "" {
@@ -282,11 +331,11 @@ func cmdGen(m *manifest.Manifest, rest []string, stdout, stderr *os.File) int {
 	for _, f := range files {
 		p := filepath.Join(out, filepath.FromSlash(f.Path))
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			fmt.Fprintln(stderr, "bops gen:", err)
+			fmt.Fprintln(stderr, "bops gen:", errLine(err))
 			return exitCantRun
 		}
 		if err := os.WriteFile(p, f.Data, 0o644); err != nil {
-			fmt.Fprintln(stderr, "bops gen:", err)
+			fmt.Fprintln(stderr, "bops gen:", errLine(err))
 			return exitCantRun
 		}
 		fmt.Fprintln(stdout, p)

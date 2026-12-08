@@ -74,23 +74,45 @@ func (e *Env) fillPrevious(ctx context.Context, cur *ledger.Issue, p *Previous, 
 	if e.LockOff || e.Lock == nil {
 		return
 	}
-	branches, err := e.workBranches(ctx)
-	if err != nil {
-		warn("branches", err)
-		return
+	var w string
+	if p.Branch, w = e.previousBranch(ctx, cur.ID); w != "" {
+		*warnings = append(*warnings, w)
 	}
+}
+
+// previousBranch picks the old holder's branch of id, and a warning when a
+// listing failed. A listing that fails does not hide the others: an
+// unreachable origin leaves the lock remote's, local and last-fetch branches.
+// This checkout's branch is read first, since a remote that hangs can use up
+// ctx, and an unread one would let the taker's own branch through.
+func (e *Env) previousBranch(ctx context.Context, id string) (branch, warning string) {
 	here := ""
 	if res, err := e.Lock.Git.Run(ctx, lock.Cmd{Args: []string{"symbolic-ref", "--quiet", "--short", "HEAD"}}); err == nil {
 		here = strings.TrimSpace(res.Stdout) // empty on a detached HEAD
 	}
-	p.Branch = pickBranch(branches, cur.ID, here)
+	branches, errs := e.someWorkBranches(ctx)
+	if len(errs) > 0 {
+		what := "branches"
+		if len(branches) > 0 {
+			what = "some branches"
+		}
+		msgs := make([]string, len(errs))
+		for k, err := range errs {
+			msgs[k] = lock.Scrub(err.Error()) // each alone: Scrub drops whole lines
+		}
+		warning = "previous attempt: " + what + " not read: " + strings.Join(msgs, "; ")
+	}
+	return pickBranch(branches, id, here), warning
 }
 
-// newestMR is the newest landed ref, or else the newest merge request URL in
+// newestMR is the newest landed merge request (not a commit or note: ref,
+// which land --forge none records), or else the newest merge request URL in
 // the comments or, last, the notes.
 func newestMR(landed []ledger.Landed, notes string, comments []bdComment) string {
-	if len(landed) > 0 {
-		return landed[len(landed)-1].Ref
+	for k := len(landed) - 1; k >= 0; k-- {
+		if landRefKind(landed[k].Ref) == refMR {
+			return landed[k].Ref
+		}
 	}
 	// Newest first: comments are oldest first, and notes are older than any
 	// comment only by convention, so they come last.
@@ -190,7 +212,7 @@ func pickBranch(branches []workBranch, id, here string) string {
 		}
 		rank := 2
 		switch {
-		case strings.HasSuffix(b.where, "(last fetch)"):
+		case strings.Contains(b.where, " (last fetch"): // deletedThere too
 			rank = 1
 		case strings.HasPrefix(b.where, "remote "):
 			rank = 0

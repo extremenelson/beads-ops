@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/bdx"
@@ -41,8 +40,10 @@ func (e *Env) pushEvent(tries int, err error) {
 // event with outcome failed and recorded for status and doctor: the claim
 // goes on without it, and since it does not push, no later step of the
 // claim would show the failure. cmd names the command in the event. record
-// false logs the event only, for claim --force under the lock, which fails
-// rather than carry on without its pull, so there is no claim to check.
+// false logs the event only: for claim --force under the lock, which fails
+// rather than carry on without its pull, so there is no claim to check, and
+// for a plain claim's or claim --resume's pre-check (pullIfStuck), whose
+// pull after the ref records a failure if that one fails too.
 func (e *Env) claimPull(ctx context.Context, cmd, id string, record bool) error {
 	start := e.now()
 	_, err := e.doltPull(ctx)
@@ -127,7 +128,7 @@ func DescribePullFailure(f *runstate.LedgerPullFailure) string {
 		by = "bops " + f.Command + "'s ledger pull"
 	}
 	if f.Bead != "" {
-		by += " for " + f.Bead
+		by += " for " + lock.ShowID(f.Bead)
 	}
 	return fmt.Sprintf("%s at %s failed (%s)", by, f.At.UTC().Format(time.RFC3339), f.Detail)
 }
@@ -151,7 +152,7 @@ func (e *Env) pullFailureReport(warnings *[]string) *PullFailureReport {
 	if f == nil {
 		return nil
 	}
-	*warnings = append(*warnings, "ledger not pulled: "+DescribePullFailure(f)+"; next: "+pullFailureNext)
+	*warnings = append(*warnings, "ledger not pulled: "+lock.Scrub(DescribePullFailure(f))+"; next: "+pullFailureNext)
 	return &PullFailureReport{LedgerPullFailure: *f, Next: pullFailureNext}
 }
 
@@ -247,7 +248,7 @@ func ReadLedgerPublish(ctx context.Context, bd bdx.Runner, lockURL string) (*Led
 		}
 		r := LedgerRemote{Name: peer.Status.Peer, Ahead: peer.Status.LocalAhead, Behind: peer.Status.LocalBehind, Fetched: peer.Reachable}
 		if !peer.Reachable {
-			r.FetchError = lock.Scrub(firstLine(strings.TrimSpace(peer.ReachError))) // bd runs on with credential hints
+			r.FetchError = firstLine(lock.Scrub(peer.ReachError)) // bd runs on with credential hints; scrubbed first, as git trace lines can lead
 		}
 		p.Remotes = append(p.Remotes, r)
 	}

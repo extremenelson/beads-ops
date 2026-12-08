@@ -1,6 +1,7 @@
 package intent_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/intent"
+	"github.com/extremenelson/beads-ops/bops/internal/lock"
 )
 
 // A forced claim returns where the last attempt stopped: its holder, the
@@ -126,6 +128,65 @@ func TestForceKeepsTheClaimWhenBranchesOrLandedCannotBeRead(t *testing.T) {
 			t.Errorf("no %q in %v", want, out.Warnings)
 		}
 	}
+}
+
+// One remote's listing that fails is a warning naming it, and the other
+// listings still give the branch: with origin unreachable and the lock
+// remote answering, the lock remote's branch is returned; with every remote
+// unreachable, a branch as of the last fetch is.
+func TestForceKeepsTheBranchesItCouldList(t *testing.T) {
+	for _, c := range []struct {
+		name, fail, want string
+	}{
+		{"origin down", "origin", "work/x-1"},
+		{"all remotes down", "", "fork/x-1"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, b, _, bd := pair(t, "x-1")
+			remote := git(t, b.dir, "remote", "get-url", "origin")
+			git(t, b.dir, "remote", "add", "locks", remote)
+			b.env.Lock.Remote = "locks"
+			tree := git(t, b.dir, "hash-object", "-w", "-t", "tree", "--stdin")
+			commit := git(t, b.dir, "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit-tree", tree, "-m", "wip")
+			git(t, b.dir, "push", "-q", "locks", commit+":refs/heads/work/x-1")
+			git(t, b.dir, "update-ref", "refs/remotes/fork/fork/x-1", commit)
+			n := bd.beads["x-1"]
+			n.Assignee, n.Status = "raw-user", "in_progress"
+			n.Updated = time.Now().UTC().Add(-3 * time.Hour)
+			b.env.Lock.Git = &remoteHeadsFail{Git: b.env.Lock.Git, remote: c.fail}
+
+			out := mustForce(t, b, "x-1")
+			if p := out.Previous; p == nil || p.Branch != c.want {
+				t.Fatalf("previous = %+v, warnings = %v", p, out.Warnings)
+			}
+			var bw []string
+			for _, w := range out.Warnings {
+				if strings.Contains(w, "branches not read") {
+					bw = append(bw, w)
+				}
+			}
+			if len(bw) != 1 || !strings.HasPrefix(bw[0], "previous attempt: some branches not read: ") || !strings.Contains(bw[0], "ls-remote --heads origin") {
+				t.Errorf("want one branch warning naming origin, got %v", out.Warnings)
+			}
+			if c.fail == "origin" && slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.Contains(w, "ls-remote --heads locks") }) {
+				t.Errorf("the lock remote answered, yet warnings = %v", out.Warnings)
+			}
+		})
+	}
+}
+
+// remoteHeadsFail fails ls-remote --heads on one remote, or on every remote
+// when remote is empty.
+type remoteHeadsFail struct {
+	lock.Git
+	remote string
+}
+
+func (g *remoteHeadsFail) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
+	if len(c.Args) == 3 && c.Args[0] == "ls-remote" && c.Args[1] == "--heads" && (g.remote == "" || c.Args[2] == g.remote) {
+		return lock.Output{Stderr: "fatal: unable to access remote"}, errors.New("exit status 128")
+	}
+	return g.Git.Run(ctx, c)
 }
 
 // The taker's own fresh branch, made before the takeover, is not the old

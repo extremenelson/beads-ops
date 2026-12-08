@@ -19,8 +19,11 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/extremenelson/beads-ops/bops/internal/runstate"
 )
@@ -51,6 +54,7 @@ const (
 	CodeBadMessage      = "bad_message"
 	CodeUnreachable     = "unreachable"
 	CodeAuth            = "git_auth"
+	CodeForgeRefused    = "forge_refused" // the forge named a reason no retry or credential fixes: a disabled or archived repository, an IP allow list
 	CodeLockUnsupported = "lock_unsupported"
 	CodeContention      = "ref_contention"
 	CodeJournal         = "state_write_failed"
@@ -69,6 +73,12 @@ type Error struct {
 	Code string
 	SHA  string
 	Err  error
+	// forgeReason marks an unreachable or forge_refused error the forge
+	// explained with a reason no credential fixes, so doctor can say what to do.
+	forgeReason bool
+	// retryAfter is, on unreachable, the seconds the remote named to wait
+	// before a retry (waitNamed); 0 when it named none.
+	retryAfter int
 }
 
 func (e *Error) Error() string {
@@ -89,13 +99,24 @@ func CodeOf(err error) string {
 	return ""
 }
 
+// RetryAfterOf returns the seconds err's remote named to wait before a
+// retry, or 0 if it named none or err is not unreachable.
+func RetryAfterOf(err error) int {
+	var e *Error
+	if errors.As(err, &e) && e.Code == CodeUnreachable {
+		return e.retryAfter
+	}
+	return 0
+}
+
 // Journal records hold state around ref writes. runstate.Store implements it.
 type Journal interface {
 	Intend(id, sha string) error
 	Confirm(id, sha string) error
 	Abandon(id string) error
-	IntendDelete(id string) error
+	IntendDelete(id, sha string) error
 	Drop(id string) error
+	DropAt(id, sha string) error
 	Entry(id string) (runstate.Entry, bool)
 }
 
@@ -116,6 +137,17 @@ func (l *Lock) remote() string {
 		return l.Remote
 	}
 	return DefaultRemote
+}
+
+// RemoteDown reports whether code is the remote failing every request
+// (unreachable, git_auth or forge_refused), so a caller tries no further bead
+// against it.
+func RemoteDown(code string) bool {
+	switch code {
+	case CodeUnreachable, CodeAuth, CodeForgeRefused:
+		return true
+	}
+	return false
 }
 
 // RemoteName is the git remote the lock uses, for messages.
@@ -162,28 +194,110 @@ func isID(id string) bool {
 // whole id's SHA-256 after, so two long ids that share the first showIDMax
 // bytes still show as two ids.
 func ShowID(id string) string {
-	if isID(id) {
-		return id
+	return ShowText(invalidIDKind, id, isID(id), idSafe)
+}
+
+// invalidIDKind is the kind ShowID writes before an invalid id.
+const invalidIDKind = "invalid-id"
+
+// idSafe is the runes ShowID writes as they are in an invalid id. They are
+// all ASCII, so a cut always keeps exactly showIDMax bytes, as IsShownID
+// assumes.
+func idSafe(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-'
+}
+
+// IsShownID reports whether s is in the form ShowID gives an invalid id, so
+// a caller can print it as is rather than escape it again: s decodes to an
+// id ShowID shows as s, or to the first showIDMax bytes of one cut, followed
+// by showIDCut and showIDSumHex lower-case hex digits. The head is checked by
+// running ShowID's own escaping and the cut uses ShowText's constants, so the
+// two cannot drift. A cut id's digest cannot be checked without the whole id,
+// so any digest of the right form is taken; it only tells long ids apart.
+func IsShownID(s string) bool {
+	rest, ok := strings.CutPrefix(s, invalidIDKind+":")
+	const sumLen = len(showIDCut) + showIDSumHex
+	if !ok || len(rest) > len(`\xff`)*showIDMax+sumLen { // longer than any ShowID output
+		return false
+	}
+	if id, ok := unshowID(rest); ok && ShowID(id) == s {
+		return true
+	}
+	if len(rest) < sumLen || !strings.HasPrefix(rest[len(rest)-sumLen:], showIDCut) {
+		return false
+	}
+	head, sum := rest[:len(rest)-sumLen], rest[len(rest)-showIDSumHex:]
+	if strings.Trim(sum, "0123456789abcdef") != "" {
+		return false
+	}
+	id, ok := unshowID(head)
+	return ok && len(id) == showIDMax && ShowText(invalidIDKind, id, false, idSafe) == invalidIDKind+":"+head
+}
+
+// unshowID undoes ShowText's \xNN escapes; ok is false for a backslash that
+// does not start one.
+func unshowID(s string) (string, bool) {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' {
+			b.WriteByte(s[i])
+			continue
+		}
+		if i+4 > len(s) || s[i+1] != 'x' {
+			return "", false
+		}
+		v, err := strconv.ParseUint(s[i+2:i+4], 16, 8)
+		if err != nil {
+			return "", false
+		}
+		b.WriteByte(byte(v))
+		i += 3
+	}
+	return b.String(), true
+}
+
+// ShowText is ref or ledger text of one kind as a terminal shows it, in
+// ShowID's form: s itself when ok, else kind, a colon, and s with every rune
+// safe refuses, and every byte that is not valid UTF-8, written as \xNN per
+// byte, cut past showIDMax bytes as ShowID cuts. safe must refuse the colon,
+// the backslash, whitespace and every character a shell or terminal acts on,
+// so the escaped form is one word no shell expands or splits.
+func ShowText(kind, s string, ok bool, safe func(rune) bool) string {
+	if ok {
+		return s
 	}
 	var b strings.Builder
-	b.WriteString("invalid-id:")
-	for i := 0; i < len(id) && i < showIDMax; i++ {
-		c := id[i]
-		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-' {
-			b.WriteByte(c)
-		} else {
-			fmt.Fprintf(&b, `\x%02x`, c)
+	b.WriteString(kind + ":")
+	for i := 0; i < len(s) && i < showIDMax; {
+		r, n := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && n <= 1 || !safe(r) {
+			fmt.Fprintf(&b, `\x%02x`, s[i])
+			i++
+			continue
 		}
+		if i+n > showIDMax {
+			break // a safe rune is shown whole or not at all
+		}
+		b.WriteString(s[i : i+n])
+		i += n
 	}
-	if len(id) > showIDMax {
-		sum := sha256.Sum256([]byte(id))
-		b.WriteString("...sha256-" + hex.EncodeToString(sum[:16]))
+	if len(s) > showIDMax {
+		sum := sha256.Sum256([]byte(s))
+		b.WriteString(showIDCut + hex.EncodeToString(sum[:showIDSumHex/2]))
 	}
 	return b.String()
 }
 
-// showIDMax is how many bytes of an invalid id ShowID shows.
+// showIDMax is how many bytes of an invalid id ShowID, or of any text
+// ShowText escapes, shows.
 const showIDMax = 128
+
+// showIDCut, then showIDSumHex hex digits of the whole text's SHA-256, follow
+// the first showIDMax bytes of text ShowText cuts.
+const (
+	showIDCut    = "...sha256-"
+	showIDSumHex = 32
+)
 
 // Acquire creates the ref, succeeding only if it does not exist.
 func (l *Lock) Acquire(ctx context.Context, id string) (*Result, error) {
@@ -231,6 +345,9 @@ func (l *Lock) Replace(ctx context.Context, id, expected, state string) (*Result
 		if err := l.Journal.Abandon(id); err != nil {
 			return nil, &Error{Code: CodeJournal, Err: err}
 		}
+		if hookRejected(out.Stdout) && forgeRefused(out.Stderr) {
+			return nil, l.failure(out, pushErr) // the forge's reason, not its ref rules
+		}
 		return nil, &Error{Code: CodeLockUnsupported, Err: fmt.Errorf("the remote refused %s: %s", ref, Scrub(out.Stdout))}
 	}
 }
@@ -254,7 +371,7 @@ func (l *Lock) won(ctx context.Context, id, sha, expected string, gen int, genOK
 		res.Warnings = append(res.Warnings, "claim generation not recorded: the replaced claim's commit could not be read here as a claim, or is at the largest generation")
 	}
 	if _, err := l.Git.Run(ctx, Cmd{Args: []string{"update-ref", seenRoot + id, sha}}); err != nil {
-		res.Warnings = append(res.Warnings, "local seen copy not updated: "+err.Error())
+		res.Warnings = append(res.Warnings, "local seen copy not updated: "+Scrub(err.Error()))
 	}
 	return res, nil
 }
@@ -263,10 +380,16 @@ func (l *Lock) lost(ctx context.Context, id string) (*Result, error) {
 	if err := l.Journal.Abandon(id); err != nil {
 		return nil, &Error{Code: CodeJournal, Err: err}
 	}
+	return l.lostTo(ctx, id)
+}
+
+// lostTo is Lost with the ref's holder, if it can be read. It writes no
+// journal entry.
+func (l *Lock) lostTo(ctx context.Context, id string) (*Result, error) {
 	res := &Result{Outcome: Lost}
 	ref, err := l.Read(ctx, id)
 	if err != nil {
-		res.Warnings = append(res.Warnings, "could not read the holder: "+err.Error())
+		res.Warnings = append(res.Warnings, "could not read the holder: "+Scrub(err.Error()))
 		return res, nil
 	}
 	res.Holder = ref
@@ -274,12 +397,22 @@ func (l *Lock) lost(ctx context.Context, id string) (*Result, error) {
 }
 
 // Delete removes the ref, succeeding only if it is still at expected. An
-// error leaves delete_pending set, so sync can finish it.
+// error leaves delete_pending set on the hold confirmed at expected, so sync
+// can finish it. Gone and Lost (the ref is at another sha) drop only the
+// holds at expected (DropAt), and Lost abandons nothing, as Delete intends
+// no write: a hold of the sha that beat the lease, or a write in flight, is
+// another run's claim, which the per-bead file lock does not always keep
+// from landing meanwhile.
 func (l *Lock) Delete(ctx context.Context, id, expected string) (*Result, error) {
 	if err := ValidateID(id); err != nil {
 		return nil, err
 	}
-	if err := l.Journal.IntendDelete(id); err != nil {
+	if expected == "" {
+		// A lease on no value would refuse any ref and then drop every
+		// run's hold of the bead as lost.
+		return nil, &Error{Code: CodeBadID, Err: errors.New("a ref delete needs the value the ref is leased on")}
+	}
+	if err := l.Journal.IntendDelete(id, expected); err != nil {
 		return nil, &Error{Code: CodeJournal, Err: err}
 	}
 	st, out, pushErr := l.push(ctx, claimsRoot+id, "", expected)
@@ -291,21 +424,94 @@ func (l *Lock) Delete(ctx context.Context, id, expected string) (*Result, error)
 		case found && live == expected:
 			return nil, l.failure(out, pushErr)
 		case found:
-			if err := l.Journal.Drop(id); err != nil {
+			if err := l.Journal.DropAt(id, expected); err != nil {
 				return nil, &Error{Code: CodeJournal, Err: err}
 			}
-			return l.lost(ctx, id)
+			return l.lostTo(ctx, id)
 		}
 	}
-	if err := l.Journal.Drop(id); err != nil {
+	if err := l.Journal.DropAt(id, expected); err != nil {
 		return nil, &Error{Code: CodeJournal, Err: err}
 	}
 	res := &Result{Outcome: Gone}
 	if _, err := l.Git.Run(ctx, Cmd{Args: []string{"update-ref", "-d", seenRoot + id}}); err != nil {
-		res.Warnings = append(res.Warnings, "local seen copy not removed: "+err.Error())
+		res.Warnings = append(res.Warnings, "local seen copy not removed: "+Scrub(err.Error()))
 	}
 	return res, nil
 }
+
+// DeleteInvalid removes the claim ref named name, a name ValidateID refuses
+// (git allows ; $ ` | ( ) ' in ref names), succeeding only if it is still at
+// expected: a full object name, as Seen read it. It is the only lock call
+// that takes such a name, and only from a ref name Seen listed. The name
+// reaches git as part of one argument, never through a shell, and no hold
+// or journal entry is written: no bops run holds such a ref. Outcome Gone
+// when it is deleted, or already gone from the remote; Lost when the lease
+// refused it as the remote's ref is at another sha; a push a server hook or rule refused, or
+// one with no answer, is an error naming git's reason.
+func (l *Lock) DeleteInvalid(ctx context.Context, name, expected string) (*Result, error) {
+	if isID(name) {
+		return nil, &Error{Code: CodeBadID, Err: fmt.Errorf("%s is a valid bead id: its ref is not one DeleteInvalid deletes", name)}
+	}
+	if !fullSHA.MatchString(expected) {
+		return nil, &Error{Code: CodeBadID, Err: fmt.Errorf("%s is not a full object name", ShowID(expected))}
+	}
+	ref := claimsRoot + name
+	st, out, pushErr := l.push(ctx, ref, "", expected)
+	refused := func(out Output, err error) error {
+		if err == nil {
+			err = errors.New("the remote refused the delete")
+		}
+		// git and a forge's hook quote the ref, whose name is text anyone
+		// with push access sets: it is shown as ShowID shows it, and the
+		// porcelain status line, where git puts a hook's or rule's reason,
+		// is kept with the rest.
+		out.Stderr = strings.TrimSpace(out.Stderr + "\n" + porcelainLine(out.Stdout, ref))
+		out.Stderr = strings.ReplaceAll(out.Stderr, name, ShowID(name)) // one pass: the ref holds the name
+		return l.failure(out, err)
+	}
+	switch {
+	case st == rejected && !hookRejected(out.Stdout):
+		// The lease failed: moved (Lost), already deleted by someone else,
+		// which is what was asked for (Gone), or still at expected, which
+		// no lease explains (git's reason).
+		ls, err := l.Git.Run(ctx, Cmd{Args: []string{"ls-remote", l.remote(), ref}})
+		if err != nil {
+			return nil, refused(ls, err)
+		}
+		for _, line := range strings.Split(ls.Stdout, "\n") {
+			if sha, r, ok := strings.Cut(line, "\t"); ok && r == ref {
+				if sha == expected {
+					return nil, refused(out, pushErr)
+				}
+				return &Result{Outcome: Lost}, nil
+			}
+		}
+	case st != pushed: // no status, or a hook or protected-ref rule refused it: git's reason, not a lost lease
+		return nil, refused(out, pushErr)
+	}
+	res := &Result{Outcome: Gone}
+	if _, err := l.Git.Run(ctx, Cmd{Args: []string{"update-ref", "-d", seenRoot + name}}); err != nil {
+		res.Warnings = append(res.Warnings, "local seen copy not removed: "+Scrub(err.Error()))
+	}
+	return res, nil
+}
+
+// porcelainLine is git's --porcelain status line for ref, or "".
+func porcelainLine(stdout, ref string) string {
+	for _, line := range strings.Split(stdout, "\n") {
+		if f := strings.Split(line, "\t"); len(f) >= 3 && strings.HasSuffix(f[1], ":"+ref) {
+			return line
+		}
+	}
+	return ""
+}
+
+// fullSHA is a full object name: SHA-1 or SHA-256, lowercase hex.
+var fullSHA = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
+
+// FullSHA reports whether s is a full object name in lowercase hex.
+func FullSHA(s string) bool { return fullSHA.MatchString(s) }
 
 // BusyError is what a command reports when another bops process on this
 // machine is working on the same bead: ref_contention, to retry when it ends.
@@ -375,6 +581,22 @@ func (l *Lock) Live(ctx context.Context, id string) (sha string, found bool, err
 		}
 	}
 	return "", false, nil
+}
+
+// LocalState is the state a claim commit this clone has records, read from
+// the local object store with no network; "" when sha is empty, not here, or
+// not a readable claim. It is a hint for which refs are worth reading, never
+// an ownership decision: the ref on the remote decides that.
+func (l *Lock) LocalState(ctx context.Context, sha string) string {
+	if sha == "" || strings.HasPrefix(sha, "-") {
+		return ""
+	}
+	out, err := l.Git.Run(ctx, Cmd{Args: []string{"cat-file", "commit", sha}})
+	if err != nil {
+		return ""
+	}
+	_, body, _ := strings.Cut(out.Stdout, "\n\n")
+	return ParseMessage(body).State
 }
 
 // Read fetches the ref from the remote and returns it, or nil if it is absent.
@@ -519,33 +741,476 @@ func parsePorcelain(stdout, ref string) pushStatus {
 	return noStatus
 }
 
-// authSigns are matched in lower-cased stderr, which also carries the remote's
-// URL or path, so each sign must be git's or a forge's wording, never a bare
-// fragment: a lone "403" matched any path or URL containing those digits.
+// authSigns are git's and curl's own wording, matched in a lower-cased stderr
+// line that git wrote (gitsOwn), outside its quotes: git quotes the remote's
+// URL or path, which may hold any text, so a sign must be that wording, never
+// a bare fragment (a lone "403" matched any path containing those digits).
+// Exec runs git with LC_ALL=C, so the wording is not translated.
 var authSigns = []string{
 	"authentication failed",
 	"could not read username",
 	"could not read password",
-	"permission denied (publickey",
 	"terminal prompts disabled",
-	"invalid username or token",
-	"returned error: 403", // curl, through git: "The requested URL returned error: 403"
-	"http 403",            // git: "error: RPC failed; HTTP 403 curl 22 ..."
-	"http code = 403",     // git before 2.11: "error: RPC failed; result=22, HTTP code = 403"
+	"returned error: 401", // curl, through git: "The requested URL returned error: 401"
+	"http 401",            // git: "error: RPC failed; HTTP 401 curl 22 ..."
+	"http code = 401",     // git before 2.11: "error: RPC failed; result=22, HTTP code = 401"
 }
 
-// failure classifies a remote git call that did not reach a decision.
-func (l *Lock) failure(out Output, err error) error {
-	stderr := strings.ToLower(out.Stderr)
-	for _, sign := range authSigns {
-		if strings.Contains(stderr, sign) {
-			return &Error{Code: CodeAuth, Err: fmt.Errorf("git could not authenticate to %s: %s; check credentials with `git ls-remote %s`", l.remote(), Scrub(out.Stderr), l.remote())}
+// forbiddenSigns are git's HTTP 403 wording. A forge also answers 403 for
+// reasons no credential fixes, which it names in the body git prints as
+// remote: lines (forgeRefusal); a 403 without one stays an auth failure.
+var forbiddenSigns = []string{
+	"returned error: 403",
+	"http 403",
+	"http code = 403",
+}
+
+// forgeRefusal is a forge naming, in a remote: line, a reason for its 403 that
+// is not the credentials, lower-cased. GitHub's "Repository '<o/r>' is
+// disabled" must open the line; every other reason may appear anywhere in it.
+// Git prints a body as remote: lines over HTTP only, so this reads HTTPS
+// refusals, and on any transport the remote: lines of a push a server hook
+// rejected (hookRejected); over ssh a forge refuses before git starts, on a
+// line it writes itself with no 403 sign to excuse (sshRefusal), bare
+// (GitHub) or with a "remote: " prefix that is gitlab-shell's own text, not
+// git's sideband:
+//   - GitHub, as git shows it: "Access to this repository has been disabled
+//     by GitHub staff.", "Repository 'o/r' is disabled. Please ask the owner
+//     to check their account.", "This repository was archived so it is
+//     read-only.", "The repository owner has an IP allow list enabled, and
+//     <ip> is not permitted to access this repository."
+//   - GitHub's API says "... organization has an IP allow list enabled ...",
+//     and documents that an exceeded primary or secondary rate limit may be a
+//     403 whose message says so.
+//   - GitLab's git access errors (lib/gitlab/git_access.rb, ee/): "You can't
+//     push code to an archived project.", "You can't push code to a read-only
+//     GitLab instance.", "The repository is temporarily read-only. Please try
+//     again later.", "Git push is not allowed because this GitLab instance is
+//     currently in (read-only) maintenance mode."
+//
+// GitLab's rate limit is a 429 ("Retry later"), which never reads as an auth
+// failure; its IP restriction is a 404 whose body is a forgeDenial.
+var forgeRefusal = regexp.MustCompile(`^remote:\s*` + forgeReasonText)
+
+// forgeReasonText is forgeRefusal's wording after the remote: prefix.
+const forgeReasonText = `(?:error:\s*)?(?:repository \S+ is disabled\b|.*(?:access to this repository has been disabled|this repository was archived so it is read-only|has an ip allow list enabled|rate limit exceeded|exceeded a secondary rate limit|can't push code to an archived project|can't push code to a read-only gitlab instance|repository is temporarily read-only|currently in \(read-only\) maintenance mode))`
+
+// sshRefusal is a forge's reason on a line a server wrote over ssh. GitHub
+// writes it bare, "ERROR: This repository was archived so it is read-only.",
+// and a bare line may also be a ProxyCommand's or tunnel's own (under ssh's
+// LogLevel QUIET nothing of ssh's comes between), so a bare line must open
+// with one of GitHub's lasting reasons. gitlab-shell (since 10.3) writes
+// "remote: You can't push code to an archived project." between "remote:"
+// lines and a "remote: ====" rule, so a remote: line takes forgeRefusal's
+// wording. Neither carries a 403 or a [remote rejected], so it counts only
+// where sshReasons finds it.
+var sshRefusal = regexp.MustCompile(`^(?:remote:\s*` + forgeReasonText + `|(?:error:\s*)?(?:repository \S+ is disabled\b|access to this repository has been disabled|this repository was archived so it is read-only|the repository owner has an ip allow list enabled))`)
+
+// forgePassing is the part of forgeRefusal that clears by itself, lower-cased:
+// a rate limit, a maintenance window, a temporarily read-only repository, or a
+// read-only GitLab instance (a database failover or upgrade, or a Geo
+// secondary, says so too). Every other reason (disabled, archived, an IP allow
+// list) lasts until a person acts, so it is forge_refused, never retried.
+var forgePassing = regexp.MustCompile(`rate limit|temporarily read-only|maintenance mode|read-only gitlab instance`)
+
+// forgeDenial is a forge refusing the user, at the start of a lower-cased line
+// that git did not write (gitsOwn), or of an ERR packet's text. The server writes every remote: line, and
+// over ssh it writes lines with no prefix at all, so only these count there,
+// never a sign somewhere inside one, and never a fragment of a path git
+// quoted that a newline split (messages):
+//   - GitHub over ssh: "ERROR: Permission to o/r.git denied to u."; over https
+//     "remote: Invalid username or token. ..."
+//   - GitLab: "remote: ERROR: You are not allowed to push code to this
+//     project." (gitlab.com over ssh), and from its pre-receive hook, over
+//     ssh and https, "remote: GitLab: You are not allowed to push code to
+//     protected branches on this project." or "... to force push code to a
+//     protected branch ...". A project the user may not see is "The project
+//     you were looking for could not be found or you don't have permission
+//     to view it.", whatever the reason: no access, an IP restriction, or no
+//     such project (lib/gitlab/git_access.rb, checks/branch_check.rb).
+//   - gitolite: "FATAL: W any o/r u DENIED by fallthru" before git starts,
+//     and from its update hook "remote: FATAL: W refs/x o/r u DENIED by
+//     <rule>"; the access is R, W, +, C, D or M.
+var forgeDenial = regexp.MustCompile(`^(?:remote:\s*)?(?:(?:error|gitlab|fatal):\s*)?(?:permission to \S+ denied to |invalid username or token|you are not allowed to (?:force )?push code|the project you were looking for could not be found or you don't have permission|[rwcdm+]+ \S+ \S+ \S+ denied by )`)
+
+// sshDenial is ssh refusing the key, which it writes as its own line: "u@h:
+// Permission denied (publickey)." (older OpenSSH wrote no "u@h: "), listing
+// the server's methods in its order, so publickey need not come first.
+var sshDenial = regexp.MustCompile(`^(?:\S+@\S+: )?permission denied \([^)]*\bpublickey`)
+
+// gitsOwn reports whether a stderr line is git's own message, which opens with
+// a lower-case "fatal:" or "error:". A server writes its ssh banner, and any
+// line before git starts, with no remote: prefix, and gitolite's "FATAL:" and
+// GitHub's "ERROR:" are upper case; a banner that copies git's prefix as well
+// is not told apart.
+func gitsOwn(line string) bool {
+	return strings.HasPrefix(line, "fatal:") || strings.HasPrefix(line, "error:")
+}
+
+// controlSeq is a terminal control sequence, which a server can put in the
+// lines git relays. Git colours a remote: line's opening "error" when
+// color.remote (or color.ui) is always, which Exec turns off, and passes a
+// colour a server sent through the sideband unmasked, so
+// "remote: \x1b[1;31mERROR\x1b[m: ..."; with sideband.allowControlCharacters
+// it passes every sequence unmasked. In order:
+//   - CSI: ESC [ or U+009B, parameters, intermediates, a final byte;
+//   - a string sequence (OSC, DCS, SOS, PM, APC): ESC ] P X ^ _ or its C1
+//     rune, up to BEL or ST (ESC \, U+009C) on its line; one with neither
+//     loses only its opening (as another ESC sequence, or a C1 rune Scrub
+//     writes as ?), so it cannot drop text bops wrote after it;
+//   - any other ESC sequence, such as ESC c (reset) or ESC ( B.
+var controlSeq = regexp.MustCompile(`(?:\x1b\[|\x{9b})[0-?]*[ -/]*[@-~]` +
+	`|(?:\x1b[\]PX^_]|[\x{90}\x{98}\x{9d}\x{9e}\x{9f}])[^\x07\x1b\x{9c}\r\n]*(?:\x07|\x1b\\|\x{9c})` +
+	`|\x1b[ -/]*[0-~]`)
+
+// maskedSeq is a CSI or OSC as git writes a server's control characters by
+// default, ESC as ^[ and BEL as ^G: "^[[2K", "^[]8;;url^[\" (an OSC only
+// with its terminator, so one cut short cannot drop the rest of a line). It is
+// text a terminal does not act on, so Scrub leaves it; the classifier drops it
+// so the words around it match. A literal "^[[" or "^[]" in git's own text may
+// lose a few characters there, which only matching sees.
+var maskedSeq = regexp.MustCompile(`\^\[\[[0-?]*[ -/]*[@-~]` +
+	`|\^\[\][0-9]+;(?:[^^\r\n]|\^[^G\[\r\n])*(?:\^G|\^\[\\)`)
+
+// remoteError opens git's line for an ERR packet, "fatal: remote error: <text>",
+// whose text the server wrote.
+const remoteError = "fatal: remote error:"
+
+// bareURL opens a line on which git writes the remote's URL unquoted, a URL
+// holding a newline (which git then refuses) among them.
+var bareURL = []string{
+	"warning: url contains a newline in its path component:",
+	"fatal: credential url cannot be parsed:",
+}
+
+// stderrLines splits stderr into trimmed lines, without control sequences.
+func stderrLines(stderr string) []string {
+	lines := strings.FieldsFunc(maskedSeq.ReplaceAllString(controlSeq.ReplaceAllString(stderr, ""), ""), func(r rune) bool { return r == '\n' || r == '\r' })
+	for i := range lines {
+		lines[i] = strings.TrimSpace(lines[i])
+	}
+	return lines
+}
+
+// stderrLine is one line of stderr, lower-cased, and whether it is git's own
+// text (gitsOwn), which has its quoted URL or path emptied. The text of an ERR
+// packet, after git's "fatal: remote error:", is the server's, so not own.
+type stderrLine struct {
+	text string
+	own  bool
+}
+
+// messages reads stderr as git's lines and the server's, dropping the text of
+// a URL or path git wrote, which may hold any text, a newline among it. Git
+// quotes it from an opening quote (openingQuote) to a closing one
+// (closingQuote), or else its line's last quote; when its line has no other
+// quote, a newline split the path,
+// and every later line up to the closing quote is the path, whatever it opens
+// with ("remote: "). After a line naming the URL unquoted (bareURL), every line
+// up to git's next is the URL. A server's line is read whatever its quotes.
+// Git's tracing (GIT_TRACE, GIT_TRACE_PACKET, GIT_TRACE_CURL, and GIT_TRACE2's
+// normal, brief, perf and event forms) is neither git's message nor the
+// server's, so its lines, and the continuation lines of a traced error
+// (trace2Echo), are dropped as Scrub drops them (untraced), and the lines
+// around them read as they do untraced. Only a server's line is cut where
+// tracing starts mid-line: on git's own line, or a line of a path a newline
+// split, the match may sit inside git's quoted URL or path, and a cut there
+// would leave the quote open.
+func messages(stderr string) []stderrLine {
+	var out []stderrLine
+	inPath, inURL := false, false // inside a quoted path, or an unquoted URL, a newline split
+	lines := stderrLines(stderr)
+	echo := trace2Echo(lines)
+	for i, raw := range lines {
+		if echo[i] {
+			continue
 		}
+		if !inPath { // a line inside git's quoted path is the path's, whatever it holds
+			cut, ok := untraced(raw)
+			if !ok {
+				continue
+			}
+			if !gitsOwn(raw) {
+				raw = strings.TrimSpace(cut)
+			}
+		}
+		line := strings.ToLower(raw)
+		if inPath {
+			last := closingQuote(line, 0)
+			if inPath = last < 0; !inPath {
+				out = append(out, stderrLine{text: line[last+1:], own: true}) // git's text after the path
+			}
+			continue
+		}
+		own := gitsOwn(raw)
+		if inURL && !own && !strings.HasPrefix(line, "warning:") {
+			continue
+		}
+		inURL = false
+		for _, prefix := range bareURL {
+			if strings.HasPrefix(line, prefix) {
+				line, inURL = prefix, true // git's text before the URL
+			}
+		}
+		if own && strings.HasPrefix(line, remoteError) {
+			// An ERR packet: git's prefix, then the server's text.
+			line, own = strings.TrimSpace(line[len(remoteError):]), false
+		}
+		if first := openingQuote(line); own && first >= 0 {
+			last := closingQuote(line, first+1)
+			if last < 0 && strings.LastIndexByte(line, '\'') > first {
+				last = strings.LastIndexByte(line, '\'') // closed before other text ("(got 'u@h.(none)')")
+			}
+			if last >= 0 {
+				line = line[:first] + "''" + line[last+1:]
+			} else {
+				line, inPath = line[:first], true // git's text before the path
+			}
+		}
+		if own || !inURL {
+			out = append(out, stderrLine{text: line, own: own})
+		}
+	}
+	return out
+}
+
+// openingQuote returns the index of line's first quote that can open git's
+// quote, which a space or the line's start precedes ("for '<url>'", "fatal:
+// '<path>'"); -1 if none. A quote inside a word ("couldn't") cannot.
+func openingQuote(line string) int {
+	for i := 0; i < len(line); i++ {
+		if line[i] == '\'' && (i == 0 || line[i-1] == ' ') {
+			return i
+		}
+	}
+	return -1
+}
+
+// closingQuote returns the index of line's last quote, at or after from, that
+// can close git's quote, which a space, a colon or the line's end follows
+// ("'<path>' does not appear", "'<url>': ..."); -1 if none. A quote inside a
+// word ("o'neil", "it's") cannot.
+func closingQuote(line string, from int) int {
+	for i := len(line) - 1; i >= from; i-- {
+		if line[i] == '\'' && (i == len(line)-1 || line[i+1] == ' ' || line[i+1] == ':') {
+			return i
+		}
+	}
+	return -1
+}
+
+// forgeRefused reports whether a remote: line in stderr names a reason for a
+// refusal that no credential fixes.
+func forgeRefused(stderr string) bool {
+	named, _ := forgeReasons(stderr)
+	return named
+}
+
+// forgeReasons reports whether a remote: line in stderr names a reason for a
+// refusal that no credential fixes, and whether one of those reasons lasts
+// until a person acts (not forgePassing).
+func forgeReasons(stderr string) (named, lasting bool) {
+	for _, line := range messages(stderr) {
+		if !line.own && forgeRefusal.MatchString(line.text) {
+			named = true
+			lasting = lasting || !forgePassing.MatchString(line.text)
+		}
+	}
+	return named, lasting
+}
+
+// sshReasons reports whether stderr holds a forge's refusal written over ssh
+// (sshRefusal), and whether one of its reasons lasts (not forgePassing). A
+// line counts only when the next one past the server's blank or ruled lines
+// (and git's tracing, which messages drops) is git's "fatal: Could not read
+// from remote repository." (sshHungUp), which git writes when an ssh (or
+// git://) server hung up before git started, never over HTTP. An ssh banner
+// may hold the same wording, but OpenSSH shows a banner only at LogLevel INFO
+// or more verbose and reports a connection it lost at ERROR ("Connection
+// closed by <host> port 22"), so after a banner comes more banner, ssh's own
+// line, or the server's real answer, never git's line straight away. A server
+// that says nothing after a banner (a forced command that exits silently), an
+// ssh client other than OpenSSH, or a server that writes git's line itself is
+// not told apart.
+func sshReasons(stderr string) (named, lasting bool) {
+	lines := messages(stderr)
+	for i, line := range lines {
+		if line.own || !sshRefusal.MatchString(line.text) {
+			continue
+		}
+		next := i + 1
+		for next < len(lines) && !lines[next].own && (ruled(lines[next].text) || sshVerbose.MatchString(lines[next].text)) {
+			next++
+		}
+		if next < len(lines) && lines[next].own && lines[next].text == sshHungUp {
+			named = true
+			lasting = lasting || !forgePassing.MatchString(line.text)
+		}
+	}
+	return named, lasting
+}
+
+// sshHungUp is git's line, lower-cased, for a server that hung up before git
+// started (connect.c).
+const sshHungUp = "fatal: could not read from remote repository."
+
+// sshVerbose is a line OpenSSH writes as the session ends at LogLevel
+// VERBOSE or DEBUG, lower-cased, which may come between the server's last
+// line and git's: "Transferred: sent 2164, received 2328 bytes, in 0.2
+// seconds", "Bytes per second: ...", and the debug lines for the channel's
+// exit ("debug1: client_input_channel_req: channel 0 rtype exit-status reply
+// 0", "debug1: channel 0: free: client-session, nchannels 1", "debug1: fd 0
+// clearing O_NONBLOCK", "debug1: Exit status 1"). Its "Connection closed by"
+// is none of these, and nor is any debug line from before the session.
+var sshVerbose = regexp.MustCompile(`^(?:transferred: sent |bytes per second: |debug\d: (?:client_input_channel_req: |channel \d+: |fd \d+ clearing |exit status ))`)
+
+// ruled reports whether a server's line holds no word, as gitlab-shell's
+// "remote:" and "remote: ====" lines around its message do.
+func ruled(text string) bool {
+	return strings.IndexFunc(strings.TrimPrefix(text, "remote:"), func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r)
+	}) < 0
+}
+
+// hookRejected reports whether a push's porcelain output has a ref the
+// server's hooks rejected ("!", "[remote rejected]"), so its remote: lines
+// are the server's reason for that push.
+func hookRejected(stdout string) bool {
+	for _, line := range strings.Split(stdout, "\n") {
+		if strings.HasPrefix(line, "!\t") && strings.Contains(line, "\t[remote rejected]") {
+			return true
+		}
+	}
+	return false
+}
+
+// authFailed reports whether stderr says the remote refused the credentials.
+// Git's HTTP 403 counts unless the forge named another reason for it, which
+// excused reports.
+func authFailed(stderr string) (auth, excused bool) {
+	named := forgeRefused(stderr)
+	for _, line := range messages(stderr) {
+		if !line.own {
+			// A remote: line, a line the server wrote over ssh, or an ERR packet.
+			if forgeDenial.MatchString(line.text) || sshDenial.MatchString(line.text) {
+				return true, false
+			}
+			continue
+		}
+		for _, sign := range authSigns {
+			if strings.Contains(line.text, sign) {
+				return true, false
+			}
+		}
+		for _, sign := range forbiddenSigns {
+			if strings.Contains(line.text, sign) {
+				if !named {
+					return true, false
+				}
+				excused = true
+			}
+		}
+	}
+	return false, excused
+}
+
+// failure classifies a remote git call that did not reach a decision, or a
+// push a server hook rejected for a forge reason it names (hookRejected).
+func (l *Lock) failure(out Output, err error) error {
+	auth, excused := authFailed(out.Stderr)
+	if auth {
+		return &Error{Code: CodeAuth, Err: fmt.Errorf("git could not authenticate to %s, or it refused this machine access: %s; check credentials with `git ls-remote %s`", l.remote(), Scrub(out.Stderr), l.remote())}
 	}
 	if err == nil {
 		err = errors.New("no status from git")
 	}
-	return &Error{Code: CodeUnreachable, Err: fmt.Errorf("%w: %s", err, Scrub(out.Stderr))}
+	// A hook's rejection names its reason in remote: lines too, with no 403,
+	// and over ssh a forge names it on the line before git's (sshReasons).
+	named, lasting := false, false
+	if excused || hookRejected(out.Stdout) && forgeRefused(out.Stderr) {
+		named, lasting = forgeReasons(out.Stderr)
+	}
+	if sshNamed, sshLasting := sshReasons(out.Stderr); sshNamed {
+		named, lasting = true, lasting || sshLasting
+	}
+	if named {
+		if lasting {
+			return &Error{Code: CodeForgeRefused, forgeReason: true, Err: fmt.Errorf("%s refused the request for a reason other than credentials, which its lines name and which lasts until a person acts, so do not retry (%w): %s", l.remote(), err, Scrub(out.Stderr))}
+		}
+		return &Error{Code: CodeUnreachable, forgeReason: true, retryAfter: waitNamed(out.Stderr, true), Err: fmt.Errorf("%s refused the request for a reason other than credentials, which its lines name (%w): %s", l.remote(), err, Scrub(out.Stderr))}
+	}
+	return &Error{Code: CodeUnreachable, retryAfter: waitNamed(out.Stderr, false), Err: fmt.Errorf("%w: %s", err, Scrub(out.Stderr))}
+}
+
+// Waits a remote names, in seconds. GitHub documents that a client told
+// neither retry-after nor x-ratelimit-reset waits at least one minute after
+// a rate limit; GitLab's rate limits count requests per period, 60 seconds
+// unless an administrator changed it. A Retry-After past maxRetryAfter is cut
+// to it, and the claim's advice doubles the wait for each of its 3 retries
+// only up to it, so a server-named wait stalls an agent at most 45 minutes.
+const (
+	rateLimitWait = 60
+	maxRetryAfter = 900
+)
+
+// traceHeader is a response header line, lower-cased, as git shows it under
+// GIT_TRACE_CURL or GIT_CURL_VERBOSE (captured from git 2.56):
+// "18:16:24.710268 http.c:953 <= Recv header: Retry-After: 42". A status
+// line ("... <= Recv header: HTTP/1.0 429 Too Many Requests") starts each
+// response. Git shows no header otherwise.
+var traceHeader = regexp.MustCompile(`^\d\d:\d\d:\d\d\.\d+\s+http\.c:\d+\s+<= recv header: (?:(http/\S+ \d{3})\b|retry-after:\s*(\d+)$)`)
+
+// httpStatus is git's own text, lower-cased, for an HTTP error status:
+// curl's "The requested URL returned error: 429", "error: RPC failed; HTTP
+// 429 curl 56 ...", or "HTTP code = 429" from a git before 2.11.
+var httpStatus = regexp.MustCompile(`(?:returned error: |rpc failed; http |http code = )(\d{3})\b`)
+
+// waitNamed returns the seconds an unreachable remote named to wait before a
+// retry, or 0. It is the Retry-After of the last response git traced, when
+// git itself reports an HTTP error status. Otherwise it is rateLimitWait when
+// the remote refused with HTTP 429 (GitLab's text/plain body says "Retry
+// later"), or, for a passing forge reason (forgePassing), when that reason
+// names a rate limit. A maintenance window or a temporarily read-only
+// repository names no wait. A server's text cannot open with git's trace
+// prefix over HTTPS, where git prefixes it with "remote:". But over ssh, or
+// after a newline in an ERR packet, it can mimic any line git writes. No
+// header is read from stderr that has an ERR packet (remoteError). Over ssh
+// the cap bounds what a server can ask.
+func waitNamed(stderr string, passing bool) int {
+	lines := messages(stderr)
+	status429, statusSeen := false, false
+	for _, line := range lines {
+		if m := httpStatus.FindStringSubmatch(line.text); line.own && m != nil {
+			statusSeen, status429 = true, status429 || m[1] == "429"
+		}
+	}
+	if statusSeen && !strings.Contains(strings.ToLower(stderr), remoteError) {
+		secs := 0
+		for _, line := range stderrLines(stderr) {
+			switch m := traceHeader.FindStringSubmatch(strings.ToLower(line)); {
+			case m == nil:
+			case m[1] != "":
+				secs = 0 // a new response: an earlier one's header is not its
+			default:
+				secs = maxRetryAfter // more digits than the cap's are past it
+				if len(strings.TrimLeft(m[2], "0")) <= 4 {
+					secs, _ = strconv.Atoi(m[2])
+				}
+			}
+		}
+		if secs > 0 {
+			return min(secs, maxRetryAfter)
+		}
+	}
+	if status429 {
+		return rateLimitWait
+	}
+	for _, line := range lines {
+		if passing && !line.own && (forgeRefusal.MatchString(line.text) || sshRefusal.MatchString(line.text)) && strings.Contains(line.text, "rate limit") {
+			return rateLimitWait
+		}
+	}
+	return 0
 }
 
 // localFailure also separates contention on a local ref from a network fault.
@@ -589,9 +1254,205 @@ func normalizeRemote(u string) string {
 // SameRemote reports whether two URLs name one repository.
 func SameRemote(a, b string) bool { return normalizeRemote(a) == normalizeRemote(b) }
 
-var urlCredentials = regexp.MustCompile(`://[^/@\s]+@`)
+// urlCredentials is a URL's userinfo, up to its last @ before the path, query
+// or fragment, so a password holding a raw @ or quote goes whole.
+var urlCredentials = regexp.MustCompile(`://[^/?#\s]+@`)
 
-// Scrub removes credentials embedded in remote URLs from git's output.
+// queryToken is the value of a URL query parameter that carries a credential
+// (?access_token=..., &X-Amz-Signature=...).
+var queryToken = regexp.MustCompile(`(?i)([?&](?:access_token|refresh_token|id_token|private_token|job_token|oauth_token|token|password|api_?key|client_secret|signature|x-amz-signature|x-amz-credential|x-amz-security-token)=)[^&\s'"#]+`)
+
+// traceCut is where a line of git's tracing starts, as git 2.56 writes it:
+// the time and source of every trace (GIT_TRACE_CURL, GIT_CURL_VERBOSE,
+// GIT_TRACE, GIT_TRACE_PACKET, GIT_TRACE2 and the rest), "18:58:47.445349
+// http.c:953              <= Recv header: Set-Cookie: ...", or, under
+// GIT_TRACE_BARE, a curl line's opening ("== Info: ", "=> Send header: ",
+// "<= Recv data, 12 bytes"). Its curl lines carry every request and response
+// header and body; git redacts only Authorization, Proxy-Authorization and
+// Cookie request headers, not a Set-Cookie response header, which carries a
+// forge's session cookie. It is cut where it starts, also mid-line, where an
+// error that put git's raw stderr after its own text holds it. A
+// GIT_TRACE2_EVENT line, JSON that opens `{"event":"<name>","sid":"`, is cut
+// the same way. traceBare is a bare GIT_TRACE or GIT_TRACE_PACKET line, or a
+// line of GIT_TRACE2's normal target in its brief form (GIT_TRACE2_BRIEF),
+// which drops the time and source, dropped whole: "version 2.56.1", "start git
+// ls-remote origin", "cmd_name ls-remote (ls-remote)", "def_param
+// scope:command core.x=<value>", "child_start[1] ...", "exit elapsed:0.008109
+// code:128" and the rest of that target's events but its error, which
+// trace2Echo reads, and its printf, which has no shape. A line of the perf
+// target in its brief form (GIT_TRACE2_PERF_BRIEF), "d0 | main  | version |
+// ...", is dropped whole too.
+var (
+	traceCut  = regexp.MustCompile(`\d\d:\d\d:\d\d\.\d{6} +[\w./-]+\.c:\d+ |== Info: |(?:=> Send|<= Recv) (?:header|data|SSL data)[:,]|\{"event":"\w+","sid":"`)
+	traceBare = regexp.MustCompile(`^\s*(?:(?:trace|packet): |version \d+\.\d+\S*$|start \S*git\b|cmd_(?:path|ancestry|name|mode) |alias \S+ -> |def_param (?:scope:\S+ )?\S+=|worktree (?:/|[A-Za-z]:)|(?:child_(?:start|exit|ready)|exec(?:_result)?)\[\d+\]|(?:at)?exit elapsed:\d|signal elapsed:\d|d\d+ \| [^|]*\| \w+ +\|)`)
+)
+
+// trace2Error is GIT_TRACE2's error event, as its normal target writes it
+// timed ("07:35:09.809558 usage.c:73   error <msg>") and brief ("error <msg>"),
+// and as its perf target does, timed or brief ("... usage.c:73   | d0 | main
+// | error   | | | | | <msg>", "d0 | main  | error | | | | | <msg>"), with the
+// first line of git's message.
+var trace2Error = regexp.MustCompile(`^(?:(?:\d\d:\d\d:\d\d\.\d{6} +[\w./-]+\.c:\d+ +)?\|?\s*d\d+\s*\|[^|]*\|\s*error +\|(?:[^|]*\|){4} ?|\d\d:\d\d:\d\d\.\d{6} +[\w./-]+\.c:\d+ +error |error )(.*)$`)
+
+// trace2Echo marks the lines of GIT_TRACE2's error events (trace2Error), with
+// the blank and continuation lines of their message ("Please make sure you
+// have the correct access rights"), which trace2 writes unprefixed. Git
+// traces an error just before it prints it, once for each target, so a line
+// counts only where git's own line for the same message ("fatal: <msg>" or
+// "error: <msg>") is the next of git's, and every line between is blank,
+// tracing (untraced), another target's error event for it, or the next of
+// the continuation lines git repeats after its own line. Lines are compared
+// with control runes but tab as ?, as git prints a message and trace2 does
+// not. It reads each line a bounded number of times, since a server's lines
+// can open with "error " over ssh.
+func trace2Echo(lines []string) []bool {
+	n := len(lines)
+	echo := make([]bool, n)
+	text := make([]string, n)
+	for i, line := range lines {
+		text[i] = strings.Map(func(r rune) rune {
+			if r != '\t' && unicode.IsControl(r) {
+				return '?'
+			}
+			return r
+		}, strings.TrimSpace(line))
+	}
+	nextOwn := make([]int, n+1) // the index of git's next own line from i on, or n
+	nextOwn[n] = n
+	for i := n - 1; i >= 0; i-- {
+		if nextOwn[i] = nextOwn[i+1]; gitsOwn(text[i]) {
+			nextOwn[i] = i
+		}
+	}
+	afterOf, k := -1, 0 // the git line after lists the lines after, read up to k
+	var after []int     // the lines after git's line afterOf, not blank
+	for i := 0; i < n; i++ {
+		m := trace2Error.FindStringSubmatch(text[i])
+		if m == nil {
+			continue
+		}
+		msg := strings.TrimSpace(m[1])
+		j := nextOwn[i+1]
+		if j == n || text[j] != "fatal: "+msg && text[j] != "error: "+msg {
+			continue
+		}
+		if afterOf != j {
+			afterOf, k, after = j, j+1, after[:0]
+		}
+		next, x := 0, i+1
+		for ; x < j; x++ {
+			if m := trace2Error.FindStringSubmatch(text[x]); m != nil && strings.TrimSpace(m[1]) == msg {
+				next = 0 // another target's event: its continuation lines follow
+				continue
+			}
+			if _, kept := untraced(text[x]); text[x] == "" || !kept {
+				continue
+			}
+			for ; next >= len(after) && k < n; k++ {
+				if text[k] != "" {
+					after = append(after, k)
+				}
+			}
+			if next < len(after) && text[x] == text[after[next]] {
+				next++
+				continue
+			}
+			break
+		}
+		if x < j {
+			// Every event for msg from here to x reaches x as this one did, at
+			// the same continuation line, and fails there too.
+			i = x - 1
+			continue
+		}
+		for x := i; x < j; x++ {
+			echo[x] = true
+		}
+		i = j
+	}
+	return echo
+}
+
+// untraced returns line without git's tracing (traceCut, traceBare), and
+// whether any of it is left to keep.
+func untraced(line string) (string, bool) {
+	if loc := traceCut.FindStringIndex(line); loc != nil {
+		if line = line[:loc[0]]; strings.TrimSpace(line) == "" {
+			return "", false
+		}
+	}
+	return line, !traceBare.MatchString(line)
+}
+
+// secretHeader is a header that carries a credential, with its value: the
+// rest of the line, also as a quoted or escaped JSON key, and the obsolete
+// Cookie2 and Set-Cookie2. A value already written as *** is matched as that alone,
+// so scrubbing again (an error holding scrubbed text) keeps the text after it.
+var secretHeader = regexp.MustCompile(func() string {
+	names := `(?:proxy-authorization|authorization|set-cookie2?|cookie2?|private-token|job-token)`
+	// A quote counts only around the name, so a quoted ref or path that ends
+	// in one ('refs/heads/cookie': ...) keeps git's reason after it.
+	return `(?i)(\\?"` + names + `\\?"|'` + names + `'|\b` + names + `)([ \t]*:[ \t]*)(\*\*\*|[^\n]*)`
+}())
+
+// Scrub makes git's output, or an error holding it, safe to print and to log:
+// it removes credentials embedded in remote URLs (userinfo, and a query
+// parameter queryToken names, written as ***), drops terminal control
+// sequences (controlSeq), which a server can send, turns a carriage return
+// into a line break, so later text cannot overwrite earlier, drops git's
+// tracing (traceCut, traceBare, trace2Echo), writes the value of an
+// Authorization, Proxy-Authorization, Cookie, Set-Cookie, Private-Token or
+// Job-Token header anywhere else as ***, and writes every other control rune, and every rune
+// that hides or reorders text (HidesText), as ?, keeping line breaks and
+// tabs. Credentials are removed before the sequences and again after, as
+// removing one can join a URL split by it; a sequence leaves any @ it held,
+// so it cannot take a URL's @ with it. The lock's classifier drops the same
+// tracing from the lines it reads (messages), but waitNamed reads the raw
+// text for a traced Retry-After, before Scrub drops it.
 func Scrub(s string) string {
+	s = urlCredentials.ReplaceAllString(s, "://***@")
+	s = controlSeq.ReplaceAllStringFunc(s, func(seq string) string {
+		return strings.Repeat("@", strings.Count(seq, "@")) // a URL's @ the sequence held, for the second pass
+	})
+	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+	lines := strings.Split(s, "\n")
+	echo := trace2Echo(lines)
+	var kept []string
+	for i, line := range lines {
+		if echo[i] {
+			continue
+		}
+		if line, ok := untraced(line); ok {
+			kept = append(kept, line)
+		}
+	}
+	s = secretHeader.ReplaceAllString(strings.Join(kept, "\n"), "${1}${2}***")
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case r == '\n', r == '\t':
+			return r
+		case unicode.IsControl(r), HidesText(r):
+			return '?'
+		}
+		return r
+	}, s)
+	s = queryToken.ReplaceAllString(s, "${1}***")
 	return strings.TrimSpace(urlCredentials.ReplaceAllString(s, "://***@"))
+}
+
+// HidesText reports a rune that hides or reorders the text around it: a
+// format character (bidi controls, zero-width space, word joiner, byte order
+// mark, tag characters), the line and paragraph separators, the combining
+// grapheme joiner and the supplementary variation selectors. Joiners (U+200C,
+// U+200D), which scripts and emoji need, and the visible marks that open an
+// Arabic, Syriac or Kaithi number (U+0600-0605, U+06DD, U+070F, U+08E2,
+// U+110BD, U+110CD) are left alone, as are U+FE00-FE0F, which emoji need.
+func HidesText(r rune) bool {
+	switch {
+	case r == 0x200C, r == 0x200D, r >= 0x0600 && r <= 0x0605, r == 0x06DD, r == 0x070F, r == 0x08E2, r == 0x110BD, r == 0x110CD:
+		return false
+	case r == 0x2028, r == 0x2029, r == 0x034F, r >= 0xE0100 && r <= 0xE01EF:
+		return true
+	}
+	return unicode.Is(unicode.Cf, r)
 }

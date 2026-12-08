@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -178,5 +179,85 @@ func TestDoctorFailsBelowMinBops(t *testing.T) {
 	}
 	if f := fmt.Sprint(got["failed"]); !strings.Contains(f, "bops_version") {
 		t.Errorf("failed = %s, want bops_version", f)
+	}
+}
+
+// A read or preview by a bops older than min_bops leaves the run state file
+// byte-identical: it records no run and stamps no older file, so it cannot
+// drop fields only a newer bops knows. With no file, it creates none. Each
+// read still answers in full (a stub bd answers the ledger calls), so none
+// trips over the refused state write. The same file is rewritten by a bops
+// that meets the floor, so the comparison would see a write. reap and gc
+// need the claim lock, which lock.mode none refuses after run state is open,
+// so for them only the state file is compared.
+func TestMinBopsReadsLeaveRunStateAlone(t *testing.T) {
+	reads := [][]string{{"next"}, {"stale"}, {"status"}, {"lint", "x-1"}, {"gates", "x-1"}, {"deps", "x-1"}, {"sweep"}, {"reap", "--dry-run"}, {"gc", "--dry-run=true"}}
+	needLock := map[string]bool{"reap": true, "gc": true}
+	stateFiles := func(t *testing.T) []string {
+		t.Helper()
+		files, _ := filepath.Glob(filepath.Join(os.Getenv("XDG_STATE_HOME"), "bops", "*", "state.json"))
+		return files
+	}
+	// No run for this clone, an older version, and a field this bops does
+	// not know: a Read open would rewrite each.
+	older := `{"version":5,"runs":{"/elsewhere":{"id":"SIB","machine":"m","actor":"b","started_at":"2026-11-09T00:00:00Z","held":{"x-2":{"sha":"bbb","phase":"held","release_run":"R","release_op":"O","from_a_newer_bops":"keep"}}}}}`
+	stub := `#!/bin/sh
+case "$1" in
+show) echo '[{"id":"x-1","title":"t","acceptance_criteria":"ac","status":"open","issue_type":"task","labels":[]}]' ;;
+list) if [ "$2" = --all ]; then echo '[{"id":"x-1","title":"t","status":"open","issue_type":"task"}]'; else echo '[]'; fi ;;
+*) echo '[]' ;;
+esac
+`
+	for _, args := range reads {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			configDir(t, `{"min_bops":"0.6.0","lock":{"mode":"none"}}`)
+			bin := t.TempDir()
+			if err := os.WriteFile(filepath.Join(bin, "bd"), []byte(stub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			answers := func(t *testing.T, v string) {
+				t.Helper()
+				runningAs(t, v)
+				code, got, _ := runDoc(t, args...)
+				if needLock[args[0]] {
+					if got["code"] == lock.CodeTooOld {
+						t.Fatalf("bops %s: refused: %v", v, got)
+					}
+					return
+				}
+				if code != exitVerdict || got["ok"] == false {
+					t.Fatalf("bops %s: exit %d, %v; want a full answer", v, code, got)
+				}
+			}
+			answers(t, "v0.5.1")
+			if files := stateFiles(t); len(files) != 0 {
+				t.Fatalf("with no state file, it created %v", files)
+			}
+
+			answers(t, "v0.6.0")
+			files := stateFiles(t)
+			if len(files) != 1 {
+				t.Fatalf("state files %v, want one", files)
+			}
+			path := files[0]
+			if err := os.WriteFile(path, []byte(older), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			runningAs(t, "v0.5.1")
+			_, got, _ := runDoc(t, args...)
+			if ws := fmt.Sprint(got["warnings"]); !strings.Contains(ws, "older than min_bops 0.6.0") {
+				t.Fatalf("warnings = %s, want the min_bops warning", ws)
+			}
+			answers(t, "v0.5.1")
+			if b, err := os.ReadFile(path); err != nil || string(b) != older {
+				t.Fatalf("the state file must be byte-identical: %v\n%s", err, b)
+			}
+
+			answers(t, "v0.6.0")
+			if b, _ := os.ReadFile(path); string(b) == older {
+				t.Fatalf("a bops meeting min_bops left the file as it was, so this test cannot see a write")
+			}
+		})
 	}
 }

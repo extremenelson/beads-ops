@@ -54,10 +54,10 @@ func TestCCSkillReferencesTheSkillCommands(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"| `bops claim [<id>] [--next] [--resume]` | write |",
+		"| `bops claim [<id>] [--avoid-conflicts] [--next] [--resume]` | write |",
 		"| `bops note <id> [--op-id] [--file <path>]` | write |",
 		"| `bops release <id> [--op-id] --reason <reason> [--file <path>\\|-]` | write |",
-		"| `bops land <id> [--forge] [--op-id] --ref <ref> --sha <sha> [--verify]` | write |",
+		"| `bops land <id> [--forge] [--op-id] --ref <ref> [--sha] [--verify]` | write |",
 		"**3** negative verdict on a write",
 	} {
 		if !strings.Contains(ref, want) {
@@ -81,9 +81,10 @@ func TestSkillListsReapGCAndSweepAsPreviewOnly(t *testing.T) {
 			s := string(f.Data)
 			for _, want := range []string{
 				"| `bops reap [--forge] [--older-than] [--only]` | preview |",
-				"| `bops gc [--forge] [--only]` | preview |",
-				"| `bops sweep [--forge]` | preview |",
-				"| `bops claim [<id>] [--next] [--resume]` | write |",
+				"| `bops gc [--forge] [--only] [--ref-sha]` | preview |",
+				"| `bops sweep [--forge] [--only]` | preview |",
+				"a person runs `bops sweep --dry-run=false --only <would_close_only>`.",
+				"| `bops claim [<id>] [--avoid-conflicts] [--next] [--resume]` | write |",
 				"Never `--force` a claim: a takeover",
 				"Only a person acts (`--dry-run=false --only`, each entry's `only`)",
 			} {
@@ -305,7 +306,7 @@ func TestCCGuardHookIsOptIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := h.Hooks["PreToolUse"]
-	if len(h.Hooks) != 1 || len(g) != 1 || g[0].Matcher != "Bash" || len(g[0].Hooks) != 1 || g[0].Hooks[0].Command != "bops guard --hook-json || true" {
+	if len(h.Hooks) != 1 || len(g) != 1 || g[0].Matcher != "Bash|Monitor" || len(g[0].Hooks) != 1 || g[0].Hooks[0].Command != "bops guard --hook-json || true" {
 		t.Fatalf("guard-hooks.json hooks = %+v", h.Hooks)
 	}
 

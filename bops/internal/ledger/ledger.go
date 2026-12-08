@@ -19,6 +19,7 @@ type Issue struct {
 	Description        string          `json:"description,omitempty"`
 	AcceptanceCriteria string          `json:"acceptance_criteria,omitempty"`
 	Status             string          `json:"status"`
+	CloseReason        string          `json:"close_reason,omitempty"`
 	Priority           int             `json:"priority"`
 	IssueType          string          `json:"issue_type"`
 	Assignee           string          `json:"assignee,omitempty"`
@@ -56,6 +57,9 @@ type Issue struct {
 // Comment is one comment as `bd show --include-comments` lists it.
 type Comment struct {
 	Text string `json:"text"`
+	// CreatedAt is bd's created_at as it printed it, kept as text so a
+	// format this build cannot parse never fails the bead's decode.
+	CreatedAt string `json:"created_at,omitempty"`
 }
 
 // Landed is one entry of metadata.bops.landed (SPEC §3.3).
@@ -98,17 +102,17 @@ func (i *Issue) Landed() ([]Landed, error) {
 }
 
 // MergeLanded adds l to metadata.bops.landed and leaves every other key
-// alone. When the same ref and sha are already recorded it returns that
-// entry and no new metadata.
+// alone. When the newest entry has the same ref and sha it returns that
+// entry and no new metadata. An older entry does not count: the newest
+// landing is the one sweep judges, so landing an earlier ref again (after a
+// landing with no merge request, say) appends it anew.
 func MergeLanded(i *Issue, l Landed, contract int) (merged []byte, existing *Landed, err error) {
 	landed, err := i.Landed()
 	if err != nil {
 		return nil, nil, err
 	}
-	for n := range landed {
-		if landed[n].Ref == l.Ref && landed[n].SHA == l.SHA {
-			return nil, &landed[n], nil
-		}
+	if n := len(landed) - 1; n >= 0 && landed[n].Ref == l.Ref && landed[n].SHA == l.SHA {
+		return nil, &landed[n], nil
 	}
 	top, err := object(i.Metadata)
 	if err != nil {

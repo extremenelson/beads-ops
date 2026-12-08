@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	bops "github.com/extremenelson/beads-ops/bops"
 	"github.com/extremenelson/beads-ops/bops/internal/manifest"
@@ -41,6 +43,9 @@ func TestMCPArgv(t *testing.T) {
 		// An explicit null --only is an empty list (refused), never "no filter".
 		{"reap", map[string]any{"dry-run": true, "only": nil}, []string{"reap", "--dry-run=true", "--only=", "--json"}, ""},
 		{"gc", map[string]any{"only": nil}, []string{"gc", "--dry-run=true", "--only=", "--json"}, ""},
+		{"gc", map[string]any{"ref-sha": nil}, []string{"gc", "--dry-run=true", "--ref-sha=", "--json"}, ""},
+		{"sweep", map[string]any{"only": nil}, []string{"sweep", "--dry-run=true", "--only=", "--json"}, ""},
+		{"sweep", map[string]any{"only": "x-1,x-2"}, []string{"sweep", "--dry-run=true", "--only=x-1,x-2", "--json"}, ""},
 		// reap and gc preview only over MCP: the dry run is always passed.
 		{"reap", map[string]any{"only": "x-1@01ABC"}, []string{"reap", "--dry-run=true", "--only=x-1@01ABC", "--json"}, ""},
 		{"reap", nil, []string{"reap", "--dry-run=true", "--json"}, ""},
@@ -91,9 +96,9 @@ func TestMCPArgv(t *testing.T) {
 			t.Errorf("%s %v: err %v, want %q", c.cmd, c.args, err, c.want)
 		}
 	}
-	// sweep takes no --only, so the command handed to a person has none.
-	if _, _, err := mcpArgv(cmd("sweep"), map[string]any{"dry-run": false}); err == nil || strings.Contains(err.Error(), "--only") {
-		t.Errorf("sweep dry-run false: err %v, want one naming no --only", err)
+	// The command handed to a person names what the preview would close.
+	if _, _, err := mcpArgv(cmd("sweep"), map[string]any{"dry-run": false}); err == nil || !strings.Contains(err.Error(), "bops sweep --dry-run=false --only <only>,... (the would_close_only entries: <id>@<sha>, pinning the landing shown)") {
+		t.Errorf("sweep dry-run false: err %v, want one naming --only and would_close_only", err)
 	}
 }
 
@@ -213,7 +218,7 @@ func TestServeMCP(t *testing.T) {
 	}
 	// The CLI still takes a real run: it gets past its flags to the repo
 	// check (exit 1 here, with no git repo), not a refusal or a usage error.
-	for _, c := range [][]string{{"reap", "--only", "x-1"}, {"gc", "--only", "x-1"}, {"sweep"}} {
+	for _, c := range [][]string{{"reap", "--only", "x-1"}, {"gc", "--only", "x-1"}, {"sweep"}, {"sweep", "--only", "x-1"}} {
 		cmd := exec.Command(bin, append(append([]string{c[0], "--dry-run=false"}, c[1:]...), "--json")...)
 		out, err := cmd.Output()
 		var ee *exec.ExitError
@@ -234,4 +239,66 @@ func must(b []byte, err error) []byte {
 		panic(err)
 	}
 	return b
+}
+
+// A tool's JSON comes back whole, even with text Scrub would cut (a header
+// name and colon in a bead title); anything else it printed is scrubbed.
+func TestRunSelfScrubsOnlyNonJSON(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	dir := t.TempDir()
+	script := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	doc := `{"ok":true,"title":"Fix authorization: handle 401","url":"https://h/r?token=x"}`
+	got, isErr := runSelf(t.Context(), script("json", "printf '%s\\n' '"+doc+"'"), nil, nil)
+	if isErr || got != doc {
+		t.Errorf("JSON = %q, error %v; want it unchanged, as a result", got, isErr)
+	}
+	got, isErr = runSelf(t.Context(), script("stderr", "echo 'fatal: https://ci:s3cret@h/r failed' >&2; exit 1"), nil, nil)
+	if !isErr || strings.Contains(got, "s3cret") || !strings.Contains(got, "https://***@h/r") {
+		t.Errorf("stderr = %q, error %v; want it scrubbed, as an error", got, isErr)
+	}
+}
+
+// A tool call's bops is asked to stop with SIGTERM, which it handles by
+// stopping its own git calls cleanly, not killed outright.
+func TestRunSelfStopsWithSIGTERM(t *testing.T) {
+	skipNoSignals(t)
+	dir := t.TempDir()
+	ready := filepath.Join(dir, "ready")
+	self := filepath.Join(dir, "self")
+	// The ready path reaches the script through its environment, not its
+	// text, so a temp directory holding ' or $ cannot break the script.
+	t.Setenv("BOPS_TEST_READY", ready)
+	body := "#!/bin/sh\ntrap 'printf \"%s\\n\" \"{\\\"stopped\\\":true}\"; exit 1' TERM\n: > \"$BOPS_TEST_READY\"\nwhile :; do sleep 0.1; done\n"
+	if err := os.WriteFile(self, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	became := make(chan bool, 1)
+	go func() {
+		ok := false
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if _, err := os.Stat(ready); err == nil {
+				ok = true
+				break
+			}
+		}
+		became <- ok
+		cancel()
+	}()
+	got, isErr := runSelf(ctx, self, nil, nil)
+	if !<-became {
+		t.Fatalf("the stand-in never wrote its ready file, so no SIGTERM was tested; runSelf = %q", got)
+	}
+	if !isErr || got != `{"stopped":true}` {
+		t.Errorf("runSelf = %q, error %v; want the child's own report of SIGTERM", got, isErr)
+	}
 }

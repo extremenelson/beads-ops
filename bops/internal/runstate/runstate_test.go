@@ -1,7 +1,10 @@
 package runstate
 
 import (
+	"bufio"
+	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -362,7 +365,7 @@ func TestStrandedHoldIsFinishedFromAnotherWorktree(t *testing.T) {
 	if e, ok := m.Entry("x-1"); !ok || e.SHA != "aaa" {
 		t.Fatalf("entry = %+v, %v", e, ok)
 	}
-	if err := m.IntendDelete("x-1"); err != nil {
+	if err := m.IntendDelete("x-1", "aaa"); err != nil {
 		t.Fatal(err)
 	}
 	if holds := open(t, root, Read).Holds(); len(holds) != 1 || !holds[0].Entry.DeletePending || holds[0].Run == m.Run().ID {
@@ -373,6 +376,85 @@ func TestStrandedHoldIsFinishedFromAnotherWorktree(t *testing.T) {
 	}
 	if holds := open(t, root, Read).Holds(); len(holds) != 0 {
 		t.Errorf("holds = %+v", holds)
+	}
+}
+
+// With two runs of a clone holding the same bead, the ...Of writes and
+// DropOf act on the named run's hold only, from any worktree; a run that
+// does not hold the bead changes nothing.
+func TestOneRunsHoldIsChangedBesideAnothersOfTheSameBead(t *testing.T) {
+	root, _ := repo(t)
+	a := open(t, worktree(t, root, "a"), Read)
+	if err := a.Confirm("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	b := open(t, worktree(t, root, "b"), Write)
+	b.Run().put("x-1", Entry{Phase: PhaseHeld, SHA: "bbb"}) // a Confirm from b would find a's hold
+	if err := b.Save(); err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+	runA, runB := a.Run().ID, b.Run().ID
+	byRun := func() map[string]Entry {
+		t.Helper()
+		out := map[string]Entry{}
+		for _, h := range open(t, root, Read).Holds() {
+			out[h.Run] = h.Entry
+		}
+		return out
+	}
+
+	m := open(t, root, Read)
+	// A release's write-ahead and its whole display, on run b's hold only.
+	if err := m.SetLedgerPendingOf(runB, "x-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetLedgerPendingOf(runA, "x-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetReleasePendingOf(runB, "x-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetReleasePendingOf("nobody", "x-1", true); err == nil {
+		t.Error("SetReleasePendingOf a run that holds nothing: want an error")
+	}
+	holds := byRun()
+	if e := holds[runA]; !e.LedgerPending || e.ReleasePending {
+		t.Errorf("run a's hold = %+v; want only its own ledger_pending", e)
+	}
+	if e := holds[runB]; e.LedgerPending || !e.ReleasePending {
+		t.Errorf("run b's hold = %+v; want release pending, its write-ahead cleared", e)
+	}
+	if err := m.SetReleasePendingOf(runB, "x-1", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetLedgerPendingOf(runA, "x-1", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetLedgerPendingOf(runB, "x-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetReleaseOwedOf(runB, "x-1", "R", "op-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetReleaseOwedOf("nobody", "x-1", "R", "op-1"); err == nil {
+		t.Error("SetReleaseOwedOf a run that holds nothing: want an error")
+	}
+	holds = byRun()
+	if e := holds[runA]; e.SHA != "aaa" || e.LedgerPending || e.ReleasePending {
+		t.Errorf("run a's hold = %+v; want it unchanged", e)
+	}
+	if e := holds[runB]; e.SHA != "bbb" || !e.LedgerPending || !e.ReleasePending || e.ReleaseOp != "op-1" {
+		t.Errorf("run b's hold = %+v; want it marked owed", e)
+	}
+	if err := m.DropOf("nobody", "x-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DropOf(runB, "x-1"); err != nil {
+		t.Fatal(err)
+	}
+	if holds := byRun(); len(holds) != 1 || holds[runA].SHA != "aaa" {
+		t.Errorf("holds = %+v; want run a's alone", holds)
 	}
 }
 
@@ -460,40 +542,61 @@ func TestLockBeadIsExclusive(t *testing.T) {
 
 // The operating system releases a bead's lock when its holder dies, so a
 // crashed bops leaves nothing to clean up.
+//
+// The child says on stdout once it holds the lock, and the parent touches the
+// lock only after that. A parent that instead polled by taking and releasing
+// the lock could hold it at the moment the child made its one attempt; the
+// child then exited busy, and the parent waited out its deadline for a lock
+// nobody would take.
 func TestLockBeadIsReleasedWhenItsHolderDies(t *testing.T) {
-	if os.Getenv("BOPS_TEST_HOLD_BEAD") != "" {
-		s, err := Open(os.Getenv("BOPS_TEST_HOLD_BEAD"), Read)
+	if root := os.Getenv("BOPS_TEST_HOLD_BEAD"); root != "" {
+		s, err := Open(root, Read)
 		if err != nil {
+			fmt.Fprintln(os.Stderr, "open:", err)
 			os.Exit(2)
 		}
 		if _, err := s.LockBead("x-1"); err != nil {
+			fmt.Fprintln(os.Stderr, "lock:", err)
 			os.Exit(3)
 		}
+		fmt.Println(holdingBead)
 		time.Sleep(time.Minute)
 		os.Exit(0)
 	}
 	root, _ := repo(t)
 	child := exec.Command(os.Args[0], "-test.run=^TestLockBeadIsReleasedWhenItsHolderDies$")
 	child.Env = append(os.Environ(), "BOPS_TEST_HOLD_BEAD="+root)
+	var stderr bytes.Buffer
+	child.Stderr = &stderr
+	stdout, err := child.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = child.Process.Kill(); _ = child.Wait() })
+	// A child stuck before it says so is killed, which ends the read below,
+	// so the test fails here rather than at the package's timeout.
+	stuck := time.AfterFunc(time.Minute, func() { _ = child.Process.Kill() })
+	holding := false
+	lines := bufio.NewScanner(stdout)
+	for !holding && lines.Scan() {
+		holding = lines.Text() == holdingBead
+	}
+	if !stuck.Stop() {
+		holding = false // killed as stuck, even if its line came just before
+	}
+	if !holding { // the child has exited or was killed as stuck
+		_ = child.Process.Kill()
+		t.Fatalf("the child never took the lock: %v (read: %v)\n%s", child.Wait(), lines.Err(), stderr.Bytes())
+	}
 	s := open(t, root, Read)
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		unlock, err := s.LockBead("x-1")
-		if errors.Is(err, ErrBeadBusy) {
-			break // the child holds it
+	if unlock, err := s.LockBead("x-1"); !errors.Is(err, ErrBeadBusy) {
+		if err == nil {
+			unlock()
 		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		unlock()
-		if time.Now().After(deadline) {
-			t.Fatal("the child never took the lock")
-		}
-		time.Sleep(20 * time.Millisecond)
+		t.Fatalf("a live holder's lock is busy, got %v", err)
 	}
 	_ = child.Process.Kill()
 	_ = child.Wait()
@@ -503,6 +606,10 @@ func TestLockBeadIsReleasedWhenItsHolderDies(t *testing.T) {
 	}
 	unlock()
 }
+
+// holdingBead is the line TestLockBeadIsReleasedWhenItsHolderDies's child
+// prints once it holds the lock.
+const holdingBead = "bops-test: holding the bead lock"
 
 // Matches reads one run's entry as the file holds it now, and writes nothing.
 func TestMatchesReadsOneRunWithoutWriting(t *testing.T) {
@@ -550,7 +657,7 @@ func TestConfirmClearsADeleteThatNeverFinished(t *testing.T) {
 	if err := s.Confirm("x-1", "aaa"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.IntendDelete("x-1"); err != nil {
+	if err := s.IntendDelete("x-1", "aaa"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Confirm("x-1", "bbb"); err != nil {
@@ -569,11 +676,14 @@ func TestReleasePendingPersistsAndConfirmClearsIt(t *testing.T) {
 	if err := s.Confirm("x-1", "aaa"); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.SetLedgerPending("x-1", true); err != nil { // a release's write-ahead
+		t.Fatal(err)
+	}
 	if err := s.SetReleasePending("x-1", true); err != nil {
 		t.Fatal(err)
 	}
-	if e, _ := open(t, root, Read).Entry("x-1"); !e.ReleasePending || e.SHA != "aaa" {
-		t.Fatalf("reopened entry = %+v", e)
+	if e, _ := open(t, root, Read).Entry("x-1"); !e.ReleasePending || e.LedgerPending || e.SHA != "aaa" {
+		t.Fatalf("reopened entry = %+v; want release pending, its display owed no more", e)
 	}
 	if err := s.SetReleasePending("x-none", true); err == nil {
 		t.Error("marked a bead no run holds release pending, which nothing would finish")
@@ -616,6 +726,63 @@ func TestSetReleaseOwedSetsBothFlagsAtOnce(t *testing.T) {
 	}
 	if _, ok := s.Entry("x-none"); ok {
 		t.Error("SetReleaseOwed made an entry for a bead not held")
+	}
+}
+
+// A resume kept after ledger_conflict records the replaced ref's run with its
+// display owed; writing the display clears it, a refresh does not.
+func TestSetResumeHeldIsClearedWithItsDisplay(t *testing.T) {
+	root, _ := repo(t)
+	s := open(t, root, Read)
+	if err := s.Confirm("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetResumeHeld("x-1", "run-a"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); !e.LedgerPending || e.Resumed != "run-a" || e.SHA != "aaa" {
+		t.Fatalf("reopened entry = %+v", e)
+	}
+	if err := s.SetLedgerPending("x-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-1"); e.Resumed != "run-a" {
+		t.Fatalf("a display still owed lost its resumed run: %+v", e)
+	}
+	if err := s.SetLedgerPending("x-1", false); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-1"); e.Resumed != "" {
+		t.Fatalf("a written display kept its resumed run: %+v", e)
+	}
+	// A refresh (renew, note) confirms a new sha but owes the display still.
+	if err := s.SetResumeHeld("x-1", "run-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Intend("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-1"); e.Resumed != "run-a" || !e.LedgerPending || e.SHA != "bbb" {
+		t.Fatalf("a refresh dropped the resumed run: %+v", e)
+	}
+	// Another run of the clone confirming a write over the hold took it over.
+	t.Setenv("BOPS_RUN", "other")
+	other := open(t, root, Read)
+	t.Setenv("BOPS_RUN", "")
+	if err := other.Confirm("x-1", "ccc"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); e.Resumed != "" || e.SHA != "ccc" {
+		t.Fatalf("a takeover kept the resumed run: %+v", e)
+	}
+	if err := s.SetResumeHeld("x-none", "run-a"); err == nil {
+		t.Error("marked a bead no run holds")
+	}
+	if _, ok := s.Entry("x-none"); ok {
+		t.Error("SetResumeHeld made an entry for a bead not held")
 	}
 }
 
@@ -1078,6 +1245,56 @@ func TestBadRunNameIsRefused(t *testing.T) {
 	}
 }
 
+// A worktree whose root contains the run separator would have its own run's
+// key read back as a named run of the prefix, and its live holds as stranded,
+// so run state refuses to open there, in every mode, and records nothing
+// (bops-1tym).
+func TestWorktreeRootWithRunSeparatorIsRefused(t *testing.T) {
+	root, stateHome := repo(t)
+	s := open(t, root, Write)
+	s.Run().Hold("own-1")
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	before, err := os.ReadFile(stateFiles(t, stateHome)[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wt := filepath.Join(filepath.Dir(root), "wt#run=x")
+	git(t, root, "worktree", "add", "-q", wt, "-b", "wt-sep")
+	for _, name := range []string{"", "loop"} {
+		t.Setenv("BOPS_RUN", name)
+		for _, mode := range []Mode{Read, Write, ReadOnly} {
+			bad, err := Open(wt, mode)
+			if err == nil {
+				bad.Close()
+				t.Fatalf("BOPS_RUN %q, mode %d: run state opened in a worktree whose root contains %q", name, mode, runSep)
+			}
+			// The root as git prints it, which may differ from wt by a
+			// symlinked temp dir, so match its last element.
+			if !strings.Contains(err.Error(), runSep) || !strings.Contains(err.Error(), "wt#run=x") {
+				t.Errorf("the refusal must name the problem and the root: %v", err)
+			}
+		}
+	}
+	t.Setenv("BOPS_RUN", "")
+
+	after, err := os.ReadFile(stateFiles(t, stateHome)[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Errorf("a refused open must not write the state file:\nbefore %s\nafter  %s", before, after)
+	}
+	for _, h := range open(t, root, Read).Holds() {
+		if h.Stranded || h.Worktree != s.Worktree() {
+			t.Errorf("no hold may be keyed under the refused root or read stranded: %+v", h)
+		}
+	}
+}
+
 // A named run whose worktree is removed is stranded like any other, and
 // pruned once it holds nothing.
 func TestNamedRunOfARemovedWorktreeIsStranded(t *testing.T) {
@@ -1130,5 +1347,642 @@ func TestVersionFourStateLoadsAndIsStamped(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(path); !strings.Contains(string(b), `"version": 6`) {
 		t.Fatalf("not stamped:\n%s", b)
+	}
+}
+
+// A done release's write-ahead survives the confirmed write of its landing,
+// marks nothing pending, and goes when the hold is released another way.
+func TestSetReleaseIntentSurvivesConfirm(t *testing.T) {
+	root, _ := repo(t)
+	s := open(t, root, Read)
+	if err := s.SetReleaseIntent("x-1", "run-a", "op-a"); err == nil {
+		t.Error("recorded a release on a bead no run holds")
+	}
+	if err := s.Confirm("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetReleaseIntent("x-1", "run-a", "op-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); e.Given() || e.LedgerPending || e.SHA != "bbb" || e.ReleaseRun != "run-a" || e.ReleaseOp != "op-a" || e.ReleaseSHA != "aaa" {
+		t.Fatalf("reopened entry = %+v; want the write-ahead kept with the sha it was written over, nothing pending", e)
+	}
+	if err := s.SetReleasePending("x-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); !e.ReleasePending || e.ReleaseRun != "" || e.ReleaseOp != "" || e.ReleaseSHA != "" {
+		t.Fatalf("entry = %+v; a release that is not done records no done release", e)
+	}
+	// A ref delete of a hold not given (a release that is not done) drops it too.
+	if err := s.Confirm("x-2", "ccc"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetReleaseIntent("x-2", "run-a", "op-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.IntendDelete("x-2", "ccc"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-2"); !e.DeletePending || e.ReleaseRun != "" || e.ReleaseOp != "" || e.ReleaseSHA != "" {
+		t.Fatalf("entry = %+v; a delete records no done release", e)
+	}
+	// A hold already owed keeps the release it records.
+	if err := s.SetReleaseOwed("x-1", "run-b", "op-b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetReleasePending("x-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); !e.ReleasePending || !e.LedgerPending || e.ReleaseRun != "run-b" || e.ReleaseOp != "op-b" || e.ReleaseSHA != "" {
+		t.Fatalf("entry = %+v; want the owed release kept, tied to no sha", e)
+	}
+}
+
+// A done release's write-ahead is its landing's only: a confirmed write over
+// a later sha than the one it was recorded over drops it, as does one over a
+// record with no sha (a bops before release_sha dropped it).
+func TestReleaseIntentGoesWithAWriteNotOverItsSHA(t *testing.T) {
+	root, _ := repo(t)
+	s := open(t, root, Read)
+	for _, step := range []func() error{
+		func() error { return s.Confirm("x-1", "aaa") },
+		func() error { return s.SetReleaseIntent("x-1", "run-a", "op-a") },
+		func() error { return s.Confirm("x-1", "bbb") }, // its landing
+		func() error { return s.Confirm("x-1", "ccc") }, // a later write
+	} {
+		if err := step(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); e.ReleaseRun != "" || e.ReleaseOp != "" || e.ReleaseSHA != "" {
+		t.Fatalf("entry = %+v; want the write-ahead dropped by a write over a later sha", e)
+	}
+	// A landing that never landed (Abandon) leaves the record over the
+	// hold's own sha, which no landing has replaced.
+	if err := s.SetReleaseIntent("x-1", "run-a", "op-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Intend("x-1", "lll"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Abandon("x-1"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); e.SHA != "ccc" || e.Intended != "" || e.ReleaseRun != "run-a" || e.ReleaseSHA != "ccc" {
+		t.Fatalf("entry = %+v; want the record kept over the unchanged sha", e)
+	}
+	if err := s.SetReleaseIntent("x-1", "run-a", "op-a"); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(s.dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"release_sha": "ccc"`) {
+		t.Fatalf("release_sha not written:\n%s", b)
+	}
+	// What a bops before release_sha leaves: the record without its sha.
+	if err := os.WriteFile(filepath.Join(s.dir, "state.json"), []byte(strings.Replace(string(b), `"release_sha": "ccc"`, `"release_sha": ""`, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm("x-1", "ddd"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); e.ReleaseRun != "" || e.ReleaseOp != "" {
+		t.Fatalf("entry = %+v; want a record with no sha dropped", e)
+	}
+}
+
+// IsID accepts every id NewID writes and nothing else of another shape.
+func TestIsIDAcceptsExactlyNewIDsShape(t *testing.T) {
+	for range 100 {
+		if id := NewID(); !IsID(id) {
+			t.Fatalf("IsID(%q) = false for a NewID", id)
+		}
+	}
+	for _, s := range []string{
+		"",
+		"zzz",
+		"01M8G1K10KYXH1EB0J8MTVJ29",   // 25
+		"01M8G1K10KYXH1EB0J8MTVJ2955", // 27
+		"01m8g1k10kyxh1eb0j8mtvj295",  // lowercase
+		"81M8G1K10KYXH1EB0J8MTVJ295",  // top bits set
+		"01M8G1K10KYXH1EB0J8MTVJ29U",  // U is not in the alphabet
+		"01M8G1K10KYXH1EB0J8MTVJ29I",
+		"01M8G1K10KYXH1EB0J8MTVJ29-",
+	} {
+		if IsID(s) {
+			t.Errorf("IsID(%q) = true", s)
+		}
+	}
+	if !IsID("7ZZZZZZZZZZZZZZZZZZZZZZZZZ") || !IsID("00000000000000000000000000") {
+		t.Error("IsID refuses the bounds of the id range")
+	}
+}
+
+// A hold's claim id is recorded once and kept: a retry reads it back, a
+// refresh (renew, note), another worktree settling the hold and a release
+// owed keep it, so the owed
+// display can be matched to it. A confirmed write that starts a new claim
+// over a given hold clears it, and a bead not held gets none.
+func TestClaimNonceIsKeptWithItsHoldAndClearedByANewClaim(t *testing.T) {
+	root, _ := repo(t)
+	s := open(t, root, Read)
+	if n, err := s.ClaimNonce("x-1", s.Run().ID); err != nil || n != "" {
+		t.Fatalf("a bead not held got %q, %v", n, err)
+	}
+	if err := s.Confirm("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.ClaimNonce("x-1", "other-run"); err != nil || n != "" {
+		t.Fatalf("another run's claim got %q, %v", n, err)
+	}
+	first, err := s.ClaimNonce("x-1", s.Run().ID)
+	if err != nil || len(first) != 12 {
+		t.Fatalf("%q, %v", first, err)
+	}
+	if again, _ := s.ClaimNonce("x-1", s.Run().ID); again != first {
+		t.Fatalf("retry got %q, want %q", again, first)
+	}
+	if err := s.Confirm("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	// Another run of the clone settling the hold (sync adopting its landing
+	// push, say) writes into it and keeps its claim id.
+	t.Setenv("BOPS_RUN", "other")
+	other := open(t, root, Read)
+	t.Setenv("BOPS_RUN", "")
+	if err := other.Confirm("x-1", "bbc"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := other.ClaimNonce("x-1", other.Run().ID); err != nil || n != "" {
+		t.Fatalf("another run got the hold's claim id: %q, %v", n, err)
+	}
+	if err := s.SetReleaseOwed("x-1", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); e.Claim != first {
+		t.Fatalf("reopened entry = %+v; want claim %q", e, first)
+	}
+	if err := s.Confirm("x-1", "ccc"); err != nil { // a new claim over the given hold
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-1"); e.Claim != "" {
+		t.Fatalf("a new claim kept the old claim id: %+v", e)
+	}
+}
+
+// IDTime reads back the millisecond NewID wrote into an id, and is not ok for
+// a string of another shape.
+func TestIDTimeReadsNewIDsTime(t *testing.T) {
+	before := time.Now().Truncate(time.Millisecond)
+	id := NewID()
+	after := time.Now()
+	got, ok := IDTime(id)
+	if !ok || got.Before(before) || got.After(after) {
+		t.Fatalf("IDTime(%q) = %v, %v; want between %v and %v", id, got, ok, before, after)
+	}
+	if got, ok := IDTime("00000000000000000000000000"); !ok || got.UnixMilli() != 0 {
+		t.Errorf("IDTime of the zero id = %v, %v", got, ok)
+	}
+	if got, ok := IDTime("7ZZZZZZZZZZZZZZZZZZZZZZZZZ"); !ok || got.UnixMilli() != 1<<48-1 {
+		t.Errorf("IDTime of the largest id = %v (%d ms), %v", got, got.UnixMilli(), ok)
+	}
+	for _, s := range []string{"", "zzz", "81M8G1K10KYXH1EB0J8MTVJ295", "01m8g1k10kyxh1eb0j8mtvj295"} {
+		if _, ok := IDTime(s); ok {
+			t.Errorf("IDTime(%q) ok", s)
+		}
+	}
+}
+
+// A ReadOnly open, a bops older than min_bops reading, never writes the
+// state file: it records no new run, stamps no older file, and refuses every
+// later write, so the file stays byte-identical and keeps fields this bops
+// would not know. With no file it creates none.
+func TestReadOnlyOpenNeverWritesTheStateFile(t *testing.T) {
+	root, stateHome := repo(t)
+	r := open(t, root, ReadOnly)
+	if r.Run() == nil || r.Run().ID == "" {
+		t.Fatal("a ReadOnly open must still hand out a run")
+	}
+	if files := stateFiles(t, stateHome); len(files) != 0 {
+		t.Fatalf("a ReadOnly open with no state file created %v", files)
+	}
+
+	open(t, root, Read)
+	path := firstOrEmpty(stateFiles(t, stateHome))
+	// An older version, no run for this worktree, and a field this bops
+	// does not know: each would make a Read open rewrite the file.
+	older := `{"version":5,"runs":{"/elsewhere":{"id":"SIB","machine":"m","actor":"b","started_at":"2026-11-09T00:00:00Z","held":{"x-2":{"sha":"bbb","phase":"held","from_a_newer_bops":"keep"}}}}}`
+	if err := os.WriteFile(path, []byte(older), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r = open(t, root, ReadOnly)
+	if e, ok := r.Entry("x-2"); !ok || e.SHA != "bbb" {
+		t.Fatalf("a ReadOnly open must still read the file: %+v, %v", e, ok)
+	}
+	for name, err := range map[string]error{
+		"SetLedgerPending": r.SetLedgerPending("x-2", true),
+		"Drop":             r.Drop("x-2"),
+		"Intend":           r.Intend("x-3", "ccc"),
+	} {
+		if !errors.Is(err, ErrReadOnly) {
+			t.Errorf("%s on a ReadOnly store: %v, want ErrReadOnly", name, err)
+		}
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != older {
+		t.Fatalf("a ReadOnly open must leave the file byte-identical: %v\n%s", err, b)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(path), "lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a ReadOnly open must leave no state lock: %v", err)
+	}
+}
+
+// With two runs of a clone holding the same bead at different shas,
+// IntendDelete and DropAt act only on the hold at the sha named (confirmed
+// or intended), from any worktree; a sha no hold is at changes nothing.
+func TestDeleteMarksAndDropsOnlyTheHoldAtItsSHA(t *testing.T) {
+	root, _ := repo(t)
+	a := open(t, worktree(t, root, "a"), Read)
+	if err := a.Confirm("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	b := open(t, worktree(t, root, "b"), Write)
+	b.Run().put("x-1", Entry{Phase: PhaseHeld, SHA: "bbb", Intended: "ccc"})
+	if err := b.Save(); err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+	runA, runB := a.Run().ID, b.Run().ID
+	byRun := func() map[string]Entry {
+		t.Helper()
+		out := map[string]Entry{}
+		for _, h := range open(t, root, Read).Holds() {
+			out[h.Run] = h.Entry
+		}
+		return out
+	}
+
+	m := open(t, root, Read)
+	if err := m.IntendDelete("x-1", "zzz"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DropAt("x-1", "zzz"); err != nil {
+		t.Fatal(err)
+	}
+	if h := byRun(); len(h) != 2 || h[runA].DeletePending || h[runB].DeletePending {
+		t.Fatalf("holds = %+v; a sha no hold is at changes nothing", h)
+	}
+	// Run b's hold is confirmed at bbb with a write to ccc in flight: a
+	// delete leased on either sha neither marks nor (at bbb) drops it.
+	for _, sha := range []string{"bbb", "ccc"} {
+		if err := m.IntendDelete("x-1", sha); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.DropAt("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if h := byRun(); len(h) != 2 || h[runA].DeletePending || h[runB].DeletePending {
+		t.Fatalf("holds = %+v; a hold with another write in flight is not at its confirmed sha, nor marked for the one it intends", h)
+	}
+	if err := m.IntendDelete("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if h := byRun(); !h[runA].DeletePending || h[runB].DeletePending {
+		t.Fatalf("holds = %+v; want only run a's hold delete pending", h)
+	}
+	if err := m.DropAt("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if h := byRun(); len(h) != 1 || h[runB].SHA != "bbb" || h[runB].DeletePending {
+		t.Fatalf("holds = %+v; want run b's hold only, unmarked", h)
+	}
+	if err := m.DropAt("x-1", "ccc"); err != nil { // its intended value
+		t.Fatal(err)
+	}
+	if h := byRun(); len(h) != 0 {
+		t.Fatalf("holds = %+v; a hold intending the sha goes too", h)
+	}
+}
+
+// A hold's claim time is stamped when its first ref write is journaled,
+// carried through the claim's later writes, stamped again by a new claim over
+// a given hold when that write is journaled, and read back only while it is
+// tied to the hold's sha.
+func TestClaimTimeIsStampedByTheClaimAndKeptByItsWrites(t *testing.T) {
+	root, _ := repo(t)
+	s := open(t, root, Read)
+	claim := time.Date(2026, 12, 1, 9, 30, 15, 500, time.UTC)
+	s.Now = func() time.Time { return claim }
+	if err := s.Intend("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-1"); !e.ClaimTime().IsZero() {
+		t.Fatalf("a write in flight has a claim time: %+v", e)
+	}
+	s.Now = func() time.Time { return claim.Add(time.Hour) } // the push confirmed later, or adopted by sync
+	if err := s.Confirm("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	want := claim.Truncate(time.Second)
+	if e, _ := s.Entry("x-1"); !e.ClaimTime().Equal(want) {
+		t.Fatalf("after the claim: %+v", e)
+	}
+	// A refresh keeps the claim's time.
+	s.Now = func() time.Time { return claim.Add(2 * time.Hour) }
+	if err := s.Intend("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); !e.ClaimTime().Equal(want) || e.ClaimedSHA != "bbb" {
+		t.Fatalf("after a refresh, reopened: %+v", e)
+	}
+	// A new claim over the given hold takes the time its write was
+	// journaled, not the confirm's (a sync adopting it later).
+	if err := s.SetReleaseOwed("x-1", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Intend("x-1", "ccc"); err != nil {
+		t.Fatal(err)
+	}
+	s.Now = func() time.Time { return claim.Add(5 * time.Hour) }
+	if err := s.Confirm("x-1", "ccc"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-1"); !e.ClaimTime().Equal(claim.Add(2 * time.Hour).Truncate(time.Second)) {
+		t.Fatalf("a new claim over the given hold: %+v", e)
+	}
+	// A hold with no ref (lock.mode none) records none.
+	if err := s.Confirm("x-2", ""); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-2"); e.ClaimedAt != "" || !e.ClaimTime().IsZero() {
+		t.Fatalf("a hold with no ref: %+v", e)
+	}
+}
+
+// A claim whose write was journaled with no stamp (by a bops before
+// claimed_at), or a new claim over a given hold with none pending, is never
+// stamped at confirm, which may be a sync adopting it hours later: its time
+// is unknown.
+func TestClaimTimeIsNotStampedAtConfirm(t *testing.T) {
+	root, _ := repo(t)
+	s := open(t, root, Read)
+	if err := s.update(func() { s.run.put("x-1", Entry{Phase: PhasePushing, Intended: "aaa"}) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm("x-1", "aaa"); err != nil { // Settle adopting it
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-1"); e.ClaimedAt != "" || !e.ClaimTime().IsZero() {
+		t.Fatalf("an unstamped write adopted: %+v", e)
+	}
+	// A given hold whose new claim was journaled by a bops that does not
+	// reset the stamp: the old claim's stamp is not this one's.
+	if err := s.update(func() {
+		s.run.put("x-2", Entry{Phase: PhaseHeld, SHA: "aaa", ReleasePending: true, Intended: "bbb", ClaimedAt: "2026-12-01T09:00:00Z", ClaimedSHA: "aaa"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm("x-2", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-2"); e.ClaimedAt != "" || !e.ClaimTime().IsZero() {
+		t.Fatalf("an old claim's stamp kept by a new claim: %+v", e)
+	}
+}
+
+// A takeover by another run of this clone, which writes into the hold it
+// takes, is a new claim: stamped when its write is journaled. Settle
+// adopting a sibling run's own refresh carries the sibling's stamp.
+func TestClaimTimeOfATakeoverByAnotherRun(t *testing.T) {
+	root, _ := repo(t)
+	a := open(t, root, Read)
+	t0 := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a.Now = func() time.Time { return t0 }
+	if err := a.Intend("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Confirm("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	// A refresh by a, which b's sync adopts.
+	if err := a.Intend("x-1", "aab"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BOPS_RUN", "other")
+	b := open(t, root, Read)
+	t.Setenv("BOPS_RUN", "")
+	b.Now = func() time.Time { return t0.Add(time.Hour) }
+	if err := b.Confirm("x-1", "aab"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := b.Entry("x-1"); !e.ClaimTime().Equal(t0) || e.ClaimedSHA != "aab" {
+		t.Fatalf("a sibling's refresh adopted: %+v", e)
+	}
+	// b takes the hold over: its own time.
+	if err := b.Intend("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Confirm("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := b.Entry("x-1"); !e.ClaimTime().Equal(t0.Add(time.Hour)) || e.ClaimedSHA != "bbb" {
+		t.Fatalf("takeover: %+v", e)
+	}
+}
+
+// A write that did not land (Settle Kept), whether the claim's refresh, a
+// takeover or a new claim over a given hold, leaves the standing claim's
+// stamp as it was; a pending stamp is tied only to the write it was made
+// for, never to another that lands.
+func TestClaimTimeAfterAWriteThatDidNotLand(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	claimed := func(t *testing.T) (*Store, string) {
+		root, _ := repo(t)
+		s := open(t, root, Read)
+		s.Now = func() time.Time { return t0 }
+		if err := s.Intend("x-1", "aaa"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Confirm("x-1", "aaa"); err != nil {
+			t.Fatal(err)
+		}
+		s.Now = func() time.Time { return t0.Add(time.Hour) }
+		return s, root
+	}
+	t.Run("refresh", func(t *testing.T) {
+		s, _ := claimed(t)
+		if err := s.Intend("x-1", "bbb"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Abandon("x-1"); err != nil {
+			t.Fatal(err)
+		}
+		if e, _ := s.Entry("x-1"); e.SHA != "aaa" || e.ClaimedSHA != "aaa" || !e.ClaimTime().Equal(t0) {
+			t.Fatalf("%+v", e)
+		}
+	})
+	t.Run("given", func(t *testing.T) {
+		s, _ := claimed(t)
+		if err := s.SetReleaseOwed("x-1", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Intend("x-1", "bbb"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Abandon("x-1"); err != nil {
+			t.Fatal(err)
+		}
+		if e, _ := s.Entry("x-1"); !e.Given() || e.SHA != "aaa" || !e.ClaimTime().Equal(t0) || e.PendingClaimAt != "" {
+			t.Fatalf("after the abandoned claim: %+v", e)
+		}
+		s.Now = func() time.Time { return t0.Add(2 * time.Hour) }
+		if err := s.Intend("x-1", "ccc"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Confirm("x-1", "ccc"); err != nil {
+			t.Fatal(err)
+		}
+		if e, _ := s.Entry("x-1"); !e.ClaimTime().Equal(t0.Add(2 * time.Hour)) {
+			t.Fatalf("the next claim: %+v", e)
+		}
+	})
+	t.Run("takeover", func(t *testing.T) {
+		a, root := claimed(t)
+		t.Setenv("BOPS_RUN", "other")
+		b := open(t, root, Read)
+		t.Setenv("BOPS_RUN", "")
+		b.Now = a.Now
+		if err := b.Intend("x-1", "bbb"); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Abandon("x-1"); err != nil {
+			t.Fatal(err)
+		}
+		if e, _ := b.Entry("x-1"); e.SHA != "aaa" || !e.ClaimTime().Equal(t0) || e.PendingClaimAt != "" {
+			t.Fatalf("after the abandoned takeover: %+v", e)
+		}
+	})
+	t.Run("a takeover's stamp not tied to the holder's own write", func(t *testing.T) {
+		a, root := claimed(t)
+		t.Setenv("BOPS_RUN", "other")
+		b := open(t, root, Read)
+		t.Setenv("BOPS_RUN", "")
+		b.Now = a.Now
+		if err := a.Intend("x-1", "aab"); err != nil { // the holder's own refresh
+			t.Fatal(err)
+		}
+		if err := b.Intend("x-1", "bbb"); err != nil { // a takeover in flight beside it
+			t.Fatal(err)
+		}
+		if err := a.Refresh(); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Confirm("x-1", "aab"); err != nil { // the refresh won
+			t.Fatal(err)
+		}
+		if e, _ := a.Entry("x-1"); !e.ClaimTime().Equal(t0) || e.PendingClaimAt != "" {
+			t.Fatalf("the takeover's stamp tied to the holder's refresh: %+v", e)
+		}
+	})
+	t.Run("unstamped and stale holds", func(t *testing.T) {
+		root, _ := repo(t)
+		s := open(t, root, Read)
+		if err := s.update(func() {
+			s.run.put("x-1", Entry{Phase: PhaseHeld, SHA: "aaa", Intended: "bbb"})
+			s.run.put("x-2", Entry{Phase: PhaseHeld, SHA: "bbb", Intended: "ccc", ClaimedAt: "2026-12-01T09:00:00Z", ClaimedSHA: "aaa"})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"x-1", "x-2"} {
+			if err := s.Abandon(id); err != nil {
+				t.Fatal(err)
+			}
+			if e, _ := s.Entry(id); e.Intended != "" || !e.ClaimTime().IsZero() {
+				t.Errorf("%s: %+v", id, e)
+			}
+		}
+		if e, _ := s.Entry("x-2"); e.ClaimedSHA != "aaa" {
+			t.Errorf("a stale stamp changed: %+v", e)
+		}
+	})
+	t.Run("a sibling's refresh that did not land", func(t *testing.T) {
+		a, root := claimed(t)
+		if err := a.Intend("x-1", "aab"); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("BOPS_RUN", "other")
+		b := open(t, root, Read)
+		t.Setenv("BOPS_RUN", "")
+		if err := b.Abandon("x-1"); err != nil { // Settle Kept, from b's sync
+			t.Fatal(err)
+		}
+		if e, _ := b.Entry("x-1"); e.SHA != "aaa" || e.ClaimedSHA != "aaa" || !e.ClaimTime().Equal(t0) {
+			t.Fatalf("%+v", e)
+		}
+	})
+	t.Run("a pending stamp left by an older bops", func(t *testing.T) {
+		// A new claim's pending stamp that a bops without it carried through
+		// its adoption of that write and a later new claim is not the later
+		// claim's.
+		root, _ := repo(t)
+		s := open(t, root, Read)
+		if err := s.update(func() {
+			s.run.put("x-1", Entry{Phase: PhaseHeld, SHA: "xxx", ReleasePending: true, Intended: "yyy", PendingClaimAt: "2026-12-01T09:00:00Z", PendingClaimSHA: "xxx"})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Confirm("x-1", "yyy"); err != nil {
+			t.Fatal(err)
+		}
+		if e, _ := s.Entry("x-1"); e.ClaimedAt != "" || !e.ClaimTime().IsZero() || e.PendingClaimAt != "" {
+			t.Fatalf("%+v", e)
+		}
+	})
+}
+
+// A stamp not tied to the hold's sha is stale (a bops that does not know
+// claimed_sha wrote the hold last, maybe a new claim) and reads as unknown,
+// as do a hold with no stamp and an unreadable one; a later write never
+// revives a stale one.
+func TestClaimTimeNotTiedToTheHoldsSHAIsUnknown(t *testing.T) {
+	const at = "2026-12-01T09:00:00Z"
+	for name, e := range map[string]Entry{
+		"stale":      {Phase: PhaseHeld, SHA: "bbb", ClaimedAt: at, ClaimedSHA: "aaa"},
+		"no sha":     {Phase: PhaseHeld, ClaimedAt: at},
+		"no stamp":   {Phase: PhaseHeld, SHA: "aaa", ClaimedSHA: "aaa"},
+		"unreadable": {Phase: PhaseHeld, SHA: "aaa", ClaimedAt: "yesterday", ClaimedSHA: "aaa"},
+	} {
+		if got := e.ClaimTime(); !got.IsZero() {
+			t.Errorf("%s: ClaimTime = %v", name, got)
+		}
+	}
+	root, _ := repo(t)
+	s := open(t, root, Read)
+	if err := s.Intend("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.update(func() { // as a bops without claimed_sha refreshing it
+		e := s.run.Held["x-1"]
+		e.SHA = "bbb"
+		s.run.Held["x-1"] = e
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm("x-1", "ccc"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-1"); !e.ClaimTime().IsZero() || e.ClaimedSHA != "aaa" {
+		t.Fatalf("a stale stamp revived: %+v", e)
 	}
 }

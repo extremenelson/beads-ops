@@ -43,7 +43,7 @@ var (
 		target:  "cc",
 		key:     "cc",
 		comment: "Merge into .claude/settings.json; bindings/claude-code/README.md says why there is no Stop or PreCompact hook.",
-		guard:   "Opt-in: merge into .claude/settings.json beside hooks.json to refuse bd update --claim, bd ready --claim and bd reclaim while the claim lock is on. It fails open: `|| true` allows the call when bops cannot run.",
+		guard:   "Opt-in: merge into .claude/settings.json beside hooks.json to refuse bd update --claim, bd ready --claim and bd reclaim, a real bops reap or gc (--dry-run=false) and an agent's bops claim --force, while the claim lock is on. It fails open: `|| true` allows the call when bops cannot run.",
 	}
 	codex = harness{
 		target:  "codex",
@@ -205,8 +205,12 @@ type hookCmd struct {
 	StatusMessage string `json:"statusMessage,omitempty"`
 }
 
+// guardTools are the Claude Code tools whose input carries a shell command
+// that the PreToolUse guard reads.
+const guardTools = "Bash|Monitor"
+
 // hook builds the hook entry for a command. Only SessionStart, and on
-// Claude Code an opt-in PreToolUse hook on Bash, are generated: Stop fires
+// Claude Code an opt-in PreToolUse hook on the shell tools, are generated: Stop fires
 // after every reply, too often for a pushing sync, and a PreCompact hook's
 // output never reaches the model (SPEC.md §8). The command must take
 // --hook-json, since both harnesses parse bare JSON on stdout as hook control
@@ -218,7 +222,7 @@ func hook(c manifest.Command, event string, h harness) (hookGroup, error) {
 	switch {
 	case event == "SessionStart":
 	case event == "PreToolUse" && h.guard != "":
-		matcher = "Bash"
+		matcher = guardTools
 	default:
 		return hookGroup{}, fmt.Errorf("gen %s: %s: hook:%s: only SessionStart hooks, and PreToolUse on cc, are generated (SPEC.md §8)", h.target, c.Name, event)
 	}

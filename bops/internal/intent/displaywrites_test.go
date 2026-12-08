@@ -286,15 +286,28 @@ func (w omitComments) Run(ctx context.Context, args ...string) ([]byte, error) {
 }
 
 // When bd leaves comments out, the duplicate check reads them itself, so a
-// retry still adds no second bops:claimed comment.
+// retry (sync writing a display still owed) adds no second bops:claimed
+// comment. One an older bops wrote for the run, with no claim id, does not
+// stand for this claim's: the claim writes its own, carrying its id.
 func TestClaimReadsTheCommentsWhenShowOmitsThem(t *testing.T) {
 	remote, bd := bareRemote(t), newBD()
 	n := bd.add("x-1")
-	n.Comments = []string{"bops:claimed run=A actor=tester machine=box"} // an earlier try's
+	n.Comments = []string{"bops:claimed run=A actor=tester machine=box"} // an older bops's
 	a := client(t, remote, "A", bd)
 	a.env.BD = omitComments{bd}
 	mustClaim(t, a, "x-1")
-	if bd.count("comments x-1 --json") != 1 || len(n.Comments) != 1 {
+	e, _ := a.env.Lock.Journal.Entry("x-1")
+	if bd.count("comments x-1 --json") != 1 || len(n.Comments) != 2 || e.Claim == "" || n.Comments[1] != "bops:claimed run=A actor=tester machine=box claim="+e.Claim {
+		t.Fatalf("comments = %v, calls = %v", n.Comments, bd.calls)
+	}
+	if err := a.env.Store.SetLedgerPending("x-1", true); err != nil {
+		t.Fatal(err)
+	}
+	bd.calls = nil
+	if _, err := intent.Sync(bg, a.env, true); err != nil {
+		t.Fatal(err)
+	}
+	if bd.count("comments x-1 --json") != 1 || len(n.Comments) != 2 {
 		t.Errorf("comments = %v, calls = %v", n.Comments, bd.calls)
 	}
 }

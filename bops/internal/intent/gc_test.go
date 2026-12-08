@@ -150,6 +150,12 @@ func TestGCDeletesRefsOfBeadsClosedWithPlainBdClose(t *testing.T) {
 	if bd.beads["x-closed"].Status != "closed" || bd.wrote("x-closed") {
 		t.Errorf("gc touched the ledger: %v", bd.calls)
 	}
+	// A bead missing from the ledger has no claim display to clear.
+	for _, d := range out.Deleted {
+		if d.ID == "x-gone" && (d.RunLabel != "" || d.Assignee != "") || bd.wrote("x-gone") || bd.count("update") != 0 {
+			t.Errorf("gc cleared a display it never read: %+v, calls %v", d, bd.calls)
+		}
+	}
 }
 
 // A ref name may hold what a bead id may not. gc never hands such an id to
@@ -182,6 +188,9 @@ func TestGCNeverPassesAnInvalidRefIDToBDOrTheForge(t *testing.T) {
 		checkNoBadID(t, bd, f, out, out.Warnings, append([]string{`a\b`}, refs...)...)
 		checkInvalidIDs(t, fmt.Sprintf("dry=%v", dry), out.InvalidIDs, map[string][]string{
 			"x;$(id)": {intent.SeenRef}, "-x-1": {intent.SeenRef}, `a\b`: {intent.SeenLedger}})
+		if out.InvalidIDsTotal != 3 {
+			t.Errorf("dry=%v: invalid_ids_total %d, want 3", dry, out.InvalidIDsTotal)
+		}
 		if out.Negative() {
 			t.Errorf("dry=%v: invalid ids made gc negative: %+v", dry, out)
 		}
@@ -413,26 +422,170 @@ func TestGCOnlyNamingAKeptRefIsNegative(t *testing.T) {
 func TestGCOnlyAnAbsentRefIsNotNegative(t *testing.T) {
 	_, _, g, _ := gcWorld(t)
 	out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-none"}})
-	if err != nil || out.Negative() || len(out.Skipped) != 0 || !slices.Contains(out.Warnings, "x-none: no claim ref, so nothing to delete") {
+	if err != nil || out.Negative() || len(out.Skipped) != 0 || !slices.Contains(out.Warnings, "x-none: no claim ref and nothing gc takes off, so nothing to delete") {
 		t.Fatalf("%+v, %v", out, err)
 	}
 }
 
-// A held bead a person parked (blocked or deferred) is still held, though
-// stale reads in-progress beads only and lists its old ref as an orphan.
+// A held bead a person parked (blocked or deferred) is still held: gc keeps
+// its ref, as stale lists it under parked. One showing another claim, or an
+// open bead still carrying the ref's claim, is an orphan gc deletes.
 func TestGCKeepsTheRefOfAParkedClaim(t *testing.T) {
+	for _, tc := range []struct {
+		status, assignee string
+		labels           []string
+		kept             bool
+	}{
+		{"blocked", "tester", []string{"run:C"}, true},
+		{"deferred", "tester", []string{"run:C"}, true},
+		{"blocked", "", []string{"run:C"}, true},
+		{"blocked", "tester", nil, false}, // the actor as assignee alone: an orphan, judged on its work evidence
+		{"deferred", "tester", nil, false},
+		{"blocked", "someone", []string{"run:Z"}, false},
+		{"open", "tester", []string{"run:C"}, false}, // only blocked or deferred is parked
+		{"open", "tester", nil, false},
+		{"ready", "", []string{"run:C"}, false},
+		{"in_review", "tester", []string{"run:C"}, false}, // a status bd lets a team define
+	} {
+		_, c, g, bd := gcWorld(t)
+		n := bd.beads["x-orphan"]
+		n.Status, n.Assignee, n.Labels = tc.status, tc.assignee, tc.labels
+		out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.kept {
+			if gcIDs(out.Kept) != "x-orphan" || !strings.Contains(out.Kept[0].Detail, "parked claim") || len(out.Deleted) != 0 {
+				t.Errorf("%+v: %+v", tc, out)
+			}
+			if liveSHA(t, c, "x-orphan") == "" {
+				t.Errorf("%+v: gc deleted a parked claim's ref", tc)
+			}
+		} else if gcIDs(out.Deleted) != "x-orphan" {
+			t.Errorf("%+v: want the orphan deleted: %+v", tc, out)
+		}
+	}
+}
+
+// A bead set open from parked within stale_minutes, still carrying an old
+// ref's claim, is kept: the ref is old by design, and its holder's sync may
+// yet show the bead in progress. Once the bead has been quiet that long, the
+// ref is an orphan gc deletes when no work shows.
+func TestGCKeepsARefWhoseBeadLeftParkedWithinStaleMinutes(t *testing.T) {
 	_, c, g, bd := gcWorld(t)
 	n := bd.beads["x-orphan"]
-	n.Status, n.Assignee, n.Labels = "blocked", "tester", []string{"run:C"}
+	n.Status, n.Assignee, n.Labels, n.Updated = "open", "tester", []string{"run:C"}, time.Now().UTC().Add(-10*time.Minute)
 	out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gcIDs(out.Kept) != "x-orphan" || !strings.Contains(out.Kept[0].Detail, "parked claim") || len(out.Deleted) != 0 {
+	if gcIDs(out.Kept) != "x-orphan" || !strings.Contains(out.Kept[0].Detail, "changed within stale_minutes") || liveSHA(t, c, "x-orphan") == "" {
+		t.Fatalf("%+v", out)
+	}
+	for _, at := range []time.Time{{}, time.Now().UTC().Add(time.Hour)} { // unreadable, or ahead of this clock
+		n.Updated = at
+		if out, err = intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}}); err != nil || gcIDs(out.Kept) != "x-orphan" || !strings.Contains(out.Kept[0].Detail, "check it by hand") {
+			t.Fatalf("updated %v: %+v, %v", at, out, err)
+		}
+	}
+	// stale_minutes (120) and 10 minutes ago: inside the 15 minutes of skew.
+	n.Updated = time.Now().UTC().Add(-130 * time.Minute)
+	if out, err = intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}, DryRun: true}); err != nil || gcIDs(out.Kept) != "x-orphan" || !strings.Contains(out.Kept[0].Detail, "changed within stale_minutes") {
+		t.Fatalf("within the skew: %+v, %v", out, err)
+	}
+	n.Updated = time.Now().UTC().Add(-3 * time.Hour)
+	if out, err = intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}}); err != nil || gcIDs(out.Deleted) != "x-orphan" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+}
+
+// An orphan is re-judged under the bead's lock: one whose bead a holder has
+// since parked with the ref's claim (a claim's ledger write that arrived
+// late, then a block) is kept as a parked claim, not deleted.
+func TestGCKeepsAnOrphanParkedSinceItWasRead(t *testing.T) {
+	_, c, g, bd := gcWorld(t)
+	shows := 0
+	prev := bd.fail
+	bd.fail = func(args []string) error {
+		if args[0] == "show" && args[1] == "x-orphan" {
+			if shows++; shows == 2 { // the re-read under the lock
+				n := bd.beads["x-orphan"]
+				n.Status, n.Assignee, n.Labels = "blocked", "tester", []string{"run:C"}
+			}
+		}
+		return prev(args)
+	}
+	out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gcIDs(out.Kept) != "x-orphan" || !strings.Contains(out.Kept[0].Detail, "parked claim") || liveSHA(t, c, "x-orphan") == "" {
+		t.Fatalf("%+v", out)
+	}
+}
+
+// gc reads an orphan's bead once to judge it, the read stale made, and again
+// under the bead's lock before deleting; a preview reads it once.
+func TestGCReadsAnOrphansBeadOnceBeforeTheLock(t *testing.T) {
+	for _, dry := range []bool{true, false} {
+		_, _, g, bd := gcWorld(t)
+		bd.calls = nil
+		if _, err := intent.GC(bg, g.env, intent.GCOpts{DryRun: dry, Only: []string{"x-orphan"}}); err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, c := range bd.calls {
+			if c[0] == "show" && c[1] == "x-orphan" {
+				n++
+			}
+		}
+		if want := map[bool]int{true: 1, false: 2}[dry]; n != want {
+			t.Errorf("dry run %v: x-orphan read %d times, want %d", dry, n, want)
+		}
+	}
+}
+
+// An old ref whose bead is in progress under another run's claim is an
+// orphan stale never reads: gc reads it itself, and deletes the ref.
+func TestGCDeletesAnOrphanWhoseBeadIsInProgressUnderAnotherClaim(t *testing.T) {
+	_, c, g, bd := gcWorld(t)
+	n := bd.beads["x-orphan"]
+	n.Status, n.Assignee, n.Labels = "in_progress", "someone", []string{"run:Z"}
+	bd.calls = nil
+	out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gcIDs(out.Deleted) != "x-orphan" || liveSHA(t, c, "x-orphan") != "" {
+		t.Fatalf("%+v", out)
+	}
+	// The other claim's display stays.
+	if d := out.Deleted[0]; d.RunLabel != "" || d.Assignee != "" || n.Assignee != "someone" || !slices.Equal(n.Labels, []string{"run:Z"}) || bd.count("update") != 0 {
+		t.Errorf("deleted %+v, bead %+v, calls %v", d, n, bd.calls)
+	}
+}
+
+// A deadline that cuts short stale's read of an orphan's bead deletes
+// nothing: the run stops (here at its next read of the refs) with the ref
+// unjudged.
+func TestGCDeletesNothingWhenTheDeadlineCutsStalesReadShort(t *testing.T) {
+	_, c, g, bd := gcWorld(t)
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	prev := bd.fail
+	bd.fail = func(args []string) error {
+		if args[0] == "show" && args[1] == "x-orphan" {
+			cancel()
+			return context.Canceled
+		}
+		return prev(args)
+	}
+	out, err := intent.GC(ctx, g.env, intent.GCOpts{})
+	if err == nil && len(out.Deleted) != 0 {
 		t.Fatalf("%+v", out)
 	}
 	if liveSHA(t, c, "x-orphan") == "" {
-		t.Error("gc deleted a parked claim's ref")
+		t.Error("gc deleted a ref after its run was cut short")
 	}
 }
 
@@ -516,6 +669,27 @@ func TestGCPreviewKeepsARefThisCloneHolds(t *testing.T) {
 	}
 }
 
+// gc's keep reason for a ref this clone holds names the holding run in a
+// form no shell acts on.
+func TestGCKeepReasonEscapesAHoldRun(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-closed")
+	a := client(t, remote, "A;id", bd)
+	now := time.Now().UTC()
+	a.env.Lock.Now = func() time.Time { return now.Add(-30 * time.Minute) }
+	mustClaim(t, a, "x-closed")
+	n := bd.beads["x-closed"]
+	n.Status, n.Updated = "closed", now
+	out, err := intent.GC(bg, a.env, intent.GCOpts{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := slices.IndexFunc(out.Kept, func(x intent.GCRef) bool { return x.ID == "x-closed" })
+	if k < 0 || !strings.Contains(out.Kept[k].Detail, `held by run invalid-run:A\x3bid of this clone`) || strings.Contains(out.Kept[k].Detail, "A;id") {
+		t.Errorf("kept = %+v", out.Kept)
+	}
+}
+
 // A bead another bops process here is working on waits for the next gc: the
 // run is negative, not an error, and the ref stays.
 func TestGCLeavesABusyBeadForTheNextRun(t *testing.T) {
@@ -590,5 +764,269 @@ func TestGCAReadCutOffByTheBudgetIsFailed(t *testing.T) {
 	k := slices.IndexFunc(out.Failed, func(x intent.GCRef) bool { return x.ID == "x-young" })
 	if k < 0 || !strings.Contains(out.Failed[k].Detail, "not reached") || !out.Negative() {
 		t.Fatalf("%+v", out)
+	}
+}
+
+// gc --only reads the beads of the refs it names, not every orphan's.
+func TestGCOnlyReadsOnlyTheNamedBeads(t *testing.T) {
+	_, _, g, bd := gcWorld(t)
+	bd.calls = nil
+	if _, err := intent.GC(bg, g.env, intent.GCOpts{DryRun: true, Only: []string{"x-closed"}}); err != nil {
+		t.Fatal(err)
+	}
+	if n := bd.count("show x-orphan"); n != 0 {
+		t.Errorf("x-orphan read %d times by gc --only x-closed", n)
+	}
+}
+
+// gcBead is the fixture bead id as gc's fake ledger holds it.
+func gcBead(bd *fakeBD, id string) (status, assignee string, labels []string) {
+	n := bd.beads[id]
+	return n.Status, n.Assignee, n.Labels
+}
+
+// When gc deletes an orphan ref on a bead that is not in progress, it takes
+// the dead run's claim display off too: the ref's run: label and, with it,
+// the assignee when it is the ref's actor, so a plain claim no longer refuses
+// the bead. The preview lists both and writes nothing; the real run pushes
+// the ledger once. Another person's assignee, and other labels, stay, and so
+// does the ref's actor as assignee without the run: label: a hand
+// assignment, as far as gc can tell.
+func TestGCClearsTheClaimDisplayOfAnOrphansBead(t *testing.T) {
+	for _, tc := range []struct {
+		status, assignee   string
+		labels             []string
+		wantRun, wantActor string
+		leftAssignee       string
+		leftLabels         []string
+	}{
+		{"open", "tester", []string{"run:C", "keep"}, "run:C", "tester", "", []string{"keep"}},
+		{"blocked", "tester", nil, "", "", "tester", nil}, // the actor as assignee alone: not parked, and kept
+		{"deferred", "tester", nil, "", "", "tester", nil},
+		{"open", "tester", []string{"keep"}, "", "", "tester", []string{"keep"}},
+		{"open", "tester", []string{"run:Z"}, "", "", "tester", []string{"run:Z"}}, // another run's label
+		{"in_review", "", []string{"run:C"}, "run:C", "", "", nil},
+		{"open", "someone", []string{"run:C"}, "run:C", "", "someone", nil},
+		{"open", "someone", []string{"run:Z"}, "", "", "someone", []string{"run:Z"}},
+	} {
+		_, c, g, bd := gcWorld(t)
+		n := bd.beads["x-orphan"]
+		n.Status, n.Assignee, n.Labels = tc.status, tc.assignee, tc.labels
+		bd.calls = nil
+		out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}, DryRun: true})
+		if err != nil || gcIDs(out.WouldDelete) != "x-orphan" {
+			t.Fatalf("%+v: preview %+v, %v", tc, out, err)
+		}
+		w := out.WouldDelete[0]
+		if w.RunLabel != tc.wantRun || w.Assignee != tc.wantActor {
+			t.Errorf("%+v: preview lists run_label %q assignee %q", tc, w.RunLabel, w.Assignee)
+		}
+		if bd.count("update") != 0 || bd.count("dolt push") != 0 {
+			t.Errorf("%+v: the preview wrote: %v", tc, bd.calls)
+		}
+		out, err = intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}})
+		if err != nil || gcIDs(out.Deleted) != "x-orphan" || liveSHA(t, c, "x-orphan") != "" {
+			t.Fatalf("%+v: %+v, %v", tc, out, err)
+		}
+		if d := out.Deleted[0]; d.RunLabel != tc.wantRun || d.Assignee != tc.wantActor {
+			t.Errorf("%+v: deleted lists run_label %q assignee %q", tc, d.RunLabel, d.Assignee)
+		}
+		// A kept assignee that is the ref's actor is named in the detail,
+		// as nothing lists the bead once its ref is gone.
+		kept := tc.leftAssignee == "tester"
+		for _, e := range []intent.GCRef{w, out.Deleted[0]} {
+			if strings.Contains(e.Detail, "keeps its assignee") != kept || kept && !strings.Contains(e.Detail, "bd update x-orphan --assignee ''") {
+				t.Errorf("%+v: detail %q", tc, e.Detail)
+			}
+		}
+		status, assignee, labels := gcBead(bd, "x-orphan")
+		if status != tc.status || assignee != tc.leftAssignee || !slices.Equal(labels, tc.leftLabels) {
+			t.Errorf("%+v: bead left %s %q %v", tc, status, assignee, labels)
+		}
+		cleared := tc.wantRun != "" || tc.wantActor != ""
+		if push := bd.count("dolt push"); push != map[bool]int{true: 1, false: 0}[cleared] {
+			t.Errorf("%+v: %d ledger pushes", tc, push)
+		}
+		if !cleared && bd.count("update") != 0 {
+			t.Errorf("%+v: wrote a bead with nothing to clear: %v", tc, bd.calls)
+		}
+	}
+}
+
+// A bead reclaimed while gc re-checked and deleted the ref (a plain bd
+// claim takes no bops lock) keeps its new claim's display: gc reads the bead
+// again just before clearing anything.
+func TestGCLeavesTheDisplayOfABeadReclaimedMeanwhile(t *testing.T) {
+	for _, reclaim := range []struct{ status, assignee, label, wantRun string }{
+		{"in_progress", "tester", "run:D", ""}, // the same person, by a new run
+		{"in_progress", "someone", "run:C", ""},
+		{"open", "someone", "run:C", "run:C"}, // assigned to someone else: only the dead run's label goes
+	} {
+		_, c, g, bd := gcWorld(t)
+		n := bd.beads["x-orphan"]
+		n.Status, n.Assignee, n.Labels = "open", "tester", []string{"run:C"}
+		shows := 0
+		prev := bd.fail
+		bd.fail = func(args []string) error {
+			if args[0] == "show" && args[1] == "x-orphan" {
+				if shows++; shows == 3 { // the read before the clear, after the delete
+					n.Status, n.Assignee, n.Labels = reclaim.status, reclaim.assignee, []string{reclaim.label}
+				}
+			}
+			return prev(args)
+		}
+		bd.calls = nil
+		out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}})
+		if err != nil || gcIDs(out.Deleted) != "x-orphan" || liveSHA(t, c, "x-orphan") != "" || shows != 3 {
+			t.Fatalf("%+v: %+v, %v (shows %d)", reclaim, out, err, shows)
+		}
+		if d := out.Deleted[0]; d.RunLabel != reclaim.wantRun || d.Assignee != "" {
+			t.Errorf("%+v: lists %+v", reclaim, d)
+		}
+		left := []string{reclaim.label}
+		if reclaim.wantRun != "" {
+			left = nil
+		}
+		if n.Status != reclaim.status || n.Assignee != reclaim.assignee || !slices.Equal(n.Labels, left) || (reclaim.wantRun == "") != (bd.count("update") == 0) {
+			t.Errorf("%+v: the new claim's display changed: %+v, calls %v", reclaim, n, bd.calls)
+		}
+	}
+}
+
+// A clear that fails leaves the ref deleted and lists the bead under failed,
+// with how to clear it by hand, and the run is an error.
+func TestGCListsAFailedClearUnderFailed(t *testing.T) {
+	_, c, g, bd := gcWorld(t)
+	n := bd.beads["x-orphan"]
+	n.Status, n.Assignee, n.Labels = "open", "tester", []string{"run:C"}
+	prev := bd.fail
+	bd.fail = func(args []string) error {
+		if args[0] == "update" && args[1] == "x-orphan" {
+			return errors.New("update: database is locked")
+		}
+		return prev(args)
+	}
+	bd.calls = nil
+	out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}})
+	if err == nil || gcIDs(out.Failed) != "x-orphan" || !strings.Contains(out.Failed[0].Detail, "stayed on the bead") || liveSHA(t, c, "x-orphan") != "" || !out.Negative() {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if f := out.Failed[0]; f.RunLabel != "run:C" || f.Assignee != "tester" {
+		t.Errorf("failed entry does not name what stayed: %+v", f)
+	}
+	if n.Assignee != "tester" || bd.count("dolt push") != 0 {
+		t.Errorf("bead %+v, calls %v", n, bd.calls)
+	}
+}
+
+// A read before the clear that fails leaves the display, listed under
+// failed with what the read under the lock found on the bead.
+func TestGCListsAClearWhoseReadFailedUnderFailed(t *testing.T) {
+	_, c, g, bd := gcWorld(t)
+	n := bd.beads["x-orphan"]
+	n.Status, n.Assignee, n.Labels = "open", "tester", []string{"run:C"}
+	shows := 0
+	prev := bd.fail
+	bd.fail = func(args []string) error {
+		if args[0] == "show" && args[1] == "x-orphan" {
+			if shows++; shows == 3 { // the read before the clear, after the delete
+				return errors.New("show: database is locked")
+			}
+		}
+		return prev(args)
+	}
+	bd.calls = nil
+	out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}})
+	if err == nil || gcIDs(out.Failed) != "x-orphan" || liveSHA(t, c, "x-orphan") != "" || shows != 3 {
+		t.Fatalf("%+v, %v (shows %d)", out, err, shows)
+	}
+	if f := out.Failed[0]; f.RunLabel != "run:C" || f.Assignee != "tester" || !strings.Contains(f.Detail, "stayed on the bead") {
+		t.Errorf("failed entry does not name what stayed: %+v", f)
+	}
+	if n.Assignee != "tester" || bd.count("update") != 0 || bd.count("dolt push") != 0 {
+		t.Errorf("bead %+v, calls %v", n, bd.calls)
+	}
+}
+
+// A bead whose run: label came off between gc's verdict and the clear,
+// leaving the ref's actor as assignee (a hand assignment made meanwhile),
+// keeps that assignee, and the entry's detail names it: gc reads the bead
+// again under its lock, and gcUnclaim once more, and clears nothing.
+func TestGCKeepsAHandAssignmentMadeMeanwhile(t *testing.T) {
+	// The label comes off before the read under the bead's lock (show 2,
+	// so gcUnclaim never runs), or before gcUnclaim's own read (show 3).
+	for _, at := range []int{2, 3} {
+		_, c, g, bd := gcWorld(t)
+		n := bd.beads["x-orphan"]
+		n.Status, n.Assignee, n.Labels = "open", "tester", []string{"run:C"}
+		shows := 0
+		prev := bd.fail
+		bd.fail = func(args []string) error {
+			if args[0] == "show" && args[1] == "x-orphan" {
+				if shows++; shows == at {
+					n.Labels = nil
+				}
+			}
+			return prev(args)
+		}
+		bd.calls = nil
+		out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}})
+		if err != nil || gcIDs(out.Deleted) != "x-orphan" || liveSHA(t, c, "x-orphan") != "" || shows != at {
+			t.Fatalf("at %d: %+v, %v (shows %d)", at, out, err, shows)
+		}
+		if d := out.Deleted[0]; d.RunLabel != "" || d.Assignee != "" || !strings.Contains(d.Detail, "keeps its assignee") || !strings.Contains(d.Detail, "bd update x-orphan --assignee ''") {
+			t.Errorf("at %d: deleted %+v", at, d)
+		}
+		if n.Assignee != "tester" || bd.count("update") != 0 || bd.count("dolt push") != 0 {
+			t.Errorf("at %d: bead %+v, calls %v", at, n, bd.calls)
+		}
+	}
+}
+
+// A bead deleted between the read under the lock and the clear needs
+// nothing: the ref is deleted and the run is not an error.
+func TestGCClearsNothingOnABeadDeletedMeanwhile(t *testing.T) {
+	_, c, g, bd := gcWorld(t)
+	n := bd.beads["x-orphan"]
+	n.Status, n.Assignee, n.Labels = "open", "tester", []string{"run:C"}
+	shows := 0
+	prev := bd.fail
+	bd.fail = func(args []string) error {
+		if args[0] == "show" && args[1] == "x-orphan" {
+			if shows++; shows == 3 {
+				return errors.New("bd show x-orphan --json: exit status 1: no issues found matching the provided IDs")
+			}
+		}
+		return prev(args)
+	}
+	bd.calls = nil
+	out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}})
+	if err != nil || gcIDs(out.Deleted) != "x-orphan" || liveSHA(t, c, "x-orphan") != "" || shows != 3 {
+		t.Fatalf("%+v, %v (shows %d)", out, err, shows)
+	}
+	if d := out.Deleted[0]; d.RunLabel != "" || d.Assignee != "" || bd.count("update") != 0 || bd.count("dolt push") != 0 {
+		t.Errorf("deleted %+v, calls %v", d, bd.calls)
+	}
+}
+
+// The clear is pushed once after the deletes; a push that fails is the run's
+// error, the ref deleted and the clear listed, for bops sync to publish.
+func TestGCReportsAFailedPushOfAClear(t *testing.T) {
+	_, c, g, bd := gcWorld(t)
+	n := bd.beads["x-orphan"]
+	n.Status, n.Assignee, n.Labels = "open", "tester", []string{"run:C"}
+	prev := bd.fail
+	bd.fail = func(args []string) error {
+		if len(args) > 1 && args[0] == "dolt" && args[1] == "push" {
+			return errors.New("dolt push: remote unreachable")
+		}
+		return prev(args)
+	}
+	out, err := intent.GC(bg, g.env, intent.GCOpts{Only: []string{"x-orphan"}})
+	if err == nil || !strings.Contains(err.Error(), "ledger push failed") || gcIDs(out.Deleted) != "x-orphan" || liveSHA(t, c, "x-orphan") != "" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if d := out.Deleted[0]; d.RunLabel != "run:C" || d.Assignee != "tester" || n.Assignee != "" {
+		t.Errorf("deleted %+v, bead %+v", d, n)
 	}
 }

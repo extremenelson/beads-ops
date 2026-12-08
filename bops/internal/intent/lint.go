@@ -60,7 +60,7 @@ const (
 	defaultHold    = 120 * time.Minute // SPEC §3.1 hold_minutes default
 )
 
-// Lint evaluates rules W01–W15 against one bead. W11 (cycles) is delegated
+// Lint evaluates rules W01–W16 against one bead. W11 (cycles) is delegated
 // to bd at claim time and reported here only when OpenGates reports it.
 func Lint(i *ledger.Issue, env LintEnv) LintResult {
 	r := LintResult{ID: i.ID, Fails: []Rule{}, Warns: []Rule{}, Passes: []string{}}
@@ -96,7 +96,7 @@ func Lint(i *ledger.Issue, env LintEnv) LintResult {
 		pass("W04")
 	}
 	if g := env.OpenGates[i.ID]; len(g) > 0 {
-		fail("W05", "open gates: "+strings.Join(g, ","))
+		fail("W05", "open gates: "+strings.Join(showIDs(g), ","))
 	} else {
 		pass("W05")
 	}
@@ -147,6 +147,11 @@ func Lint(i *ledger.Issue, env LintEnv) LintResult {
 		fail("W15", "labelled "+l+", a blocking label (config blocking_labels)")
 	} else {
 		pass("W15")
+	}
+	if ps := touchesPitfalls(i); len(ps) > 0 {
+		warn("W16", "touches: label not matched as written: "+strings.Join(ps, "; "))
+	} else {
+		pass("W16")
 	}
 	r.Workable = len(r.Fails) == 0
 	return r
@@ -203,10 +208,10 @@ func isStale(i *ledger.Issue, env LintEnv) bool {
 func describeClaim(i *ledger.Issue) string {
 	parts := []string{}
 	if i.Assignee != "" {
-		parts = append(parts, "assignee="+i.Assignee)
+		parts = append(parts, "assignee="+ShowActor(i.Assignee))
 	}
 	for _, r := range i.LabelsWithPrefix("run:") {
-		parts = append(parts, "run="+r)
+		parts = append(parts, "run="+orDash(ShowRun(r)))
 	}
 	return strings.Join(parts, " ")
 }

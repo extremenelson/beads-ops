@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -59,12 +60,50 @@ func failed(id string, err error, next string) Check {
 	return Check{ID: id, Status: CheckFail, Detail: Scrub(err.Error()), Code: CodeOf(err), Next: next}
 }
 
-// nextFor gives the step that fixes a remote failure, by its code.
-func nextFor(code, auth, other string) string {
-	if code == CodeAuth {
+// nextFor gives the step that fixes a remote failure, by its code, or for a
+// forge that named a reason other than credentials, by that. write says the
+// check pushed: only a write is refused for an archived or read-only
+// repository or a maintenance window.
+func nextFor(err error, remote string, write bool, auth, other string) string {
+	var e *Error
+	switch {
+	case errors.As(err, &e) && e.forgeReason && e.Code == CodeForgeRefused && write:
+		return "do not retry: a person must act on the reason " + remote + " gave in the forge's lines of detail: connect from a network its IP allow list permits, or point " + remote + " at a repository that is not disabled or archived"
+	case errors.As(err, &e) && e.forgeReason && e.Code == CodeForgeRefused:
+		return "do not retry: a person must act on the reason " + remote + " gave in the forge's lines of detail: connect from a network its IP allow list permits, or point " + remote + " at a repository that is not disabled"
+	case errors.As(err, &e) && e.forgeReason && write:
+		return "wait out the rate limit, maintenance or read-only spell " + remote + " named in the forge's lines of detail, then rerun bops doctor"
+	case errors.As(err, &e) && e.forgeReason:
+		return "wait out the rate limit " + remote + " named in the forge's lines of detail, then rerun bops doctor"
+	case CodeOf(err) == CodeAuth:
 		return auth
 	}
 	return other
+}
+
+// authNext is the git_auth step for a check, the fixes the troubleshooting
+// table in docs/howto-claim-lock.md lists: a forge that refuses access (a
+// gitolite DENIED, GitLab's "could not be found or you don't have
+// permission", also its answer for an IP restriction) looks the same as bad
+// credentials. A fetch needs only read access; a push needs write access,
+// and its URL can differ from the one fetch used (pushurl). lock runs only
+// once the push dry run passed, and a hook's per-ref refusal there reads as
+// lock_unsupported, so its git_auth is credentials that stopped working
+// during the probe, or a server that checks write access only on a real push.
+func authNext(remote, check string) string {
+	const noPrompt = " must work with no prompt (GIT_TERMINAL_PROMPT=0, ssh BatchMode=yes)"
+	switch check {
+	case "fetch":
+		return "fix the credentials for " + remote + " (SSH keys or the credential helper), get this user read access to the repository, correct a misspelled repository path in " + remote +
+			"'s URL, or, behind a GitLab IP restriction, connect from an allowed network: `git ls-remote " + remote + "`" + noPrompt
+	case "push":
+		return "fix the credentials for " + remote + " (SSH keys or the credential helper), get this user write access to the repository, correct a misspelled repository path in " + remote +
+			"'s push URL if `git remote get-url --push " + remote + "` differs from its URL, or, behind a GitLab IP restriction, connect from an allowed network: `git push --dry-run " + remote + " HEAD`" + noPrompt
+	case "lock":
+		return "the push check's dry run passed, so either the credentials for " + remote + " stopped working during the probe (expired, revoked, or a flaky credential helper) or " + remote +
+			" checks write access only on a real push, which a dry run does not make: fix the credentials or get this user write access to the repository, then rerun bops doctor, whose probe makes that real push"
+	}
+	return "fix the credentials for " + remote
 }
 
 // Doctor checks that the lock remote (lock.remote, default origin) exists, can
@@ -86,8 +125,8 @@ func (l *Lock) Doctor(ctx context.Context) *Diagnosis {
 	d.Add(Check{ID: "origin", Status: CheckOK, Detail: r + " is " + d.Remote})
 
 	if _, _, err := l.lsRemote(ctx, claimsRoot+"*"); err != nil {
-		d.Add(failed("fetch", err, nextFor(CodeOf(err),
-			"fix the credentials for "+r+": `git ls-remote "+r+"` must work with no prompt (GIT_TERMINAL_PROMPT=0, ssh BatchMode=yes)",
+		d.Add(failed("fetch", err, nextFor(err, r, false,
+			authNext(r, "fetch"),
 			"check the network and "+r+"'s URL: `git ls-remote "+r+"`")))
 		d.skip("push", "lock")
 		return d
@@ -109,8 +148,8 @@ func (l *Lock) Doctor(ctx context.Context) *Diagnosis {
 	}
 
 	if err := l.dryRun(ctx, d.ProbeRef, first); err != nil {
-		d.Add(failed("push", err, nextFor(CodeOf(err),
-			"give this account push access to "+r+", or fix its credentials: `git push --dry-run "+r+" HEAD` must work with no prompt",
+		d.Add(failed("push", err, nextFor(err, r, true,
+			authNext(r, "push"),
 			"check the network and "+r+"'s URL: `git push --dry-run "+r+" HEAD`")))
 		d.skip("lock")
 		return d
@@ -142,22 +181,27 @@ func (l *Lock) probeLock(ctx context.Context, ref, first string) Check {
 	r := l.remote()
 	write := "wrote and deleted the probe ref " + ref + " on " + r + ": "
 	st, out, err := l.push(ctx, ref, first, "")
-	switch st {
-	case rejected:
+	// A hook's rejection that names the forge's reason is not its ref rules.
+	named := st == rejected && hookRejected(out.Stdout) && forgeRefused(out.Stderr)
+	switch {
+	case st == rejected && !named:
 		return Check{ID: "lock", Status: CheckFail, Code: CodeLockUnsupported, Detail: r + " refused a create-only push to " + ref + ": " + Scrub(out.Stdout+" "+out.Stderr), Next: unsupported}
-	case noStatus:
-		return failed("lock", l.failure(out, err), "rerun bops doctor; if it keeps failing, check "+r+" with `git push --dry-run "+r+" HEAD`")
+	case st != pushed:
+		err = l.failure(out, err)
+		return failed("lock", err, nextFor(err, r, true, authNext(r, "lock"), "rerun bops doctor; if it keeps failing, check "+r+" with `git push --dry-run "+r+" HEAD`"))
 	}
 	second, cerr := l.commit(ctx, "probe", 0)
 	if cerr != nil {
 		return failed("lock", cerr, "check that this is a writable git repository: `git status`")
 	}
 	st, out, err = l.push(ctx, ref, second, "")
-	switch st {
-	case pushed:
+	switch {
+	case st == pushed:
 		return Check{ID: "lock", Status: CheckFail, Code: CodeLockUnsupported, Detail: write + "a second create-only push overwrote it, so two runs could both claim one bead", Next: unsupported}
-	case noStatus:
-		return failed("lock", l.failure(out, err), "rerun bops doctor")
+	case st == noStatus || st == rejected && hookRejected(out.Stdout) && forgeRefused(out.Stderr):
+		// A hook naming a forge reason refused it, not the lease.
+		err = l.failure(out, err)
+		return failed("lock", err, nextFor(err, r, true, authNext(r, "lock"), "rerun bops doctor"))
 	}
 	return Check{ID: "lock", Status: CheckOK, Detail: write + "a create-only push succeeded and a second one was refused"}
 }

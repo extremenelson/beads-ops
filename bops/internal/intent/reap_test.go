@@ -50,6 +50,15 @@ func reapIDs(ds []intent.ReapDone) string {
 	return strings.Join(s, ",")
 }
 
+// reapReasons is the reasons of ds, comma-separated.
+func reapReasons(ds []intent.ReapDone) string {
+	var s []string
+	for _, d := range ds {
+		s = append(s, d.Reason)
+	}
+	return strings.Join(s, ",")
+}
+
 func TestReapDryRunListsOnlyClaimsWithNoWorkAndWritesNothing(t *testing.T) {
 	a, b, bdB := reapWorld(t, "x-idle", "x-branch", "x-mr", "x-land")
 	pushBranch(t, a, "fix/some-slug-branch")
@@ -136,7 +145,7 @@ func TestReapKeepsAClaimRefreshedSinceStaleReadIt(t *testing.T) {
 	}
 	// The holder came back: nothing failed, so the run is not negative.
 	if len(out.Released) != 0 || len(out.Failed) != 0 || len(out.Skipped) != 1 || out.Skipped[0].Outcome != intent.OutcomeRefused ||
-		!strings.Contains(out.Skipped[0].Detail, "changed since this run judged it stale") || out.Negative() {
+		!strings.Contains(out.Skipped[0].Detail, "changed since this run judged it stale") || out.Skipped[0].Reason != intent.ReapMoved || out.Negative() {
 		t.Fatalf("want the takeover refused and listed under skipped: %+v", out)
 	}
 	if bdB.beads["x-1"].Assignee != "tester" || bdB.beads["x-1"].Status != "in_progress" {
@@ -276,11 +285,12 @@ func TestReapKeepsWorkThatArrivesWithTheTakeoversPull(t *testing.T) {
 }
 
 func TestReapEvidenceSources(t *testing.T) {
-	_, b, bdB := reapWorld(t, "x-gh", "x-landed", "x-notes", "x-desc", "x-ac", "x-bare", "x-pr", "x-bang",
-		"x-mr", "x-paren", "x-port", "x-repo", "x-none")
+	_, b, bdB := reapWorld(t, "x-gh", "x-landed", "x-landnote", "x-notes", "x-desc", "x-ac", "x-bare", "x-pr", "x-bang",
+		"x-mr", "x-paren", "x-port", "x-repo", "x-none", "x-shurl", "x-shland")
 	bdB.beads["x-gh"].Comments = []string{"PR at https://github.com/o/r/pull/7 for review"}
 	bdB.beads["x-notes"].Notes = "see https://bitbucket.example.com/p/r/pull-requests/3"
 	bdB.beads["x-landed"].Metadata = json.RawMessage(`{"bops":{"landed":[{"ref":"https://github.com/o/r/pull/8","sha":"abc","run":"A","at":"t"}]}}`)
+	bdB.beads["x-landnote"].Metadata = json.RawMessage(`{"bops":{"landed":[{"ref":"note:rotated-key","sha":"abc","run":"A","at":"t"}]}}`)
 	bdB.beads["x-desc"].Description = "Opened https://gitlab.example.com/g/p/-/merge_requests/9."
 	bdB.beads["x-ac"].Acceptance = "Merged as https://github.com/o/r/pull/10"
 	// References without a scheme.
@@ -291,6 +301,10 @@ func TestReapEvidenceSources(t *testing.T) {
 	bdB.beads["x-paren"].Notes = "landed (!47)"
 	bdB.beads["x-port"].Notes = "gitlab.example.com:8443/g/p/-/merge_requests/3"
 	bdB.beads["x-repo"].Notes = "opened `g/p!48`"
+	// Ledger text anyone with write access sets: a URL or landed ref holding
+	// shell metacharacters.
+	bdB.beads["x-shurl"].Notes = "see https://github.com/o/r;`id`$x/pull/13"
+	bdB.beads["x-shland"].Metadata = json.RawMessage(`{"bops":{"landed":[{"ref":"https://h/o/r/pull/9&id","sha":"abc","run":"A","at":"t"},{"ref":"x;$(id)","sha":"abc","run":"A","at":"t"}]}}`)
 	bdB.beads["x-none"].Description = "wow!45 is no reference, nor issue #7 or o/r#8, xpr #5, PR\n#6 or v1.2"
 	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true})
 	if err != nil {
@@ -298,18 +312,22 @@ func TestReapEvidenceSources(t *testing.T) {
 	}
 	ev := keptEvidence(out)
 	for id, want := range map[string]string{
-		"x-gh":     "mr https://github.com/o/r/pull/7",
-		"x-landed": "mr https://github.com/o/r/pull/8",
-		"x-notes":  "mr https://bitbucket.example.com/p/r/pull-requests/3",
-		"x-desc":   "mr https://gitlab.example.com/g/p/-/merge_requests/9",
-		"x-ac":     "mr https://github.com/o/r/pull/10",
-		"x-bare":   "mr github.com/o/r/pull/12",
-		"x-pr":     "mr PR #128",
-		"x-bang":   "mr !45",
-		"x-mr":     "mr MR !46",
-		"x-paren":  "mr !47",
-		"x-port":   "mr gitlab.example.com:8443/g/p/-/merge_requests/3",
-		"x-repo":   "mr g/p!48",
+		"x-gh":       "mr https://github.com/o/r/pull/7",
+		"x-landed":   "mr https://github.com/o/r/pull/8",
+		"x-landnote": "landed note:rotated-key", // land --forge none: work, but no merge request
+		"x-notes":    "mr https://bitbucket.example.com/p/r/pull-requests/3",
+		"x-desc":     "mr https://gitlab.example.com/g/p/-/merge_requests/9",
+		"x-ac":       "mr https://github.com/o/r/pull/10",
+		// Not an http(s) URL: shown escaped, a GitLab short ref included.
+		"x-bare":   "mr invalid-ref:github.com/o/r/pull/12",
+		"x-pr":     `mr invalid-ref:PR\x20\x23128`,
+		"x-bang":   `mr invalid-ref:\x2145`,
+		"x-mr":     `mr invalid-ref:MR\x20\x2146`,
+		"x-paren":  `mr invalid-ref:\x2147`,
+		"x-port":   `mr invalid-ref:gitlab.example.com\x3a8443/g/p/-/merge_requests/3`,
+		"x-repo":   `mr invalid-ref:g/p\x2148`,
+		"x-shurl":  `mr invalid-ref:https\x3a//github.com/o/r\x3b\x60id\x60\x24x/pull/13`,
+		"x-shland": `landed invalid-ref:x\x3b\x24\x28id\x29;mr invalid-ref:https\x3a//h/o/r/pull/9\x26id`,
 	} {
 		if ev[id] != want {
 			t.Errorf("%s evidence = %q, want %q", id, ev[id], want)
@@ -462,6 +480,9 @@ func TestReapNeverPassesAnInvalidIDToBDOrTheForge(t *testing.T) {
 		checkInvalidIDs(t, fmt.Sprintf("dry=%v", dry), out.InvalidIDs, map[string][]string{
 			"y;$(id)": {intent.SeenRef}, "-y-1": {intent.SeenRef},
 			"x;$(id)": {intent.SeenLedger}, `a\b`: {intent.SeenLedger}, "-x-1": {intent.SeenLedger}})
+		if out.InvalidIDsTotal != 5 {
+			t.Errorf("dry=%v: invalid_ids_total %d, want 5", dry, out.InvalidIDsTotal)
+		}
 		if out.Negative() {
 			t.Errorf("dry=%v: invalid ids made reap negative: %+v", dry, out)
 		}
@@ -475,12 +496,12 @@ func TestReapNeverPassesAnInvalidIDToBDOrTheForge(t *testing.T) {
 
 // Two invalid ids that share their first 128 bytes, which is all ShowID
 // shows of them, are still two warnings and two invalid_ids entries; and
-// every id is listed and warned about once however many there are.
+// every id is listed and warned about once up to InvalidIDsMax.
 func TestStaleListsInvalidIDsSharingAShownPrefixApart(t *testing.T) {
 	_, b, bdB := reapWorld(t, "x-1")
 	long := strings.Repeat(";", 130)
 	raw := []string{long + "a", long + "b"}
-	for k := range 50 {
+	for k := range intent.InvalidIDsMax - 2 {
 		raw = append(raw, fmt.Sprintf("bad;%d", k))
 	}
 	want := map[string][]string{}
@@ -502,6 +523,94 @@ func TestStaleListsInvalidIDsSharingAShownPrefixApart(t *testing.T) {
 	}
 	if n != len(raw) {
 		t.Errorf("%d invalid-id warnings, want %d: %q", n, len(raw), st.Warnings)
+	}
+	if st.InvalidIDsTotal != len(raw) || slices.Contains(st.Warnings, intent.InvalidIDsCapped) {
+		t.Errorf("at the cap: invalid_ids_total %d, want %d, and no cap warning: %q", st.InvalidIDsTotal, len(raw), st.Warnings)
+	}
+}
+
+// Past InvalidIDsMax invalid claim refs, stale, status, reap and gc each list
+// and warn about the first InvalidIDsMax refs (in name order) and still every
+// invalid bead, so junk refs cannot crowd the beads out; they warn once that
+// the list is cut, and count every id, each once, in invalid_ids_total; none
+// of it changes the exit status.
+func TestInvalidIDsAreCappedButCounted(t *testing.T) {
+	a, b, bdB := reapWorld(t, "x-1")
+	push := []string{"push", "-q", "origin"}
+	listed := map[string][]string{}
+	var refs []string
+	for k := range intent.InvalidIDsMax + 2 {
+		name := fmt.Sprintf("bad;%02d", k)
+		refs = append(refs, name)
+		push = append(push, liveSHA(t, a, "x-1")+":refs/bops/claims/"+name)
+		if k < intent.InvalidIDsMax {
+			listed[name] = []string{intent.SeenRef}
+		}
+	}
+	git(t, a.dir, push...)
+	for _, id := range badIDs { // seen after every ref, but under the beads' own cap
+		n := bdB.add(id)
+		n.Status, n.Assignee = "in_progress", "someone"
+		listed[id] = []string{intent.SeenLedger}
+	}
+	if strings.Count(intent.InvalidIDsCapped, fmt.Sprintf(" %d ", intent.InvalidIDsMax)) != 3 {
+		t.Errorf("InvalidIDsCapped %q does not name InvalidIDsMax %d", intent.InvalidIDsCapped, intent.InvalidIDsMax)
+	}
+	total := len(refs) + len(badIDs)
+	check := func(label string, ids []intent.InvalidID, n int, warnings []string) {
+		t.Helper()
+		checkInvalidIDs(t, label, ids, listed)
+		if n != total {
+			t.Errorf("%s: invalid_ids_total %d, want %d", label, n, total)
+		}
+		var warned []string
+		capped := 0
+		for _, w := range warnings {
+			if id, ok := strings.CutSuffix(w, ": "+intent.InvalidIDReason); ok {
+				warned = append(warned, id)
+			}
+			if w == intent.InvalidIDsCapped {
+				capped++
+			}
+		}
+		var want []string
+		for _, id := range ids {
+			want = append(want, id.ID)
+		}
+		slices.Sort(warned)
+		if !slices.Equal(warned, want) || capped != 1 {
+			t.Errorf("%s: want one warning per listed id and one cap warning; got %d cap warnings and %q", label, capped, warnings)
+		}
+	}
+	st, err := intent.Stale(bg, b.env, intent.StaleOpts{AllMachines: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("stale", st.InvalidIDs, st.InvalidIDsTotal, st.Warnings)
+	for _, o := range []intent.StatusOpts{{}, {Mine: true, Stale: true}} {
+		so, err := intent.Status(bg, b.env, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(fmt.Sprintf("status %+v", o), so.InvalidIDs, so.InvalidIDsTotal, so.Warnings)
+	}
+	ro, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Forge: badIDBD(bdB)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("reap", ro.InvalidIDs, ro.InvalidIDsTotal, ro.Warnings)
+	if ro.Negative() {
+		t.Errorf("reap: invalid ids made the run negative: %+v", ro)
+	}
+	// gc reads the refs a second time into the same set: still one warning
+	// per id, one cap warning and each id counted once.
+	gco, err := intent.GC(bg, b.env, intent.GCOpts{DryRun: true, Forge: badIDBD(bdB)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("gc", gco.InvalidIDs, gco.InvalidIDsTotal, gco.Warnings)
+	if gco.Negative() {
+		t.Errorf("gc: invalid ids made the run negative: %+v", gco)
 	}
 }
 
@@ -541,6 +650,12 @@ func TestStaleAndStatusNeverPassAnInvalidIDToBD(t *testing.T) {
 		t.Errorf("status: %+v", so.Claims)
 	}
 	checkNoBadID(t, bdB, f, so, so.Warnings, append([]string{"-y-1"}, badIDs...)...)
+	checkInvalidIDs(t, "status", so.InvalidIDs, map[string][]string{
+		"-y-1": {intent.SeenRef}, "-x-1": {intent.SeenRef, intent.SeenLedger},
+		"x;$(id)": {intent.SeenLedger}, `a\b`: {intent.SeenLedger}})
+	if st.InvalidIDsTotal != 4 || so.InvalidIDsTotal != 4 {
+		t.Errorf("invalid_ids_total: stale %d, status %d, want 4", st.InvalidIDsTotal, so.InvalidIDsTotal)
+	}
 }
 
 // A ledger claim (no ref) pins by its run label, and is matched by any of its
@@ -573,7 +688,7 @@ func TestReapStartsNoTakeoverWithoutTimeForTheRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(out.Skipped) != 2 || len(out.Released) != 0 || !out.Negative() || bdB.wrote("x-1") || bdB.wrote("x-2") {
+	if len(out.Skipped) != 2 || reapReasons(out.Skipped) != "not_reached,not_reached" || len(out.Released) != 0 || !out.Negative() || bdB.wrote("x-1") || bdB.wrote("x-2") {
 		t.Fatalf("%+v", out)
 	}
 }
@@ -584,8 +699,15 @@ func TestReapOnlyActsOnTheNamedClaims(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reapIDs(out.Released) != "x-a" || len(out.Skipped) != 1 || out.Skipped[0].ID != "x-gone" || bdB.wrote("x-b") {
+	if reapIDs(out.Released) != "x-a" || len(out.Skipped) != 1 || out.Skipped[0].ID != "x-gone" || out.Skipped[0].Reason != intent.ReapNotStale || bdB.wrote("x-b") {
 		t.Fatalf("%+v", out)
+	}
+	// reason is in the JSON of a skipped entry only.
+	if raw, _ := json.Marshal(out.Skipped[0]); !strings.Contains(string(raw), `"reason":"not_stale"`) {
+		t.Errorf("skipped JSON = %s", raw)
+	}
+	if raw, _ := json.Marshal(out.Released[0]); strings.Contains(string(raw), `"reason"`) {
+		t.Errorf("released JSON = %s", raw)
 	}
 	if _, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: []string{"bad id"}}); err == nil {
 		t.Error("a malformed id was accepted")
@@ -606,6 +728,8 @@ func TestReapOnlyPinsTheRunThePreviewShowed(t *testing.T) {
 		git(t, b.dir, "push", "-q", "origin", ":refs/bops/claims/"+id)
 		bdB.beads[id].Labels = []string{"run:C"}
 	}
+	// The new holder's run is ledger text: shown escaped when a shell would act on it.
+	bdB.beads["x-moved"].Labels = []string{"run:C;$(id)"}
 	out, err := intent.Reap(bg, b.env, intent.ReapOpts{Only: []string{"x-pinned@A", "x-moved@A", "x-bare"}})
 	if err != nil {
 		t.Fatal(err)
@@ -613,7 +737,7 @@ func TestReapOnlyPinsTheRunThePreviewShowed(t *testing.T) {
 	if reapIDs(out.Released) != "x-pinned,x-bare" || reapIDs(out.Skipped) != "x-moved" || !out.Negative() {
 		t.Fatalf("%+v", out)
 	}
-	if d := out.Skipped[0]; d.Run != "C" || !strings.Contains(d.Detail, "held now by run C, not run A") {
+	if d := out.Skipped[0]; d.Run != "C;$(id)" || d.Reason != intent.ReapMoved || !strings.Contains(d.Detail, `held now by run invalid-run:C\x3b\x24\x28id\x29, not run A`) {
 		t.Errorf("skipped = %+v", d)
 	}
 	if n := bdB.beads["x-moved"]; n.Assignee != "tester" || n.Status != "in_progress" || bdB.wrote("x-moved") {
@@ -663,10 +787,10 @@ func TestReapPreviewPinsOnlyShellSafeRuns(t *testing.T) {
 	}
 }
 
-// A ledger-only claim's Run is its first run: label, and bd need not list
-// labels in a stable order: the preview pins the lexically largest
-// shell-safe label (the newest bops run) in either order, a real run with that pin releases the claim, and the same
-// pin refuses the claim once another run has taken it.
+// bd need not list a ledger-only claim's labels in a stable order: the
+// preview pins its newest bops run (else the lexically largest shell-safe
+// label) in either order, a real run with that pin releases the claim, and
+// the same pin refuses the claim once another run has taken it.
 func TestReapPreviewPinsALedgerClaimByItsSafeRunInEitherOrder(t *testing.T) {
 	const unsafe, safe = "run:A;$(id)", "run:01M8G1K10KYXH1EB0J8MTVJ295"
 	for _, labels := range [][]string{{unsafe, safe}, {safe, unsafe}, {unsafe, "run:01M8A00000000000000000000Z", safe}, {safe, "run:01M8A00000000000000000000Z", unsafe}, {"run:01M8A00000000000000000000Z", safe}, {"run:01M8A00000000000000000000Z", unsafe, safe}} {
@@ -706,6 +830,49 @@ func TestReapPreviewPinsALedgerClaimByItsSafeRunInEitherOrder(t *testing.T) {
 	}
 }
 
+// unpinnable_run says a run of a ledger-only claim cannot be pinned from all
+// of its run: labels, so a preview carries it (in JSON, and so on the
+// terminal line) whichever order bd lists a safe and an unsafe, "-" or empty
+// label in, and leaves it off a claim whose labels can all be pinned.
+func TestReapPreviewFlagsAnUnpinnableRunLabelInEitherOrder(t *testing.T) {
+	const safe = "run:01M8G1K10KYXH1EB0J8MTVJ295"
+	for _, tc := range []struct {
+		labels []string
+		want   bool
+	}{
+		{[]string{"run:A;$(id)", safe}, true},
+		{[]string{"run:-", safe}, true},
+		{[]string{"run:", safe}, true},
+		{[]string{safe, "run:01M8A00000000000000000000Z"}, false},
+		{[]string{safe}, false},
+	} {
+		for _, reversed := range []bool{false, true} {
+			labels := slices.Clone(tc.labels)
+			if reversed {
+				slices.Reverse(labels)
+			}
+			_, b, bdB := reapWorld(t)
+			n := bdB.add("x-raw")
+			n.Status, n.Assignee, n.Labels = "in_progress", "someone", labels
+			prev, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true})
+			if err != nil || len(prev.WouldRelease) != 1 {
+				t.Fatalf("%v: preview %v, %+v", labels, err, prev)
+			}
+			d := prev.WouldRelease[0]
+			if d.UnpinnableRun != tc.want || d.Only != "x-raw@"+strings.TrimPrefix(safe, "run:") {
+				t.Errorf("%v: unpinnable_run = %v, only = %q; want %v", labels, d.UnpinnableRun, d.Only, tc.want)
+			}
+			raw, err := json.Marshal(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(string(raw), `"unpinnable_run":true`); got != tc.want {
+				t.Errorf("%v: JSON %s", labels, raw)
+			}
+		}
+	}
+}
+
 func TestReapOnlyRejectsBadPins(t *testing.T) {
 	_, b, _ := reapWorld(t, "x-1")
 	for _, only := range [][]string{{"x-1@"}, {"x-1@A B"}, {"x-1@A@B"}, {"x-1@-"}, {"x-1@A\u200b"}, {"x-1@A;id"}, {"x-1@$(id)"}, {"x-1@A|B"}, {"x-1@`id`"}, {"x-1@${IFS}"}, {"x-1@A'B"}, {"@A"}, {"x-1@A", "x-1@B"}, {"x-1", "x-1@A"}, {"invalid-id:x\\x3bid"}, {"invalid-id:a", "x-1"}, {"invalid-id:xx3bid"}} {
@@ -741,7 +908,7 @@ func TestReapTakeoverRefusesAClaimAnotherRunTook(t *testing.T) {
 				t.Fatal(err)
 			}
 			if len(out.Released) != 0 || len(out.Failed) != 0 || len(out.Skipped) != 1 || out.Skipped[0].Outcome != intent.OutcomeRefused ||
-				!strings.Contains(out.Skipped[0].Detail, "held now by run C, not run A") || out.Negative() != (only != nil) {
+				!strings.Contains(out.Skipped[0].Detail, "held now by run C, not run A") || out.Skipped[0].Reason != intent.ReapMoved || out.Negative() != (only != nil) {
 				t.Fatalf("ref %v, --only %q: %+v", viaRef, only, out)
 			}
 			if n := bdB.beads["x-1"]; n.Assignee != "tester" || n.Status != "in_progress" || bdB.wrote("x-1") {
@@ -761,11 +928,15 @@ func TestReapTakeoverRefusesAClaimAnotherRunTook(t *testing.T) {
 type headsFail struct {
 	lock.Git
 	n, calls int
+	onFail   func() // called before each failure, if set
 }
 
 func (g *headsFail) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
 	if len(c.Args) > 1 && c.Args[0] == "ls-remote" && c.Args[1] == "--heads" {
 		if g.calls++; g.calls >= g.n {
+			if g.onFail != nil {
+				g.onFail()
+			}
 			return lock.Output{Stderr: "fatal: unable to access remote"}, errors.New("exit status 128")
 		}
 	}
@@ -829,7 +1000,7 @@ func TestReapSkipsWhatTheDeadlineCutShort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(out.Kept) != 0 || reapIDs(out.Skipped) != "x-1,x-2" || !out.Negative() ||
+	if len(out.Kept) != 0 || reapIDs(out.Skipped) != "x-1,x-2" || reapReasons(out.Skipped) != "not_reached,not_reached" || !out.Negative() ||
 		!strings.Contains(out.Skipped[0].Detail, "run reap again") || bdB.wrote("x-1") {
 		t.Fatalf("%+v", out)
 	}
@@ -847,7 +1018,7 @@ func TestReapPreviewSkipsASearchTheDeadlineCutShort(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(out.Kept) != 0 || reapIDs(out.Skipped) != "x-1,x-2" || slices.Contains(out.Warnings, intent.ReapForgeUnanswered) ||
-		out.Skipped[0].Detail != "not reached: too little of the command's time left; run reap again" || len(f.asked) != 1 {
+		out.Skipped[0].Detail != "not reached: too little of the command's time left; run reap again" || reapReasons(out.Skipped) != "not_reached,not_reached" || len(f.asked) != 1 {
 		t.Fatalf("%+v (asked %v)", out, f.asked)
 	}
 }
@@ -871,7 +1042,7 @@ func TestReapLosingARaceToAnotherReaperIsNotAFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(out.Failed) != 0 || len(out.Released) != 0 || len(out.Skipped) != 1 ||
-			!strings.Contains(out.Skipped[0].Detail, "nothing to take over") || out.Negative() != (only != nil) {
+			!strings.Contains(out.Skipped[0].Detail, "nothing to take over") || out.Skipped[0].Reason != intent.ReapMoved || out.Negative() != (only != nil) {
 			t.Fatalf("--only %q: %+v", only, out)
 		}
 	}
@@ -902,8 +1073,8 @@ func TestReapLedgerClaimRefreshedBeforeTheTakeover(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if tc.moved && (len(out.Skipped) != 1 || len(out.Failed) != 0 || out.Negative()) ||
-			!tc.moved && (len(out.Failed) != 1 || len(out.Skipped) != 0 || !out.Negative()) {
+		if tc.moved && (len(out.Skipped) != 1 || out.Skipped[0].Reason != intent.ReapMoved || len(out.Failed) != 0 || out.Negative()) ||
+			!tc.moved && (len(out.Failed) != 1 || out.Failed[0].Reason != "" || len(out.Skipped) != 0 || !out.Negative()) {
 			t.Fatalf("%s: %+v", tc.name, out)
 		}
 		if n.Status != "in_progress" || n.Assignee != "someone" {
@@ -1046,8 +1217,51 @@ func TestReapStopsWhenALaterBranchListingFails(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "nothing more was released") {
 		t.Fatalf("err = %v", err)
 	}
-	if reapIDs(out.Released) != "x-1" || reapIDs(out.Skipped) != "x-2,x-3" || bdB.wrote("x-2") || bdB.wrote("x-3") {
+	if reapIDs(out.Released) != "x-1" || reapIDs(out.Skipped) != "x-2,x-3" || reapReasons(out.Skipped) != "listing_failed,listing_failed" || bdB.wrote("x-2") || bdB.wrote("x-3") ||
+		!strings.Contains(out.Skipped[0].Detail, "branches could not be listed again") {
 		t.Fatalf("%+v", out)
+	}
+}
+
+// A first branch listing that fails releases nothing and lists every picked
+// claim under skipped, listing_failed, so an id --only named gets an entry;
+// one --only named that is not stale keeps its own reason.
+func TestReapListsEveryClaimWhenTheFirstBranchListingFails(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		o    intent.ReapOpts
+		want string
+	}{
+		{"preview", intent.ReapOpts{DryRun: true}, "x-1,x-2"},
+		{"real run", intent.ReapOpts{}, "x-1,x-2"},
+		{"--only", intent.ReapOpts{Only: []string{"x-2", "x-none"}}, "x-none,x-2"},
+	} {
+		_, b, bdB := reapWorld(t, "x-1", "x-2")
+		b.env.Lock.Git = &headsFail{Git: b.env.Lock.Git, n: 1}
+		out, err := intent.Reap(bg, b.env, tc.o)
+		if err == nil || !strings.Contains(err.Error(), "nothing was released") {
+			t.Fatalf("%s: err = %v", tc.name, err)
+		}
+		reasons := "listing_failed,listing_failed"
+		if tc.o.Only != nil {
+			reasons = "not_stale,listing_failed"
+		}
+		if reapIDs(out.Skipped) != tc.want || reapReasons(out.Skipped) != reasons || len(out.Released)+len(out.WouldRelease)+len(out.Kept) != 0 ||
+			!out.Negative() || bdB.wrote("x-1") || bdB.wrote("x-2") || !strings.Contains(out.Skipped[len(out.Skipped)-1].Detail, "branches could not be listed") {
+			t.Fatalf("%s: %+v", tc.name, out)
+		}
+	}
+}
+
+// One the command's deadline cut short is not reached, as for a later one.
+func TestReapSkipsWhenTheDeadlineCutsTheFirstBranchListing(t *testing.T) {
+	_, b, _ := reapWorld(t, "x-1", "x-2")
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	b.env.Lock.Git = &headsFail{Git: b.env.Lock.Git, n: 1, onFail: cancel}
+	out, err := intent.Reap(ctx, b.env, intent.ReapOpts{DryRun: true})
+	if err == nil || reapIDs(out.Skipped) != "x-1,x-2" || reapReasons(out.Skipped) != "not_reached,not_reached" {
+		t.Fatalf("err = %v, out = %+v", err, out)
 	}
 }
 
@@ -1072,7 +1286,7 @@ func TestReapKeepsAClaimMadeOutsideBopsUnlessNamed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(keptEvidence(out)["x-plain"], "claimed outside bops") || len(out.WouldRelease) != 0 {
+	if !strings.Contains(keptEvidence(out)["x-plain"], "claimed outside bops (no claim ref") || len(out.WouldRelease) != 0 {
 		t.Fatalf("%+v", out)
 	}
 	out, err = intent.Reap(bg, b.env, intent.ReapOpts{}) // a real run, not named
@@ -1089,6 +1303,297 @@ func TestReapKeepsAClaimMadeOutsideBopsUnlessNamed(t *testing.T) {
 	}
 	if reapIDs(out.Released) != "x-plain" || len(out.Failed) != 0 || len(out.Skipped) != 0 {
 		t.Fatalf("named, and named twice: %+v", out)
+	}
+}
+
+// Whether a ledger-only claim was made outside bops is read from all of its
+// run: labels, not the first bd lists: a claim with an empty run: label
+// beside a bops run gets the same outcome in either order, and one with no
+// label bops could have written (empty, "-", or not shell-safe) is kept
+// unless named, in either order too.
+func TestReapJudgesOutsideBopsFromAnyRunLabelInEitherOrder(t *testing.T) {
+	const bopsRun = "run:01M8G1K10KYXH1EB0J8MTVJ295"
+	for _, labels := range [][]string{{"run:", bopsRun}, {"run:-", bopsRun}} {
+		for _, order := range [][]string{labels, {labels[1], labels[0]}} {
+			_, b, bdB := reapWorld(t)
+			n := bdB.add("x-raw")
+			n.Status, n.Assignee, n.Labels = "in_progress", "someone", slices.Clone(order)
+			for _, only := range [][]string{nil, {"x-raw"}} {
+				out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: only})
+				if err != nil || len(out.Kept) != 0 || len(out.WouldRelease) != 1 {
+					t.Fatalf("%q, --only %q: %v, %+v", order, only, err, out)
+				}
+				if got, want := out.WouldRelease[0].Only, "x-raw@"+strings.TrimPrefix(bopsRun, "run:"); got != want {
+					t.Errorf("%q, --only %q: only = %q, want %q", order, only, got, want)
+				}
+			}
+		}
+	}
+	for _, labels := range [][]string{{"run:"}, {"run:-"}, {"run:A;$(id)"}, {"run:", "run:-"}, {"run:-", "run:"}, {"run:", "run:A B"}, {"run:A B", "run:"}} {
+		_, b, bdB := reapWorld(t)
+		n := bdB.add("x-raw")
+		n.Status, n.Assignee, n.Labels = "in_progress", "someone", slices.Clone(labels)
+		out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true})
+		if err != nil || len(out.WouldRelease) != 0 || !strings.Contains(keptEvidence(out)["x-raw"], "claimed outside bops") {
+			t.Fatalf("%q: %v, %+v", labels, err, out)
+		}
+		out, err = intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: []string{"x-raw"}})
+		if err != nil || reapIDs(out.WouldRelease) != "x-raw" || out.WouldRelease[0].Only != "x-raw" || !out.WouldRelease[0].UnpinnableRun {
+			t.Fatalf("%q, named: %v, %+v", labels, err, out)
+		}
+	}
+}
+
+// A ledger-only claim's run, in would_release and in kept, is the run its
+// only pins (or, with none to pin, the largest of its labels), not the first
+// run: label bd lists: an empty or "-" label beside a bops run reports the
+// bops run in either order, with only pinning that same run.
+func TestReapReportsALedgerClaimsRunAsItsPinInEitherOrder(t *testing.T) {
+	const ulid = "01M8G1K10KYXH1EB0J8MTVJ295"
+	for _, tc := range []struct {
+		labels []string
+		only   []string
+		run    string
+	}{
+		{[]string{"run:", "run:" + ulid}, nil, ulid},
+		{[]string{"run:-", "run:" + ulid}, nil, ulid},
+		{[]string{"run:", "run:A;$(id)", "run:" + ulid}, nil, ulid},
+		{[]string{"run:", "run:-"}, []string{"x-raw"}, "-"},
+		// A bops run outranks a letter-leading label, and the newest of two
+		// bops runs is the pin; with no bops run, the largest safe label is.
+		{[]string{"run:zzz", "run:" + ulid}, nil, ulid},
+		{[]string{"run:zzz", "run:01M8A00000000000000000000Z", "run:" + ulid}, nil, ulid},
+		{[]string{"run:abc", "run:zzz"}, nil, "zzz"},
+	} {
+		reversed := slices.Clone(tc.labels)
+		slices.Reverse(reversed)
+		for _, order := range [][]string{tc.labels, reversed} {
+			for _, kept := range []bool{false, true} {
+				_, b, bdB := reapWorld(t)
+				n := bdB.add("x-raw")
+				n.Status, n.Assignee, n.Labels = "in_progress", "someone", slices.Clone(order)
+				if kept {
+					n.Labels = append(n.Labels, "needs-land")
+				}
+				out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: tc.only})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var run string
+				switch {
+				case kept && len(out.Kept) == 1 && len(out.WouldRelease) == 0:
+					run = out.Kept[0].Run
+				case !kept && len(out.WouldRelease) == 1 && len(out.Kept) == 0:
+					run = out.WouldRelease[0].Run
+					if want := intent.OnlyEntry("x-raw", tc.run); out.WouldRelease[0].Only != want {
+						t.Errorf("%q: only = %q, want %q", order, out.WouldRelease[0].Only, want)
+					}
+				default:
+					t.Fatalf("%q, kept %v: %+v", order, kept, out)
+				}
+				if run != tc.run {
+					t.Errorf("%q, kept %v: run = %q, want %q", order, kept, run, tc.run)
+				}
+			}
+		}
+	}
+}
+
+// A preview --only pins by an older run of the claim reports that run, as
+// its run and its only, not the newest label.
+func TestReapReportsTheRunOnlyPinned(t *testing.T) {
+	const older, newer = "01M8A00000000000000000000Z", "01M8G1K10KYXH1EB0J8MTVJ295"
+	_, b, bdB := reapWorld(t)
+	n := bdB.add("x-raw")
+	n.Status, n.Assignee, n.Labels = "in_progress", "someone", []string{"run:" + newer, "run:" + older}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: []string{"x-raw@" + older}})
+	if err != nil || len(out.WouldRelease) != 1 {
+		t.Fatalf("%v, %+v", err, out)
+	}
+	if d := out.WouldRelease[0]; d.Run != older || d.Only != "x-raw@"+older {
+		t.Fatalf("run = %q, only = %q; want the pinned %s", d.Run, d.Only, older)
+	}
+	// The real run takes it over by that run too, and reports it.
+	out, err = intent.Reap(bg, b.env, intent.ReapOpts{Only: []string{"x-raw@" + older}})
+	if err != nil || reapIDs(out.Released) != "x-raw" || out.Released[0].Run != older || n.Status != "open" {
+		t.Fatalf("real run: %v, %+v; ledger %+v", err, out, n)
+	}
+}
+
+// A real run with no pin takes a ledger-only claim with two bops runs over
+// by the run its entry reports, the newest, and names that run in its note,
+// whichever bd lists first.
+func TestReapRealRunTakesOverByTheRunItReports(t *testing.T) {
+	const older, newer = "01M8A00000000000000000000Z", "01M8G1K10KYXH1EB0J8MTVJ295"
+	for _, labels := range [][]string{{"run:" + older, "run:" + newer}, {"run:" + newer, "run:" + older}} {
+		_, b, bdB := reapWorld(t)
+		n := bdB.add("x-raw")
+		n.Status, n.Assignee, n.Labels = "in_progress", "someone", slices.Clone(labels)
+		out, err := intent.Reap(bg, b.env, intent.ReapOpts{})
+		if err != nil || reapIDs(out.Released) != "x-raw" || out.Released[0].Run != newer || n.Status != "open" {
+			t.Fatalf("%q: %v, %+v; ledger %+v", labels, err, out, n)
+		}
+		if !slices.ContainsFunc(n.Comments, func(c string) bool { return strings.Contains(c, "(run "+newer+")") }) ||
+			slices.ContainsFunc(n.Comments, func(c string) bool { return strings.Contains(c, "(run "+older+")") }) {
+			t.Errorf("%q: the note does not name run %s: %q", labels, newer, n.Comments)
+		}
+	}
+}
+
+// A claim held now by another run than --only pinned is skipped as moved,
+// reporting its holder the same way in either label order.
+func TestReapMovedReportsTheHolderInEitherOrder(t *testing.T) {
+	const ulid = "01M8G1K10KYXH1EB0J8MTVJ295"
+	for _, tc := range []struct {
+		labels []string
+		holder string
+	}{
+		{[]string{"run:", "run:-"}, "-"},
+		{[]string{"run:-", "run:"}, "-"},
+		// A bops run beside a hand-written label is the holder; with none,
+		// the largest shell-safe label is.
+		{[]string{"run:zzz", "run:" + ulid}, ulid},
+		{[]string{"run:" + ulid, "run:zzz"}, ulid},
+		{[]string{"run:abc", "run:zzz"}, "zzz"},
+		{[]string{"run:zzz", "run:abc"}, "zzz"},
+	} {
+		_, b, bdB := reapWorld(t)
+		n := bdB.add("x-raw")
+		n.Status, n.Assignee, n.Labels = "in_progress", "someone", slices.Clone(tc.labels)
+		out, err := intent.Reap(bg, b.env, intent.ReapOpts{Only: []string{"x-raw@A"}})
+		if err != nil || len(out.Skipped) != 1 || out.Skipped[0].Reason != intent.ReapMoved || out.Skipped[0].Run != tc.holder ||
+			!strings.Contains(out.Skipped[0].Detail, "held now by run "+tc.holder) || bdB.wrote("x-raw") || n.Assignee != "someone" {
+			t.Fatalf("%q: %v, %+v", tc.labels, err, out)
+		}
+	}
+}
+
+// A real run takes over such a claim by a label bd lists in any order, not
+// the empty label it listed first when stale read it: the takeover's re-read
+// lists the labels the other way round, and the claim is still released,
+// named or not, and reported by the run taken over. One with no bops run is
+// released only when named, also in either order.
+func TestReapReleasesAClaimWithAnEmptyRunLabelListedFirst(t *testing.T) {
+	const ulid = "01M8G1K10KYXH1EB0J8MTVJ295"
+	for _, tc := range []struct {
+		labels []string
+		only   []string
+		run    string
+	}{
+		{[]string{"run:", "run:" + ulid}, nil, ulid},
+		{[]string{"run:" + ulid, "run:"}, nil, ulid},
+		{[]string{"run:", "run:" + ulid}, []string{"x-raw"}, ulid},
+		{[]string{"run:" + ulid, "run:"}, []string{"x-raw"}, ulid},
+		{[]string{"run:", "run:" + ulid}, []string{"x-raw@" + ulid}, ulid},
+		{[]string{"run:", "run:-"}, []string{"x-raw"}, "-"},
+		{[]string{"run:-", "run:"}, []string{"x-raw"}, "-"},
+		// A real run takes over by the bops run, not a letter-leading label.
+		{[]string{"run:zzz", "run:" + ulid}, nil, ulid},
+		{[]string{"run:" + ulid, "run:zzz"}, nil, ulid},
+		{[]string{"run:zzz", "run:" + ulid}, []string{"x-raw"}, ulid},
+		// An --only pin to either label takes over by that label.
+		{[]string{"run:zzz", "run:" + ulid}, []string{"x-raw@zzz"}, "zzz"},
+		{[]string{"run:zzz", "run:" + ulid}, []string{"x-raw@" + ulid}, ulid},
+	} {
+		_, b, bdB := reapWorld(t)
+		n := bdB.add("x-raw")
+		n.Status, n.Assignee, n.Labels = "in_progress", "someone", slices.Clone(tc.labels)
+		pulls := 0
+		bdB.onPull = func() { // the second pull is claim --force's
+			if pulls++; pulls == 2 {
+				slices.Reverse(n.Labels)
+			}
+		}
+		out, err := intent.Reap(bg, b.env, intent.ReapOpts{Only: tc.only})
+		if err != nil || reapIDs(out.Released) != "x-raw" || out.Released[0].Run != tc.run || n.Status != "open" || n.Assignee != "" {
+			t.Fatalf("%q, --only %q: %v, %+v; ledger %+v", tc.labels, tc.only, err, out, n)
+		}
+		if all := strings.Join(n.Comments, "\n"); tc.run != "-" && (!strings.Contains(all, "(run "+tc.run+")") || !strings.Contains(all, "takeover="+tc.run+"\n") && !strings.HasSuffix(all, "takeover="+tc.run)) {
+			t.Errorf("%q, --only %q: release note or takeover does not name run %s: %v", tc.labels, tc.only, tc.run, n.Comments)
+		}
+	}
+}
+
+// A claim whose only run: label is not shell-safe, released by its bare id,
+// is taken over with that run written escaped in takeover=, so the label
+// cannot add a field to the takeover's bops:claimed line.
+func TestReapWritesAnUnsafeTakeoverRunEscaped(t *testing.T) {
+	_, b, bdB := reapWorld(t)
+	n := bdB.add("x-raw")
+	n.Status, n.Assignee, n.Labels = "in_progress", "someone", []string{"run:x machine=far"}
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{Only: []string{"x-raw"}})
+	if err != nil || reapIDs(out.Released) != "x-raw" {
+		t.Fatalf("%v, %+v", err, out)
+	}
+	for _, c := range n.Comments {
+		first := strings.SplitN(c, "\n", 2)[0]
+		if strings.HasPrefix(first, "bops:claimed ") {
+			if strings.Count(first, "machine=") != 1 || !strings.Contains(first, "takeover=invalid-run:") {
+				t.Errorf("claimed line = %q", first)
+			}
+			return
+		}
+	}
+	t.Errorf("no bops:claimed comment: %v", n.Comments)
+}
+
+// A real run keeps a claim with no run label bops could have written unless
+// it is named, and an --only pin it does not carry skips it.
+func TestReapRealRunKeepsAClaimWithNoBopsRunLabel(t *testing.T) {
+	for _, labels := range [][]string{nil, {"run:-"}, {"run:A;$(id)"}, {"run:", "run:-"}} {
+		for _, only := range [][]string{nil, {"x-raw@A"}} {
+			_, b, bdB := reapWorld(t)
+			n := bdB.add("x-raw")
+			n.Status, n.Assignee, n.Labels = "in_progress", "someone", slices.Clone(labels)
+			out, err := intent.Reap(bg, b.env, intent.ReapOpts{Only: only})
+			if err != nil || bdB.wrote("x-raw") || len(out.Released) != 0 {
+				t.Fatalf("%q, --only %q: %v, %+v", labels, only, err, out)
+			}
+			if only == nil && !strings.Contains(keptEvidence(out)["x-raw"], "claimed outside bops") {
+				t.Errorf("%q: not kept as outside bops: %+v", labels, out)
+			}
+			if only != nil && (reapIDs(out.Skipped) != "x-raw" || !out.Negative()) {
+				t.Errorf("%q, --only %q: not skipped: %+v", labels, only, out)
+			}
+		}
+	}
+}
+
+// A claim whose ref names no run (none, or "-", which bops never writes) is
+// outside bops too, and says so, not that it has no ref.
+func TestReapKeepsAClaimWhoseRefNamesNoRun(t *testing.T) {
+	for _, run := range []string{"", "run=-\n"} {
+		_, b, bdB := reapWorld(t)
+		n := bdB.add("x-ref")
+		n.Status, n.Assignee = "in_progress", "someone"
+		pushRefMessage(t, b, "x-ref", run+"actor=someone\nstate=held\nat=2020-01-01T00:00:00Z")
+		out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true})
+		if ev := keptEvidence(out)["x-ref"]; err != nil || len(out.WouldRelease) != 0 || !strings.Contains(ev, "claimed outside bops (its claim ref names no run)") {
+			t.Fatalf("%q: %v, %+v", run, err, out)
+		}
+		out, err = intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: []string{"x-ref"}})
+		if err != nil || reapIDs(out.WouldRelease) != "x-ref" || out.WouldRelease[0].Only != "x-ref" || out.WouldRelease[0].UnpinnableRun {
+			t.Fatalf("%q, named: %v, %+v", run, err, out)
+		}
+		// A real run without --only releases nothing.
+		out, err = intent.Reap(bg, b.env, intent.ReapOpts{})
+		if err != nil || bdB.wrote("x-ref") || len(out.Released) != 0 {
+			t.Fatalf("%q, real: %v, %+v", run, err, out)
+		}
+		// A real run that names it releases it.
+		out, err = intent.Reap(bg, b.env, intent.ReapOpts{Only: []string{"x-ref"}})
+		if err != nil || reapIDs(out.Released) != "x-ref" {
+			t.Fatalf("%q, real named: %v, %+v", run, err, out)
+		}
+	}
+	_, b, bdB := reapWorld(t)
+	n := bdB.add("x-ref")
+	n.Status, n.Assignee = "in_progress", "someone"
+	// A ref whose run is there but not shell-safe is offered bare and flagged.
+	pushRefMessage(t, b, "x-ref", "run=A;$(id)\nactor=someone\nstate=held\nat=2020-01-01T00:00:00Z")
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true, Only: []string{"x-ref"}})
+	if err != nil || reapIDs(out.WouldRelease) != "x-ref" || out.WouldRelease[0].Only != "x-ref" || !out.WouldRelease[0].UnpinnableRun {
+		t.Fatalf("unsafe ref run: %v, %+v", err, out)
 	}
 }
 
@@ -1116,6 +1621,37 @@ func TestReapSeesBranchesOnTheLockRemoteOriginAndForks(t *testing.T) {
 		!strings.Contains(ev["x-fork"], "branch feat/x-fork (remote fork (last fetch))") ||
 		reapIDs(out.WouldRelease) != "x-idle" {
 		t.Fatalf("evidence = %v (%+v)", ev, out)
+	}
+}
+
+// A branch name is remote text anyone with push access sets: reap's kept
+// evidence shows one holding shell metacharacters escaped.
+func TestReapKeptEvidenceEscapesABranchName(t *testing.T) {
+	a, b, _ := reapWorld(t, "x-sh")
+	pushBranch(t, a, "x-sh/;$(id)")
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev := keptEvidence(out)["x-sh"]; !strings.Contains(ev, `branch invalid-branch:x-sh/\x3b\x24\x28id\x29 (remote origin)`) || strings.Contains(ev, "$(") {
+		t.Fatalf("evidence = %q (%+v)", ev, out)
+	}
+}
+
+// A live hold's run in reap's kept evidence prints in a form no shell acts on.
+func TestReapKeptEvidenceEscapesAHoldRun(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-own")
+	b := client(t, remote, "B;id", bd)
+	later(b, 0)
+	mustClaim(t, b, "x-own")
+	later(b, 3*time.Hour)
+	out, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev := keptEvidence(out)["x-own"]; !strings.Contains(ev, `hold of run invalid-run:B\x3bid in live worktree`) || strings.Contains(ev, "run B;id") {
+		t.Fatalf("evidence = %q (%+v)", ev, out)
 	}
 }
 
@@ -1395,6 +1931,37 @@ func TestAPendingReleaseTakenOverIsDroppedNotPushed(t *testing.T) {
 	}
 }
 
+// The command that finds such a release lost logs the ref_check as its
+// own, not as the release's.
+func TestAPendingReleaseTakenOverIsLoggedLostByTheCommandThatFoundIt(t *testing.T) {
+	a, b, bdB := reapWorld(t, "x-1")
+	down := true
+	var refAtPush []string
+	pushFails(t, bdB, a, "x-1", &down, &refAtPush)
+	if out, err := intent.Reap(bg, b.env, intent.ReapOpts{}); err != nil || len(out.Released) != 1 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	takeOver(t, a, "x-1")
+	down = false
+	if _, err := intent.Note(bg, b.env, "x-1", "late\n\nNEXT: none"); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, ev := range eventsAt(t, "ref_check") {
+		if ev.Outcome == intent.OutcomeLost {
+			got = append(got, ev.Command)
+		}
+	}
+	if !slices.Contains(got, "note") || slices.Contains(got, "release") {
+		t.Errorf("ref_check lost logged by %q; want note", got)
+	}
+	for _, ev := range eventsAt(t, "ref_check") {
+		if ev.Command == "note" && ev.Outcome == intent.OutcomeLost && ev.SHA != liveSHA(t, a, "x-1") {
+			t.Errorf("lost line sha = %q; want the live ref's", ev.SHA)
+		}
+	}
+}
+
 // One failed push in a sync is not retried for every other pending release.
 func TestSyncTriesOnePendingReleasePushPerRun(t *testing.T) {
 	a, b, bdB := reapWorld(t, "x-1", "x-2")
@@ -1416,5 +1983,146 @@ func TestSyncTriesOnePendingReleasePushPerRun(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(s.Warnings, "\n"), "failed earlier in this sync") {
 		t.Errorf("warnings = %v", s.Warnings)
+	}
+}
+
+// reap judges claims only: it never reads the bead of an old held ref with
+// no in-progress claim, as stale does to tell a parked claim from an orphan.
+func TestReapDoesNotReadTheBeadsOfOrphanRefs(t *testing.T) {
+	a, bd, _ := staleWorld(t)
+	bd.calls = nil
+	if _, err := intent.Reap(bg, a.env, intent.ReapOpts{DryRun: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range bd.calls {
+		if c[0] == "show" && c[1] == "x-orphan" {
+			t.Fatalf("reap read the orphan's bead: %v", bd.calls)
+		}
+	}
+}
+
+// runIDAt is a run id as bops writes it, dated at.
+func runIDAt(at time.Time) string {
+	const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+	ms := at.UnixMilli()
+	var b [10]byte
+	for k := 9; k >= 0; k-- {
+		b[k] = alphabet[ms&31]
+		ms >>= 5
+	}
+	return string(b[:]) + "0000000000000000"
+}
+
+// A ledger-only claim with a real bops run and a ULID-shaped label dated in
+// the future (a hand-written run:7ZZZ..., or a clock far ahead) is reported,
+// pinned and taken over by the real run in either label order: by stale,
+// status and reap, in reap's only, in the takeover= and release note of a
+// real reap, and in claim --force's takeover= and a plain claim's refusal.
+// A bops:claimed comment naming a run outranks both, even an older run, with
+// a field added to the comment or not.
+func TestALedgerClaimIsJudgedByItsRealRunNotAFutureDatedLabel(t *testing.T) {
+	now := time.Now().UTC()
+	real, older := runIDAt(now.Add(-4*time.Hour)), runIDAt(now.Add(-5*time.Hour))
+	future := runIDAt(now.Add(10 * time.Hour)) // ahead of every clock below by more than the skew
+	const forged = "7ZZZZZZZZZZZZZZZZZZZZZZZZZ"
+	for _, tc := range []struct {
+		name     string
+		labels   []string
+		comments []string
+		run      string
+	}{
+		{"forged label", []string{"run:" + forged, "run:" + real}, nil, real},
+		{"clock far ahead", []string{"run:" + future, "run:" + real}, nil, real},
+		{"claimed real run", []string{"run:" + forged, "run:" + real}, []string{"bops:claimed run=" + real + " actor=someone machine=far"}, real},
+		{"claimed older run", []string{"run:" + forged, "run:" + real, "run:" + older}, []string{"bops:claimed run=" + older + " actor=someone machine=far"}, older},
+		{"claimed with a nonce", []string{"run:" + forged, "run:" + real, "run:" + older}, []string{"bops:claimed run=" + older + " nonce=n1 actor=someone machine=far"}, older},
+	} {
+		reversed := slices.Clone(tc.labels)
+		slices.Reverse(reversed)
+		for _, order := range [][]string{tc.labels, reversed} {
+			setup := func(n *bead) {
+				old := now.Add(-3 * time.Hour)
+				n.Status, n.Assignee, n.Labels, n.Updated = "in_progress", "someone", slices.Clone(order), old
+				n.Comments = slices.Clone(tc.comments)
+				n.CommentTimes = nil
+				for range tc.comments {
+					n.CommentTimes = append(n.CommentTimes, old)
+				}
+			}
+			_, b, bdB := reapWorld(t)
+			n := bdB.add("x-raw")
+			setup(n)
+
+			st, err := intent.Stale(bg, b.env, intent.StaleOpts{AllMachines: true})
+			if err != nil || len(st.Stale) != 1 || st.Stale[0].Run != tc.run {
+				t.Errorf("%s %q: stale %v, %+v; want run %s", tc.name, order, err, st, tc.run)
+			}
+			ss, err := intent.Status(bg, b.env, intent.StatusOpts{})
+			if c := statusByID(ss)["x-raw"]; err != nil || c.Run != tc.run {
+				t.Errorf("%s %q: status %v, %+v; want run %s", tc.name, order, err, c, tc.run)
+			}
+			rp, err := intent.Reap(bg, b.env, intent.ReapOpts{DryRun: true})
+			if err != nil || len(rp.WouldRelease) != 1 || rp.WouldRelease[0].Run != tc.run || rp.WouldRelease[0].Only != intent.OnlyEntry("x-raw", tc.run) {
+				t.Errorf("%s %q: reap preview %v, %+v; want run and only by %s", tc.name, order, err, rp, tc.run)
+			}
+			rp, err = intent.Reap(bg, b.env, intent.ReapOpts{})
+			if err != nil || reapIDs(rp.Released) != "x-raw" || rp.Released[0].Run != tc.run || n.Status != "open" {
+				t.Fatalf("%s %q: reap %v, %+v; ledger %+v", tc.name, order, err, rp, n)
+			}
+			if all := strings.Join(n.Comments, "\n"); !strings.Contains(all, "(run "+tc.run+")") || !strings.Contains(all, "takeover="+tc.run) ||
+				strings.Contains(all, "takeover="+forged) || strings.Contains(all, "takeover="+future) {
+				t.Errorf("%s %q: release note or takeover does not name run %s: %q", tc.name, order, tc.run, n.Comments)
+			}
+
+			// claim --force and a plain claim's refusal name the same run.
+			_, c, _, bdC := pair(t, "x-1")
+			m := bdC.beads["x-1"]
+			setup(m)
+			m.Assignee = "" // a refusal names the run only with no assignee
+			out, err := intent.Claim(bg, c.env, "x-1", false)
+			if err != nil || out.Outcome != intent.OutcomeRefused || !strings.Contains(out.Reason, "carries run:"+tc.run+";") {
+				t.Errorf("%s %q: plain claim %v, %+v; want a refusal naming run %s", tc.name, order, err, out, tc.run)
+			}
+			m.Assignee = "someone"
+			if p := mustForce(t, c, "x-1").Previous; p == nil || p.Run != tc.run {
+				t.Errorf("%s %q: claim --force previous = %+v, want run %s", tc.name, order, p, tc.run)
+			}
+			if all := strings.Join(m.Comments, "\n"); !strings.Contains(all, "takeover="+tc.run) {
+				t.Errorf("%s %q: claim --force takeover does not name run %s: %q", tc.name, order, tc.run, m.Comments)
+			}
+		}
+	}
+}
+
+// When the bead's comments cannot be read to choose its run, claim --force still takes a
+// ledger-only claim over by the run its labels alone give, the real bops run
+// and not a future-dated label, though a comment names an older run.
+func TestForceFallsBackToTheLabelsWhenCommentsCannotBeRead(t *testing.T) {
+	now := time.Now().UTC()
+	real, older := runIDAt(now.Add(-4*time.Hour)), runIDAt(now.Add(-5*time.Hour))
+	_, c, _, bd := pair(t, "x-1")
+	n := bd.beads["x-1"]
+	n.Assignee, n.Status, n.Updated = "someone", "in_progress", now.Add(-3*time.Hour)
+	n.Labels = []string{"run:7ZZZZZZZZZZZZZZZZZZZZZZZZZ", "run:" + older, "run:" + real}
+	n.Comments, n.CommentTimes = []string{"bops:claimed run=" + older + " actor=someone machine=far"}, []time.Time{now.Add(-3 * time.Hour)}
+	read := 0
+	bd.fail = func(args []string) error {
+		// The first read chooses the run; later ones (the claim's duplicate
+		// check) succeed, so the takeover's comment is written.
+		if len(args) > 1 && args[0] == "comments" && args[1] == "x-1" && (len(args) == 2 || args[2] == "--json") {
+			if read++; read == 1 {
+				return errors.New("comments unreadable")
+			}
+		}
+		return nil
+	}
+	if p := mustForce(t, c, "x-1").Previous; p == nil || p.Run != real {
+		t.Fatalf("previous = %+v, want run %s", p, real)
+	}
+	if read == 0 {
+		t.Fatal("claim --force never tried to read the comments")
+	}
+	if all := strings.Join(n.Comments, "\n"); !strings.Contains(all, "takeover="+real) {
+		t.Errorf("takeover does not name run %s: %q", real, n.Comments)
 	}
 }

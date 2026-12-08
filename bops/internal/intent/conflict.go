@@ -68,6 +68,7 @@ func (e *Env) doltPull(ctx context.Context) ([]byte, error) {
 	b, err := withLockRetry(ctx, e, "dolt", "pull")
 	switch {
 	case err == nil:
+		e.pulls++
 		e.clearLedgerConflict(start)
 		e.clearPullFailure(ctx, start)
 	case isLedgerConflict(err):
@@ -185,25 +186,25 @@ func DescribeLedgerConflict(c *runstate.LedgerConflict) string {
 		by = "bops " + c.Command + "'s ledger pull"
 	}
 	s := fmt.Sprintf("%s at %s stopped on a merge conflict bd leaves for a person (%s)", by, c.At.UTC().Format(time.RFC3339), c.Detail)
-	ref := c.Ref
-	if ref == "" {
-		ref = "the remote"
+	against := c.Ref
+	if against == "" {
+		against = "the remote"
 	}
 	if !c.BeadsRead {
-		return s + "; which beads differ from " + ref + " could not be read"
+		return s + "; which beads differ from " + against + " could not be read"
 	}
 	if len(c.Beads) == 0 && len(c.RemoteOnly) == 0 && len(c.Modified) == 0 {
 		if c.Modified == nil { // an older bops's record: it did not keep modified beads
-			return s + "; bd lists no bead that only one of this clone and " + ref + " has (beads both have that differ were not recorded)"
+			return s + "; bd lists no bead that only one of this clone and " + against + " has (beads both have that differ were not recorded)"
 		}
-		return s + "; bd lists no bead that differs between this clone and " + ref
+		return s + "; bd lists no bead that differs between this clone and " + against
 	}
-	s += "; bd does not name the conflicting bead, so these are the beads that differ from " + ref
+	s += "; bd does not name the conflicting bead, so these are the beads that differ from " + against
 	if len(c.Beads) > 0 {
-		s += "; beads this clone has that " + ref + " does not (deleted there, or created here and not yet pushed): " + listIDs(c.Beads)
+		s += "; beads this clone has that " + against + " does not (deleted there, or created here and not yet pushed): " + listIDs(c.Beads)
 	}
 	if len(c.RemoteOnly) > 0 {
-		s += "; beads " + ref + " has that this clone does not (deleted here, or created there): " + listIDs(c.RemoteOnly)
+		s += "; beads " + against + " has that this clone does not (deleted here, or created there): " + listIDs(c.RemoteOnly)
 	}
 	if len(c.Modified) > 0 {
 		s += "; beads both have whose rows differ (changed here and not yet pushed, changed there, or both; only a bead changed on both sides can conflict): " + listIDs(c.Modified)
@@ -219,6 +220,15 @@ const describeIDs = 20
 // listIDs joins ids, naming at most describeIDs of them. The ids are ledger
 // text another clone wrote, and the description reaches a terminal: one that
 // is not a bead id is shown by lock.ShowID, which nothing can paste as one.
+// showIDs is ids, each as lock.ShowID shows it, for a list a caller joins.
+func showIDs(ids []string) []string {
+	shown := make([]string, len(ids))
+	for i, id := range ids {
+		shown[i] = lock.ShowID(id)
+	}
+	return shown
+}
+
 func listIDs(ids []string) string {
 	n := min(len(ids), describeIDs)
 	shown := make([]string, n)

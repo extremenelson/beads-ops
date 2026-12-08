@@ -50,8 +50,16 @@ func emit(m *manifest.Manifest, cmd string, asJSON bool, result any, err error, 
 		_ = enc.Encode(merged)
 	} else {
 		fmt.Fprintf(stdout, "ok=%t\n", env.OK)
+		extra := slices.Clone(pushWarnings)
+		if interrupted() {
+			extra = append(extra, interruptWarning)
+		}
 		if result != nil && !reflect.ValueOf(result).IsNil() {
-			printKV(stdout, result)
+			printKV(stdout, result, extra...)
+		} else {
+			for _, w := range extra {
+				fmt.Fprintln(stderr, "warning:", oneLine(w))
+			}
 		}
 	}
 	switch {
@@ -73,7 +81,7 @@ func wrap(m *manifest.Manifest, cmd string, result any, err error, stderr io.Wri
 	if err != nil {
 		env.Error = lock.Scrub(err.Error())
 		env.Code = lock.CodeOf(err)
-		fmt.Fprintf(stderr, "bops %s: %s (did NOT run to completion)\n", cmd, env.Error)
+		fmt.Fprintf(stderr, "bops %s: %s (did NOT run to completion)\n", cmd, oneLine(env.Error))
 	}
 	return env, negative
 }
@@ -87,15 +95,66 @@ func document(env envelope, result any) map[string]any {
 		rb, _ := json.Marshal(result)
 		_ = json.Unmarshal(rb, &merged)
 	}
-	if len(gateWarnings) > 0 {
+	extra := append(slices.Clone(gateWarnings), pushWarnings...)
+	if interrupted() {
+		extra = append(extra, interruptWarning)
+	}
+	if len(extra) > 0 {
 		ws, _ := merged["warnings"].([]any)
-		for _, w := range gateWarnings {
+		for _, w := range extra {
 			ws = append(ws, w)
 		}
 		merged["warnings"] = ws
 	}
 	return merged
 }
+
+// signalled is done once a signal has asked this command to stop. runIn sets
+// it for each command; unlike a command's ctx it has no deadline.
+var signalled = context.Background()
+
+// interrupted reports whether a signal has asked this command to stop.
+var interrupted = func() bool { return signalled.Err() != nil }
+
+// stdinUntilSignal is os.Stdin, except that a read ends with the signal's
+// error once a signal asks the command to stop, so a command reading a pipe
+// that never closes still stops.
+func stdinUntilSignal() io.Reader { return untilDone{signalled, os.Stdin} }
+
+type untilDone struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (u untilDone) Read(p []byte) (int, error) {
+	if err := u.ctx.Err(); err != nil {
+		return 0, err
+	}
+	type result struct {
+		n   int
+		err error
+	}
+	buf := make([]byte, len(p))
+	got := make(chan result, 1)
+	go func() { n, err := u.r.Read(buf); got <- result{n, err} }()
+	select {
+	case <-u.ctx.Done():
+		return 0, u.ctx.Err()
+	case x := <-got:
+		return copy(p, buf[:x.n]), x.err
+	}
+}
+
+// interruptWarning ends the document of a command a signal cut short. The
+// command's own warnings put what it did not reach down to its time running
+// out, which a signal looks like from inside.
+const interruptWarning = "stopped early by a signal (SIGINT or SIGTERM): what it did not reach, including anything a warning puts down to the command's time running out, was cut short by the signal; run the command again"
+
+// pushWarnings are added to this command's document by its ledger pushes
+// (at most one auto-commit warning per command) and by a release finished
+// without a result of its own that reopened a bead: the Env newEnv makes
+// passes them here (Env.PushWarn). run resets it for each command.
+var pushWarnings []string
 
 // emitHook writes a SessionStart document as Claude Code hook output: the
 // harness parses JSON on stdout as hook control and injects only
@@ -104,9 +163,13 @@ func document(env envelope, result any) map[string]any {
 // the prime text verbatim, which is markdown and reads badly as an escaped
 // string. It always exits 0, because Claude Code ignores stdout on any other
 // exit code; a failed sync shows as ok:false inside the context instead.
+// The context is text an agent reads and may paste into a shell, so its id
+// lists show ids as the terminal output does (showHookIDs); --json is the
+// document unchanged.
 func emitHook(m *manifest.Manifest, cmd, event string, result any, err error, stdout, stderr io.Writer) int {
 	env, _ := wrap(m, cmd, result, err, stderr)
 	doc := document(env, result)
+	showHookIDs(doc, result)
 	prime, _ := doc["prime"].(string)
 	delete(doc, "prime")
 	b, _ := json.MarshalIndent(doc, "", "  ")
@@ -119,14 +182,50 @@ func emitHook(m *manifest.Manifest, cmd, event string, result any, err error, st
 	return exitVerdict
 }
 
+// showHookIDs rewrites doc's id lists in place as printKV prints them: each
+// entry of result's intent.IDList and intent.OnlyList fields through
+// idListKeys, and the id of each object in a top-level list through
+// lock.ShowID, so an id that fails lock.ValidateID reaches an agent's context
+// only in ShowID's form, which holds no shell metacharacter. A raw id that
+// already looks like that form is escaped again, as printKV does outside
+// invalid_ids, so it cannot pass for another id's shown form. Free text
+// (warnings, prime) is not rewritten.
+func showHookIDs(doc map[string]any, result any) {
+	idLists := idListKeys(result)
+	for k, v := range doc {
+		x, ok := v.([]any)
+		if !ok {
+			continue
+		}
+		for i, e := range x {
+			switch e := e.(type) {
+			case string:
+				if show := idLists[k]; show != nil {
+					x[i] = show(e)
+				}
+			case map[string]any:
+				if id, ok := e["id"].(string); ok {
+					e["id"] = lock.ShowID(id)
+				}
+			}
+		}
+	}
+}
+
 // printKV flattens a result one level: scalars as key=value, slices as
 // key=comma-list (ids when elements are objects with an id), objects skipped.
+// List items pass through cleanText, and a warning's lines are joined with
+// one space first, so multi-line command output stays on its key's line.
 // An id that is not a valid bead id prints as lock.ShowID shows it, so the
-// list, which has the --only shape, never offers it to paste. Reap's
+// list, which has the --only shape, never offers it to paste: an object's
+// id, each entry of an intent.IDList field, and each entry of an
+// intent.OnlyList field (intent.ShowOnlyEntry, keeping <id>@<sha>). Reap's
 // would_release and gc's would_delete list each entry's only (reap's pins
-// the holder) and leave out an entry without one: reapDetails and gcDetails
-// name it.
-func printKV(w *os.File, v any) {
+// the holder), or, for a gc --ref-sha entry, its sha, and leave out an entry
+// with neither: reapDetails and gcDetails name it. extra are warnings the
+// command added outside the result (a ledger push's), listed after the
+// result's own.
+func printKV(w *os.File, v any, extra ...string) {
 	onlyList := ""
 	switch v.(type) {
 	case *intent.ReapOut:
@@ -134,9 +233,20 @@ func printKV(w *os.File, v any) {
 	case *intent.GCOut:
 		onlyList = "would_delete"
 	}
+	idLists := idListKeys(v)
 	b, _ := json.Marshal(v)
 	var m map[string]any
 	_ = json.Unmarshal(b, &m)
+	if len(extra) > 0 {
+		if m == nil { // a result that is not a JSON object
+			m = map[string]any{}
+		}
+		ws, _ := m["warnings"].([]any)
+		for _, x := range extra {
+			ws = append(ws, x)
+		}
+		m["warnings"] = ws
+	}
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)
@@ -151,22 +261,82 @@ func printKV(w *os.File, v any) {
 				if o, ok := e.(map[string]any); ok {
 					if id, ok := o["id"].(string); ok {
 						if k == onlyList {
-							if only, _ := o["only"].(string); only != "" {
+							only, _ := o["only"].(string)
+							if sha, _ := o["sha"].(string); only == "" && lock.FullSHA(sha) {
+								only = sha // a gc --ref-sha entry: its --ref-sha entry
+							}
+							if only != "" {
 								parts = append(parts, only)
 							}
+							continue
+						}
+						if (k == "invalid_ids" || o["why"] == intent.GCInvalid) && lock.IsShownID(id) { // already lock.ShowID's form
+							parts = append(parts, id)
 							continue
 						}
 						parts = append(parts, lock.ShowID(id))
 						continue
 					}
 				}
-				parts = append(parts, cleanText(fmt.Sprint(e)))
+				if s, ok := e.(string); ok && idLists[k] != nil {
+					parts = append(parts, idLists[k](s))
+					continue
+				}
+				text := fmt.Sprint(e)
+				if k == "warnings" { // free text, often git or bd stderr: its lines become one
+					text = flattenLines(text)
+				}
+				parts = append(parts, cleanText(text))
 			}
 			fmt.Fprintf(w, "%s=%s\n", k, strings.Join(parts, ","))
 		case map[string]any:
 			// nested objects only in JSON mode
+		case string: // free text too (reason, detail): it cannot forge a line or hide text
+			fmt.Fprintf(w, "%s=%s\n", k, cleanText(flattenLines(x)))
 		default:
 			fmt.Fprintf(w, "%s=%v\n", k, x)
+		}
+	}
+}
+
+// idListKeys maps the JSON key of each of v's intent.IDList and
+// intent.OnlyList fields to how the text output shows one entry; v is a
+// struct or a pointer to one, and an untagged embedded struct's fields count,
+// as encoding/json promotes them to the top level.
+func idListKeys(v any) map[string]func(string) string {
+	keys := map[string]func(string) string{}
+	addIDListKeys(reflect.TypeOf(v), keys)
+	return keys
+}
+
+func addIDListKeys(t reflect.Type, keys map[string]func(string) string) {
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == nil || t.Kind() != reflect.Struct {
+		return
+	}
+	for i := range t.NumField() {
+		f := t.Field(i)
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if name == "-" {
+			continue
+		}
+		if f.Anonymous && name == "" {
+			addIDListKeys(f.Type, keys)
+			continue
+		}
+		if !f.IsExported() {
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		switch f.Type {
+		case reflect.TypeFor[intent.IDList]():
+			keys[name] = lock.ShowID
+		case reflect.TypeFor[intent.OnlyList]():
+			keys[name] = intent.ShowOnlyEntry
 		}
 	}
 }
@@ -208,6 +378,9 @@ func newEnv(mode runstate.Mode) (*intent.Env, *runstate.Store, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	if belowMinBops && mode == runstate.Read {
+		mode = runstate.ReadOnly
+	}
 	store, err := runstate.Open(root, mode)
 	if err != nil {
 		return nil, nil, fmt.Errorf("run state: %w", err)
@@ -225,8 +398,12 @@ func newEnv(mode runstate.Mode) (*intent.Env, *runstate.Store, error) {
 		run.Caps = cfg.Caps
 	}
 	l := &lock.Lock{Git: lock.Exec{Dir: root}, Journal: store, Run: run.ID, Actor: run.Actor, Machine: run.Machine, Remote: cfg.LockRemote}
-	return &intent.Env{BD: bdx.Exec{}, Run: run, Store: store, Lock: l, LockOff: cfg.LockOff(), StaleAfter: cfg.StaleAfter(), HoldFor: cfg.HoldFor(), BlockingLabels: cfg.BlockingLabels, BeadWait: beadWait, Command: commandName}, store, nil
+	return &intent.Env{BD: bdx.Exec{}, Run: run, Store: store, Lock: l, LockOff: cfg.LockOff(), StaleAfter: cfg.StaleAfter(), HoldFor: cfg.HoldFor(), BlockingLabels: cfg.BlockingLabels, BeadWait: beadWait, Command: commandName, PushWarn: addPushWarning}, store, nil
 }
+
+// addPushWarning keeps a warning a ledger push of this command found for
+// its document.
+func addPushWarning(w string) { pushWarnings = append(pushWarnings, w) }
 
 // beadWait is how long a command waits for a bead another bops process on
 // this machine is working on. It is well inside every command's budget.
@@ -236,12 +413,29 @@ func cmdNext(ctx context.Context, m *manifest.Manifest, args []string, asJSON bo
 	fs := newFlagSet("next", stderr)
 	n := fs.Int("n", 3, "candidates to return")
 	inc := fs.Bool("include-unworkable", false, "also return excluded candidates with why_not")
-	avoid := fs.Bool("avoid-conflicts", false, "exclude candidates whose touches: paths overlap a live claim's")
+	avoid := fs.Bool("avoid-conflicts", false, "exclude candidates whose touches: paths overlap a live claim's or an earlier candidate's")
+	pendingFlag := fs.String("pending", "", "with --avoid-conflicts: comma-separated bead ids dispatched but not yet claimed, screened as live claims")
 	pool := fs.String("pool", "", "serve only pool:<pool>")
 	caps := fs.String("caps", "", "comma-separated capabilities this run offers")
 	fs.Bool("json", false, "")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: bops next [--n 3] [--pool <name>] [--caps a,b] [--include-unworkable] [--avoid-conflicts]")
+	err := fs.Parse(args)
+	// An empty --pending (nothing dispatched yet, a binding's empty list)
+	// means none.
+	pending, _ := idsFlag(fs, "pending", *pendingFlag)
+	var bad error // --pending's own misuse; the flag set reports a parse error itself
+	if len(pending) > 0 && !*avoid {
+		bad = errors.New("--pending needs --avoid-conflicts")
+	}
+	for _, id := range pending {
+		if bad == nil {
+			bad = lock.ValidateID(id)
+		}
+	}
+	if err != nil || bad != nil || fs.NArg() != 0 {
+		if err == nil && bad != nil {
+			fmt.Fprintln(stderr, "bops next:", errLine(bad))
+		}
+		fmt.Fprintln(stderr, "usage: bops next [--n 3] [--pool <name>] [--caps a,b] [--include-unworkable] [--avoid-conflicts [--pending <id>,<id>]]")
 		return exitUsage
 	}
 	env, store, err := newEnv(runstate.Read)
@@ -255,7 +449,7 @@ func cmdNext(ctx context.Context, m *manifest.Manifest, args []string, asJSON bo
 	if *caps != "" {
 		env.Run.Caps = strings.Split(*caps, ",")
 	}
-	out, err := intent.Next(ctx, env, intent.NextOpts{N: *n, IncludeUnworkable: *inc, AvoidConflicts: *avoid})
+	out, err := intent.Next(ctx, env, intent.NextOpts{N: *n, IncludeUnworkable: *inc, AvoidConflicts: *avoid, Pending: pending})
 	return emit(m, "next", asJSON, out, err, stdout, stderr)
 }
 
@@ -263,14 +457,15 @@ func cmdClaim(ctx context.Context, m *manifest.Manifest, args []string, asJSON b
 	fs := newFlagSet("claim", stderr)
 	force := fs.Bool("force", false, "take over an expired claim or an orphan")
 	resume := fs.Bool("resume", false, "take back a landing bead for PR rework")
-	next := fs.Bool("next", false, "claim the first free bead next offers")
+	next := fs.Bool("next", false, "claim a free bead from next, its equal-ranked beads rotated per run")
+	avoid := fs.Bool("avoid-conflicts", false, "screen --next's candidates and the next_candidate hint against live claims' touches: paths; once a claim succeeds, warn on each live claim it overlaps (never refuses)")
 	fs.Bool("json", false, "")
 	err := parseAnyOrder(fs, args)
 	if err == nil && *next && (fs.NArg() != 0 || *force || *resume) {
 		err = errors.New("--next takes no id, --force or --resume")
 	}
-	if err != nil || (!*next && fs.NArg() != 1) || (*force && *resume) {
-		fmt.Fprintln(stderr, "usage: bops claim <id> [--force | --resume] | bops claim --next")
+	if err != nil || (!*next && fs.NArg() != 1) || (*force && *resume) || (*resume && *avoid) {
+		fmt.Fprintln(stderr, "usage: bops claim <id> [--force | --resume] [--avoid-conflicts, not with --resume] | bops claim --next [--avoid-conflicts]")
 		return exitUsage
 	}
 	env, store, err := newEnv(runstate.Read)
@@ -278,6 +473,7 @@ func cmdClaim(ctx context.Context, m *manifest.Manifest, args []string, asJSON b
 		return emit(m, "claim", asJSON, nil, err, stdout, stderr)
 	}
 	defer store.Close()
+	env.AvoidConflicts = *avoid
 	var out *intent.ClaimOut
 	switch {
 	case *next:
@@ -301,13 +497,14 @@ func previousDetails(w io.Writer, p *intent.Previous) {
 		return
 	}
 	line := func(s string) string { return cleanText(orDashText(strings.Join(strings.Fields(s), " "))) }
-	fmt.Fprintf(w, "previous_holder=%s (run %s, idle %dm)\n", line(p.Actor), line(p.Run), p.AgeMinutes)
+	// The holder, its runs, the branch and the merge request print in a form no shell acts on.
+	fmt.Fprintf(w, "previous_holder=%s (run %s, idle %dm)\n", orDashText(intent.ShowActor(p.Actor)), orDashText(intent.ShowRun(p.Run)), p.AgeMinutes)
 	fmt.Fprintf(w, "previous_last_note=%s\n", line(p.LastNote))
 	if p.NoteRun != "" && p.NoteRun != p.Run {
-		fmt.Fprintf(w, "previous_note_run=%s\n", line(p.NoteRun))
+		fmt.Fprintf(w, "previous_note_run=%s\n", intent.ShowRun(p.NoteRun))
 	}
-	fmt.Fprintf(w, "previous_branch=%s\n", line(p.Branch))
-	fmt.Fprintf(w, "previous_mr=%s\n", line(p.MR))
+	fmt.Fprintf(w, "previous_branch=%s\n", orDashText(intent.ShowBranch(p.Branch)))
+	fmt.Fprintf(w, "previous_mr=%s\n", orDashText(intent.ShowRef(p.MR)))
 }
 
 // noteText reads the note body. It is never taken from an argument.
@@ -335,9 +532,12 @@ func cmdNote(ctx context.Context, m *manifest.Manifest, args []string, asJSON bo
 		fmt.Fprintln(stderr, "usage: bops note <id> [--file <path>] [--op-id <id>]   (text from stdin or --file)")
 		return exitUsage
 	}
-	text, err := noteText(*file, os.Stdin, isTerminal(os.Stdin))
+	text, err := noteText(*file, stdinUntilSignal(), isTerminal(os.Stdin))
 	if err != nil {
-		fmt.Fprintln(stderr, "bops note:", err)
+		fmt.Fprintln(stderr, "bops note:", errLine(err))
+		if interrupted() {
+			return exitCantRun
+		}
 		return exitUsage
 	}
 	env, store, err := newEnv(runstate.Read)
@@ -374,7 +574,7 @@ func renewDetails(w io.Writer, out *intent.RenewOut) {
 	for _, b := range out.Beads {
 		line := lock.ShowID(b.ID) + " " + b.Outcome
 		if b.Reason != "" {
-			line += ": " + cleanText(b.Reason)
+			line += ": " + textLine(b.Reason)
 		}
 		fmt.Fprintln(w, line)
 	}
@@ -382,14 +582,21 @@ func renewDetails(w io.Writer, out *intent.RenewOut) {
 
 func cmdLand(ctx context.Context, m *manifest.Manifest, args []string, asJSON bool, stdout, stderr *os.File) int {
 	fs := newFlagSet("land", stderr)
-	ref := fs.String("ref", "", "URL of the merge request")
-	sha := fs.String("sha", "", "commit the work landed as")
-	verify := fs.Bool("verify", false, "check the ref's commit on the forge first")
-	fs.String("forge", "auto", "auto|github|gitlab|none (used with --verify)")
+	ref := fs.String("ref", "", "URL of the merge request; with --forge none, a commit sha or note:<text>")
+	sha := fs.String("sha", "", "commit the work landed as (a commit ref's own by default)")
+	verify := fs.Bool("verify", false, "check the ref's commit on the forge first (a commit ref: on the lock remote)")
+	fs.String("forge", "auto", "auto|github|gitlab|none (used with --verify; none also takes a ref with no merge request)")
 	opID := fs.String("op-id", "", opIDUsage)
 	fs.Bool("json", false, "")
-	if err := parseAnyOrder(fs, args); err != nil || fs.NArg() != 1 || *ref == "" || *sha == "" {
+	noForge := false
+	err := parseAnyOrder(fs, args)
+	fs.Visit(func(f *flag.Flag) {
+		noForge = noForge || (f.Name == "forge" && f.Value.String() == "none")
+	})
+	// --sha may be left out only for a ref that is no merge request URL.
+	if err != nil || fs.NArg() != 1 || *ref == "" || (*sha == "" && (!noForge || strings.HasPrefix(strings.ToLower(*ref), "http"))) {
 		fmt.Fprintln(stderr, "usage: bops land <id> --ref <url> --sha <sha> [--verify] [--forge auto|github|gitlab|none] [--op-id <id>]")
+		fmt.Fprintln(stderr, "       bops land <id> --forge none --ref <commit-sha>|note:<text> [--sha <sha>] [--verify] [--op-id <id>]")
 		return exitUsage
 	}
 	env, store, err := newEnv(runstate.Read)
@@ -397,28 +604,39 @@ func cmdLand(ctx context.Context, m *manifest.Manifest, args []string, asJSON bo
 		return emit(m, "land", asJSON, nil, err, stdout, stderr)
 	}
 	defer store.Close()
-	opts := intent.LandOpts{Ref: *ref, SHA: *sha, OpID: *opID}
+	opts := intent.LandOpts{Ref: *ref, SHA: *sha, OpID: *opID, NoForge: noForge}
 	if *verify {
 		cfg, err := loadConfig()
 		if err != nil {
 			return emit(m, "land", asJSON, nil, err, stdout, stderr)
 		}
 		if opts.Verify, err = selectForge(ctx, fs, cfg, forge.Exec); err != nil {
-			fmt.Fprintln(stderr, "bops land:", err)
+			fmt.Fprintln(stderr, "bops land:", errLine(err))
 			return exitUsage
 		}
 	}
 	out, err := intent.Land(ctx, env, fs.Arg(0), opts)
+	if err == nil {
+		intent.WarnBranch(ctx, env, fs.Arg(0), out) // a branch reap cannot see: warn, never refuse
+	}
 	return emit(m, "land", asJSON, out, err, stdout, stderr)
 }
 
 func cmdSweep(ctx context.Context, m *manifest.Manifest, args []string, asJSON bool, stdout, stderr *os.File) int {
 	fs := newFlagSet("sweep", stderr)
 	dryRun := fs.Bool("dry-run", true, "report what would close without closing it")
+	only := fs.String("only", "", "comma-separated bead ids, or id@sha to pin the landing: act on these only")
 	fs.String("forge", "auto", "auto|github|gitlab|none")
 	fs.Bool("json", false, "")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: bops sweep [--dry-run=false] [--forge auto|github|gitlab|none]")
+		fmt.Fprintln(stderr, "usage: bops sweep [--dry-run=false] [--only <id>[@<sha>],<id>] [--forge auto|github|gitlab|none]")
+		return exitUsage
+	}
+	ids, ok := onlyIDs(fs, *only)
+	if !ok {
+		// An empty list (a preview that listed nothing, a failed expansion)
+		// must not widen into every merged landing.
+		fmt.Fprintln(stderr, "bops sweep: --only names no bead ids")
 		return exitUsage
 	}
 	cfg, err := loadConfig()
@@ -427,7 +645,7 @@ func cmdSweep(ctx context.Context, m *manifest.Manifest, args []string, asJSON b
 	}
 	f, err := selectForge(ctx, fs, cfg, forge.Exec)
 	if err != nil {
-		fmt.Fprintln(stderr, "bops sweep:", err)
+		fmt.Fprintln(stderr, "bops sweep:", errLine(err))
 		return exitUsage
 	}
 	env, store, err := newEnv(runstate.Read)
@@ -435,7 +653,7 @@ func cmdSweep(ctx context.Context, m *manifest.Manifest, args []string, asJSON b
 		return emit(m, "sweep", asJSON, nil, err, stdout, stderr)
 	}
 	defer store.Close()
-	out, err := intent.Sweep(ctx, env, f, *dryRun)
+	out, err := intent.SweepOnly(ctx, env, f, *dryRun, ids)
 	return emit(m, "sweep", asJSON, out, err, stdout, stderr)
 }
 
@@ -467,9 +685,12 @@ func cmdRelease(ctx context.Context, m *manifest.Manifest, args []string, asJSON
 		fmt.Fprintln(stderr, "usage: bops release <id> --reason "+strings.Join(intent.ReleaseReasons, "|")+" [--file <path> | --file -] [--op-id <id>]")
 		return exitUsage
 	}
-	text, err := releaseText(*file, os.Stdin)
+	text, err := releaseText(*file, stdinUntilSignal())
 	if err != nil {
-		fmt.Fprintln(stderr, "bops release:", err)
+		fmt.Fprintln(stderr, "bops release:", errLine(err))
+		if interrupted() {
+			return exitCantRun
+		}
 		return exitUsage
 	}
 	if *file != "" && strings.TrimSpace(text) == "" {
@@ -566,16 +787,18 @@ func selectForge(ctx context.Context, fs *flag.FlagSet, cfg config.Config, run f
 	return forge.Select(ctx, name, cfg.LockRemote, run)
 }
 
-// doctorBD answers doctor's bd calls: the Dolt remote list, and one list of
-// every bead when blocking_labels are configured. Tests replace it.
+// doctorBD answers doctor's bd calls: the Dolt remote list, the Dolt
+// auto-commit policy, and one list of every bead when blocking_labels are
+// configured. Tests replace it.
 var doctorBD bdx.Runner = bdx.Exec{}
 
 // cmdDoctor checks the lock remote (lock.remote, default origin), read and
 // push access, lock support, and that a Dolt remote is on the same
 // repository. It needs no run state. It reads the ledger for its Dolt remote
 // list and, when blocking_labels are configured, for one list of every bead,
-// to warn of a label no bead carries (bops-jmp). With lock.mode none every
-// lock check is skipped; the label warning still runs. A failed check exits 1 with the first failure's
+// to warn of a label no bead carries (bops-jmp), and for bd's Dolt auto-commit
+// policy, to warn when it is not on. With lock.mode none every
+// lock check is skipped; the auto-commit and label warnings still run. A failed check exits 1 with the first failure's
 // code, and the document still lists every check.
 func cmdDoctor(ctx context.Context, m *manifest.Manifest, args []string, asJSON bool, stdout, stderr *os.File) int {
 	fs := newFlagSet("doctor", stderr)
@@ -630,6 +853,9 @@ func cmdDoctor(ctx context.Context, m *manifest.Manifest, args []string, asJSON 
 			out.Warnings = append(out.Warnings, p.Warnings()...) // unpublished is normal between pushes: a warning
 		}
 	}
+	if w := intent.AutoCommitWarning(ctx, doctorBD); w != "" {
+		out.Warnings = append(out.Warnings, w) // every ledger push commits the whole working set, so batch or off publishes others' work
+	}
 	if u, err := intent.UnmatchedBlockingLabels(ctx, doctorBD, cfg.BlockingLabels); err != nil {
 		out.Warnings = append(out.Warnings, "blocking_labels not checked: bd could not list the beads: "+lock.Scrub(err.Error()))
 	} else if len(u) > 0 {
@@ -666,7 +892,7 @@ func cmdStatus(ctx context.Context, m *manifest.Manifest, args []string, asJSON 
 	fs := newFlagSet("status", stderr)
 	older := fs.Duration("older-than", 0, "idle longer than this is stale (default stale_minutes)")
 	mineOnly := fs.Bool("mine", false, "only claims made on this machine")
-	staleOnly := fs.Bool("stale", false, "only stale, orphan and unknown claims")
+	staleOnly := fs.Bool("stale", false, "only stale, orphan, parked and unknown claims")
 	fs.Bool("json", false, "")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *older < 0 {
 		fmt.Fprintln(stderr, "usage: bops status [--mine] [--stale] [--older-than 2h]")
@@ -693,13 +919,14 @@ func statusTable(w io.Writer, out *intent.StatusOut) {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "ID\tSTATE\tHOLDER\tMACHINE\tRUN\tAGE\tIDLE\tNOTE\tBRANCH\tMR\tTOUCHES")
 	for _, c := range out.Claims {
-		machine := c.Machine
+		machine := intent.ShowMachine(c.Machine)
 		if c.SameMachine {
 			machine += "*"
 		}
 		machine = orDashText(machine)
-		cells := []string{lock.ShowID(c.ID), c.State, orDashText(c.Actor), machine, orDashText(c.Run),
-			minutesText(c.AgeMinutes), minutesText(c.IdleMinutes), minutesText(c.LastNoteMinutes), orDashText(c.Branch), orDashText(c.MR), orDashText(strings.Join(c.Touches, "; "))}
+		// the holder, machine, run, branch and MR in a form no shell acts on
+		cells := []string{lock.ShowID(c.ID), c.State, orDashText(intent.ShowActor(c.Actor)), machine, orDashText(intent.ShowRun(c.Run)),
+			minutesText(c.AgeMinutes), minutesText(c.IdleMinutes), minutesText(c.LastNoteMinutes), orDashText(intent.ShowBranch(c.Branch)), orDashText(intent.ShowRef(c.MR)), orDashText(strings.Join(c.Touches, "; "))}
 		for k := range cells {
 			cells[k] = cleanText(cells[k]) // a tab, a control rune, becomes ? and cannot shift the columns
 		}
@@ -746,7 +973,7 @@ func cmdReap(ctx context.Context, m *manifest.Manifest, args []string, asJSON bo
 	}
 	f, err := selectForge(ctx, fs, cfg, forge.Exec)
 	if err != nil {
-		fmt.Fprintln(stderr, "bops reap:", err)
+		fmt.Fprintln(stderr, "bops reap:", errLine(err))
 		return exitUsage
 	}
 	env, store, err := newEnv(runstate.Read)
@@ -766,10 +993,11 @@ func cmdGC(ctx context.Context, m *manifest.Manifest, args []string, asJSON bool
 	fs := newFlagSet("gc", stderr)
 	dryRun := fs.Bool("dry-run", true, "report what would be deleted without deleting it")
 	only := fs.String("only", "", "comma-separated bead ids: act on these only")
+	refSHA := fs.String("ref-sha", "", "comma-separated shas: delete only the claim refs at these whose name is not a valid bead id")
 	fs.String("forge", "auto", "auto|github|gitlab|none")
 	fs.Bool("json", false, "")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: bops gc [--dry-run=false] [--only <id>,<id>] [--forge auto|github|gitlab|none]")
+		fmt.Fprintln(stderr, "usage: bops gc [--dry-run=false] [--only <id>,<id> | --ref-sha <sha>,<sha>] [--forge auto|github|gitlab|none]")
 		return exitUsage
 	}
 	ids, ok := onlyIDs(fs, *only)
@@ -779,13 +1007,28 @@ func cmdGC(ctx context.Context, m *manifest.Manifest, args []string, asJSON bool
 		fmt.Fprintln(stderr, "bops gc: --only names no bead ids")
 		return exitUsage
 	}
+	shas, ok := idsFlag(fs, "ref-sha", *refSHA)
+	if !ok {
+		fmt.Fprintln(stderr, "bops gc: --ref-sha names no shas")
+		return exitUsage
+	}
+	if len(ids) > 0 && len(shas) > 0 {
+		fmt.Fprintln(stderr, "bops gc: --only and --ref-sha cannot be combined")
+		return exitUsage
+	}
+	for _, sha := range shas {
+		if !lock.FullSHA(sha) {
+			fmt.Fprintln(stderr, "bops gc: --ref-sha "+oneLine(lock.ShowID(sha))+" is not a full object name in lowercase hex")
+			return exitUsage
+		}
+	}
 	cfg, err := loadConfig()
 	if err != nil {
 		return emit(m, "gc", asJSON, nil, err, stdout, stderr)
 	}
 	f, err := selectForge(ctx, fs, cfg, forge.Exec)
 	if err != nil {
-		fmt.Fprintln(stderr, "bops gc:", err)
+		fmt.Fprintln(stderr, "bops gc:", errLine(err))
 		return exitUsage
 	}
 	env, store, err := newEnv(runstate.Read)
@@ -793,7 +1036,7 @@ func cmdGC(ctx context.Context, m *manifest.Manifest, args []string, asJSON bool
 		return emit(m, "gc", asJSON, nil, err, stdout, stderr)
 	}
 	defer store.Close()
-	out, err := intent.GC(ctx, env, intent.GCOpts{DryRun: *dryRun, Only: ids, Forge: f})
+	out, err := intent.GC(ctx, env, intent.GCOpts{DryRun: *dryRun, Only: ids, RefSHAs: shas, Forge: f})
 	code := emit(m, "gc", asJSON, out, err, stdout, stderr)
 	if !asJSON && out != nil {
 		gcDetails(stdout, out)
@@ -804,14 +1047,20 @@ func cmdGC(ctx context.Context, m *manifest.Manifest, args []string, asJSON bool
 // onlyIDs splits --only into bead ids. It reports false when the flag was
 // given but names none.
 func onlyIDs(fs *flag.FlagSet, only string) ([]string, bool) {
+	return idsFlag(fs, "only", only)
+}
+
+// idsFlag splits the comma-separated flag name, whose value is v, into
+// bead ids. It reports false when the flag was given but names none.
+func idsFlag(fs *flag.FlagSet, name, v string) ([]string, bool) {
 	var ids []string
-	for _, id := range strings.Split(only, ",") {
+	for _, id := range strings.Split(v, ",") {
 		if id = strings.TrimSpace(id); id != "" {
 			ids = append(ids, id)
 		}
 	}
 	set := false
-	fs.Visit(func(f *flag.Flag) { set = set || f.Name == "only" })
+	fs.Visit(func(f *flag.Flag) { set = set || f.Name == name })
 	return ids, !set || len(ids) > 0
 }
 
@@ -825,48 +1074,86 @@ func gcDetails(w io.Writer, out *intent.GCOut) {
 	}{{"would delete", out.WouldDelete, true}, {"deleted", out.Deleted, false}, {"kept", out.Kept, false}, {"failed", out.Failed, false}, {"skipped", out.Skipped, false}} {
 		for _, g := range list.gs {
 			what := strings.TrimSpace(g.Why + " " + g.State)
+			if g.Label != "" {
+				// taken off the bead too; with no state, there is no ref
+				what = strings.TrimSpace(what + " + " + g.Label)
+			}
 			if g.Run != "" {
-				what += ", run " + g.Run + " by " + orDashText(g.Actor)
+				// ref commit text: shown escaped when a shell would act on it
+				what += ", run " + intent.ShowRun(g.Run) + " by " + orDashText(intent.ShowActor(g.Actor))
 			}
 			what = cleanText(what)
-			if list.paste && intent.OnlyEntry(g.ID, "") == "" {
+			switch {
+			case g.Why == intent.GCInvalid && list.paste:
+				// its name is shown escaped; its sha is what names it
+				what += "; sha " + g.SHA + ", which --ref-sha names"
+			case g.Why == intent.GCInvalid:
+				what += "; sha " + g.SHA
+			case list.paste && intent.OnlyEntry(g.ID, "") == "":
 				// in a form no shell or --only takes as an id
 				what = strings.TrimPrefix(what+"; not a valid bead id, so --only cannot name it", "; ")
 			}
-			line := fmt.Sprintf("%s %s", list.name, lock.ShowID(g.ID))
+			shownID := lock.ShowID(g.ID)
+			if g.Why == intent.GCInvalid && lock.IsShownID(g.ID) {
+				shownID = g.ID // a --ref-sha entry's id is already lock.ShowID's form
+			}
+			line := fmt.Sprintf("%s %s", list.name, shownID)
 			if what != "" {
 				line += " (" + what + ")"
 			}
 			if g.Detail != "" {
-				line += ": " + cleanText(g.Detail)
+				line += ": " + textLine(g.Detail)
 			}
 			fmt.Fprintln(w, line)
 		}
 	}
+	for _, x := range out.InvalidIDs {
+		// listed already, or failed, where the sha read may be stale
+		listed := slices.ContainsFunc(slices.Concat(out.WouldDelete, out.Failed), func(g intent.GCRef) bool { return g.Why == intent.GCInvalid && g.ID == x.ID })
+		if lock.FullSHA(x.SHA) && lock.IsShownID(x.ID) && !listed {
+			fmt.Fprintf(w, "invalid ref %s (sha %s): not a valid bead id, so gc never judges it; preview its delete with bops gc --ref-sha %s\n", x.ID, x.SHA, x.SHA)
+		}
+	}
+}
+
+// oneLine is error or warning text as a terminal line shows it: scrubbed,
+// then textLine, so a server's remote: lines in an error cannot add a line
+// that reads as a key=value or another bops line.
+func oneLine(s string) string { return textLine(lock.Scrub(s)) }
+
+// errLine is an error's text as oneLine shows it.
+func errLine(err error) string { return textLine(lock.Scrub(err.Error())) }
+
+// textLine is ledger, ref or command text as one terminal line: its lines
+// joined with one space, a tab made a space, other control characters ?.
+func textLine(s string) string {
+	return cleanText(strings.ReplaceAll(flattenLines(s), "\t", " "))
+}
+
+// flattenLines joins s's lines, each trimmed of the white space around it,
+// with one space, leaving the white space within a line (such as a quoted
+// argument in a command to paste) as it is.
+func flattenLines(s string) string {
+	var lines []string
+	for _, l := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == '\n' || r == '\r' || r == '\v' || r == '\f' || r == '\u0085' || r == '\u2028' || r == '\u2029'
+	}) {
+		if l = strings.TrimSpace(l); l != "" {
+			lines = append(lines, l)
+		}
+	}
+	return strings.Join(lines, " ")
 }
 
 // cleanText replaces control characters: ledger and ref text can hold
 // terminal control sequences.
 func cleanText(s string) string {
 	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || hidesText(r) {
+		if unicode.IsControl(r) || lock.HidesText(r) {
 			return '?'
 		}
 		return r
 	}, s)
-}
-
-// hidesText reports a rune that reorders or hides the text around it: the
-// bidi controls, zero-width space, the line and paragraph separators. Joiners
-// (U+200C, U+200D), which scripts and emoji need, are left alone.
-func hidesText(r rune) bool {
-	switch {
-	case r == 0x061C, r == 0x200B, r == 0x200E, r == 0x200F, r == 0x2028, r == 0x2029, r == 0xFEFF:
-		return true
-	case r >= 0x202A && r <= 0x202E, r >= 0x2066 && r <= 0x2069:
-		return true
-	}
-	return false
 }
 
 func orDashText(s string) string {
@@ -886,7 +1173,7 @@ func savedTo(p string) string {
 // reapDetails prints what printKV's id lists leave out: why each claim was
 // kept, and what to do about each one reap could not finish.
 func reapDetails(w io.Writer, out *intent.ReapOut) {
-	clean := cleanText // ledger and ref text can hold terminal control sequences
+	clean := textLine // ledger and ref text can hold terminal control sequences and line breaks
 	where := func(same bool) string {
 		if same {
 			return "this machine"
@@ -898,25 +1185,28 @@ func reapDetails(w io.Writer, out *intent.ReapOut) {
 	}
 	for _, d := range out.WouldRelease {
 		// id@run, so --only can pin the holder shown here; the bare id, said
-		// so, when the run is not shell-safe to pin. A ledger-only claim's
-		// only may pin a safe label other than its run (see pinRun); it is
-		// checked again here, as any run is.
+		// so, when the run is not shell-safe to pin. intent reports a
+		// claim's run as the one its only pins, so the two agree; the pin is
+		// checked again here all the same. Whether a run of the claim
+		// cannot be pinned is unpinnable_run, judged from every label in
+		// intent, so the note does not follow bd's label order.
 		run := d.Run
 		if r, ok := strings.CutPrefix(d.Only, d.ID+"@"); ok {
 			run = r
 		}
 		name, note := intent.OnlyEntry(d.ID, run), ""
+		unpinnable := d.UnpinnableRun || name == d.ID && run != "" && run != "-" // the pin checked again here
 		switch {
 		case name == "":
 			// in a form no shell or --only takes as an id
 			name, note = lock.ShowID(d.ID), "; not a valid bead id, so --only cannot name it"
-		case name == d.ID && d.Run != "" && d.Run != "-":
+		case unpinnable && name == d.ID:
 			note = "; run not pinnable, check its holder first"
-		case run != d.Run && intent.OnlyEntry(d.ID, d.Run) == d.ID && d.Run != "" && d.Run != "-":
+		case unpinnable:
 			// pinned by another of its labels; this one was written outside bops
 			note = "; another run label not pinnable, check its holder first"
 		}
-		fmt.Fprintf(w, "would release %s (%s, %s, idle %dm%s)\n", name, where(d.Same), clean(d.Actor), d.Age, note)
+		fmt.Fprintf(w, "would release %s (%s, %s, idle %dm%s)\n", name, where(d.Same), orDashText(intent.ShowActor(d.Actor)), d.Age, note)
 	}
 	for _, d := range out.Released { // only what needs a follow-up: pending writes, saved text
 		if d.Detail != "" || d.SavedTo != "" {
@@ -928,7 +1218,14 @@ func reapDetails(w io.Writer, out *intent.ReapOut) {
 		ds   []intent.ReapDone
 	}{{"failed", out.Failed}, {"skipped", out.Skipped}} {
 		for _, d := range list.ds {
-			fmt.Fprintf(w, "%s %s: %s\n", list.name, lock.ShowID(d.ID), clean(strings.TrimSpace(d.Outcome+" "+d.Detail+" "+savedTo(d.SavedTo))))
+			reason, outcome := "", d.Outcome // skipped: whether to run reap again (not_reached, or listing_failed once the listing is fixed) or not
+			if d.Reason != "" && list.name == "skipped" {
+				reason = " (" + d.Reason + ")"
+				if outcome == d.Reason { // the code is not printed twice
+					outcome = ""
+				}
+			}
+			fmt.Fprintf(w, "%s %s%s: %s\n", list.name, lock.ShowID(d.ID), reason, clean(strings.TrimSpace(outcome+" "+d.Detail+" "+savedTo(d.SavedTo))))
 		}
 	}
 }

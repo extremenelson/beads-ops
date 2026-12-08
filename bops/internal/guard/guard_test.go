@@ -1,10 +1,30 @@
 package guard
 
-import "testing"
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/extremenelson/beads-ops/bops"
+	"github.com/extremenelson/beads-ops/bops/internal/manifest"
+)
 
 func TestCheckRefusesRawClaims(t *testing.T) {
 	for cmd, want := range map[string]string{
-		"bd update bops-1 --claim":                      "bd update --claim",
+		"bd update bops-1 --claim":                "bd update --claim",
+		"bd update x $'--claim\\x00'":             "bd update --claim", // a NUL ends the argument
+		"bd $'\\562eclaim'":                       "bd reclaim",        // \562 keeps one byte: r
+		"cat <<$'EOF'\nx\nEOF\nbd reclaim":        "bd reclaim",        // the delimiter is EOF
+		"cat <<$\"EOF\"\nx\nEOF\nbd reclaim":      "bd reclaim",
+		"cat <<$'E\\x4fF'\nx\nEOF\nbd reclaim":    "bd reclaim", // the delimiter is decoded: EOF
+		"cat <<$'EOF\\0junk'\nx\nEOF\nbd reclaim": "bd reclaim", // a NUL ends it
+		// \c never reads past the closing quote, which bash finds first
+		"echo $'\\c'; bd reclaim":                       "bd reclaim",
+		"echo $'\\c\\\\'; bd reclaim":                   "bd reclaim",
+		"echo $'\\c\\''; bd reclaim":                    "bd reclaim",
+		"cat <<$'\\c'\nx\n\\c\nEOF\nbd reclaim":         "bd reclaim",
 		"bd update --claim bops-1":                      "bd update --claim",
 		"bd update bops-1 --claim=true --json":          "bd update --claim",
 		"bd --actor me update bops-1 --claim":           "bd update --claim",
@@ -92,7 +112,7 @@ func TestCheckAllowsEverythingElse(t *testing.T) {
 	for _, cmd := range []string{
 		"",
 		"bops claim x",
-		"bops claim --force x",
+		"bops claim --resume x",
 		"bd update x --status open",
 		"bd update x --claim=false",
 		"bd ready --json",
@@ -132,5 +152,637 @@ func TestCheckTwoHeredocs(t *testing.T) {
 	}
 	if _, ok := Check("cat <<A <<B\nbd reclaim\nA\nbd reclaim\nB\necho done"); ok {
 		t.Fatal("a claim inside a heredoc body was refused")
+	}
+}
+
+// A heredoc or here-string on the stdin of a shell with no -c is the
+// script that shell runs; a script file operand (without -s) makes it data.
+func TestCheckReadsScriptsOnAShellsStdin(t *testing.T) {
+	for cmd, want := range map[string]string{
+		"bash <<EOF\nbd reclaim\nEOF":                             "bd reclaim",
+		"bash <<'EOF'\nbd reclaim\nEOF":                           "bd reclaim",
+		"sh -s <<EOF\nbd reclaim\nEOF":                            "bd reclaim",
+		"sh -s -- a b <<EOF\nbd update x --claim\nEOF":            "bd update --claim",
+		"bash -s arg <<EOF\nbd reclaim\nEOF":                      "bd reclaim",
+		"bash -x - <<EOF\nbd reclaim\nEOF":                        "bd reclaim",
+		"zsh <<-EOF\n\tbd ready --claim\n\tEOF":                   "bd ready --claim",
+		"bash 2>/dev/null <<EOF\nbd reclaim\nEOF":                 "bd reclaim",
+		"bash -o pipefail <<EOF\nbd reclaim\nEOF":                 "bd reclaim",
+		"/bin/bash --norc <<EOF\nset -e\ncd x && bd reclaim\nEOF": "bd reclaim",
+		"env FOO=1 bash <<EOF\nbd reclaim\nEOF":                   "bd reclaim",
+		"sudo -u me sh <<EOF\nbd reclaim\nEOF":                    "bd reclaim",
+		"0<<EOF bash\nbd reclaim\nEOF":                            "bd reclaim",
+		"bash <<A; echo done\nbd reclaim\nA":                      "bd reclaim",
+		"bash <<A | tee log\nbd reclaim\nA":                       "bd reclaim",
+		"cat <<EOF | sh\nbd reclaim\nEOF":                         "bd reclaim",
+		"cat - <<EOF |& bash -s\nbd reclaim\nEOF":                 "bd reclaim",
+		"bash <<<'bd reclaim'":                                    "bd reclaim",
+		"bash <<< \"bd update x --claim\"":                        "bd update --claim",
+		"bash <<OUT\nbash <<IN\nbd reclaim\nIN\nOUT":              "bd reclaim",
+		"cat <<A <<B | sh\necho hi\nA\nbd reclaim\nB":             "bd reclaim",
+		// an unquoted body is expanded first, whatever reads it
+		"cat <<EOF\nid: $(bd reclaim)\nEOF":         "bd reclaim",
+		"cat > f <<EOF\n`bd update x --claim`\nEOF": "bd update --claim",
+	} {
+		h, ok := Check(cmd)
+		if !ok || h.Matched != want {
+			t.Errorf("Check(%q) = %+v, %v; want %q", cmd, h, ok, want)
+		}
+	}
+	for _, cmd := range []string{
+		"bash -c 'cat' <<EOF\nbd reclaim\nEOF",
+		"bash script.sh <<EOF\nbd reclaim\nEOF",
+		"bash -- script.sh <<EOF\nbd reclaim\nEOF",
+		"bash --rcfile rc script.sh <<EOF\nbd reclaim\nEOF",
+		"bash 3<<EOF\nbd reclaim\nEOF",
+		"bash 3<<<'bd reclaim'",
+		"cat <<EOF\nbd reclaim\nEOF",
+		"cat <<'EOF'\n$(bd reclaim)\nEOF",
+		"cat <<EOF\n\\$(bd reclaim)\nEOF",
+		"cat f <<EOF | sh\nbd reclaim\nEOF",
+		"cat <<EOF || sh\nbd reclaim\nEOF",
+		"grep x <<EOF | sh\nbd reclaim\nEOF",
+		"xargs bash <<EOF\nbd reclaim\nEOF",
+		"bash <<EOF\necho bd reclaim\nEOF",
+		"bash <<EOF\nbd reclaim --help\nEOF",
+		"tee f <<EOF\nbd reclaim\nEOF\nbash f2",
+		"git commit -F - <<EOF\nrefuse bd reclaim\nEOF",
+		"bash <<<'echo bd reclaim'",
+	} {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+	}
+}
+
+// Nested shells on stdin stop at maxDepth, like sh -c.
+func TestCheckStdinDepthIsBounded(t *testing.T) {
+	nest := func(n int) string {
+		cmd := "bd reclaim"
+		for i := range n {
+			d := fmt.Sprintf("E%d", i)
+			cmd = "bash <<'" + d + "'\n" + cmd + "\n" + d
+		}
+		return cmd
+	}
+	if _, ok := Check(nest(maxDepth)); !ok {
+		t.Fatal("a script nested maxDepth deep was not read")
+	}
+	if _, ok := Check(nest(maxDepth + 1)); ok {
+		t.Fatal("a script nested past maxDepth was read")
+	}
+}
+
+// Nested shell heredocs in unquoted bodies must not take super-linear time:
+// the guard runs before every shell call (review finding).
+func TestCheckNestedHeredocsStayFast(t *testing.T) {
+	for name, cmd := range map[string]string{
+		"bash heredocs in substitutions": strings.Repeat("$(bash <<E\n", 200),
+		"substitution after delimiter":   strings.Repeat("bash <<E$(\n", 200),
+		"wide body":                      nestedBodies(20, strings.Repeat("x ", 50000)),
+		"one word of $'' quotes":         "bops claim " + strings.Repeat("x$''", 250000),
+	} {
+		start := time.Now()
+		Check(cmd)
+		if el := time.Since(start); el > 2*time.Second {
+			t.Errorf("%s: Check took %v", name, el)
+		}
+	}
+}
+
+func nestedBodies(levels int, s string) string {
+	for k := levels; k >= 1; k-- {
+		d := fmt.Sprintf("D%d", k)
+		s = "$(bash <<" + d + "\n" + s + "\n" + d + "\n)"
+	}
+	return s
+}
+
+// The cat-to-shell handoff follows the pipe, not the order commands were
+// read in; a here-string counts as stdin wherever it sits; and a cat whose
+// output goes to a file hands the next stage nothing (review findings).
+func TestCheckPipeHandoff(t *testing.T) {
+	for cmd, want := range map[string]string{
+		"cat <<EOF | sh -s -- \"$(pwd)\"\nbd reclaim\nEOF": "bd reclaim",
+		"cat <<EOF |\nbd reclaim\nEOF\nsh":                 "bd reclaim",
+		"cat <<<'bd reclaim' | sh":                         "bd reclaim",
+		"<<<'bd reclaim' bash":                             "bd reclaim",
+		"LC_ALL=C cat <<EOF | sh\nbd reclaim\nEOF":         "bd reclaim",
+		"x=\"$(cat <<EOF\nhi\nEOF)\"; bd reclaim":          "bd reclaim",
+	} {
+		h, ok := Check(cmd)
+		if !ok || h.Matched != want {
+			t.Errorf("Check(%q) = %+v, %v; want %q", cmd, h, ok, want)
+		}
+	}
+	for _, cmd := range []string{
+		"cat <<'EOF' | grep \"$(sh)\"\nbd reclaim\nEOF",
+		"cat <<EOF | tee x \"$(sh)\"\nbd reclaim\nEOF",
+		"cat >f.sh <<EOF | sh\nbd reclaim\nEOF",
+		"cat > f.sh <<EOF | sh\nbd reclaim\nEOF",
+		"bash -n <<EOF\nbd reclaim\nEOF",
+		"bash --help <<EOF\nbd reclaim\nEOF",
+		"bash --version <<EOF\nbd reclaim\nEOF",
+		// malformed input allows without panicking
+		"bash <<", "bash <<<", "bash 0<<<", "cat <<EOF\n`", "cat <<EOF\n$(",
+		"cat <<EOF\n$((1+2))\nEOF",
+	} {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+	}
+}
+
+// Second review pass: option clusters that take a value, -c options after
+// -c, sudo's shell, the last fd-0 redirect winning, quoted delimiters with
+// spaces, and a cut-off command when the work budget runs out.
+func TestCheckShellOptionsAndRedirects(t *testing.T) {
+	for cmd, want := range map[string]string{
+		"bash -euo pipefail <<EOF\nbd reclaim\nEOF":      "bd reclaim",
+		"bash -euxo pipefail <<EOF\nbd reclaim\nEOF":     "bd reclaim",
+		"bash -euo pipefail -c 'bd reclaim'":             "bd reclaim",
+		"bash -c -e 'bd reclaim'":                        "bd reclaim",
+		"sudo -s <<EOF\nbd reclaim\nEOF":                 "bd reclaim",
+		"sudo -i <<EOF\nbd reclaim\nEOF":                 "bd reclaim",
+		"sh <<<'true' <<EOF\nbd reclaim\nEOF":            "bd reclaim",
+		"cat <<'E F'\nhello\nE F\nbd reclaim":            "bd reclaim",
+		"cat <<\"E F\"\nhello\nE F\nbd update x --claim": "bd update --claim",
+	} {
+		h, ok := Check(cmd)
+		if !ok || h.Matched != want {
+			t.Errorf("Check(%q) = %+v, %v; want %q", cmd, h, ok, want)
+		}
+	}
+	for _, cmd := range []string{
+		"sh <<EOF <<<'true'\nbd reclaim\nEOF",
+		"cat -n <<EOF | sh\nbd reclaim\nEOF",
+		"cat -A <<EOF | sh\nbd reclaim\nEOF",
+		"sudo -s true <<EOF\nbd reclaim\nEOF",
+		"(cat <<EOF\nx\nEOF)\nbd show x",
+		"( cat <<EOF\nEOF)\nbd reclaim\nEOF\n)",
+	} {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+	}
+}
+
+// A command cut off where the work budget runs out is not read: the cut
+// could drop the --help that makes it harmless.
+func TestCheckBudgetExhaustionAllows(t *testing.T) {
+	const cmd = "bd reclaim --help"
+	for n := 0; n <= len(cmd); n++ {
+		b := &budget{left: n}
+		for _, c := range simpleCommands([]rune(cmd), b) {
+			if h, ok := checkWords(c.words, c.redir, c.stdin, nil, 0, b); ok {
+				t.Errorf("budget %d: cut-off %q refused (%+v)", n, c.words, h)
+			}
+		}
+	}
+}
+
+// Third review pass: a here-string glued to the program word, cat --, a
+// later file redirect replacing the heredoc, sudo -s with only redirects
+// after it, sudo options that take a value, an empty quoted delimiter, and
+// a budget cut inside a substitution.
+func TestCheckThirdPass(t *testing.T) {
+	for cmd, want := range map[string]string{
+		"sh<<<'bd reclaim'":                          "bd reclaim",
+		"cat<<<'bd reclaim'|sh":                      "bd reclaim",
+		"cat -- <<EOF | sh\nbd reclaim\nEOF":         "bd reclaim",
+		"sudo -s 2>/dev/null <<EOF\nbd reclaim\nEOF": "bd reclaim",
+		"sudo -s <<<'bd reclaim'":                    "bd reclaim",
+		"sudo -T 5 -s <<EOF\nbd reclaim\nEOF":        "bd reclaim",
+		"sudo -r role -s <<EOF\nbd reclaim\nEOF":     "bd reclaim",
+		"sh </dev/null <<EOF\nbd reclaim\nEOF":       "bd reclaim",
+		"cat <<'' > f\nx\n\nbd reclaim":              "bd reclaim",
+	} {
+		h, ok := Check(cmd)
+		if !ok || h.Matched != want {
+			t.Errorf("Check(%q) = %+v, %v; want %q", cmd, h, ok, want)
+		}
+	}
+	for _, cmd := range []string{
+		"sh <<'EOF' </dev/null\nbd reclaim\nEOF",
+		"sh <<'EOF' 0<in\nbd reclaim\nEOF",
+		"cat <<'' > f\nbd reclaim\n\necho done",
+		"cat -- f <<EOF | sh\nbd reclaim\nEOF",
+	} {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+	}
+	// A cut inside a substitution drops the enclosing command too.
+	for _, cmd := range []string{
+		"bd reclaim \"$(echo " + strings.Repeat("x", 100) + ")\" --help",
+		"bd reclaim \"`echo " + strings.Repeat("x", 100) + "`\" --help",
+	} {
+		for n := 0; n <= len(cmd); n++ {
+			b := &budget{left: n, total: minWork}
+			for _, c := range simpleCommands([]rune(cmd), b) {
+				if h, ok := checkWords(c.words, c.redir, c.stdin, nil, 0, b); ok {
+					t.Errorf("budget %d: cut-off %q refused (%+v)", n, c.words, h)
+				}
+			}
+		}
+	}
+}
+
+// A real run of bops reap or gc is a person's (PROCESS §12): each spelling
+// the flag package reads as false, and `--dry-run false`, which it reads as
+// a preview with a stray operand (a usage error) but is a real run in
+// intent, is refused, through the shell syntax the guard reads. A preview,
+// a help call and other bops commands are not.
+func TestCheckRefusesRealReapAndGC(t *testing.T) {
+	for cmd, want := range map[string]string{
+		"bops reap --dry-run=false":                        "bops reap --dry-run=false",
+		"bops reap --dry-run false":                        "bops reap --dry-run=false",
+		"bops reap --dry-run=0":                            "bops reap --dry-run=false",
+		"bops reap --dry-run=f":                            "bops reap --dry-run=false",
+		"bops reap --dry-run=F --json":                     "bops reap --dry-run=false",
+		"bops reap --dry-run=FALSE":                        "bops reap --dry-run=false",
+		"bops reap --dry-run 0":                            "bops reap --dry-run=false",
+		"bops reap -dry-run=false":                         "bops reap --dry-run=false",
+		"bops reap --dry-run=no":                           "bops reap --dry-run=false", // a usage error, but not a preview
+		"bops reap --dry-run=$DRY":                         "bops reap --dry-run=false", // may be a preview at run time: refused, fail-closed
+		"bops gc --dry-run=\"$DRY\"":                       "bops gc --dry-run=false",
+		"bops reap $'--dry-run=false'":                     "bops reap --dry-run=false",
+		"bops reap -- x --dry-run=false":                   "bops reap --dry-run=false", // -- makes only x an operand (a usage error): refused
+		"bops gc -- x --dry-run=false":                     "bops gc --dry-run=false",
+		"bops reap --ref-sha --dry-run=false":              "bops reap --dry-run=false", // reap has no --ref-sha: a parse error, not a preview
+		"bops reap --older-than 3h --dry-run=false":        "bops reap --dry-run=false",
+		"bops reap --only b-1@01ABC,b-2 --dry-run=false":   "bops reap --dry-run=false",
+		"bops reap --dry-run --dry-run=false":              "bops reap --dry-run=false",
+		"bops gc --dry-run=false":                          "bops gc --dry-run=false",
+		"bops gc --dry-run false --only b-1":               "bops gc --dry-run=false",
+		"bops gc --dry-run=0":                              "bops gc --dry-run=false",
+		"bops gc --dry-run=f":                              "bops gc --dry-run=false",
+		"bops gc --ref-sha=abc --dry-run=false":            "bops gc --dry-run=false",
+		"/usr/local/bin/bops gc --dry-run=false":           "bops gc --dry-run=false",
+		"cd /repo && bops reap --dry-run=false --only b-1": "bops reap --dry-run=false",
+		"BOPS_RUN=x timeout 30 bops gc --dry-run=false":    "bops gc --dry-run=false",
+		"bash -c 'bops reap --dry-run=false'":              "bops reap --dry-run=false",
+		"sh -euo pipefail -c \"bops gc --dry-run false\"":  "bops gc --dry-run=false",
+		"eval bops gc --dry-run=0":                         "bops gc --dry-run=false",
+		"bash <<'EOF'\nset -e\nbops reap --dry-run=f\nEOF": "bops reap --dry-run=false",
+		"cat <<EOF | sh\nbops gc --dry-run=false\nEOF":     "bops gc --dry-run=false",
+		"bash <<< 'bops gc --dry-run=false'":               "bops gc --dry-run=false",
+		"echo $(bops reap --dry-run=false)":                "bops reap --dry-run=false",
+		"cat <<EOF\n$(bops gc --dry-run=false)\nEOF":       "bops gc --dry-run=false",
+	} {
+		h, ok := Check(cmd)
+		if !ok || h.Matched != want {
+			t.Errorf("Check(%q) = %+v, %v; want %q", cmd, h, ok, want)
+			continue
+		}
+		if !strings.Contains(h.Why, "PROCESS §12") || !strings.Contains(h.Use, "a person") {
+			t.Errorf("Check(%q) = %+v: want the person-runs-it rule", cmd, h)
+		}
+	}
+	for _, cmd := range []string{
+		"bops reap",
+		"bops reap --dry-run",
+		"bops reap --dry-run=true",
+		"bops reap --dry-run=1",
+		"bops reap --dry-run=T",
+		"bops reap --dry-run true",
+		"bops reap --dry-run \"$DRY\"", // a preview and an operand: a usage error
+		"bops reap --only b-1@01ABC",
+		"bops reap --dry-run=false --dry-run",    // the last one wins
+		"bops reap --dry-run=0 --dry-run=true",   // the last one wins
+		"bops reap --only --dry-run=false",       // --only's value
+		"bops reap --older-than --dry-run=false", // --older-than's value
+		"bops gc --forge --dry-run=false",
+		"bops gc --ref-sha --dry-run=false",
+		"bops gc",
+		"bops gc --dry-run=t --only b-1",
+		"bops reap --dry-run=false --help",
+		"bops gc -h --dry-run=false",
+		"bops reap -- --dry-run=false",
+		"bops sweep --dry-run=false",
+		"bops stale --dry-run=false",
+		"bops claim reap --dry-run=false",
+		"bops",
+		"echo bops reap --dry-run=false",
+		"bops note b-1 <<'EOF'\nbops reap --dry-run=false --only b-1\nEOF",
+		"git commit -m 'refuse bops gc --dry-run=false'",
+		"bd comments add b-1 \"run: bops reap --dry-run=false --only b-1\"",
+		"# bops gc --dry-run=false",
+		"grep -rn 'bops reap --dry-run=false' docs",
+	} {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+	}
+}
+
+// No refusal hands an agent a takeover of its own: claim --force, or a real
+// reap or gc, is a person's (PROCESS §12). A person-only argument's hint
+// names it only as what a person runs.
+func TestCheckHintsSteerNoTakeover(t *testing.T) {
+	hits := []Hit{updateClaim, readyClaim, reclaim}
+	for name, c := range bopsCommands() {
+		if c.realRun != nil {
+			hits = append(hits, *c.realRun)
+		}
+		for _, an := range c.personOnly {
+			hits = append(hits, personOnlyHit(name, an, c.idArg))
+		}
+	}
+	if len(hits) < 6 { // reap, gc and claim --force
+		t.Fatalf("%d hits, want the manifest's reap, gc and claim --force too", len(hits))
+	}
+	for _, h := range hits {
+		if strings.Contains(h.Use, "--force") && !strings.Contains(h.Use, "a person") {
+			t.Errorf("%s: Use %q names claim --force for the agent", h.Matched, h.Use)
+		}
+		if strings.Contains(h.Use, "--dry-run=false") && !strings.Contains(h.Use, "hand a person") {
+			t.Errorf("%s: Use %q names a real run for the agent", h.Matched, h.Use)
+		}
+		if h.Why == "" || h.Use == "" {
+			t.Errorf("%+v: empty reason or hint", h)
+		}
+	}
+}
+
+// An argument the manifest marks agents "none" (claim --force) is a
+// person's (PROCESS §12): every spelling that sets it is refused, with the
+// person-runs-it reason, and one that leaves it false is allowed, as is
+// claim --resume (bops itself refuses resuming another actor's landing).
+func TestCheckRefusesPersonOnlyArgs(t *testing.T) {
+	for _, cmd := range []string{
+		"bops claim b-1 --force",
+		"bops claim --force b-1",
+		"bops claim b-1 --force=true",
+		"bops claim b-1 -force",
+		"bops claim b-1 -force=true",
+		"bops claim b-1 --force=1",
+		"bops claim b-1 --force=T",
+		"bops claim b-1 --force=TRUE",
+		"bops claim b-1 --force=$F",            // may be false at run time: refused, fail-closed
+		"bops claim b-1 --force=yes",           // a usage error, but not an unforced claim
+		"bops claim b-1 --force false",         // the flag package reads --force=true and an operand
+		"bops claim --force false",             // a forced claim of the bead \"false\"
+		"bops claim b-1 --force=false --force", // the last one wins
+		"bops claim b-1 --json --force",
+		"bops claim -- b-1 --force", // claim reads flags after an operand, -- included
+		"/usr/local/bin/bops claim b-1 --force",
+		"cd /repo && bops claim b-1 --force",
+		"bash -c 'bops claim b-1 --force'",
+		"eval bops claim b-1 --force",
+		"bash <<'EOF'\nbops claim b-1 --force\nEOF",
+		"echo $(bops claim b-1 --force)",
+		"go run ./cmd/bops claim b-1 --force",
+		"stdbuf -o0 bops claim b-1 --force",
+		// ANSI-C and locale quoting, decoded as the shell does
+		"bops claim b-1 $'--force'",
+		"bops claim b-1 $\"--force\"",
+		"bops claim b-1 --force$''",
+		"bops claim b-1 $'-'-force",
+		"bops $'claim' b-1 --force",
+		"bops claim b-1 $'\\x2d-force'",
+		"bops claim b-1 $'\\055-force'",
+		"bops claim b-1 $'\\u002d-force'",
+		"bops claim b-1 $'\\U0000002d-force'",
+		"bops claim b-1 $'\\55-force'",
+		"bops claim b-1 $'\\455-force'", // bash keeps one byte of an octal escape: \455 is -
+		"bops claim b-1 $'--force",      // never closes: read to the end
+		"bops claim b-1 $'--force\\0'",  // a NUL ends the argument
+		"bops claim b-1 $'--force\\x00junk'",
+		"bops claim b-1 $'--force\\u0000'",
+		"bops claim b-1 $'--force\\c@'",
+	} {
+		h, ok := Check(cmd)
+		if !ok || h.Matched != "bops claim --force" {
+			t.Errorf("Check(%q) = %+v, %v; want bops claim --force", cmd, h, ok)
+			continue
+		}
+		if !strings.Contains(h.Why, "is a person's to run, not an agent's") || !strings.Contains(h.Why, "PROCESS §12") || h.Use != "tell a person; they run bops claim <id> --force" {
+			t.Errorf("Check(%q) = %+v: want the person-runs-it rule", cmd, h)
+		}
+	}
+	for _, cmd := range []string{
+		"bops claim b-1",
+		"bops claim b-1 --force=false",
+		"bops claim b-1 -force=false",
+		"bops claim b-1 --force=0",
+		"bops claim b-1 --force=f",
+		"bops claim b-1 --force=F",
+		"bops claim b-1 --force=FALSE",
+		"bops claim b-1 --force --force=false", // the last one wins
+		"bops claim b-1 --resume",
+		"bops claim b-1 --resume=true",
+		"bops claim --next",
+		"bops claim b-1 --force --help",
+		"bops claim -h --force b-1",
+		"bops claim -- --force", // a claim of the bead \"--force\"
+		"bops claim b-1 --forced",
+		"bops claim b-1 $'--force=false'",
+		"bops claim b-1 \\$'--force'", // an escaped $: the word is $--force
+		"bops claim b-1 \\$\"--force\"",
+		"bops claim b-1 $'\\q--force'", // not an escape: \q--force
+		"bops claim b-1 $'\\cM--force'",
+		"bops claim b-1 $'--force\\x3dfalse'",
+		"echo $'bops claim b-1 --force'",
+		"bops release b-1 --force",
+		"bops note b-1 --force",
+		"echo bops claim b-1 --force",
+		"git commit -m 'refuse bops claim --force'",
+		"bops note b-1 <<'EOF'\nNEXT: a person runs bops claim b-1 --force\nEOF",
+	} {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+	}
+}
+
+// The person-only arguments and the preview-only commands are read from
+// the manifest, so one marked later is refused with no change to the guard.
+func TestCheckReadsTheManifest(t *testing.T) {
+	m, err := manifest.Parse(bops.ManifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, ok := m.Lookup("release")
+	if !ok {
+		t.Fatal("no release command")
+	}
+	rel.Args["wipe"] = manifest.Arg{Type: "bool", Default: false, Agents: "none"}
+	stale, ok := m.Lookup("stale")
+	if !ok {
+		t.Fatal("no stale command")
+	}
+	stale.Agents = "preview"
+	stale.Args["dry-run"] = manifest.Arg{Type: "bool", Default: true}
+	old := bopsCommands
+	bopsCommands = sync.OnceValue(func() map[string]bopsCmd { return commandsOf(m) })
+	t.Cleanup(func() { bopsCommands = old })
+
+	if h, ok := Check("bops release b-1 --wipe=true"); !ok || h.Matched != "bops release --wipe" || h.Use != "tell a person; they run bops release <id> --wipe" {
+		t.Errorf("release --wipe = %+v, %v; want refused as a person's", h, ok)
+	}
+	if h, ok := Check("bops stale --dry-run=false"); !ok || h.Matched != "bops stale --dry-run=false" || h.Preview != "stale" {
+		t.Errorf("stale --dry-run=false = %+v, %v; want refused as a real run", h, ok)
+	}
+	if h, ok := Check("bops sweep --dry-run=false"); ok {
+		t.Errorf("sweep --dry-run=false = %+v; want allowed (its real run may be a scheduled job's)", h)
+	}
+	if h, ok := Check("bops stale --older-than --dry-run=false"); ok { // --older-than's value, from the manifest
+		t.Errorf("stale --older-than --dry-run=false = %+v; want allowed", h)
+	}
+}
+
+// bops run from source (this repository's own agents do) or through stdbuf
+// is read as bops (review findings).
+func TestCheckReadsGoRunAndStdbuf(t *testing.T) {
+	for _, cmd := range []string{
+		"go run ./cmd/bops reap --dry-run=false",
+		"cd bops && go run ./cmd/bops gc --dry-run false",
+		"go run -tags netgo -ldflags '-s -w' ./bops/cmd/bops reap --dry-run=0",
+		"go run --race github.com/extremenelson/beads-ops/bops/cmd/bops@latest gc --dry-run=f",
+		"stdbuf -o0 bops reap --dry-run=false",
+		"stdbuf -o 0 bops gc --dry-run=false",
+		"stdbuf --output L bops gc --dry-run=false",
+		"go -C bops run ./cmd/bops reap --dry-run=false",
+		"go -C=bops run ./cmd/bops gc --dry-run=0",
+		"cd bops/cmd/bops && go run . reap --dry-run=false",
+		"go run ./cmd/bops/main.go gc --dry-run=false",
+		"go --C bops run ./cmd/bops reap --dry-run=false",
+		"go --C=bops run ./cmd/bops reap --dry-run=false",
+		// a truncated command before a real run must not stop the guard
+		"go -C; bops reap --dry-run=false",
+		"sudo -s -p; bops gc --dry-run=false",
+		"sudo -i -u\nbd reclaim",
+	} {
+		if _, ok := Check(cmd); !ok {
+			t.Errorf("Check(%q) allowed, want refused", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		"go run ./cmd/bops reap",
+		"go run ./cmd/bops gc --dry-run=true",
+		"go run ./cmd/other reap --dry-run=false",
+		"go run ./cmd/bops version",
+		"go test ./cmd/bops -run Reap --dry-run=false",
+		"go run main.go bops reap --dry-run=false",
+		"go run -tags bops ./cmd/x reap --dry-run=false",
+		"go -C bops test ./cmd/bops reap --dry-run=false",
+		"go run . version",
+		"go run -n ./cmd/bops reap --dry-run=false", // prints, runs nothing
+		"go", "go -C", "go -C bops", "go --C", "go run", "go run -tags", "go -C=x",
+	} {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+	}
+}
+
+// Check never panics, and reports no guard bug: a panic is recovered, but it
+// skips the command it came in. The seeds are the truncated commands that
+// once panicked.
+func FuzzCheck(f *testing.F) {
+	for _, s := range []string{"go -C", "go -C; bd reclaim", "sudo -s -p", "sudo -i -u; bops reap --dry-run=false", "stdbuf -o", "bops reap --only", "go run -tags", "bash -c", "env -u", "timeout"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, cmd string) {
+		if r := Inspect(cmd); len(r.Bugs) != 0 {
+			t.Errorf("Inspect(%q): guard bugs %+v", cmd, r.Bugs)
+		}
+	})
+}
+
+// panicOn makes the guard panic at the point at on each simple command
+// (or, at StepSplit, each text) that is boom or starts with "boom ", until
+// the test ends.
+func panicOn(t *testing.T, at string) {
+	t.Helper()
+	testHook = func(where, text string) {
+		if where == at && (text == "boom" || strings.HasPrefix(text, "boom ") || strings.HasPrefix(text, "boom;")) {
+			panic("injected panic")
+		}
+	}
+	t.Cleanup(func() { testHook = nil })
+}
+
+// A panic on one simple command counts as no hit for that command only:
+// the commands after it, nested ones included, are still read, and the bug
+// is reported.
+func TestInspectRecoversPerCommand(t *testing.T) {
+	panicOn(t, StepWords)
+	for cmd, want := range map[string]string{
+		"boom; bd reclaim":                         "bd reclaim",
+		"boom x && bd update b-1 --claim":          "bd update --claim",
+		"boom | bd ready --claim":                  "bd ready --claim",
+		"(boom) || bops reap --dry-run=false":      "bops reap --dry-run=false",
+		"bash -c 'boom; bd reclaim'":               "bd reclaim",
+		"echo \"$(boom)\"; bd reclaim":             "bd reclaim",
+		"bash <<'EOF'\nboom\nbd reclaim\nEOF":      "bd reclaim",
+		"boom\nbops gc --dry-run=false --only b-1": "bops gc --dry-run=false",
+	} {
+		r := Inspect(cmd)
+		if !r.Found || r.Hit.Matched != want {
+			t.Errorf("Inspect(%q) = %+v, want a hit on %q", cmd, r, want)
+		}
+		if len(r.Bugs) != 1 || r.Bugs[0].Step != StepWords || !strings.HasPrefix(r.Bugs[0].Command, "boom") || r.Bugs[0].Panic != "injected panic" {
+			t.Errorf("Inspect(%q) bugs = %+v, want the one boom command", cmd, r.Bugs)
+		}
+	}
+	for _, cmd := range []string{"boom", "bd show b-1; boom bd reclaim", "boom; boom"} {
+		r := Inspect(cmd)
+		if r.Found || len(r.Bugs) == 0 {
+			t.Errorf("Inspect(%q) = %+v, want no hit and the bug", cmd, r)
+		}
+	}
+	if r := Inspect(strings.Repeat("boom; ", 3*maxBugs) + "bd reclaim"); !r.Found || len(r.Bugs) != maxBugs {
+		t.Errorf("many panics: found %v, %d bugs; want the claim and %d bugs", r.Found, len(r.Bugs), maxBugs)
+	}
+	if h, ok := Check("boom; bd reclaim"); !ok || h != reclaim {
+		t.Errorf("Check after a panic = %+v, %v; want bd reclaim", h, ok)
+	}
+}
+
+// A panic splitting text into simple commands counts as no hit for that
+// text: the whole line at the top, only the string of a sh -c below it.
+func TestInspectRecoversASplit(t *testing.T) {
+	panicOn(t, StepSplit)
+	r := Inspect("boom; bd reclaim")
+	if r.Found || len(r.Bugs) != 1 || r.Bugs[0].Step != StepSplit || r.Bugs[0].Command != "boom; bd reclaim" {
+		t.Errorf("top-level split panic: %+v", r)
+	}
+	r = Inspect("sh -c 'boom'; bd reclaim")
+	if !r.Found || r.Hit != reclaim || len(r.Bugs) != 1 || r.Bugs[0].Step != StepSplit || r.Bugs[0].Command != "boom" {
+		t.Errorf("nested split panic: %+v", r)
+	}
+	long := "boom " + strings.Repeat("x", 2*bugQuote)
+	if r := Inspect(long); len(r.Bugs) != 1 || len([]rune(r.Bugs[0].Command)) != bugQuote+3 {
+		t.Errorf("a long command is not cut in the bug: %+v", r.Bugs)
+	}
+	testHook = func(string, string) { panic(strings.Repeat("p", 2*bugQuote)) }
+	if r := Inspect("bd show"); len(r.Bugs) != 1 || len([]rune(r.Bugs[0].Panic)) != bugQuote+3 {
+		t.Errorf("a long panic is not cut in the bug: %+v", r.Bugs)
+	}
+}
+
+// Settling stdin is a step of its own: a panic reading a plain cat's words
+// still hands its heredoc to the shell it pipes into, and a panic settling
+// a command's stdin still reads its words.
+func TestInspectRecoversThePipeStep(t *testing.T) {
+	panicOn(t, StepWords)
+	testHook = func(where, text string) {
+		if where == StepWords && strings.HasPrefix(text, "cat") {
+			panic("injected panic")
+		}
+	}
+	if r := Inspect("cat <<'EOF' | sh\nbd reclaim\nEOF"); !r.Found || r.Hit != reclaim || len(r.Bugs) != 1 {
+		t.Errorf("panic reading cat: %+v", r)
+	}
+	// the pipe step panics on the very command that holds the hit
+	testHook = func(where, text string) {
+		if where == StepPipe && text == "bd reclaim" {
+			panic("injected panic")
+		}
+	}
+	if r := Inspect("bd reclaim"); !r.Found || r.Hit != reclaim || len(r.Bugs) != 1 || r.Bugs[0].Step != StepPipe {
+		t.Errorf("panic settling stdin: %+v", r)
 	}
 }

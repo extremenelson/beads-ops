@@ -3,7 +3,11 @@ package lock
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +16,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/extremenelson/beads-ops/bops/internal/runstate"
 )
@@ -104,14 +109,20 @@ func (j *memJournal) Abandon(id string) error {
 	j.entries[id] = e
 	return nil
 }
-func (j *memJournal) IntendDelete(id string) error {
-	if e, ok := j.entries[id]; ok {
+func (j *memJournal) IntendDelete(id, sha string) error {
+	if e, ok := j.entries[id]; ok && (sha == "" || e.SHA == sha) {
 		e.DeletePending = true
 		j.entries[id] = e
 	}
 	return nil
 }
 func (j *memJournal) Drop(id string) error { delete(j.entries, id); return nil }
+func (j *memJournal) DropAt(id, sha string) error {
+	if e, ok := j.entries[id]; ok && (sha == "" || e.At(sha)) {
+		delete(j.entries, id)
+	}
+	return nil
+}
 
 type side struct {
 	lock *Lock
@@ -332,6 +343,39 @@ func TestForgeRefusingRefsIsLockUnsupported(t *testing.T) {
 	}
 }
 
+// A server hook that rejects the push and names a forge's reason in its
+// remote: lines is that reason, not ref rules: a lasting one is forge_refused,
+// a passing one unreachable, both for a create and for a leased replace.
+func TestHookRejectionNamingAForgeReason(t *testing.T) {
+	for _, tc := range []struct{ name, line, code string }{
+		{"archived", "GitLab: You can't push code to an archived project.", CodeForgeRefused},
+		{"disabled", "Repository 'o/r' is disabled. Please ask the owner to check their account.", CodeForgeRefused},
+		{"temporarily read-only", "The repository is temporarily read-only. Please try again later.", CodeUnreachable},
+		{"rate limit", "API rate limit exceeded for 203.0.113.7.", CodeUnreachable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := bare(t)
+			a := client(t, r, "A")
+			held := acquire(t, a, "x-2")
+			hook := filepath.Join(r, "hooks", "pre-receive")
+			if err := os.WriteFile(hook, []byte("#!/bin/sh\necho \""+tc.line+"\" >&2\nexit 1\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			res, err := a.lock.Acquire(ctx, "x-1")
+			var e *Error
+			if CodeOf(err) != tc.code || !errors.As(err, &e) || !e.forgeReason || !strings.Contains(err.Error(), "remote: "+tc.line) {
+				t.Fatalf("create: %+v, %v", res, err)
+			}
+			if _, ok := a.jr.entries["x-1"]; ok {
+				t.Error("nothing should stay journaled")
+			}
+			if res, err := a.lock.Replace(ctx, "x-2", held, StateHeld); CodeOf(err) != tc.code {
+				t.Fatalf("replace: %+v, %v", res, err)
+			}
+		})
+	}
+}
+
 func TestUnreachableKeepsTheIntent(t *testing.T) {
 	r := bare(t)
 	a := client(t, r, "A")
@@ -438,6 +482,9 @@ func TestDeleteOutcomes(t *testing.T) {
 	if _, found, _ := a.lock.Live(ctx, "moved"); !found {
 		t.Error("a stale lease must not delete the ref")
 	}
+	if _, ok := a.jr.entries["moved"]; ok {
+		t.Error("the hold at the sha the lost delete leased on should be dropped")
+	}
 
 	stuck := acquire(t, a, "stuck")
 	dropPushes(a)
@@ -446,6 +493,23 @@ func TestDeleteOutcomes(t *testing.T) {
 	}
 	if !a.jr.entries["stuck"].DeletePending {
 		t.Error("delete_pending should be set for sync")
+	}
+}
+
+// A delete leased on no value is refused before anything is journalled or
+// pushed: its lease would refuse any ref and drop every run's hold as lost.
+func TestDeleteRefusesAnEmptyLease(t *testing.T) {
+	r := bare(t)
+	a := client(t, r, "A")
+	sha := acquire(t, a, "x-1")
+	if _, err := a.lock.Delete(ctx, "x-1", ""); CodeOf(err) != CodeBadID {
+		t.Fatalf("delete leased on no value: %v; want %s", err, CodeBadID)
+	}
+	if e, ok := a.jr.entries["x-1"]; !ok || e.SHA != sha || e.DeletePending {
+		t.Fatalf("entry = %+v, %v; want the hold kept, unmarked", e, ok)
+	}
+	if live, _, _ := a.lock.Live(ctx, "x-1"); live != sha {
+		t.Errorf("live = %q; the ref must stay at %s", live, sha)
 	}
 }
 
@@ -616,6 +680,38 @@ func TestShowID(t *testing.T) {
 	// ValidateID's own error, which reaches a terminal, shows the id the same way.
 	if err := ValidateID("$(id)"); err == nil || !strings.HasSuffix(err.Error(), `invalid-id:\x24\x28id\x29 is not a valid bead id`) {
 		t.Errorf("ValidateID error = %v", err)
+	}
+}
+
+// IsShownID takes exactly what ShowID gives an invalid id, cut ones and ones
+// whose text holds ...sha256- included, and nothing ShowID would not give:
+// an escaped safe byte, upper-case hex, a valid id, a short cut.
+func TestIsShownID(t *testing.T) {
+	sum := strings.Repeat("0f", 16)
+	for _, id := range []string{"", "-x-1", "x;$(id)", "é\n", strings.Repeat("x;", 200), "x;id", `a\b`, "x\x1b[31m\u202e", "a.lock", "a...sha256-" + sum, strings.Repeat(";", 200), strings.Repeat("a", 129), strings.Repeat("a", 127) + "é"} {
+		if s := ShowID(id); !IsShownID(s) {
+			t.Errorf("ShowID(%q) = %s not recognised", id, s)
+		}
+	}
+	for _, s := range []string{
+		"x-1", "invalid-id:x-1", `invalid-id:\x61`, `invalid-id:x\x3Bid`, `invalid-id:x\x3`, `invalid-id:x\y3b`, `invalid-id:\x+f`,
+		"invalid-id:a b", `invalid-id:ab\`, "invalid-id:" + strings.Repeat("a", 129), "invalid-id:" + strings.Repeat(`\x3b`, 200),
+		"invalid-id:" + strings.Repeat("a", 127) + "...sha256-" + sum,
+		"invalid-id:" + strings.Repeat("a", 128) + "...sha256-" + strings.ToUpper(sum),
+		"invalid-id:" + strings.Repeat("a", 128) + "...sha256-" + sum[1:],
+		"invalid-ref:x\\x3bid",
+	} {
+		if IsShownID(s) {
+			t.Errorf("%q taken as ShowID's form", s)
+		}
+	}
+	if !IsShownID("invalid-id:" + strings.Repeat("a", 128) + "...sha256-" + sum) {
+		t.Error("a cut id with any digest not recognised")
+	}
+	for r := rune(0x80); r <= unicode.MaxRune; r++ {
+		if idSafe(r) {
+			t.Fatalf("idSafe takes non-ASCII %U; IsShownID's cut check assumes ASCII", r)
+		}
 	}
 }
 
@@ -909,9 +1005,1067 @@ func TestFailureClassifiesOnlyGitsAuthWording(t *testing.T) {
 		{"error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403\nfatal: the remote end hung up unexpectedly", CodeAuth},
 		{"error: RPC failed; result=22, HTTP code = 403\nfatal: The remote end hung up unexpectedly", CodeAuth},
 		{"fatal: unable to access 'https://h/r.git/': Received HTTP code 403 from proxy after CONNECT", CodeUnreachable},
+		// Captured from git 2.56 and OpenSSH 10 against a scratch server and the forges.
+		{"error: RPC failed; HTTP 401 curl 22 The requested URL returned error: 401\nsend-pack: unexpected disconnect while reading sideband packet\nfatal: the remote end hung up unexpectedly", CodeAuth},
+		{"fatal: Authentication failed for 'http://127.0.0.1:18401/o/r.git/'", CodeAuth},
+		{"fatal: could not read Username for 'https://github.com': terminal prompts disabled", CodeAuth},
+		{"git@gitlab.com: Permission denied (publickey).\nfatal: Could not read from remote repository.", CodeAuth},
+		{"ERROR: Permission to git/git.git denied to someone.\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.", CodeAuth},
+		{"remote: \nremote: ========================================================================\nremote: \nremote: ERROR: You are not allowed to push code to this project.\n\nremote: \nfatal: Could not read from remote repository.", CodeAuth},
+		{"remote: Invalid username or token. Password authentication is not supported for Git operations.", CodeAuth},
+		// Captured from git 2.56 and OpenSSH 10 against gitolite 3.6.12 (Debian's
+		// gitolite3): a read or write it refuses before git starts, and a ref its
+		// update hook refuses, by fallthrough or by a deny rule.
+		{"FATAL: R any o/secret bob DENIED by fallthru\n(or you mis-spelled the reponame)\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.", CodeAuth},
+		{"FATAL: W any o/r bob DENIED by fallthru\n(or you mis-spelled the reponame)\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.", CodeAuth},
+		{"remote: FATAL: W refs/bops/claims/x-1 o/branches bob DENIED by fallthru        \nremote: error: hook declined to update refs/bops/claims/x-1        \nerror: failed to push some refs to '127.0.0.1:o/branches'", CodeAuth},
+		{"remote: FATAL: W refs/bops/claims/x-1 o/branches bob DENIED by refs/bops/        \nremote: error: hook declined to update refs/bops/claims/x-1        \nerror: failed to push some refs to '127.0.0.1:o/branches'", CodeAuth},
+		// The same lines for a rewind or a delete its update hook refuses
+		// (gitolite's access letters + and D), and lines that only look like one:
+		{"remote: FATAL: + refs/bops/claims/x-1 o/branches bob DENIED by fallthru\nremote: error: hook declined to update refs/bops/claims/x-1\nerror: failed to push some refs to '127.0.0.1:o/branches'", CodeAuth},
+		{"remote: FATAL: D refs/bops/claims/x-1 o/branches bob DENIED by fallthru\nremote: error: hook declined to update refs/bops/claims/x-1\nerror: failed to push some refs to '127.0.0.1:o/branches'", CodeAuth},
+		{"Notice: logins from 203.0.113.7 were denied by policy\nfatal: the remote end hung up unexpectedly", CodeUnreachable},
+		{"fatal: w a b c denied by x\nfatal: the remote end hung up unexpectedly", CodeUnreachable},
+		// Captured from git 2.56 against GitLab CE 19.6 in a local container: a
+		// developer's push to a protected branch (https and ssh show the same
+		// lines), a force push to one, and a project the user may not see or
+		// that does not exist, over https and ssh.
+		{"remote: GitLab: You are not allowed to push code to protected branches on this project.\nerror: failed to push some refs to 'http://127.0.0.1:8929/root/r.git'", CodeAuth},
+		{"remote: GitLab: You are not allowed to force push code to a protected branch on this project.\nerror: failed to push some refs to 'ssh://127.0.0.1:2224/root/r.git'", CodeAuth},
+		{"remote: The project you were looking for could not be found or you don't have permission to view it.\nfatal: repository 'http://127.0.0.1:8929/root/r.git/' not found", CodeAuth},
+		{"remote: \nremote: ========================================================================\nremote: \nremote: The project you were looking for could not be found or you don't have permission to view it.\nremote: \nremote: ========================================================================\nremote: \nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.", CodeAuth},
+		{"remote: HTTP Basic: Access denied. If a password was provided for Git authentication, the password was incorrect or you're required to use a token instead of a password. If a token was provided, it was either incorrect, expired, or improperly scoped. See http://127.0.0.1:8929/help/topics/git/troubleshooting_git.md#error-on-git-fetch-http-basic-access-denied\nfatal: Authentication failed for 'http://127.0.0.1:8929/root/r.git/'", CodeAuth},
+		// gitlab.com's ssh opens its lines with "ERROR: ", as captured above:
+		{"remote: ERROR: The project you were looking for could not be found or you don't have permission to view it.\nfatal: Could not read from remote repository.", CodeAuth},
+		// Over ssh the server's banner reaches stderr with no remote: prefix; git's
+		// wording inside it is not git's. Captured from OpenSSH 10 against an sshd
+		// whose Banner holds that wording, before a forced command fails or ssh
+		// refuses the key:
+		{"Notice: after 3 authentication failed attempts your IP is blocked.\nIf you see Permission denied (publickey), add your key.\nmaintenance in progress\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.", CodeUnreachable},
+		{"Notice: after 3 authentication failed attempts your IP is blocked.\nIf you see Permission denied (publickey), add your key.\ndown@127.0.0.1: Permission denied (publickey,password).\nfatal: Could not read from remote repository.", CodeAuth},
+		{"ERROR: authentication failed too often; HTTP 401 means terminal prompts disabled\nfatal: the remote end hung up unexpectedly", CodeUnreachable},
+		{"Permission denied (publickey).\nfatal: Could not read from remote repository.", CodeAuth},
+		{"git@h: Permission denied (gssapi-keyex,gssapi-with-mic,publickey).\nfatal: Could not read from remote repository.", CodeAuth},
+		// The server writes remote: lines, and a quoted URL or path may hold any text.
+		{"remote: authentication failed for the mirror, retrying\nfatal: the remote end hung up unexpectedly", CodeUnreachable},
+		{"remote: see https://h/docs (HTTP 403 means permission denied (publickey))\r\nfatal: the remote end hung up unexpectedly", CodeUnreachable},
+		{"fatal: '/tmp/authentication failed/permission denied (publickey/r.git' does not appear to be a git repository\nfatal: Could not read from remote repository.", CodeUnreachable},
+		{"fatal: unable to access 'https://h/returned error: 401/r.git/': Could not resolve host: h", CodeUnreachable},
+		{"fatal: '/srv/it's/http 403/r.git' does not appear to be a git repository", CodeUnreachable},
+		{"fatal: '/srv/a\npermission to o/r denied to u/http 403/r.git' does not appear to be a git repository", CodeUnreachable},
+		{"fatal: Authentication failed for 'https://h/o'neil/r.git/'", CodeAuth},
+		// A forge's 403 for a reason no credential fixes, named in its body,
+		// which git prints as remote: lines. A plain 403 (above) stays git_auth.
+		// Captured from git 2.56 against github.com:
+		{"remote: Access to this repository has been disabled by GitHub staff.\nremote: If you are the repository owner, you can contact support via https://support.github.com/contact for more information.\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403", CodeForgeRefused},
+		// Reported from github.com in public issues:
+		{"remote: Repository 'o/r' is disabled. Please ask the owner to check their account.\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403", CodeForgeRefused},
+		{"remote: This repository was archived so it is read-only.\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403", CodeForgeRefused},
+		{"remote: The repository owner has an IP allow list enabled, and 203.0.113.7 is not permitted to access this repository.\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403", CodeForgeRefused},
+		// GitHub's API wording for its IP allow list and rate limits, which it
+		// documents as a 403 or a 429:
+		{"remote: Although you appear to have the correct authorization credentials, the `o` organization has an IP allow list enabled, and 203.0.113.7 is not permitted to access this resource.\nerror: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403", CodeForgeRefused},
+		{"remote: You have exceeded a secondary rate limit. Please wait a few minutes before you try again.\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403", CodeUnreachable},
+		{"remote: API rate limit exceeded for 203.0.113.7.\nerror: RPC failed; result=22, HTTP code = 403", CodeUnreachable},
+		{"fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 429", CodeUnreachable},
+		// GitLab's git access messages (its documented response bodies), and
+		// its rate limit (429, "Retry later"):
+		{"remote: You can't push code to an archived project.\nfatal: unable to access 'https://gitlab.com/o/r.git/': The requested URL returned error: 403", CodeForgeRefused},
+		{"remote: You can't push code to a read-only GitLab instance.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeUnreachable},
+		{"remote: The repository is temporarily read-only. Please try again later.\nerror: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403", CodeUnreachable},
+		{"remote: Git push is not allowed because this GitLab instance is currently in (read-only) maintenance mode.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeUnreachable},
+		{"remote: Retry later\nfatal: unable to access 'https://gitlab.com/o/r.git/': The requested URL returned error: 429", CodeUnreachable},
+		// A lasting reason beside a passing one is still lasting.
+		{"remote: API rate limit exceeded for 203.0.113.7.\nremote: This repository was archived so it is read-only.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeForgeRefused},
+		// A forge's reason only excuses the 403: a credential refusal beside it,
+		// or a reason that is not on a remote: line, still reads as git_auth.
+		{"remote: This repository was archived so it is read-only.\nfatal: Authentication failed for 'https://h/o/r.git/'", CodeAuth},
+		{"remote: You can't push code to an archived project.\nremote: ERROR: You are not allowed to push code to this project.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeAuth},
+		{"fatal: unable to access 'https://h/this repository was archived so it is read-only/r.git/': The requested URL returned error: 403", CodeAuth},
+		{"remote: see https://h/docs on rate limits\nfatal: unable to access 'https://h/r.git/': The requested URL returned error: 403", CodeAuth},
+		// GitHub's disabled wording counts only where it opens the line.
+		{"remote: note: your repository o/r is disabled for wikis\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeAuth},
+		// A reason with no 403 to excuse is no forge refusal: a dropped connection
+		// keeps git's own error (over ssh, see TestFailureReadsSSHRefusals).
+		{"remote: API rate limit exceeded for 203.0.113.7.\nfatal: the remote end hung up unexpectedly", CodeUnreachable},
+		// Git colours a sideband line's opening "error" when color.remote or
+		// color.ui is always, and passes a server's own colour through; both
+		// captured from git 2.56 with a pre-receive hook:
+		{"remote: \x1b[1;31mERROR\x1b[m: You are not allowed to push code to this project.\nerror: failed to push some refs to '/srv/o/r.git'", CodeAuth},
+		{"remote: \x1b[31mERROR\x1b[m: You are not allowed to push code to this project.\nerror: failed to push some refs to '/srv/o/r.git'", CodeAuth},
+		{"remote: \x1b[1;31mERROR\x1b[m: You can't push code to an archived project.\nfatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 403", CodeForgeRefused},
+		// An ERR packet is git's prefix before the server's text, captured from
+		// git 2.56 over an ssh command that sends one, and git daemon's wording:
+		{"fatal: remote error: authentication failed", CodeUnreachable},
+		{"fatal: remote error: access denied or repository not exported: /o/r.git", CodeUnreachable},
+		{"fatal: remote error: FATAL: R any o/r bob DENIED by fallthru", CodeAuth},
+		// A path a newline split, captured from git 2.56: every line until the
+		// one closing git's quote is the path, whatever it opens with.
+		{"fatal: '/srv/a\nremote: Invalid username or token/r.git' does not appear to be a git repository\nfatal: Could not read from remote repository.", CodeUnreachable},
+		{"fatal: '/srv/a\nremote: Invalid username or token\nb/r.git' does not appear to be a git repository\nfatal: Could not read from remote repository.", CodeUnreachable},
+		{"fatal: '/srv/a\nremote: The project you were looking for could not be found or you don't have permission/r.git' does not appear to be a git repository", CodeUnreachable},
+		// A quote inside the path that cannot close git's (one a space, a
+		// colon or the line's end does not follow) does not end it early, and
+		// a closed path does not hide the lines after it:
+		{"fatal: '/srv/a\nb'1\nremote: Invalid username or token'1/' does not appear to be a git repository", CodeUnreachable},
+		{"fatal: unable to access 'https://h/a'1/': The requested URL returned error: 403", CodeAuth},
+		{"fatal: '/srv/a'1/r.git' does not appear to be a git repository\nPermission denied (publickey).", CodeAuth},
+		// A quote that other text follows still closes git's (git's ident.c
+		// wording), so the lines after it are read:
+		{"fatal: unable to auto-detect email address (got 'u@h.(none)')\nfatal: Authentication failed for 'https://h/r.git/'", CodeAuth},
+		// A path never closed runs to the end of stderr.
+		{"fatal: '/srv/a\nb'1\nPermission denied (publickey).", CodeUnreachable},
+		// A quote inside a word on git's line opens no path (git 2.56's
+		// wording for a missing ref), so the lines after it are read:
+		{"fatal: couldn't find remote ref refs/heads/nope\nfatal: Authentication failed for 'https://h/r.git/'", CodeAuth},
+		{"error: couldn't find remote ref refs/heads/nope\nremote: Invalid username or token. Password authentication is not supported for Git operations.", CodeAuth},
+		// Git writes an https URL holding a newline unquoted (git 2.56):
+		{"warning: url contains a newline in its path component: https://127.0.0.1:1/a\nremote: Invalid username or token/r.git/\nfatal: credential url cannot be parsed: https://127.0.0.1:1/a\nremote: Invalid username or token/r.git/\nfatal: remote helper 'https' aborted session", CodeUnreachable},
+		// A server's line is read whatever its quotes, and a colour with
+		// colon parameters is stripped too:
+		{"remote: FATAL: W refs/heads/o'1 o/r bob DENIED by fallthru\nremote: error: hook declined to update refs/heads/o'1\nerror: failed to push some refs to '127.0.0.1:o/r'", CodeAuth},
+		{"remote: \x1b[38:5:196mERROR\x1b[m: You are not allowed to push code to this project.\nerror: failed to push some refs to '/srv/o/r.git'", CodeAuth},
+		// Git 2.56 masks a server's control characters other than a colour
+		// (ESC as ^[, BEL as ^G) and, with sideband.allowControlCharacters,
+		// passes them raw; an erase or a hyperlink around the keyword is
+		// stripped either way:
+		{"remote: ^[[2KERROR: You are not allowed to push code to this project.\nerror: failed to push some refs to '/srv/o/r.git'", CodeAuth},
+		{"remote: ^[]8;;https://h/help^[\\ERROR^[]8;;^G: You are not allowed to push code to this project.\nerror: failed to push some refs to '/srv/o/r.git'", CodeAuth},
+		{"remote: \x1b]8;;https://h/help\x1b\\ERROR\x1b]8;;\x07: You are not allowed to push code to this project.\nerror: failed to push some refs to '/srv/o/r.git'", CodeAuth},
+		{"remote: \x1b[2K\x1b]0;title\x07ERROR: You are not allowed to push code to this project.\nerror: failed to push some refs to '/srv/o/r.git'", CodeAuth},
+		// A forge's reason never excuses a 401.
+		{"remote: API rate limit exceeded for 203.0.113.7.\nerror: RPC failed; HTTP 401 curl 22 The requested URL returned error: 401", CodeAuth},
+		{"remote: This repository was archived so it is read-only.\nerror: RPC failed; result=22, HTTP code = 401", CodeAuth},
 	} {
-		if got := CodeOf(l.failure(Output{Stderr: tc.stderr}, errors.New("exit status 128"))); got != tc.code {
+		err := l.failure(Output{Stderr: tc.stderr}, errors.New("exit status 128"))
+		if got := CodeOf(err); got != tc.code {
 			t.Errorf("%q: code %q, want %q", tc.stderr, got, tc.code)
 		}
+		var e *Error
+		named := errors.As(err, &e) && e.forgeReason
+		if says := strings.Contains(err.Error(), "for a reason other than credentials"); says != named || named != (tc.code != CodeAuth && forgeRefused(tc.stderr) && strings.Contains(strings.ToLower(tc.stderr), "403")) {
+			t.Errorf("%q: refused %v, error says so %v: %v", tc.stderr, named, says, err)
+		}
+		if stop := strings.Contains(err.Error(), "do not retry"); stop != (tc.code == CodeForgeRefused) {
+			t.Errorf("%q: error says not to retry %v: %v", tc.stderr, stop, err)
+		}
+	}
+}
+
+// Over ssh a forge's reason has no 403 to excuse it, so it counts only on the
+// server's line just before git's "fatal: Could not read from remote
+// repository.", past gitlab-shell's blank and ruled lines (sshReasons).
+func TestFailureReadsSSHRefusals(t *testing.T) {
+	l := &Lock{}
+	const gitsLine = "fatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists."
+	for _, tc := range []struct {
+		stderr, code string
+		named        bool
+	}{
+		{"ERROR: This repository was archived so it is read-only.\n" + gitsLine, CodeForgeRefused, true},
+		{"remote: \nremote: ====\nremote: \nremote: You can't push code to an archived project.\nremote: \nremote: ====\nremote: \n" + gitsLine, CodeForgeRefused, true},
+		{"remote: \nremote: The repository is temporarily read-only. Please try again later.\nremote: \n" + gitsLine, CodeUnreachable, true},
+		// At LogLevel VERBOSE ssh writes its own lines as it exits.
+		{"ERROR: This repository was archived so it is read-only.\ndebug1: client_input_channel_req: channel 0 rtype exit-status reply 0\ndebug1: channel 0: free: client-session, nchannels 1\nTransferred: sent 2164, received 2328 bytes, in 0.2 seconds\nBytes per second: sent 10391.6, received 11179.2\ndebug1: fd 0 clearing O_NONBLOCK\ndebug1: Exit status 1\n" + gitsLine, CodeForgeRefused, true},
+		// A banner holding the wording: ssh's own line comes before git's.
+		{"ERROR: This repository was archived so it is read-only.\nConnection closed by 203.0.113.1 port 22\n" + gitsLine, CodeUnreachable, false},
+		{"ERROR: This repository was archived so it is read-only.\ndebug1: Exit status 255\nConnection closed by 203.0.113.1 port 22\n" + gitsLine, CodeUnreachable, false},
+		// A debug line from before the session (here after a banner) is not
+		// skipped.
+		{"ERROR: This repository was archived so it is read-only.\ndebug1: Authentications that can continue: publickey\n" + gitsLine, CodeUnreachable, false},
+		// A bare line that is not one of GitHub's lasting reasons from its
+		// start (a ProxyCommand's own notice, with ssh at LogLevel QUIET) is
+		// not the forge's; on a remote: line the wording counts anywhere.
+		{"bastion: the repository owner has an IP allow list enabled\n" + gitsLine, CodeUnreachable, false},
+		{"API rate limit exceeded for 203.0.113.7.\n" + gitsLine, CodeUnreachable, false},
+		{"ERROR: The repository owner has an IP allow list enabled, and 203.0.113.7 is not permitted to access this repository.\n" + gitsLine, CodeForgeRefused, true},
+		{"remote: GitLab: You can't push code to an archived project.\n" + gitsLine, CodeForgeRefused, true},
+		// Git's tracing between them, timed, bare or cut from the end of a
+		// line, reads as it does untraced.
+		{"ERROR: This repository was archived so it is read-only.\n07:33:21.214965 run-command.c:765       trace: start_command: ssh git@h 'git-upload-pack '\\''o/r.git'\\'''\n07:33:21.215001 pkt-line.c:80           packet:        fetch< 0000\n" + gitsLine, CodeForgeRefused, true},
+		{"ERROR: This repository was archived so it is read-only.\ntrace: run_command: ssh git@h\npacket:        fetch< 0000\n07:33:28.939955 usage.c:73                        error Could not read from remote repository.\n" + gitsLine, CodeForgeRefused, true},
+		{"ERROR: This repository was archived so it is read-only.07:33:21.215001 pkt-line.c:80           packet:        fetch< 0000\n" + gitsLine, CodeForgeRefused, true},
+		{"remote: The repository is temporarily read-only. Please try again later.\npacket:        fetch< 0000\n" + gitsLine, CodeUnreachable, true},
+		// Text that looks like tracing inside git's quoted path is not cut,
+		// so the quote closes and git's next line still reads.
+		{"fatal: '/srv/a == Info: b' does not appear to be a git repository\nfatal: Authentication failed for 'https://h/o/r.git/'", CodeAuth, false},
+		{"fatal: '/srv/a\nb == Info: c' does not appear to be a git repository\nfatal: Authentication failed for 'https://h/o/r.git/'", CodeAuth, false},
+		{"fatal: '/srv/a\ntrace: b' does not appear to be a git repository\nfatal: Authentication failed for 'https://h/o/r.git/'", CodeAuth, false},
+		// A banner's wording stays unnamed with tracing too.
+		{"ERROR: This repository was archived so it is read-only.\ntrace: run_command: ssh git@h\nConnection closed by 203.0.113.1 port 22\n" + gitsLine, CodeUnreachable, false},
+		// No git line after it, or another of git's lines (not ssh's hang-up).
+		{"ERROR: This repository was archived so it is read-only.", CodeUnreachable, false},
+		{"remote: API rate limit exceeded for 203.0.113.7.\nfatal: the remote end hung up unexpectedly", CodeUnreachable, false},
+		{"remote: This repository was archived so it is read-only.\nerror: RPC failed; HTTP 500 curl 22 The requested URL returned error: 500", CodeUnreachable, false},
+		// An ERR packet's text is the server's, but git writes nothing after it.
+		{"fatal: remote error: This repository was archived so it is read-only.", CodeUnreachable, false},
+	} {
+		err := l.failure(Output{Stderr: tc.stderr}, errors.New("exit status 128"))
+		var e *Error
+		if named := errors.As(err, &e) && e.forgeReason; CodeOf(err) != tc.code || named != tc.named {
+			t.Errorf("%q: code %q named %v, want %q named %v: %v", tc.stderr, CodeOf(err), named, tc.code, tc.named, err)
+		}
+	}
+}
+
+// LocalState reads a claim commit's state here, and "" for anything else.
+func TestLocalStateReadsAClaimCommitHere(t *testing.T) {
+	a := client(t, bare(t), "A")
+	held := acquire(t, a, "x-1")
+	res, err := a.lock.Replace(ctx, "x-1", held, StateLanding)
+	if err != nil || res.Outcome != Owned {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	tree := sh(t, a.dir, "hash-object", "-w", "-t", "tree", "/dev/null")
+	cmd := exec.Command("git", "commit-tree", tree, "-m", "not a claim")
+	cmd.Dir = a.dir
+	cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=bops", "GIT_AUTHOR_EMAIL=bops@invalid", "GIT_COMMITTER_NAME=bops", "GIT_COMMITTER_EMAIL=bops@invalid")
+	raw, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := strings.TrimSpace(string(raw))
+	for sha, want := range map[string]string{
+		held:    StateHeld,
+		res.SHA: StateLanding,
+		other:   "",
+		"":      "",
+		"-p":    "",
+		"1111111111111111111111111111111111111111": "",
+	} {
+		if got := a.lock.LocalState(ctx, sha); got != want {
+			t.Errorf("LocalState(%q) = %q, want %q", sha, got, want)
+		}
+	}
+}
+
+// Real git against a server that refuses the credentials, under a translated
+// locale: Exec must keep git's wording English, or the signs would miss.
+func TestFailureClassifiesRealGitAuthRefusals(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("LC_ALL", "de_DE.UTF-8")
+	t.Setenv("LANGUAGE", "de")
+	if env := strings.Join(Exec{}.env(ctx, Cmd{Args: []string{"status"}}), " "); !strings.Contains(env, "LC_ALL=C") {
+		t.Fatalf("Exec sets no C locale: %s", env) // a machine with no translations would not show it below
+	}
+	for _, tc := range []struct {
+		name, user string
+		status     int
+	}{
+		{"401 with no credentials", "", http.StatusUnauthorized},
+		{"401 refusing credentials", "u:p@", http.StatusUnauthorized},
+		{"403", "u:p@", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("WWW-Authenticate", `Basic realm="x"`)
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
+			dir := t.TempDir()
+			sh(t, dir, "init", "-q")
+			sh(t, dir, "remote", "add", "origin", strings.Replace(srv.URL, "://", "://"+tc.user, 1)+"/o/r.git")
+			l := &Lock{Git: Exec{Dir: dir}}
+			if _, _, err := l.Live(ctx, "x-1"); CodeOf(err) != CodeAuth {
+				t.Fatalf("code %q, want %q: %v", CodeOf(err), CodeAuth, err)
+			}
+		})
+	}
+}
+
+// Real git against a server that answers as a forge does when it refuses for a
+// reason no credential fixes: the status and a text/plain body, which git
+// prints as remote: lines. The bodies are the forges' own wording (see
+// forgeRefusal); the same status with no such reason stays git_auth.
+func TestFailureClassifiesRealGitForgeRefusals(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		code       string
+	}{
+		{"github disabled", "Access to this repository has been disabled by GitHub staff.\nIf you are the repository owner, you can contact support via https://support.github.com/contact for more information.\n", http.StatusForbidden, CodeForgeRefused},
+		{"github archived", "This repository was archived so it is read-only.\n", http.StatusForbidden, CodeForgeRefused},
+		{"github ip allow list", "The repository owner has an IP allow list enabled, and 203.0.113.7 is not permitted to access this repository.\n", http.StatusForbidden, CodeForgeRefused},
+		{"github rate limit", "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.\n", http.StatusForbidden, CodeUnreachable},
+		{"gitlab archived", "You can't push code to an archived project.", http.StatusForbidden, CodeForgeRefused},
+		{"gitlab read-only", "The repository is temporarily read-only. Please try again later.", http.StatusForbidden, CodeUnreachable},
+		{"gitlab rate limit", "Retry later\n", http.StatusTooManyRequests, CodeUnreachable},
+		{"other 403 body", "Forbidden\n", http.StatusForbidden, CodeAuth},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			dir := t.TempDir()
+			sh(t, dir, "init", "-q")
+			sh(t, dir, "remote", "add", "origin", strings.Replace(srv.URL, "://", "://u:p@", 1)+"/o/r.git")
+			l := &Lock{Git: Exec{Dir: dir}}
+			_, _, err := l.Live(ctx, "x-1")
+			if CodeOf(err) != tc.code {
+				t.Fatalf("code %q, want %q: %v", CodeOf(err), tc.code, err)
+			}
+			if first, _, _ := strings.Cut(tc.body, "\n"); !strings.Contains(err.Error(), "remote: "+first) {
+				t.Errorf("the forge's reason is not in the error: %v", err)
+			}
+			named := tc.code != CodeAuth && tc.status == http.StatusForbidden
+			if says := strings.Contains(err.Error(), "for a reason other than credentials"); says != named {
+				t.Errorf("error names a refusal %v, want %v: %v", says, named, err)
+			}
+			d := l.Doctor(ctx)
+			if len(d.Checks) < 2 || d.Checks[1].ID != "fetch" || strings.Contains(d.Checks[1].Next, "forge's lines of detail") != named {
+				t.Fatalf("doctor's fetch next does not follow the refusal (%v): %+v", named, d.Checks)
+			}
+			// A fetch is never refused for an archived or read-only repository,
+			// so its next names neither; only a lasting refusal says not to retry.
+			if next := d.Checks[1].Next; strings.Contains(next, "archived") || strings.Contains(next, "maintenance") || strings.Contains(next, "do not retry") != (tc.code == CodeForgeRefused) {
+				t.Errorf("doctor's fetch next: %s", next)
+			}
+		})
+	}
+}
+
+// An unreachable remote that names a wait carries it as retryAfter: the last
+// Retry-After git's curl tracing shows, else a minute for a rate limit (a 429,
+// or a passing forge reason naming one); a lasting refusal, a credential
+// refusal, a maintenance window and a dropped connection carry none.
+func TestFailureNamesTheForgesWait(t *testing.T) {
+	l := &Lock{}
+	const (
+		gh403  = "\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403"
+		gl429  = "remote: Retry later\nfatal: unable to access 'https://gitlab.com/o/r.git/': The requested URL returned error: 429"
+		header = "18:16:24.710258 http.c:953              <= Recv header: HTTP/1.0 429 Too Many Requests\n18:16:24.710268 http.c:953              <= Recv header: Retry-After: %s\n"
+	)
+	for _, tc := range []struct {
+		stderr, code string
+		wait         int
+	}{
+		{"remote: You have exceeded a secondary rate limit. Please wait a few minutes before you try again." + gh403, CodeUnreachable, rateLimitWait},
+		{"remote: API rate limit exceeded for 203.0.113.7.\nerror: RPC failed; result=22, HTTP code = 403", CodeUnreachable, rateLimitWait},
+		{gl429, CodeUnreachable, rateLimitWait},
+		{"error: RPC failed; HTTP 429 curl 22 The requested URL returned error: 429\nfatal: expected flush after ref listing", CodeUnreachable, rateLimitWait},
+		{"error: RPC failed; result=22, HTTP code = 429\nfatal: the remote end hung up unexpectedly", CodeUnreachable, rateLimitWait},
+		{"error: RPC failed; HTTP 429 curl 56 Recv failure: Connection reset by peer\nfatal: expected flush after ref listing", CodeUnreachable, rateLimitWait},
+		// Only the last response's header counts: an earlier 200's is not its.
+		{"18:16:24.700000 http.c:953              <= Recv header: HTTP/1.1 200 OK\n18:16:24.700001 http.c:953              <= Recv header: Retry-After: 42\n18:16:24.710258 http.c:953              <= Recv header: HTTP/1.1 429 Too Many Requests\n" + gl429, CodeUnreachable, rateLimitWait},
+		{fmt.Sprintf(header, "42") + gl429, CodeUnreachable, 42},
+		{fmt.Sprintf(header, "7") + fmt.Sprintf(header, "42") + gl429, CodeUnreachable, 42},
+		{fmt.Sprintf(header, "86400") + gl429, CodeUnreachable, maxRetryAfter},
+		{fmt.Sprintf(header, "99999999999999999999") + gl429, CodeUnreachable, maxRetryAfter},
+		{fmt.Sprintf(header, "600") + gl429, CodeUnreachable, 600},
+		{"< Retry-After: 42\n" + gl429, CodeUnreachable, rateLimitWait}, // not git's tracing
+		{fmt.Sprintf(header, "0") + gl429, CodeUnreachable, rateLimitWait},
+		{fmt.Sprintf(header, "Wed, 21 Oct 2026 07:28:00 GMT") + gl429, CodeUnreachable, rateLimitWait},
+		// A 503 that names a wait, with no rate limit.
+		{fmt.Sprintf(header, "120") + "fatal: unable to access 'https://h/o/r.git/': The requested URL returned error: 503", CodeUnreachable, 120},
+		// A server's line naming a wait is not git's tracing: a remote: line,
+		// a bare line (over ssh, or after a newline in an ERR packet's text)
+		// with no 429 or other status error from git, or one without the
+		// trace's prefix.
+		{"remote: <= Recv header: Retry-After: 42\nfatal: the remote end hung up unexpectedly", CodeUnreachable, 0},
+		{"fatal: remote error: busy\n18:16:24.710268 http.c:953              <= Recv header: Retry-After: 42", CodeUnreachable, 0},
+		{"fatal: remote error: x\nfatal: unable to access 'u': The requested URL returned error: 503\n18:16:24.710268 http.c:953              <= Recv header: Retry-After: 900", CodeUnreachable, 0},
+		{fmt.Sprintf(header, "42") + "fatal: Could not read from remote repository.", CodeUnreachable, 0},
+		{"<= Recv header: Retry-After: 42\n" + gl429, CodeUnreachable, rateLimitWait},
+		// Passing reasons that name no wait, and a quoted URL that only looks like a 429.
+		{"remote: Git push is not allowed because this GitLab instance is currently in (read-only) maintenance mode." + gh403, CodeUnreachable, 0},
+		{"remote: The repository is temporarily read-only. Please try again later." + gh403, CodeUnreachable, 0},
+		{"fatal: unable to access 'https://h/returned error: 429/r.git/': Could not resolve host: h", CodeUnreachable, 0},
+		{"fatal: unable to access remote", CodeUnreachable, 0},
+		// A rate limit beside a lasting reason, or with no 403 to excuse it, or a credential refusal.
+		{"remote: API rate limit exceeded for 203.0.113.7.\nremote: This repository was archived so it is read-only." + gh403, CodeForgeRefused, 0},
+		{"remote: API rate limit exceeded for 203.0.113.7.\nfatal: the remote end hung up unexpectedly", CodeUnreachable, 0},
+		{"remote: API rate limit exceeded for 203.0.113.7.\nerror: RPC failed; HTTP 401 curl 22 The requested URL returned error: 401", CodeAuth, 0},
+		{fmt.Sprintf(header, "42") + "fatal: Authentication failed for 'https://h/o/r.git/'", CodeAuth, 0},
+	} {
+		err := l.failure(Output{Stderr: tc.stderr}, errors.New("exit status 128"))
+		if got, wait := CodeOf(err), RetryAfterOf(err); got != tc.code || wait != tc.wait {
+			t.Errorf("%q: code %q, retry after %d; want %q, %d", tc.stderr, got, wait, tc.code, tc.wait)
+		}
+	}
+	if RetryAfterOf(errors.New("plain")) != 0 || RetryAfterOf(&Error{Code: CodeAuth, retryAfter: 9}) != 0 {
+		t.Error("only an unreachable lock error carries a wait")
+	}
+}
+
+// Real git against a server that rate-limits as GitLab does (429, a
+// text/plain "Retry later" and a Retry-After header): git shows the header
+// only under GIT_TRACE_CURL or GIT_CURL_VERBOSE, so the wait is the header's
+// there and a minute otherwise.
+func TestFailureReadsARealRetryAfter(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Retry-After", "42")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, "Retry later\n")
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	sh(t, dir, "init", "-q")
+	sh(t, dir, "remote", "add", "origin", srv.URL+"/o/r.git")
+	l := &Lock{Git: Exec{Dir: dir}}
+	for _, tc := range []struct {
+		trace string
+		wait  int
+	}{{"", rateLimitWait}, {"GIT_TRACE_CURL", 42}, {"GIT_CURL_VERBOSE", 42}} {
+		t.Run("trace="+tc.trace, func(t *testing.T) {
+			for _, k := range []string{"GIT_TRACE_CURL", "GIT_CURL_VERBOSE"} {
+				t.Setenv(k, "") // restored after the test; git counts a set but empty GIT_CURL_VERBOSE
+				os.Unsetenv(k)
+			}
+			if tc.trace != "" {
+				t.Setenv(tc.trace, "1")
+			}
+			_, _, err := l.Live(ctx, "x-1")
+			if CodeOf(err) != CodeUnreachable || RetryAfterOf(err) != tc.wait {
+				t.Fatalf("code %q, retry after %d; want unreachable, %d: %v", CodeOf(err), RetryAfterOf(err), tc.wait, err)
+			}
+		})
+	}
+}
+
+// fakeSSH has git run script as its ssh command. Git runs GIT_SSH_COMMAND
+// through the shell, so the path goes in the environment and the command
+// expands it quoted: a temp dir holding a quote or a $ stays one word.
+func fakeSSH(t *testing.T, script string) {
+	t.Helper()
+	t.Setenv("BOPS_TEST_SSH", script)
+	t.Setenv("GIT_SSH_COMMAND", `"$BOPS_TEST_SSH"`)
+}
+
+// Real git over an ssh command that writes what a server wrote before git
+// started (captured from gitolite and an sshd banner) and exits: the server's
+// lines reach stderr with no remote: prefix, beside git's own.
+func TestFailureClassifiesRealGitSSHServerLines(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	for _, tc := range []struct{ name, stderr, packet, code string }{
+		{"gitolite read", "FATAL: R any o/r bob DENIED by fallthru\n(or you mis-spelled the reponame)\n", "", CodeAuth},
+		{"gitlab not found", "remote: \nremote: The project you were looking for could not be found or you don't have permission to view it.\nremote: \n", "", CodeAuth},
+		{"banner", "Notice: after 3 authentication failed attempts your IP is blocked.\nIf you see Permission denied (publickey), add your key.\nmaintenance in progress\n", "", CodeUnreachable},
+		{"banner and key refused", "Notice: after 3 authentication failed attempts your IP is blocked.\nbob@h: Permission denied (publickey).\n", "", CodeAuth},
+		// An ERR packet, which git shows as "fatal: remote error: <text>".
+		{"err packet", "", "ERR authentication failed", CodeUnreachable},
+		{"err packet from git daemon", "", "ERR access denied or repository not exported: /o/r.git", CodeUnreachable},
+		{"err packet naming a forge's denial", "", "ERR FATAL: R any o/r bob DENIED by fallthru", CodeAuth},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			script := filepath.Join(dir, "fake-ssh")
+			packet := ""
+			if tc.packet != "" {
+				packet = fmt.Sprintf("%04x%s\n", len(tc.packet)+5, tc.packet)
+			}
+			for name, text := range map[string]string{"stderr.txt": tc.stderr, "stdout.txt": packet} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(script, []byte("#!/bin/sh\ncat \"$BOPS_TEST_DIR/stderr.txt\" >&2\ncat \"$BOPS_TEST_DIR/stdout.txt\"\nexit 1\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			fakeSSH(t, script)
+			t.Setenv("BOPS_TEST_DIR", dir)
+			repo := filepath.Join(dir, "repo")
+			sh(t, dir, "init", "-q", repo)
+			sh(t, repo, "remote", "add", "origin", "git@h:o/r.git")
+			l := &Lock{Git: Exec{Dir: repo}}
+			_, _, err := l.Live(ctx, "x-1")
+			if CodeOf(err) != tc.code {
+				t.Fatalf("code %q, want %q: %v", CodeOf(err), tc.code, err)
+			}
+			if tc.packet != "" && !strings.Contains(err.Error(), "fatal: remote error: "+strings.TrimPrefix(tc.packet, "ERR ")) {
+				t.Errorf("git did not show the packet as a remote error: %v", err)
+			}
+		})
+	}
+}
+
+// Real git, traced, over an ssh command that writes a forge's lasting refusal
+// and exits: git's trace lines between the refusal and git's "fatal: Could
+// not read from remote repository." leave it forge_refused. Git traces
+// nothing there itself under GIT_TRACE or GIT_TRACE_PACKET, so the command
+// runs a git under the same tracing after the refusal, as a wrapper around
+// ssh may, whose trace lines git's stderr then holds.
+func TestFailureReadsARealTracedSSHRefusal(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	const refusal = "ERROR: This repository was archived so it is read-only."
+	for _, env := range [][]string{nil, {"GIT_TRACE"}, {"GIT_TRACE_PACKET"}, {"GIT_TRACE", "GIT_TRACE_PACKET", "GIT_TRACE_BARE"}} {
+		t.Run("trace="+strings.Join(env, "+"), func(t *testing.T) {
+			for _, k := range []string{"GIT_TRACE", "GIT_TRACE_PACKET", "GIT_TRACE_BARE"} {
+				t.Setenv(k, "") // restored after the test
+				os.Unsetenv(k)
+			}
+			dir := t.TempDir()
+			repo := filepath.Join(dir, "repo")
+			sh(t, dir, "init", "-q", repo)
+			sh(t, repo, "remote", "add", "origin", "git@h:o/r.git")
+			body := "#!/bin/sh\necho '" + refusal + "' >&2\n"
+			if env != nil {
+				body += "git ls-remote \"$BOPS_TEST_REPO\" >/dev/null\n"
+			}
+			script := filepath.Join(dir, "fake-ssh")
+			if err := os.WriteFile(script, []byte(body+"exit 1\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			fakeSSH(t, script)
+			t.Setenv("BOPS_TEST_REPO", repo)
+			for _, k := range env {
+				t.Setenv(k, "1")
+			}
+			l := &Lock{Git: Exec{Dir: repo}}
+
+			out, _ := l.Git.Run(ctx, Cmd{Args: []string{"ls-remote", "origin"}})
+			_, after, ok := strings.Cut(out.Stderr, refusal+"\n")
+			between, _, ok2 := strings.Cut(after, "fatal: Could not read from remote repository.")
+			if traced := strings.TrimSpace(between) != ""; !ok || !ok2 || traced != (env != nil) || Scrub(between) != "" {
+				t.Fatalf("want only trace lines (%v) between the refusal and git's line:\n%s", env != nil, out.Stderr)
+			}
+			_, _, err := l.Live(ctx, "x-1")
+			var e *Error
+			if CodeOf(err) != CodeForgeRefused || !errors.As(err, &e) || !e.forgeReason {
+				t.Fatalf("code %q, want %q: %v", CodeOf(err), CodeForgeRefused, err)
+			}
+		})
+	}
+}
+
+// Real git over an ssh command that serves fetches from a real repository and
+// answers a push as a forge refusing it before git starts, or that drops every
+// connection after a banner. GitHub writes its reason bare ("ERROR: This
+// repository was archived so it is read-only.", as its users report it), and
+// gitlab-shell between "remote:" lines and rules (internal/console). Git adds
+// "fatal: Could not read from remote repository." after the server's lines;
+// after a banner ssh writes its own line first, so a banner never names the
+// reason.
+func TestFailureClassifiesRealGitSSHForgeRefusals(t *testing.T) {
+	const (
+		rule   = "remote: ========================================================================\n"
+		closed = "Connection closed by 203.0.113.1 port 22\n"
+	)
+	gitlab := func(msg string) string {
+		return "remote: \n" + rule + "remote: \nremote: " + msg + "\nremote: \n" + rule + "remote: \n"
+	}
+	for _, tc := range []struct {
+		name, stderr string
+		pushOnly     bool // the server serves fetches and refuses pushes
+		code         string
+		named        bool
+	}{
+		{"github archived", "ERROR: This repository was archived so it is read-only.\n", true, CodeForgeRefused, true},
+		{"github disabled", "ERROR: Access to this repository has been disabled by GitHub staff.\n", false, CodeForgeRefused, true},
+		{"gitlab archived", gitlab("You can't push code to an archived project."), true, CodeForgeRefused, true},
+		{"gitlab read-only", gitlab("The repository is temporarily read-only. Please try again later."), true, CodeUnreachable, true},
+		{"banner, then the refusal", "Welcome to h.\nERROR: This repository was archived so it is read-only.\n", true, CodeForgeRefused, true},
+		{"banner holding the wording, then a dropped connection", "ERROR: This repository was archived so it is read-only.\n" + closed, false, CodeUnreachable, false},
+		{"prefixed banner holding the wording, then a dropped connection", gitlab("You can't push code to an archived project.") + closed, false, CodeUnreachable, false},
+		{"banner holding the wording, then another answer", "This repository was archived so it is read-only.\nERROR: Repository not found.\n", true, CodeUnreachable, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := bare(t)
+			a := client(t, r, "A")
+			dir := t.TempDir()
+			text := filepath.Join(dir, "stderr.txt")
+			if err := os.WriteFile(text, []byte(tc.stderr), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			refuse := "*"
+			if tc.pushOnly {
+				refuse = "*git-receive-pack*"
+			}
+			script := filepath.Join(dir, "fake-ssh")
+			body := "#!/bin/sh\ncase \"$*\" in\n" + refuse + ") cat \"$BOPS_TEST_TEXT\" >&2; exit 1;;\nesac\nexec git upload-pack \"$BOPS_TEST_REPO\"\n"
+			if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			fakeSSH(t, script)
+			t.Setenv("BOPS_TEST_TEXT", text)
+			t.Setenv("BOPS_TEST_REPO", r)
+			sh(t, a.dir, "remote", "set-url", "origin", "git@h:o/r.git")
+
+			res, err := a.lock.Acquire(ctx, "x-1")
+			if CodeOf(err) != tc.code {
+				t.Fatalf("%+v, code %q, want %q: %v", res, CodeOf(err), tc.code, err)
+			}
+			var e *Error
+			if named := errors.As(err, &e) && e.forgeReason; named != tc.named {
+				t.Errorf("named a forge's reason %v, want %v: %v", named, tc.named, err)
+			}
+			if stop := strings.Contains(err.Error(), "do not retry"); stop != (tc.code == CodeForgeRefused) {
+				t.Errorf("error says not to retry %v: %v", stop, err)
+			}
+			// doctor's fetch meets a refusal of every request; else its push
+			// dry run does.
+			check := "fetch"
+			if tc.pushOnly {
+				check = "push"
+			}
+			c := checkOf(t, a.lock.Doctor(ctx), check)
+			if c.Code != tc.code || strings.Contains(c.Next, "forge's lines of detail") != tc.named {
+				t.Errorf("doctor's %s check: %+v", check, c)
+			}
+		})
+	}
+}
+
+// Real git against a pre-receive hook whose lines git colours (color.remote or
+// color.ui always) or the server coloured itself: a forge's denial is git_auth
+// and its lasting reason forge_refused, as without colour, and git's own
+// colour stays out of the error.
+func TestFailureReadsColouredSideband(t *testing.T) {
+	for _, tc := range []struct{ name, config, line, code string }{
+		{"color.remote denial", "color.remote", "ERROR: You are not allowed to push code to this project.", CodeAuth},
+		{"color.ui denial", "color.ui", "ERROR: You are not allowed to push code to this project.", CodeAuth},
+		{"server's colour denial", "", "\x1b[31mERROR\x1b[m: You are not allowed to push code to this project.", CodeAuth},
+		{"color.remote refusal", "color.remote", "ERROR: You can't push code to an archived project.", CodeForgeRefused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := bare(t)
+			a := client(t, r, "A")
+			held := acquire(t, a, "x-1")
+			if tc.config != "" {
+				sh(t, a.dir, "config", tc.config, "always")
+			}
+			text := filepath.Join(r, "hook-stderr.txt")
+			if err := os.WriteFile(text, []byte(tc.line+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			hook := filepath.Join(r, "hooks", "pre-receive")
+			if err := os.WriteFile(hook, []byte("#!/bin/sh\ncat \"$BOPS_TEST_TEXT\" >&2\nexit 1\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("BOPS_TEST_TEXT", text) // the hook inherits the push's environment
+			// A leased replace the hook refuses leaves the ref as it was, so its
+			// stderr is classified; a create the hook refuses is lock_unsupported
+			// unless a remote: line names a forge's reason.
+			res, err := a.lock.Replace(ctx, "x-1", held, StateHeld)
+			if tc.code == CodeForgeRefused {
+				res, err = a.lock.Acquire(ctx, "x-2")
+			}
+			if CodeOf(err) != tc.code {
+				t.Fatalf("%+v, code %q, want %q: %v", res, CodeOf(err), tc.code, err)
+			}
+			if tc.config != "" && strings.Contains(err.Error(), "\x1b") {
+				t.Errorf("git's colour reached the error: %q", err)
+			}
+		})
+	}
+}
+
+// Scrub leaves no terminal control sequence in git's output: a server's
+// colour, erase and hyperlink, raw or as git masks them, C1 controls, and a
+// carriage return or backspace that would let later text overwrite earlier.
+// The inputs are bytes git 2.56 relayed from a pre-receive hook.
+func TestScrubRemovesControlSequences(t *testing.T) {
+	for in, want := range map[string]string{
+		// sideband.allowControlCharacters=true: every byte raw. U+009B opens a
+		// CSI, so the x after it is its final byte.
+		"remote: \x1b[31mERROR\x1b[m: a \x1b]8;;http://evil\x1b\\link\x1b]8;;\x07 b \x1b[2Kc \x1b]0;title\x07 d        \rremote: HIDE e\bf \u009bx        \n": "remote: ERROR: a link b c  d        \nremote: HIDE e?f",
+		// git's default: a colour raw, the rest masked as text no terminal
+		// acts on, which stays.
+		"remote: \x1b[31mERROR\x1b[m: a ^[]8;;http://evil^[\\link^[]8;;^G b ^[[2Kc        \rremote: HIDE e^Hf \u009bx        \n": "remote: ERROR: a ^[]8;;http://evil^[\\link^[]8;;^G b ^[[2Kc        \nremote: HIDE e^Hf",
+		// C1 forms, a DCS, two-byte escapes; an unterminated OSC loses only
+		// its opening, so text after it stays.
+		"a\u009b1mb\u009d0;t\u009cc\x1bPq#0\x1b\\d\x1bce\x1b(Bf\x1b]0;rest of line\ng": "abcdef0;rest of line\ng",
+		"bd sync: exit 1: remote: \x1b]0;x; run bops sync":                             "bd sync: exit 1: remote: 0;x; run bops sync",
+		"a\u009d0;b": "a?0;b",
+		// Other controls and text-hiding runes are shown, not acted on.
+		"a\x00b\x07c\x7fd\u0085e\u202ef\u200bg\U000E0041h\u2060i\tz": "a?b?c?d?e?f?g?h?i\tz",
+		"a\u2028b\u2029c\u00add\u034fe\U000E0100f":                   "a?b?c?d?e?f",
+		// Visible number marks and an emoji's variation selector stay.
+		"\u0600\u0661 \u070f \u2764\ufe0f": "\u0600\u0661 \u070f \u2764\ufe0f",
+		// Raw 8-bit C1 bytes are not UTF-8 and are shown as U+FFFD.
+		"a\x9b31mb\x9d0;t\x07c":                                   "a\ufffd31mb\ufffd0;t?c",
+		"emoji \U0001F469\u200d\U0001F4BB and \u0928\u094d\u200c": "emoji \U0001F469\u200d\U0001F4BB and \u0928\u094d\u200c",
+		"one\r\ntwo\rthree":                                       "one\ntwo\nthree",
+		// Text that only looks like a sequence stays.
+		"match ^[a-z]+$ and ^G and [31m":       "match ^[a-z]+$ and ^G and [31m",
+		"path /tmp/a^[]b/c and ^[[:alpha:]]+$": "path /tmp/a^[]b/c and ^[[:alpha:]]+$",
+		// Credentials still go, also when a sequence splits them.
+		"fatal: 'https://user:pa\x1b[mss@h/r'": "fatal: 'https://***@h/r'",
+		// A sequence that would swallow the URL's @ does not keep it.
+		"fatal: 'https://bob:s3\x1b]cr@h/r'":    "fatal: 'https://***@h/r'",
+		"fatal: 'https://bob:s3cr\x1b[@h/r'":    "fatal: 'https://***@h/r'",
+		"fatal: 'https://u:t\x1b[/@host/r'":     "fatal: 'https://***@host/r'",
+		"fatal: 'https://u:t\x1b]/@host/r\x07'": "fatal: 'https://***@'",
+	} {
+		got := Scrub(in)
+		if got != want {
+			t.Errorf("Scrub(%q)\n got %q\nwant %q", in, got, want)
+		}
+		for _, r := range got {
+			if r != '\n' && r != '\t' && (unicode.IsControl(r) || HidesText(r)) {
+				t.Errorf("Scrub(%q) = %q keeps %U", in, got, r)
+			}
+		}
+	}
+}
+
+// Scrub drops every line of git's tracing, whose curl lines carry a forge's
+// Set-Cookie response header (git redacts only its request credentials), and
+// writes a credential header's value as *** wherever else it appears. The
+// trace lines are git 2.56's, from GIT_TRACE_CURL, GIT_CURL_VERBOSE and
+// GIT_TRACE_BARE.
+func TestScrubDropsGitTraceAndCredentialHeaders(t *testing.T) {
+	const (
+		timed = "18:58:47.444466 http.c:994              == Info: Could not find host 127.0.0.1 in the .netrc file; using defaults\n" +
+			"18:58:47.444866 http.c:953              => Send header: GET /o/r.git/info/refs?service=git-upload-pack HTTP/1.1\r\n" +
+			"18:58:47.444867 http.c:953              => Send header: Authorization: Basic <redacted>\n" +
+			"18:58:47.445331 http.c:953              <= Recv header: HTTP/1.0 429 Too Many Requests\n" +
+			"18:58:47.445349 http.c:953              <= Recv header: Set-Cookie: _gitlab_session=SECRET; path=/; HttpOnly\n" +
+			"18:58:47.445352 http.c:953              <= Recv header: Retry-After: 42\n" +
+			"18:58:47.445353 http.c:1053             <= Recv data: SECRET body\n" +
+			"18:58:47.445359 http.c:994              == Info: shutting down connection #0\n"
+		bare = "== Info:   Trying 127.0.0.1:18734...\n=> Send header, 0000000237 bytes (0x000000ed)\n" +
+			"<= Recv header: Set-Cookie: _gitlab_session=SECRET; path=/\n<= Recv SSL data, 5 bytes\n=> Send data: SECRET\n"
+		git = "remote: Retry later\nfatal: unable to access 'http://127.0.0.1:18734/o/r.git/': The requested URL returned error: 429"
+	)
+	for in, want := range map[string]string{
+		timed + git: git,
+		bare + git:  git,
+		// A progress line ends in a carriage return, so a trace line can follow one.
+		"Receiving objects:  10% (1/10)\r18:58:47.445349 http.c:953              <= Recv header: Set-Cookie: s=SECRET\n" + git: "Receiving objects:  10% (1/10)\n" + git,
+		// An error that put git's raw stderr after its own text.
+		"exit status 128: " + timed + git: "exit status 128: \n" + git,
+		// A bare curl line indented, or after bops's text on its line.
+		"  <= Recv header: x-token: SECRET\nexit status 128: <= Recv data, 6 bytes (0x6)\n" + git: "exit status 128: \n" + git,
+		// Other git tracing (GIT_TRACE, GIT_TRACE_PACKET), timed or bare, goes too.
+		"18:58:47.444466 git.c:476               trace: built-in: git ls-remote https://u:SECRET@h/r\n18:58:47.444467 pkt-line.c:80           packet:          git< SECRET\n" + git: git,
+		"trace: built-in: git ls-remote SECRET\npacket:          git< SECRET\n" + git:                                                                                               git,
+		// A credential header outside git's tracing keeps its name only.
+		"remote: Set-Cookie: s=SECRET; path=/\nremote: cookie:SECRET\n< authorization: Bearer SECRET\nProxy-Authorization: Basic SECRET\n{\"Cookie\": \"SECRET\"}": "remote: Set-Cookie: ***\nremote: cookie:***\n< authorization: ***\nProxy-Authorization: ***\n{\"Cookie\": ***",
+		"> PRIVATE-TOKEN: SECRET\n> Job-Token: SECRET": "> PRIVATE-TOKEN: ***\n> Job-Token: ***",
+		"< Set-Cookie2: s=SECRET\n> Cookie2: SECRET":   "< Set-Cookie2: ***\n> Cookie2: ***",
+		// A quoted ref or path that ends in a header name keeps git's reason.
+		"error: cannot lock ref 'refs/heads/authorization': is at 1234 but expected 5678":       "error: cannot lock ref 'refs/heads/authorization': is at 1234 but expected 5678",
+		"fatal: could not read Password for 'https://h/x/job-token': terminal prompts disabled": "fatal: could not read Password for 'https://h/x/job-token': terminal prompts disabled",
+		`{\"Set-Cookie\":\"s=SECRET\"} {'cookie': 'SECRET'}`:                                    `{\"Set-Cookie\":***`,
+		"exit status 1: Set-Cookie: s=SECRET; check credentials":                                "exit status 1: Set-Cookie: ***",
+		// An empty value is written as *** too, so text added after it later stays.
+		"remote: Cookie:\nok": "remote: Cookie:***\nok",
+		// Text that only looks like tracing, or a header named in prose, stays.
+		"at 18:58 the remote said == Info x":       "at 18:58 the remote said == Info x",
+		"remote: Info: <= Recv ok":                 "remote: Info: <= Recv ok",
+		"remote: set a cookie, then authorization": "remote: set a cookie, then authorization",
+		"remote: a trace: of it":                   "remote: a trace: of it",
+	} {
+		got := Scrub(in)
+		if got != want {
+			t.Errorf("Scrub(%q)\n got %q\nwant %q", in, got, want)
+		}
+		if strings.Contains(got, "SECRET") {
+			t.Errorf("Scrub(%q) = %q keeps the secret", in, got)
+		}
+		// Scrubbing again, as an error holding scrubbed text is, changes nothing.
+		for _, after := range []string{"; run bops sync", "): run bops sync"} {
+			if again := Scrub("x (" + got + after); again != "x ("+got+after {
+				t.Errorf("Scrub is not stable on %q: %q", got, again)
+			}
+		}
+	}
+}
+
+// Real git 2.56 under each way it traces curl, against a local server that
+// rate-limits and sets a session cookie: the error holds git's own lines and
+// neither the cookie nor any trace line.
+func TestFailureKeepsGitsCurlTraceOutOfTheError(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	const cookie = "_gitlab_session=c0ffee5ecret"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Set-Cookie", cookie+"; path=/; HttpOnly")
+		w.Header().Set("Retry-After", "42")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, "Retry later\n")
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	sh(t, dir, "init", "-q")
+	sh(t, dir, "remote", "add", "origin", srv.URL+"/o/r.git")
+	l := &Lock{Git: Exec{Dir: dir}}
+	for _, env := range [][]string{{"GIT_TRACE_CURL"}, {"GIT_CURL_VERBOSE"}, {"GIT_TRACE_CURL", "GIT_TRACE_BARE"}} {
+		t.Run(strings.Join(env, "+"), func(t *testing.T) {
+			for _, k := range []string{"GIT_TRACE_CURL", "GIT_CURL_VERBOSE", "GIT_TRACE_BARE"} {
+				t.Setenv(k, "") // restored after the test; git counts a set but empty GIT_CURL_VERBOSE
+				os.Unsetenv(k)
+			}
+			for _, k := range env {
+				t.Setenv(k, "1")
+			}
+			out, _ := l.Git.Run(ctx, Cmd{Args: []string{"ls-remote", "origin"}})
+			if !strings.Contains(out.Stderr, "Set-Cookie: "+cookie) {
+				t.Fatalf("git did not trace the cookie, so this test shows nothing:\n%s", out.Stderr)
+			}
+			_, _, err := l.Live(ctx, "x-1")
+			// The classifier read the traced Retry-After before Scrub dropped
+			// it; a bare trace line is not one (waitNamed), so a 429 waits a minute.
+			wait := 42
+			if len(env) > 1 {
+				wait = rateLimitWait
+			}
+			if CodeOf(err) != CodeUnreachable || RetryAfterOf(err) != wait {
+				t.Fatalf("code %q, retry after %d; want unreachable, %d: %v", CodeOf(err), RetryAfterOf(err), wait, err)
+			}
+			for _, text := range []string{err.Error(), Scrub(err.Error())} {
+				for _, bad := range []string{"c0ffee5ecret", "Recv header", "Send header", "== Info", "http.c:"} {
+					if strings.Contains(text, bad) {
+						t.Errorf("%q reached the error: %q", bad, text)
+					}
+				}
+				if !strings.Contains(text, "Retry later") || !strings.Contains(text, "returned error: 429") {
+					t.Errorf("git's own lines are gone: %q", text)
+				}
+			}
+		})
+	}
+}
+
+// The classifier drops git's masked CSI and terminated OSC, and leaves a
+// masked OSC cut short, so it cannot drop the rest of its line.
+func TestStderrLinesDropsMaskedSequences(t *testing.T) {
+	for in, want := range map[string]string{
+		"remote: ^[[2KERROR: denied":                      "remote: ERROR: denied",
+		"remote: ^[]8;;http://x^[\\ERROR^[]8;;^G: denied": "remote: ERROR: denied",
+		"remote: ^[]8;;http://x ERROR: denied":            "remote: ^[]8;;http://x ERROR: denied",
+	} {
+		if got := stderrLines(in); len(got) != 1 || got[0] != want {
+			t.Errorf("stderrLines(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Real git against a pre-receive hook that colours its line, links a word,
+// erases the line, sets the title and hides text behind a carriage return:
+// no control character reaches the error, whether git masks them (its
+// default) or passes them (sideband.allowControlCharacters), and the hidden
+// text is shown.
+func TestFailureKeepsAServersControlSequencesOutOfTheError(t *testing.T) {
+	for _, allow := range []string{"", "true"} {
+		t.Run("allow="+allow, func(t *testing.T) {
+			r := bare(t)
+			a := client(t, r, "A")
+			held := acquire(t, a, "x-1")
+			if allow != "" {
+				sh(t, a.dir, "config", "sideband.allowControlCharacters", allow)
+			}
+			text := filepath.Join(r, "hook-stderr.txt")
+			line := "\x1b[1;31mERROR\x1b[m: refused \x1b]8;;https://evil.invalid\x1b\\here\x1b]8;;\x07 \x1b[2K\x1b]0;pwned\x07ok\rHIDDEN e\bf\n"
+			if err := os.WriteFile(text, []byte(line), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			hook := filepath.Join(r, "hooks", "pre-receive")
+			if err := os.WriteFile(hook, []byte("#!/bin/sh\ncat \"$BOPS_TEST_TEXT\" >&2\nexit 1\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("BOPS_TEST_TEXT", text) // the hook inherits the push's environment
+			_, err := a.lock.Replace(ctx, "x-1", held, StateHeld)
+			if err == nil {
+				t.Fatal("the hook's refusal was not an error")
+			}
+			got := Scrub(err.Error())
+			for _, r := range got {
+				if r != '\n' && r != '\t' && unicode.IsControl(r) {
+					t.Errorf("%U reached the error: %q", r, got)
+				}
+			}
+			// Git masks all but the colour by default, as text; with
+			// allowControlCharacters the sequences go, payload and all.
+			if allow != "" {
+				for _, bad := range []string{"evil.invalid", "pwned"} {
+					if strings.Contains(got, bad) {
+						t.Errorf("%q reached the error: %q", bad, got)
+					}
+				}
+			}
+			if !strings.Contains(got, "remote: ERROR: refused ") || !strings.Contains(got, "\nremote: HIDDEN e") {
+				t.Errorf("the server's text is not all shown: %q", got)
+			}
+		})
+	}
+}
+
+// Real git for a remote whose path holds a newline: the line after it is the
+// path, not a server's remote: line, so it names no denial.
+func TestFailureReadsAPathANewlineSplit(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	for _, path := range []string{
+		"a\nremote: Invalid username or token/r.git",
+		"a\nremote: Invalid username or token\nb/r.git",
+		"a\nremote: The project you were looking for could not be found or you don't have permission/r.git",
+		"https://127.0.0.1:1/a\nremote: Invalid username or token/r.git", // git writes it unquoted
+	} {
+		dir := t.TempDir()
+		sh(t, dir, "init", "-q")
+		// A local path stays relative to dir, where git runs, so git's
+		// message holds no temp path, whose quotes would end git's quote;
+		// ./ keeps git from reading the colon as an ssh host's.
+		url := path
+		if !strings.Contains(path, "://") {
+			url = "./" + path
+		}
+		sh(t, dir, "remote", "add", "origin", url)
+		l := &Lock{Git: Exec{Dir: dir}}
+		if _, _, err := l.Live(ctx, "x-1"); CodeOf(err) != CodeUnreachable || !strings.Contains(err.Error(), "does not appear to be a git repository") && !strings.Contains(err.Error(), "url contains a newline") {
+			t.Errorf("%q: code %q, want %q: %v", path, CodeOf(err), CodeUnreachable, err)
+		}
+	}
+}
+
+// ShowText escapes every rune safe refuses and every invalid UTF-8 byte, and
+// keeps a safe multibyte rune whole, dropping it rather than splitting it at
+// the cut.
+func TestShowText(t *testing.T) {
+	letters := func(r rune) bool { return r == 'é' || r >= 'a' && r <= 'z' }
+	if got := ShowText("k", "a;b", true, letters); got != "a;b" {
+		t.Errorf("ok text shown as %q", got)
+	}
+	if got, want := ShowText("k", "é;\xffa\u202e", false, letters), `k:é\x3b\xffa\xe2\x80\xae`; got != want {
+		t.Errorf("ShowText = %s, want %s", got, want)
+	}
+	cut := ShowText("k", strings.Repeat("a", showIDMax-1)+"éé", false, letters)
+	if !regexp.MustCompile(`^k:a{127}\.\.\.sha256-[0-9a-f]{32}$`).MatchString(cut) {
+		t.Errorf("a safe rune split at the cut: %s", cut)
+	}
+}
+
+// A URL's credentials go whole: userinfo up to the last @ before the path, and
+// a query parameter that carries a token.
+func TestScrubURLCredentials(t *testing.T) {
+	for in, want := range map[string]string{
+		"fatal: 'https://u:p@ss@h/r' not found":                                  "fatal: 'https://***@h/r' not found",
+		"fatal: unable to access 'https://u:it's@h/r/': 403":                     "fatal: unable to access 'https://***@h/r/': 403",
+		"bd dolt push: git+https://ci:tok@h/r.git and ssh://git@h2/r":            "bd dolt push: git+https://***@h/r.git and ssh://***@h2/r",
+		"GET https://h/r.git/info/refs?access_token=SECRET&x=1":                  "GET https://h/r.git/info/refs?access_token=***&x=1",
+		"fatal: 'https://h/r?private_token=SECRET' failed":                       "fatal: 'https://h/r?private_token=***' failed",
+		"https://h/api?TOKEN=SECRET#frag":                                        "https://h/api?TOKEN=***#frag",
+		"https://h/o?refresh_token=SECRET&api_key=SECRET&X-Amz-Signature=SECRET": "https://h/o?refresh_token=***&api_key=***&X-Amz-Signature=***",
+		// Not credentials: an @ in a path or query, a query without a secret, plain prose.
+		"fetch https://h/r@v1?service=git-upload-pack": "fetch https://h/r@v1?service=git-upload-pack",
+		"see http://h?q=a@b and http://h#x@y":          "see http://h?q=a@b and http://h#x@y",
+		"mail me@example.com about it":                 "mail me@example.com about it",
+	} {
+		if got := Scrub(in); got != want {
+			t.Errorf("Scrub(%q) = %q, want %q", in, got, want)
+		}
+		if got := Scrub(Scrub(in)); got != want {
+			t.Errorf("Scrub twice (%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// sharedClone is a clone with a second worktree, each with its own run's
+// journal in the clone's one state file, as runstate keeps them.
+func sharedClone(t *testing.T) (main, wt string, open func(string) *runstate.Store) {
+	t.Helper()
+	r := bare(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("BEADS_ACTOR", "tester")
+	a := client(t, r, "A")
+	sh(t, a.dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init")
+	wt = filepath.Join(filepath.Dir(a.dir), "wt")
+	sh(t, a.dir, "worktree", "add", "-q", wt, "-b", "wt")
+	return a.dir, wt, func(dir string) *runstate.Store {
+		t.Helper()
+		s, err := runstate.Open(dir, runstate.Read)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.Close)
+		return s
+	}
+}
+
+// A delete whose lease lost leaves alone another run's hold with a write in
+// flight over the sha it leased on (a claim --force that won, not yet
+// confirmed): not dropped, not marked delete pending, and its intended write
+// not abandoned, since the delete intended none.
+func TestLostDeleteKeepsAWriteInFlightOverItsSHA(t *testing.T) {
+	dir, wt, open := sharedClone(t)
+	sweep := &Lock{Git: Exec{Dir: dir}, Journal: open(dir), Run: "S", Actor: "actor-S"}
+	hs := open(wt)
+	held := &Lock{Git: Exec{Dir: wt}, Journal: hs, Run: "H", Actor: "actor-H"}
+
+	old, err := held.Acquire(ctx, "x-1")
+	if err != nil || old.Outcome != Owned {
+		t.Fatalf("acquire: %+v, %v", old, err)
+	}
+	// The claim --force's push lands; its Confirm has not run yet.
+	force := &Lock{Git: Exec{Dir: wt}, Journal: newJournal(), Run: "F", Actor: "actor-F"}
+	won, err := force.Replace(ctx, "x-1", old.SHA, StateHeld)
+	if err != nil || won.Outcome != Owned {
+		t.Fatalf("force: %+v, %v", won, err)
+	}
+	if err := hs.Intend("x-1", won.SHA); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := sweep.Delete(ctx, "x-1", old.SHA); err != nil || res.Outcome != Lost {
+		t.Fatalf("stale delete: %+v, %v", res, err)
+	}
+	holds := open(dir).Holds()
+	if len(holds) != 1 || holds[0].Entry.SHA != old.SHA || holds[0].Entry.Intended != won.SHA || holds[0].Entry.DeletePending {
+		t.Fatalf("holds = %+v; want the hold at %s intending %s, not delete pending", holds, old.SHA, won.SHA)
+	}
+}
+
+// A delete whose lease lost, as another run of the clone replaced the ref
+// after the deleter read it (a claim --force where the state directory has
+// no per-bead file locks), leaves that run's fresh hold as it was: neither
+// dropped nor marked delete pending for sync to delete. The deleter's own
+// hold of the sha it leased on goes.
+func TestLostDeleteKeepsAnotherRunsFreshHold(t *testing.T) {
+	dir, wt, open := sharedClone(t)
+	sweep := &Lock{Git: Exec{Dir: dir}, Journal: open(dir), Run: "S", Actor: "actor-S"}
+	held := &Lock{Git: Exec{Dir: wt}, Journal: open(wt), Run: "H", Actor: "actor-H"}
+
+	old, err := held.Acquire(ctx, "x-1")
+	if err != nil || old.Outcome != Owned {
+		t.Fatalf("acquire: %+v, %v", old, err)
+	}
+	// The sweep read old; the hold's run replaces it before the delete.
+	fresh, err := held.Replace(ctx, "x-1", old.SHA, StateHeld)
+	if err != nil || fresh.Outcome != Owned {
+		t.Fatalf("replace: %+v, %v", fresh, err)
+	}
+	if res, err := sweep.Delete(ctx, "x-1", old.SHA); err != nil || res.Outcome != Lost {
+		t.Fatalf("stale delete: %+v, %v", res, err)
+	}
+	holds := open(dir).Holds()
+	if len(holds) != 1 || holds[0].Entry.SHA != fresh.SHA || holds[0].Entry.DeletePending {
+		t.Fatalf("holds = %+v; want the fresh hold at %s, not delete pending", holds, fresh.SHA)
+	}
+
+	// A restore whose lease lost the same way keeps the fresh hold too.
+	took, err := sweep.Replace(ctx, "x-1", fresh.SHA, StateHeld)
+	if err != nil || took.Outcome != Owned {
+		t.Fatalf("takeover: %+v, %v", took, err)
+	}
+	again, err := held.Replace(ctx, "x-1", took.SHA, StateHeld)
+	if err != nil || again.Outcome != Owned {
+		t.Fatalf("replace: %+v, %v", again, err)
+	}
+	if res, err := sweep.Restore(ctx, "x-1", fresh.SHA, took.SHA); err != nil || res.Outcome != Lost {
+		t.Fatalf("stale restore: %+v, %v", res, err)
+	}
+	holds = open(dir).Holds()
+	if len(holds) != 1 || holds[0].Entry.SHA != again.SHA {
+		t.Fatalf("holds = %+v; want the fresh hold at %s", holds, again.SHA)
+	}
+
+	// A delete that wins drops the hold at the sha it leased on.
+	if res, err := sweep.Delete(ctx, "x-1", again.SHA); err != nil || res.Outcome != Gone {
+		t.Fatalf("delete: %+v, %v", res, err)
+	}
+	if holds = open(dir).Holds(); len(holds) != 0 {
+		t.Fatalf("holds = %+v; want none once the ref is deleted", holds)
 	}
 }

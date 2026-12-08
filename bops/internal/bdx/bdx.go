@@ -13,13 +13,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/ledger"
+	"github.com/extremenelson/beads-ops/bops/internal/lock"
+	"github.com/extremenelson/beads-ops/bops/internal/proc"
 )
 
 // Runner executes one bd invocation and returns stdout.
@@ -45,8 +45,7 @@ func (e Exec) Run(ctx context.Context, args ...string) ([]byte, error) {
 		return nil, ErrNotFound
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Cancel = func() error { return terminate(cmd.Process) }
-	cmd.WaitDelay = TermGrace
+	proc.Stop(cmd, TermGrace)
 	cmd.Env = GitEnv(os.Environ())
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
@@ -64,24 +63,25 @@ func (e Exec) Run(ctx context.Context, args ...string) ([]byte, error) {
 				msg += " (" + e.Hint + ")"
 			}
 		}
-		return body, fmt.Errorf("bd %s: %w: %s", strings.Join(args, " "), err, msg)
+		// bd's stderr can hold a git server's remote: lines, so its control
+		// sequences go here, before bops adds text after them.
+		return body, fmt.Errorf("bd %s: %w: %s", strings.Join(args, " "), err, lock.Scrub(msg))
 	}
 	return body, nil
 }
 
 // TermGrace is how long bd has to exit after SIGTERM, when a command's time
 // runs out, before it is killed. A kill can land inside a Dolt merge or
-// commit; SIGTERM first gives bd the chance to stop between steps
-// (bops-9rb). Whether bd uses it is not measured. Tests shorten it.
+// commit, so SIGTERM comes first (bops-9rb). On bd 1.3.4, measured on a
+// small local ledger (bops-ube2 and bops-qy2c,
+// docs/research/2026-11-ledger-contention.md, Pulls killed part way), a
+// SIGTERM 70 ms into bd dolt pull stopped it while it opened the store; one
+// at 165 ms, with the merge not yet committed, did not, and the grace let
+// the pull run on to finish. Run still reports such a pull as failed,
+// because os/exec returns the context's error once the SIGTERM was sent. No pull
+// killed there, by SIGTERM or SIGKILL, left the store mid-merge; a larger
+// merge was not tried. Tests shorten it.
 var TermGrace = 5 * time.Second
-
-// terminate asks p to stop. Windows has no SIGTERM, so there it is killed.
-func terminate(p *os.Process) error {
-	if runtime.GOOS == "windows" {
-		return p.Kill()
-	}
-	return p.Signal(syscall.SIGTERM)
-}
 
 // foregroundMaintenance keeps git's automatic maintenance from detaching.
 // bd syncs through a git remote cache inside the Dolt database, and each

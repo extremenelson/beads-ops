@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
+	"github.com/extremenelson/beads-ops/bops/internal/ledger"
 	"github.com/extremenelson/beads-ops/bops/internal/lock"
 )
 
@@ -19,6 +21,9 @@ type RenewBead struct {
 	Reason  string  `json:"reason,omitempty"`
 	Code    string  `json:"code,omitempty"`
 	Holder  *Holder `json:"holder,omitempty"`
+	// Next says what to do instead, on a bead refused because the ledger
+	// shows it closed.
+	Next string `json:"next,omitempty"`
 }
 
 // RenewOut is the `renew` output.
@@ -53,9 +58,16 @@ const CodeLegacyHold = "legacy_hold"
 // note. A bead whose ref could not be refreshed (offline, or another bops
 // process on this machine kept the bead busy) keeps its hold and makes the
 // run an error, so the caller retries; the other beads are still renewed,
-// except that once the remote is unreachable or refuses the credentials, the
-// beads after it are not tried. With lock.mode none there is no ref, a claim
-// ages from the ledger, and renew refuses to run.
+// except that once the remote is unreachable, refuses the credentials or
+// refuses for a lasting reason, the beads after it are not tried. A lasting
+// forge refusal (a disabled or archived repository, an IP allow list) is
+// outcome error, code forge_refused, which a caller stops on rather than
+// retries. A bead the ledger shows closed (bd close by hand) is refused,
+// with next saying what to do: a ref refreshed after the close would look
+// to gc like a reopened bead's claim. One ledger read covers every bead
+// (closedBeads); a bead whose read fails is a warning and is renewed. With lock.mode
+// none there is no ref, a claim ages from the ledger, and renew refuses to
+// run.
 func Renew(ctx context.Context, env *Env, ids []string) (*RenewOut, error) {
 	out := &RenewOut{Beads: []RenewBead{}, Warnings: []string{}}
 	if len(ids) == 0 {
@@ -70,6 +82,7 @@ func Renew(ctx context.Context, env *Env, ids []string) (*RenewOut, error) {
 			uniq = append(uniq, id)
 		}
 	}
+	closed := env.closedBeads(ctx, uniq, &out.Warnings)
 	var failed []error
 	code := ""
 	var down *RenewBead // the first bead the remote failed: unreachable, or credentials refused
@@ -85,13 +98,13 @@ func Renew(ctx context.Context, env *Env, ids []string) (*RenewOut, error) {
 			b = RenewBead{ID: id, Outcome: down.Outcome, Code: down.Code,
 				Reason: "not tried: the remote failed for " + down.ID}
 		default:
-			b = env.renewOne(ctx, id, &out.Warnings)
-			if b.Code == lock.CodeUnreachable || b.Code == lock.CodeAuth {
+			b = env.renewOne(ctx, id, closed[id], &out.Warnings)
+			if lock.RemoteDown(b.Code) {
 				down = &b
 			}
 		}
 		if b.Outcome == OutcomeUnreachable || b.Outcome == OutcomeError {
-			failed = append(failed, fmt.Errorf("%s: %s", b.ID, b.Reason))
+			failed = append(failed, fmt.Errorf("%s: %s", lock.ShowID(b.ID), b.Reason))
 			code = worseCode(code, b.Code)
 		}
 		out.Beads = append(out.Beads, b)
@@ -106,11 +119,13 @@ func Renew(ctx context.Context, env *Env, ids []string) (*RenewOut, error) {
 	return out, nil
 }
 
-// worseCode picks the code a caller should act on first: credentials, then
-// the network, then whatever came first.
+// worseCode picks the code a caller should act on first: a forge refusal no
+// retry fixes, then credentials, then the network, then whatever came first.
 func worseCode(have, next string) string {
 	rank := func(c string) int {
 		switch c {
+		case lock.CodeForgeRefused:
+			return 4
 		case lock.CodeAuth:
 			return 3
 		case lock.CodeUnreachable:
@@ -126,8 +141,80 @@ func worseCode(have, next string) string {
 	return have
 }
 
-// renewOne renews one bead under its lock.
-func (e *Env) renewOne(ctx context.Context, id string, warnings *[]string) RenewBead {
+// closedBeads reads the beads of ids in one bd call and returns those the
+// ledger shows closed. Invalid ids are left out; bd leaves out ids with no
+// bead. If that read fails for another reason (one id bd rejects fails it
+// for all), each bead is read alone, so one cannot hide another's close. A
+// bead whose read fails is a warning and is not refused: renew is a
+// heartbeat, so it fails open. The reads share their own clock
+// (closedCheckClock), so a bd that hangs cannot eat the budget the ref
+// pushes need; one that runs out of it is a warning, with no per-bead reads.
+func (e *Env) closedBeads(ctx context.Context, ids []string, warnings *[]string) map[string]*ledger.Issue {
+	var valid []string
+	for _, id := range ids {
+		if lock.ValidateID(id) == nil { // a leading '-' would be a flag
+			valid = append(valid, id)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	closed := map[string]*ledger.Issue{}
+	keep := func(issues ...ledger.Issue) {
+		for i := range issues {
+			if issues[i].Status == "closed" {
+				closed[issues[i].ID] = &issues[i]
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, closedCheckClock)
+	defer cancel()
+	issues, err := e.showMany(ctx, valid)
+	switch {
+	case err == nil:
+		keep(issues...)
+	case beadMissing(err): // none of them exists: renewOne refuses each
+	case len(valid) == 1 || ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded):
+		*warnings = append(*warnings, "ledger status not checked: "+lock.Scrub(err.Error()))
+	default:
+		for _, id := range valid {
+			cur, err := e.show(ctx, id)
+			if err != nil {
+				if !beadMissing(err) {
+					*warnings = append(*warnings, "ledger status of "+lock.ShowID(id)+" not checked: "+lock.Scrub(err.Error()))
+				}
+				continue
+			}
+			keep(*cur)
+		}
+	}
+	return closed
+}
+
+// closedCheckClock bounds renew's ledger reads (closedBeads).
+const closedCheckClock = 10 * time.Second
+
+// showMany is show for several beads in one bd call. A bd that answers one
+// bead with a bare object, as show accepts, is read too.
+func (e *Env) showMany(ctx context.Context, ids []string) ([]ledger.Issue, error) {
+	raw, err := e.BD.Run(ctx, append(append([]string{"show"}, ids...), "--json")...)
+	if err != nil {
+		return nil, err
+	}
+	issues, err := ledger.DecodeIssues(raw)
+	if err != nil && len(ids) == 1 {
+		cur, oneErr := ledger.DecodeIssue(raw)
+		if oneErr != nil {
+			return nil, err
+		}
+		return []ledger.Issue{*cur}, nil
+	}
+	return issues, err
+}
+
+// renewOne renews one bead under its lock. closed is the bead when the
+// ledger shows it closed, or nil.
+func (e *Env) renewOne(ctx context.Context, id string, closed *ledger.Issue, warnings *[]string) RenewBead {
 	b := RenewBead{ID: id}
 	fail := func(err error) RenewBead {
 		b.Outcome, b.Reason, b.Code = OutcomeError, lock.Scrub(err.Error()), lock.CodeOf(err)
@@ -148,6 +235,11 @@ func (e *Env) renewOne(ctx context.Context, id string, warnings *[]string) Renew
 		return b
 	}
 	defer unlock()
+	if closed != nil {
+		e.event("renew", id, "ledger_check", "closed", "", nil)
+		b.Outcome, b.Reason, b.Next = OutcomeRefused, closedReason(id), closedNext(closed)
+		return b
+	}
 	switch r := e.refreshRef(ctx, "renew", id, OutcomeRenewed, warnings); r.outcome {
 	case refreshDone:
 		b.Outcome = OutcomeRenewed

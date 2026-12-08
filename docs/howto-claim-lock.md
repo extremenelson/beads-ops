@@ -86,6 +86,8 @@ A healthy run (`--json`, trimmed):
 }
 ```
 
+Warnings do not change the exit code. One to act on before the first claim: `dolt.auto-commit is batch, not on` (or `off`). Every ledger push `bops` makes commits the store's whole Dolt working set first, so under that policy other bd writes not yet committed are published with it; run `bd config set dolt.auto-commit on` and unset `BD_DOLT_AUTO_COMMIT` ([PROCESS §8](PROCESS.md#8-multi-machine-and-offline)).
+
 Exit 0 means the lock will work from this machine. Any failure exits 1, and the failing check carries a `code` and a `next` line with the fix. Later checks are `skip` when an earlier one fails.
 
 ## 4. Prove the lock with two clones
@@ -181,15 +183,17 @@ These are the failures `doctor` reports, with the `next` text it prints. Stuck c
 | Failing check, `code` | Cause | Fix |
 |---|---|---|
 | `origin`, `no_origin` | No git remote has the lock remote's name | `git remote add origin <url>`, or set `lock.remote` (or `BOPS_LOCK_REMOTE`) to the remote beside the Dolt ledger |
-| `fetch` or `push`, `git_auth` | The remote refused this machine's credentials | Fix SSH keys or the credential helper; `git ls-remote origin` should work without a prompt |
-| `fetch` or `push`, `unreachable` | Network or host down | Retry once you can reach the remote |
+| `fetch` or `push`, `git_auth` | The remote refused this machine's credentials, or refused this user access (a gitolite `DENIED`, a GitLab protected branch or a project GitLab says it cannot find) | Fix SSH keys or the credential helper, get this user access to the repository (read access for `fetch`, write access for `push`), correct a misspelled repository path in the remote's URL (for `push`, its push URL, if `git remote get-url --push origin` differs), or, behind a GitLab IP restriction, connect from an allowed network; `git ls-remote origin` (for `fetch`) or `git push --dry-run origin HEAD` should work without a prompt |
+| `lock`, `git_auth` | The `push` check's dry run passed, but the probe's real push was refused: the credentials stopped working in between (expired, revoked, or a flaky credential helper), or the remote checks write access only on a real push, which a dry run does not make. A hook refusing `refs/bops/*` for this user reads as `lock_unsupported` | Fix the credentials or get this user write access to the repository, then rerun `bops doctor` |
+| `fetch`, `push` or `lock`, `unreachable` | Network or host down, or the forge refused for a passing reason, named in `detail` (for `lock`, also a server hook's rejection naming one): a rate limit, a maintenance window, or a temporarily read-only repository or GitLab instance (all but the first refuse only pushes) | Retry once you can reach the remote; for a named refusal, wait it out and rerun `bops doctor` |
+| `fetch`, `push` or `lock`, `forge_refused` | The forge refused for a reason, named in `detail`, that lasts until a person acts: a disabled repository or an IP allow list, and for `push` and `lock` also an archived one; `lock` includes a server hook's rejection naming such a reason | Do not retry: connect from a network the IP allow list permits, or point `origin` at a repository that is not disabled (or archived) |
 | `lock`, `lock_unsupported` | The forge rejects pushes to `refs/bops/*` | Check branch/ref protection rules on the forge. There's no fallback in v0.1.0 |
 | `dolt_remote`, `remote_mismatch` | No Dolt remote, or it points at a different repository | `bd dolt remote add origin git+<the lock remote's URL>`, or set `lock.mode: none` in `.bops.json` for a one-machine repo |
 | `ledger_conflict` | A bead was deleted on another machine while this clone changed it, or both changed it, so every pull and push from this clone fails | Follow `next`: the exit-2 runbook in [MULTI-DEV-PLAN §6](MULTI-DEV-PLAN.md#exit-2-runbook-merge-conflict). `--strategy theirs` keeps the delete, `--strategy ours` brings the bead back without its labels and comments; for a bead changed on both sides, `theirs` keeps the remote's values where both changed it and `ours` this clone's, so save the side you drop first (`bd show <id> --json` here before `theirs`, or on the clone that made the remote's change before `ours`); `bd dolt commit`, then `bops sync` clears the check |
 | `bops_version` fails, `code: bops_too_old` | This `bops` is older than `min_bops` in `.bops.json` | Run the `go install` command in `next` ([min_bops](reference/configuration.md#min_bops)) |
 | Exit 1 before any check runs, `code: bad_config` | A bad `.bops.json`, user config or `BOPS_*` value | Fix the named file or variable ([validation](reference/configuration.md#validation)) |
 
-Never run `bd reclaim` (by hand or on a timer) on a ledger that uses the lock. It ignores claim refs and would hand out beads someone still holds. For Claude Code agents, merge [`guard-hooks.json`](../bindings/claude-code/guard-hooks.json) into `.claude/settings.json`: `bops guard` then refuses `bd reclaim`, `bd update --claim` and `bd ready --claim` before they run ([command reference](COMMANDS.md#bops-guard)).
+Never run `bd reclaim` (by hand or on a timer) on a ledger that uses the lock. It ignores claim refs and would hand out beads someone still holds. For Claude Code agents, merge [`guard-hooks.json`](../bindings/claude-code/guard-hooks.json) into `.claude/settings.json`: `bops guard` then refuses `bd reclaim`, `bd update --claim` and `bd ready --claim`, an agent's real `bops reap` or `bops gc` (`--dry-run=false`) and an agent's `bops claim --force`, each a person's decision, before they run ([command reference](COMMANDS.md#bops-guard)).
 
 ## Related
 

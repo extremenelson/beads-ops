@@ -16,20 +16,29 @@ import (
 	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/gen"
+	"github.com/extremenelson/beads-ops/bops/internal/lock"
 	"github.com/extremenelson/beads-ops/bops/internal/manifest"
 	"github.com/extremenelson/beads-ops/bops/internal/mcp"
+	"github.com/extremenelson/beads-ops/bops/internal/proc"
 )
 
 // mcpCallLimit bounds one tool call: the longest command budget (sweep's)
 // with room to spare.
 const mcpCallLimit = 6 * time.Minute
 
+// mcpStopGrace is how long a tool call's bops has, once asked to stop with
+// SIGTERM (its time is up, or serve-mcp is stopping), before it is killed:
+// room for it to stop its git and bd calls the same way and report. A write
+// cut off by the kill is one the next command settles from the run state.
+const mcpStopGrace = 15 * time.Second
+
 // cmdServeMCP serves the manifest's MCP tools on stdin and stdout until
 // stdin closes: read-only tools, the preview-only commands' dry runs among
 // them, unless --enable-writes (SPEC §8). Each call
 // runs `bops <command> ... --json` with this same binary, in this directory,
-// so a tool behaves exactly as the command does.
-func cmdServeMCP(m *manifest.Manifest, rest []string, stdin io.Reader, stdout, stderr *os.File) int {
+// so a tool behaves exactly as the command does. ctx is done when serve-mcp
+// is asked to stop: a call in progress is stopped too, and serving ends.
+func cmdServeMCP(ctx context.Context, m *manifest.Manifest, rest []string, stdin io.Reader, stdout, stderr *os.File) int {
 	writes := false
 	for _, a := range rest {
 		switch a {
@@ -42,14 +51,14 @@ func cmdServeMCP(m *manifest.Manifest, rest []string, stdin io.Reader, stdout, s
 	}
 	self, err := os.Executable()
 	if err != nil {
-		fmt.Fprintln(stderr, "bops serve-mcp:", err)
+		fmt.Fprintln(stderr, "bops serve-mcp:", errLine(err))
 		return exitCantRun
 	}
 	var tools []mcp.Tool
 	for _, t := range gen.MCPTools(m, writes) {
 		b, err := json.Marshal(t)
 		if err != nil {
-			fmt.Fprintln(stderr, "bops serve-mcp:", err)
+			fmt.Fprintln(stderr, "bops serve-mcp:", errLine(err))
 			return exitCantRun
 		}
 		tools = append(tools, mcp.Tool{Name: t.Name, JSON: b})
@@ -60,13 +69,13 @@ func cmdServeMCP(m *manifest.Manifest, rest []string, stdin io.Reader, stdout, s
 			c, _ := m.Lookup(name)
 			argv, in, err := mcpArgv(c, args)
 			if err != nil {
-				return err.Error(), true
+				return lock.Scrub(err.Error()), true
 			}
 			return runSelf(ctx, self, argv, in)
 		},
 	}
-	if err := s.Serve(context.Background(), stdin, stdout); err != nil {
-		fmt.Fprintln(stderr, "bops serve-mcp:", err)
+	if err := s.Serve(ctx, stdin, stdout); err != nil && ctx.Err() == nil {
+		fmt.Fprintln(stderr, "bops serve-mcp:", errLine(err))
 		return exitCantRun
 	}
 	return exitVerdict
@@ -124,10 +133,10 @@ func mcpArgv(c *manifest.Command, args map[string]any) ([]string, *string, error
 		v, given := args[an]
 		if v == nil {
 			given = false
-			if _, present := args[an]; present && (c.Name == "reap" || c.Name == "gc") && an == "only" {
-				// An explicit null is an empty list, which reap and gc refuse, never
-				// "no filter": a preview that listed nothing must not widen.
-				argv = append(argv, "--only=")
+			if _, present := args[an]; present && (an == "only" || an == "ref-sha") {
+				// An explicit null is an empty list, which reap, gc and sweep refuse,
+				// never "no filter": a preview that listed nothing must not widen.
+				argv = append(argv, "--"+an+"=")
 				continue
 			}
 		}
@@ -208,11 +217,14 @@ func mcpValue(a manifest.Arg, v any) (string, error) {
 // runSelf runs this binary with argv and returns its JSON document,
 // compacted to spare the model's tokens. Exit 0 and 3 (a negative verdict)
 // are results; anything else is an error, with the document if bops printed
-// one and its stderr otherwise.
+// one and its stderr otherwise. When ctx ends or the call's time runs out,
+// the child is sent SIGTERM and killed mcpStopGrace later.
 func runSelf(ctx context.Context, self string, argv []string, in *string) (string, bool) {
 	ctx, cancel := context.WithTimeout(ctx, mcpCallLimit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, self, argv...)
+	proc.Stop(cmd, mcpStopGrace) // SIGTERM, so it stops its own git calls cleanly
+	proc.OwnGroup(cmd)           // and only that SIGTERM, not also a signal to serve-mcp's group
 	if in != nil {
 		cmd.Stdin = strings.NewReader(*in)
 	}
@@ -223,17 +235,21 @@ func runSelf(ctx context.Context, self string, argv []string, in *string) (strin
 	if err != nil {
 		var ee *exec.ExitError
 		if !errors.As(err, &ee) {
-			return "bops " + strings.Join(argv, " ") + ": " + err.Error(), true
+			return "bops " + strings.Join(argv, " ") + ": " + lock.Scrub(err.Error()), true
 		}
 		code = ee.ExitCode()
 	}
 	text := strings.TrimSpace(out.String())
 	var compact bytes.Buffer
 	if json.Compact(&compact, []byte(text)) == nil {
-		text = compact.String()
+		// The child scrubbed the errors and warnings in its document, and
+		// scrubbing JSON as text could cut it at a bead title.
+		return compact.String(), code != exitVerdict && code != exitNegative
 	}
 	if text == "" {
 		text = strings.TrimSpace(errb.String())
 	}
-	return text, code != exitVerdict && code != exitNegative
+	// Text that is not the child's JSON (a usage error, a panic on stderr) is
+	// scrubbed here, as nothing upstream did.
+	return lock.Scrub(text), code != exitVerdict && code != exitNegative
 }

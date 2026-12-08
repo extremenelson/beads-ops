@@ -208,7 +208,7 @@ func TestNoteWritesViaFileAndHeartbeatsAfter(t *testing.T) {
 	if want := "bops:note run=RUN1 op=" + out.OpID + "\n" + text; r.body != want || !strings.HasPrefix(out.OpID, "d-") {
 		t.Errorf("comment body = %q, want %q", r.body, want)
 	}
-	if got := strings.Join(callNames(r.Calls), ","); got != "comments,comments,heartbeat" { // the op check, the note
+	if got := strings.Join(callNames(r.Calls), ","); got != "comments,show,comments,heartbeat" { // the op check, the closed check, the note
 		t.Errorf("call order = %s", got)
 	}
 	for _, call := range r.Calls {
@@ -322,8 +322,14 @@ func (j journalOf) Entry(id string) (runstate.Entry, bool) { e, ok := j.run.Held
 func (j journalOf) Intend(string, string) error            { return nil }
 func (j journalOf) Confirm(string, string) error           { return nil }
 func (j journalOf) Abandon(string) error                   { return nil }
-func (j journalOf) IntendDelete(string) error              { return nil }
+func (j journalOf) IntendDelete(string, string) error      { return nil }
 func (j journalOf) Drop(id string) error                   { j.run.Drop(id); return nil }
+func (j journalOf) DropAt(id, sha string) error {
+	if e, ok := j.run.Held[id]; ok && (sha == "" || e.At(sha)) {
+		j.run.Drop(id)
+	}
+	return nil
+}
 
 // noteRunner reads the comment file while bd would, since it is removed after.
 type noteRunner struct {
@@ -496,4 +502,10 @@ func TestNextReadsEveryReadyBead(t *testing.T) {
 	if len(out.Warnings) != 0 {
 		t.Errorf("warnings: %v", out.Warnings)
 	}
+}
+
+// heldSHA is the sha of s's hold of id, which a delete of it leases on.
+func heldSHA(s *runstate.Store, id string) string {
+	e, _ := s.Entry(id)
+	return e.SHA
 }

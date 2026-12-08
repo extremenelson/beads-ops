@@ -75,7 +75,7 @@ bops next --json
       "priority": 1,
       "type": "task",
       "workable": true,
-      "why": ["W01", "W02", "W03", "W04", "W05", "W06", "W08", "W12", "W13", "W15", "W07 (warn): no parent epic"],
+      "why": ["W01", "W02", "W03", "W04", "W05", "W06", "W08", "W12", "W13", "W15", "W16", "W07 (warn): no parent epic"],
       "why_not": [],
       "blocked_by_gates": []
     }
@@ -148,7 +148,7 @@ git worktree add -q ../bops-demo-wt2
   "id": "demo-iq1",
   "ok": false,
   "outcome": "refused",
-  "reason": "assigned to \"alice\"; if that claim is abandoned, use claim --force after it goes stale",
+  "reason": "assigned to alice; if that claim is abandoned, use claim --force after it goes stale",
   "run": "01M7AWN7KFQ2VGPH01RF0HBSNK",
   …
 }
@@ -185,7 +185,7 @@ bops release demo-iq1 --reason done --json | jq '{outcome, detail}'
 ```json
 {
   "outcome": "refused",
-  "detail": "demo-iq1 has no land record: run `bops land demo-iq1 --ref <pr-url> --sha <sha>` first, or give it back with --reason scope"
+  "detail": "demo-iq1 has no land record: run `bops land demo-iq1 --ref <pr-url> --sha <sha>` first (with no PR, `--forge none --ref <commit-sha>|note:<text>`), or give it back with --reason scope"
 }
 ```
 
@@ -226,7 +226,7 @@ bd comments demo-iq1 --json | jq -r '.[].text'
 ```
 
 ```
-bops:claimed run=01M7AWMGT9QKRY2YVF4YWA0VKZ actor=alice machine=laptop
+bops:claimed run=01M7AWMGT9QKRY2YVF4YWA0VKZ actor=alice machine=laptop claim=5c1e0a9f3b72
 bops:note run=01M7AWMGT9QKRY2YVF4YWA0VKZ op=d-3f9a1c0e7b2d4a6f
 COMPLETED: flag parsed
 

@@ -30,6 +30,7 @@ var bg = context.Background()
 
 type bead struct {
 	Status, Assignee string
+	Parent           string
 	Labels, Comments []string
 	Notes            string
 	Description      string
@@ -38,15 +39,24 @@ type bead struct {
 	Metadata         json.RawMessage
 	Updated          time.Time
 	Heartbeat        *time.Time
+	Title            string
+	Started          *time.Time
+	CloseReason      string // set by close --reason, as bd's close_reason
 }
 
 type fakeBD struct {
-	mu      sync.Mutex
-	actor   string
-	beads   map[string]*bead
+	mu    sync.Mutex
+	actor string
+	beads map[string]*bead
+	// aliases makes a several-id show answer an id with another bead, as a
+	// bd that resolves an alias would.
+	aliases map[string]string
 	remotes string // `dolt remote list --json`; "" lists none until client points it at the clone's remote
 	calls   [][]string
 	fail    func(args []string) error
+	// failCtx is fail with the call's context, for a bd that a deadline
+	// stops.
+	failCtx func(ctx context.Context, args []string) error
 	onPull  func()
 	ready   []byte // bd ready output; nil means two fixed beads
 	prime   string
@@ -54,6 +64,9 @@ type fakeBD struct {
 	// federation is `federation status --json`; nil answers one reachable
 	// remote, origin, with nothing ahead or behind.
 	federation []byte
+	// autoCommit is `config get dolt.auto-commit --json`'s value; "" prints
+	// nothing.
+	autoCommit string
 }
 
 func newBD() *fakeBD {
@@ -85,10 +98,15 @@ func (b *fakeBD) count(prefix string) int {
 	return n
 }
 
-func (b *fakeBD) Run(_ context.Context, args ...string) ([]byte, error) {
+func (b *fakeBD) Run(ctx context.Context, args ...string) ([]byte, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.calls = append(b.calls, args)
+	if b.failCtx != nil {
+		if err := b.failCtx(ctx, args); err != nil {
+			return nil, err
+		}
+	}
 	if b.fail != nil {
 		if err := b.fail(args); err != nil {
 			return nil, err
@@ -110,6 +128,11 @@ func (b *fakeBD) Run(_ context.Context, args ...string) ([]byte, error) {
 		return nil, nil
 	case "heartbeat":
 		return nil, nil
+	case "config":
+		if b.autoCommit == "" {
+			return nil, nil
+		}
+		return []byte(`{"key":"dolt.auto-commit","value":"` + b.autoCommit + `"}`), nil
 	case "federation":
 		var rs []struct{ URL string }
 		_ = json.Unmarshal([]byte(b.remotes), &rs)
@@ -127,6 +150,22 @@ func (b *fakeBD) Run(_ context.Context, args ...string) ([]byte, error) {
 		}
 		return b.diff, nil
 	case "show":
+		if ids := slices.DeleteFunc(slices.Clone(args[1:]), func(a string) bool { return strings.HasPrefix(a, "-") }); len(ids) > 1 {
+			// Several ids, as bd: the ones that exist, an error if none does.
+			out := []map[string]any{}
+			for _, id := range ids {
+				if alt, ok := b.aliases[id]; ok {
+					id = alt
+				}
+				if n, ok := b.beads[id]; ok {
+					out = append(out, b.issue(id, n))
+				}
+			}
+			if len(out) == 0 {
+				return nil, errors.New("no issues found matching the provided IDs")
+			}
+			return json.Marshal(out)
+		}
 		n, ok := b.beads[args[1]]
 		if !ok {
 			return nil, fmt.Errorf("no bead %s", args[1])
@@ -177,8 +216,14 @@ func (b *fakeBD) Run(_ context.Context, args ...string) ([]byte, error) {
 		return nil, nil
 	case "update":
 		n := b.beads[args[1]]
+		if k := slices.Index(args, "--if-status"); k > 0 && n.Status != args[k+1] {
+			// As bd: a mismatch writes nothing and exits 13.
+			return nil, fmt.Errorf("status mismatch: %s has status %q, expected %q", args[1], n.Status, args[k+1])
+		}
 		for i := 2; i < len(args); i++ {
 			switch args[i] {
+			case "--if-status":
+				i++
 			case "--metadata":
 				raw, err := os.ReadFile(strings.TrimPrefix(args[i+1], "@"))
 				if err != nil {
@@ -230,7 +275,17 @@ func (b *fakeBD) Run(_ context.Context, args ...string) ([]byte, error) {
 	case "list":
 		if slices.Contains(args, "--limit") {
 			out := []map[string]any{}
+			label := ""
+			if k := slices.Index(args, "--label"); k > 0 {
+				label = args[k+1]
+			}
 			for id, n := range b.beads {
+				if label != "" { // with --all, as gc lists them: any status
+					if slices.Contains(n.Labels, label) {
+						out = append(out, b.issue(id, n))
+					}
+					continue
+				}
 				if n.Status == "in_progress" {
 					out = append(out, b.issue(id, n))
 				}
@@ -240,6 +295,10 @@ func (b *fakeBD) Run(_ context.Context, args ...string) ([]byte, error) {
 		return []byte(`[]`), nil
 	case "close":
 		b.beads[args[1]].Status = "closed"
+		b.beads[args[1]].CloseReason = ""
+		if k := slices.Index(args, "--reason"); k > 0 {
+			b.beads[args[1]].CloseReason = args[k+1]
+		}
 		return nil, nil
 	}
 	return nil, fmt.Errorf("fakeBD: unhandled %v", args)
@@ -248,6 +307,9 @@ func (b *fakeBD) Run(_ context.Context, args ...string) ([]byte, error) {
 func (b *fakeBD) issue(id string, n *bead) map[string]any {
 	out := map[string]any{"id": id, "status": n.Status, "assignee": n.Assignee, "labels": n.Labels, "comment_count": len(n.Comments),
 		"created_at": "2026-10-01T00:00:00Z", "updated_at": n.Updated.Format(time.RFC3339)}
+	if n.Parent != "" {
+		out["parent"] = n.Parent
+	}
 	if n.Metadata != nil {
 		out["metadata"] = n.Metadata
 	}
@@ -262,6 +324,15 @@ func (b *fakeBD) issue(id string, n *bead) map[string]any {
 	}
 	if n.Heartbeat != nil {
 		out["heartbeat_at"] = n.Heartbeat.Format(time.RFC3339)
+	}
+	if n.Title != "" {
+		out["title"] = n.Title
+	}
+	if n.Started != nil {
+		out["started_at"] = n.Started.Format(time.RFC3339)
+	}
+	if n.CloseReason != "" {
+		out["close_reason"] = n.CloseReason
 	}
 	return out
 }
@@ -315,8 +386,14 @@ func openStore(t *testing.T, dir, run string) *runstate.Store {
 type flakyGit struct {
 	lock.Exec
 	offline    bool
+	lsRemote   bool   // ls-remote fails, though the fetch works
+	authFail   bool   // remote calls fail as a refused credential (git_auth)
+	forge      string // remote calls fail as an HTTP 403 whose remote: line names this reason
 	beforePush func()
 	afterSeen  func() // runs once, after the first read of refs/bops/seen
+	seenFail   bool   // every read of refs/bops/seen fails
+	failReads  int    // the next this many ls-remote reads fail as offline
+	fetchLock  int    // the next this many fetches fail as a locked local ref
 }
 
 func (g *flakyGit) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
@@ -325,8 +402,25 @@ func (g *flakyGit) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
 		g.beforePush = nil
 		hook()
 	}
-	if g.offline && (c.Args[0] == "push" || c.Args[0] == "ls-remote" || c.Args[0] == "fetch") {
+	if c.Args[0] == "fetch" && g.fetchLock > 0 {
+		g.fetchLock--
+		return lock.Output{Stderr: "error: cannot lock ref 'refs/bops/seen/x-1': is at 0 but expected 1"}, errors.New("exit status 1")
+	}
+	if c.Args[0] == "ls-remote" && g.failReads > 0 {
+		g.failReads--
 		return lock.Output{Stderr: "fatal: unable to access remote"}, errors.New("exit status 128")
+	}
+	if g.offline && (c.Args[0] == "push" || c.Args[0] == "ls-remote" || c.Args[0] == "fetch") || g.lsRemote && c.Args[0] == "ls-remote" {
+		return lock.Output{Stderr: "fatal: unable to access remote"}, errors.New("exit status 128")
+	}
+	if g.authFail && (c.Args[0] == "push" || c.Args[0] == "ls-remote" || c.Args[0] == "fetch") {
+		return lock.Output{Stderr: "fatal: unable to access 'https://example.invalid/r.git/': The requested URL returned error: 403"}, errors.New("exit status 128")
+	}
+	if g.forge != "" && (c.Args[0] == "push" || c.Args[0] == "ls-remote" || c.Args[0] == "fetch") {
+		return lock.Output{Stderr: "remote: " + g.forge + "\nfatal: unable to access 'https://example.invalid/r.git/': The requested URL returned error: 403"}, errors.New("exit status 128")
+	}
+	if g.seenFail && c.Args[0] == "for-each-ref" && strings.Contains(strings.Join(c.Args, " "), "refs/bops/seen") {
+		return lock.Output{Stderr: "fatal: bad object"}, errors.New("exit status 128")
 	}
 	out, err := g.Exec.Run(ctx, c)
 	if c.Args[0] == "for-each-ref" && g.afterSeen != nil && strings.Contains(strings.Join(c.Args, " "), "refs/bops/seen") {
@@ -360,7 +454,8 @@ func rigAt(t *testing.T, dir, run string, bd *fakeBD) *rig {
 	s := openStore(t, dir, run)
 	g := &flakyGit{Exec: lock.Exec{Dir: dir}}
 	env := &intent.Env{BD: bd, Run: s.Run(), Store: s, Sleep: func(time.Duration) {},
-		Lock: &lock.Lock{Git: g, Journal: s, Run: run, Actor: "tester", Machine: s.Run().Machine}}
+		ClaimSeed: func() uint64 { return 0 }, // claim --next walks next's order
+		Lock:      &lock.Lock{Git: g, Journal: s, Run: run, Actor: "tester", Machine: s.Run().Machine}}
 	return &rig{env: env, bd: bd, store: s, git: g, dir: dir}
 }
 
@@ -561,6 +656,35 @@ func TestPreconditionsRefuseBeforeAnyRef(t *testing.T) {
 	}
 	if out, _ := intent.Claim(bg, a.env, "assigned", false); !strings.Contains(out.Reason, "claim --force") {
 		t.Errorf("reason should name the recovery: %q", out.Reason)
+	}
+}
+
+// A claim's refusal names the ledger assignee or ref holder, which anyone
+// with write access sets, in a form no shell acts on.
+func TestClaimRefusalsEscapeShellHolder(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1").Assignee = "a;$(id)"
+	n := bd.add("x-2")
+	n.Assignee, n.Labels, n.Updated = "b|c", []string{"run:OLD"}, time.Now()
+	bd.add("x-3")
+	a := client(t, remote, "A", bd)
+	other := &lock.Lock{Git: a.git, Journal: newMemJournal(), Run: "R;x", Actor: "d`id`"}
+	if _, err := other.Acquire(bg, "x-3"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id    string
+		force bool
+		want  string
+	}{
+		{"x-1", false, `assigned to invalid-actor:a\x3b\x24\x28id\x29;`},
+		{"x-2", true, `assigned to invalid-actor:b\x7cc with recent activity`},
+		{"x-3", true, `held by invalid-actor:d\x60id\x60 and not stale`},
+	} {
+		out, err := intent.Claim(bg, a.env, tc.id, tc.force)
+		if err != nil || out.Outcome != intent.OutcomeRefused || !strings.Contains(out.Reason, tc.want) || strings.ContainsAny(out.Reason, "$`|") {
+			t.Errorf("%s: reason %q, want %s (%v) %+v", tc.id, out.Reason, tc.want, err, out)
+		}
 	}
 }
 
@@ -878,8 +1002,8 @@ func TestAFailedCommitIsReportedAndNothingIsPushed(t *testing.T) {
 	if err == nil || out.Pushed || !strings.Contains(err.Error(), "commit") || !strings.Contains(err.Error(), "failed to open database") {
 		t.Errorf("a failed commit must be reported: %+v, %v", out, err)
 	}
-	if bd.count("dolt push") != 0 || bd.count("dolt commit") != 5 {
-		t.Errorf("pushes=%d commits=%d, want 0 and 5", bd.count("dolt push"), bd.count("dolt commit"))
+	if bd.count("dolt push") != 0 || bd.count("dolt commit") != 5 || bd.count("dolt pull") != 1 {
+		t.Errorf("pushes=%d commits=%d pulls=%d, want 0, 5 and 1 (sync's own)", bd.count("dolt push"), bd.count("dolt commit"), bd.count("dolt pull"))
 	}
 
 	// One failed commit costs one try; the next try commits and pushes.
@@ -900,23 +1024,39 @@ func TestAFailedCommitIsReportedAndNothingIsPushed(t *testing.T) {
 	}
 	committedBeforeEachPush(t, bd)
 
-	// A commit failure stays in the error even when the later tries fail at
-	// their pull, as a pull over the same dirty working set would.
+	// A failed commit pushed nothing, so the retry commits again without a
+	// pull, which a dirty working set could refuse.
 	bd.calls = nil
+	failed = false
 	bd.fail = func(args []string) error {
 		switch strings.Join(args, " ") {
 		case "dolt commit":
-			return errors.New("bd dolt commit: exit status 1: commit refused")
+			if !failed {
+				failed = true
+				return errors.New("bd dolt commit: exit status 1: commit refused")
+			}
 		case "dolt pull":
-			if bd.count("dolt commit") > 0 {
+			if failed {
 				return errors.New("bd dolt pull: exit status 1: uncommitted changes")
 			}
 		}
 		return nil
 	}
-	_, err = intent.Sync(bg, a.env, false)
-	if err == nil || !strings.Contains(err.Error(), "commit refused") || !strings.Contains(err.Error(), "uncommitted changes") {
-		t.Errorf("want both the pull's and the commit's error: %v", err)
+	if out, err := intent.Sync(bg, a.env, false); err != nil || !out.Pushed {
+		t.Errorf("the commit must be retried without a pull: %+v, %v", out, err)
+	}
+	if bd.count("dolt pull") != 1 || bd.count("dolt commit") != 2 || bd.count("dolt push") != 1 {
+		t.Errorf("pulls=%d commits=%d pushes=%d, want 1 (sync's own), 2 and 1", bd.count("dolt pull"), bd.count("dolt commit"), bd.count("dolt push"))
+	}
+
+	// A rejected push still pulls before the next try's commit.
+	bd.calls = nil
+	rejectPushes(bd, 1)
+	if out, err := intent.Sync(bg, a.env, false); err != nil || !out.Pushed {
+		t.Errorf("%+v, %v", out, err)
+	}
+	if bd.count("dolt pull") != 2 || bd.count("dolt push") != 2 {
+		t.Errorf("pulls=%d pushes=%d, want 2 each", bd.count("dolt pull"), bd.count("dolt push"))
 	}
 
 	// A commit that failed once and then went through is not blamed for a
@@ -966,6 +1106,180 @@ func TestPushTriesStopWhenAPullFailsAfterTheDeadline(t *testing.T) {
 	}
 	if n := bd.count("dolt pull"); n != 2 { // sync's own, then one retry's
 		t.Errorf("pulls = %d, want 2", n)
+	}
+}
+
+// A retry after a pull that failed without a merge conflict commits before
+// it pulls again, so a bd whose pull refuses a dirty working set (bd 1.3.4's
+// commits it itself) still reaches its push.
+func TestARetryAfterAFailedPullCommitsBeforeItPulls(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	bd.calls = nil
+	// Another process writes after this try's commit, and its push is
+	// rejected; this bd's pull then refuses until a commit clears the rows.
+	dirty, rejected := false, false
+	bd.fail = func(args []string) error {
+		switch strings.Join(args, " ") {
+		case "dolt push":
+			if !rejected {
+				rejected, dirty = true, true
+				return errors.New("non-fast-forward")
+			}
+		case "dolt pull":
+			if dirty {
+				return errors.New("bd dolt pull: exit status 1: cannot merge with uncommitted changes")
+			}
+		case "dolt commit":
+			dirty = false
+		}
+		return nil
+	}
+	if out, err := intent.Sync(bg, a.env, false); err != nil || !out.Pushed {
+		t.Fatalf("the retry must commit and then pull: %+v, %v", out, err)
+	}
+	pulls := 0
+	for i, c := range bd.calls {
+		if strings.Join(c, " ") != "dolt pull" {
+			continue
+		}
+		if pulls++; pulls < 3 { // sync's own, then the retry's that failed
+			continue
+		}
+		if strings.Join(bd.calls[i-1], " ") != "dolt commit" {
+			t.Errorf("pull %d (call %d) after a failed pull not preceded by bd dolt commit: %v", pulls, i, bd.calls[max(0, i-3):i+1])
+		}
+	}
+	if pulls != 3 || bd.count("dolt push") != 2 {
+		t.Errorf("pulls=%d pushes=%d, want 3 and 2: %v", pulls, bd.count("dolt push"), bd.calls)
+	}
+	committedBeforeEachPush(t, bd)
+
+	// A clean working set's commit ("Nothing to commit.", exit 0) costs
+	// nothing: a pull that fails for another reason is just retried.
+	bd.calls = nil
+	n := 0
+	bd.fail = func(args []string) error {
+		switch strings.Join(args, " ") {
+		case "dolt push":
+			if bd.count("dolt push") == 1 {
+				return errors.New("non-fast-forward")
+			}
+		case "dolt pull":
+			if n++; n == 2 { // the first retry's pull
+				return errors.New("bd dolt pull: exit status 1: remote unreachable")
+			}
+		}
+		return nil
+	}
+	if out, err := intent.Sync(bg, a.env, false); err != nil || !out.Pushed {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	want := "dolt pull|dolt commit|dolt push|dolt pull|dolt commit|dolt pull|dolt commit|dolt push"
+	var got []string
+	for _, c := range bd.calls {
+		if c[0] == "dolt" && (c[1] == "pull" || c[1] == "commit" || c[1] == "push") {
+			got = append(got, strings.Join(c, " "))
+		}
+	}
+	if strings.Join(got, "|") != want {
+		t.Errorf("calls = %q, want %q", got, want)
+	}
+
+	// A commit before the pull that fails is that try's error, and the next
+	// try commits before its pull again; a failed pull is not blamed later.
+	bd.calls = nil
+	n = 0
+	bd.fail = func(args []string) error {
+		switch strings.Join(args, " ") {
+		case "dolt push":
+			if bd.count("dolt push") == 1 {
+				return errors.New("non-fast-forward")
+			}
+		case "dolt pull":
+			if n++; n == 2 {
+				return errors.New("bd dolt pull: exit status 1: remote unreachable")
+			}
+		case "dolt commit":
+			if bd.count("dolt commit") == 2 {
+				return errors.New("bd dolt commit: exit status 1: commit refused")
+			}
+		}
+		return nil
+	}
+	if out, err := intent.Sync(bg, a.env, false); err != nil || !out.Pushed {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	got = nil
+	for _, c := range bd.calls {
+		if c[0] == "dolt" && (c[1] == "pull" || c[1] == "commit" || c[1] == "push") {
+			got = append(got, strings.Join(c, " "))
+		}
+	}
+	want = "dolt pull|dolt commit|dolt push|dolt pull|dolt commit|dolt commit|dolt pull|dolt commit|dolt push"
+	if strings.Join(got, "|") != want {
+		t.Errorf("calls = %q, want %q", got, want)
+	}
+
+	// Every try fails its commit before the pull: the error says so.
+	bd.calls = nil
+	n = 0
+	bd.fail = func(args []string) error {
+		switch strings.Join(args, " ") {
+		case "dolt push":
+			return errors.New("non-fast-forward")
+		case "dolt pull":
+			if n++; n == 2 {
+				return errors.New("bd dolt pull: exit status 1: remote unreachable")
+			}
+		case "dolt commit":
+			if bd.count("dolt commit") > 1 {
+				return errors.New("bd dolt commit: exit status 1: commit refused")
+			}
+		}
+		return nil
+	}
+	_, err := intent.Sync(bg, a.env, false)
+	if err == nil || !strings.Contains(err.Error(), "before pulling") || !strings.Contains(err.Error(), "commit refused") ||
+		!strings.Contains(err.Error(), "remote unreachable") {
+		t.Errorf("want the pre-pull commit's error and the pull failure before it: %v", err)
+	}
+}
+
+// A commit before a pull that fails once the command's context is done ends
+// the push tries there, without another pull.
+func TestACommitBeforeAPullStopsAfterTheDeadline(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	bd.calls = nil
+	n := 0
+	bd.fail = func(args []string) error {
+		switch strings.Join(args, " ") {
+		case "dolt push":
+			return errors.New("non-fast-forward")
+		case "dolt pull":
+			if n++; n == 2 { // the first retry's pull
+				return errors.New("bd dolt pull: exit status 1: remote unreachable")
+			}
+		case "dolt commit":
+			if bd.count("dolt commit") == 2 {
+				cancel()
+				return context.Canceled
+			}
+		}
+		return nil
+	}
+	if _, err := intent.Sync(ctx, a.env, false); err == nil {
+		t.Fatal("want an error")
+	}
+	if bd.count("dolt pull") != 2 || bd.count("dolt commit") != 2 { // sync's own pull, then one retry's
+		t.Errorf("pulls=%d commits=%d, want 2 each: %v", bd.count("dolt pull"), bd.count("dolt commit"), bd.calls)
 	}
 }
 
@@ -1044,8 +1358,100 @@ func TestOfflineClaimIsUnreachableWithNoLedgerWrite(t *testing.T) {
 	if lock.CodeOf(err) != lock.CodeUnreachable || out.Outcome != intent.OutcomeUnreachable || out.Retry == "" || out.SideEffects == "" {
 		t.Fatalf("%+v, %v", out, err)
 	}
+	if out.RetryAfter != 0 || strings.Contains(out.Retry, "retry_after") {
+		t.Errorf("a remote that named no wait gets the fixed retry: %+v", out)
+	}
 	if bd.wrote("x-1") {
 		t.Errorf("no ledger write expected: %v", bd.calls)
+	}
+}
+
+// A named rate limit's retry advice differs from a plain unreachable's: it
+// carries the forge's wait in retry_after and points retry at it, where an
+// unreachable remote that named none keeps the fixed 30 seconds.
+func TestClaimRateLimitRetryAdviceDiffersFromPlainUnreachable(t *testing.T) {
+	claim := func(setup func(*flakyGit)) *intent.ClaimOut {
+		remote, bd := bareRemote(t), newBD()
+		bd.add("x-1")
+		a := client(t, remote, "A", bd)
+		setup(a.git)
+		out, err := intent.Claim(bg, a.env, "x-1", false)
+		if lock.CodeOf(err) != lock.CodeUnreachable || out == nil || out.Outcome != intent.OutcomeUnreachable {
+			t.Fatalf("%+v, %v", out, err)
+		}
+		return out
+	}
+	plain := claim(func(g *flakyGit) { g.offline = true })
+	limited := claim(func(g *flakyGit) {
+		g.forge = "You have exceeded a secondary rate limit. Please wait a few minutes before you try again."
+	})
+	if plain.RetryAfter != 0 || limited.RetryAfter != 60 || plain.Retry == limited.Retry {
+		t.Fatalf("plain %+v\nrate-limited %+v", plain, limited)
+	}
+	// Agents read the JSON key, which is omitted when the remote named no wait.
+	for _, tc := range []struct {
+		out  *intent.ClaimOut
+		want any
+	}{{limited, float64(60)}, {plain, nil}} {
+		b, err := json.Marshal(tc.out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(b, &m); err != nil || m["retry_after"] != tc.want {
+			t.Errorf("retry_after in %s, want %v", b, tc.want)
+		}
+	}
+}
+
+// A forge refusing for a reason that lasts until a person acts (an archived
+// or disabled repository, an IP allow list) gives no retry advice and a code
+// to stop on; a rate limit or maintenance window is still retried, and a rate
+// limit names the wait (retry_after) its retry advice points to.
+func TestClaimForgeRefusalRetriesOnlyWhatPasses(t *testing.T) {
+	for _, tc := range []struct {
+		reason, code, outcome string
+		retry                 bool
+		retryAfter            int
+	}{
+		{"This repository was archived so it is read-only.", lock.CodeForgeRefused, intent.OutcomeError, false, 0},
+		{"Repository 'o/r' is disabled. Please ask the owner to check their account.", lock.CodeForgeRefused, intent.OutcomeError, false, 0},
+		{"The repository owner has an IP allow list enabled, and 203.0.113.7 is not permitted to access this repository.", lock.CodeForgeRefused, intent.OutcomeError, false, 0},
+		{"You have exceeded a secondary rate limit. Please wait a few minutes before you try again.", lock.CodeUnreachable, intent.OutcomeUnreachable, true, 60},
+		{"API rate limit exceeded for 203.0.113.7.", lock.CodeUnreachable, intent.OutcomeUnreachable, true, 60},
+		{"Git push is not allowed because this GitLab instance is currently in (read-only) maintenance mode.", lock.CodeUnreachable, intent.OutcomeUnreachable, true, 0},
+		{"The repository is temporarily read-only. Please try again later.", lock.CodeUnreachable, intent.OutcomeUnreachable, true, 0},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			a.git.forge = tc.reason
+			out, err := intent.Claim(bg, a.env, "x-1", false)
+			if lock.CodeOf(err) != tc.code || out.Outcome != tc.outcome || (out.Retry != "") != tc.retry || out.SideEffects == "" {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			if out.RetryAfter != tc.retryAfter || strings.Contains(out.Retry, "retry_after") != (tc.retryAfter > 0) {
+				t.Errorf("retry_after %d, retry %q; want retry_after %d", out.RetryAfter, out.Retry, tc.retryAfter)
+			}
+			if bd.wrote("x-1") {
+				t.Errorf("no ledger write expected: %v", bd.calls)
+			}
+		})
+	}
+}
+
+// A release that meets a lasting forge refusal answers error, not
+// unreachable, so nothing retries it.
+func TestReleaseForgeRefusalIsAnError(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	a.git.forge = "This repository was archived so it is read-only."
+	out, err := intent.Release(bg, a.env, "x-1", "scope")
+	if lock.CodeOf(err) != lock.CodeForgeRefused || out == nil || out.Outcome != intent.OutcomeError {
+		t.Fatalf("%+v, %v", out, err)
 	}
 }
 
@@ -1561,7 +1967,7 @@ func TestDeleteAlreadyDoneIsNotALostClaim(t *testing.T) {
 	a := client(t, remote, "A", bd)
 	mustClaim(t, a, "x-1")
 	sha := liveSHA(t, a, "x-1")
-	if err := a.store.IntendDelete("x-1"); err != nil {
+	if err := a.store.IntendDelete("x-1", sha); err != nil {
 		t.Fatal(err)
 	}
 	other := &lock.Lock{Git: a.git, Journal: newMemJournal(), Run: "A", Actor: "tester"}
@@ -1586,6 +1992,9 @@ func TestSyncReportsADisplacedHold(t *testing.T) {
 	out, err := intent.Sync(bg, a.env, false)
 	if err != nil || strings.Join(out.LostClaims, ",") != "x-1" {
 		t.Fatalf("%+v, %v", out, err)
+	}
+	if d := out.LostClaimsDetail; len(d) != 1 || d[0].ID != "x-1" || d[0].Holder == nil || d[0].Holder.Run != "B" {
+		t.Errorf("lost_claims_detail = %+v", d)
 	}
 	if bdA.count("heartbeat") != 0 {
 		t.Errorf("no heartbeat for a lost claim: %v", bdA.calls)
@@ -1782,9 +2191,15 @@ func (j *memJournal) Confirm(id, sha string) error {
 	j.entries[id] = runstate.Entry{SHA: sha, Phase: runstate.PhaseHeld}
 	return nil
 }
-func (j *memJournal) Abandon(id string) error      { delete(j.entries, id); return nil }
-func (j *memJournal) IntendDelete(id string) error { return nil }
-func (j *memJournal) Drop(id string) error         { delete(j.entries, id); return nil }
+func (j *memJournal) Abandon(id string) error           { delete(j.entries, id); return nil }
+func (j *memJournal) IntendDelete(id, sha string) error { return nil }
+func (j *memJournal) Drop(id string) error              { delete(j.entries, id); return nil }
+func (j *memJournal) DropAt(id, sha string) error {
+	if e, ok := j.entries[id]; ok && (sha == "" || e.At(sha)) {
+		delete(j.entries, id)
+	}
+	return nil
+}
 
 // ------------------------------------------- force, resume, note, land, sweep
 
@@ -1917,6 +2332,82 @@ func TestForceOnALedgerClaimWithNoRef(t *testing.T) {
 	mustForce(t, b, "x-1")
 	if n.Assignee != "tester" || liveSHA(t, b, "x-1") == "" {
 		t.Errorf("ledger = %+v", n)
+	}
+}
+
+// A plain claim --force of a ledger-only claim with several run: labels
+// records the run stale and reap report it by (its newest bops run, else
+// the largest shell-safe label) as takeover=, in either label order.
+func TestForceOnALedgerClaimNamesItsReportedRunInEitherOrder(t *testing.T) {
+	const ulid = "01M8G1K10KYXH1EB0J8MTVJ295"
+	for _, tc := range []struct {
+		labels []string
+		run    string
+	}{
+		{[]string{"run:zzz", "run:" + ulid}, ulid},
+		{[]string{"run:" + ulid, "run:zzz"}, ulid},
+		{[]string{"run:", "run:" + ulid}, ulid},
+		{[]string{"run:abc", "run:zzz"}, "zzz"},
+		{[]string{"run:zzz", "run:abc"}, "zzz"},
+		{[]string{"run:01M8A00000000000000000000Z", "run:" + ulid}, ulid},
+		{[]string{"run:" + ulid, "run:01M8A00000000000000000000Z"}, ulid},
+	} {
+		_, b, _, bd := pair(t, "x-1")
+		n := bd.beads["x-1"]
+		n.Assignee, n.Status, n.Labels = "raw-user", "in_progress", slices.Clone(tc.labels)
+		n.Updated = time.Now().UTC().Add(-3 * time.Hour)
+		if p := mustForce(t, b, "x-1").Previous; p == nil || p.Run != tc.run {
+			t.Errorf("%q: previous = %+v, want run %s", tc.labels, p, tc.run)
+		}
+		if all := strings.Join(n.Comments, "\n"); !strings.Contains(all, "takeover="+tc.run+"\n") && !strings.HasSuffix(all, "takeover="+tc.run) {
+			t.Errorf("%q: takeover does not name run %s: %v", tc.labels, tc.run, n.Comments)
+		}
+	}
+}
+
+// A run: label that is not shell-safe is written escaped in takeover=, so
+// it cannot add a field such as machine= to the takeover's bops:claimed line.
+func TestForceWritesAnUnsafeTakeoverRunEscaped(t *testing.T) {
+	_, b, _, bd := pair(t, "x-1")
+	n := bd.beads["x-1"]
+	n.Assignee, n.Status, n.Labels = "raw-user", "in_progress", []string{"run:x machine=far"}
+	n.Updated = time.Now().UTC().Add(-3 * time.Hour)
+	mustForce(t, b, "x-1")
+	for _, c := range n.Comments {
+		first := strings.SplitN(c, "\n", 2)[0]
+		if !strings.HasPrefix(first, "bops:claimed ") {
+			continue
+		}
+		if strings.Count(first, "machine=") != 1 || !strings.Contains(first, "takeover=invalid-run:") {
+			t.Errorf("claimed line = %q", first)
+		}
+		return
+	}
+	t.Errorf("no bops:claimed comment: %v", n.Comments)
+}
+
+// A plain claim refused for a ledger-only claim names the run stale and
+// reap report it by, in either label order, escaped when it is not
+// shell-safe.
+func TestClaimRefusalNamesTheReportedRunInEitherOrder(t *testing.T) {
+	const ulid = "01M8G1K10KYXH1EB0J8MTVJ295"
+	for _, tc := range []struct {
+		labels []string
+		run    string
+	}{
+		{[]string{"run:zzz", "run:" + ulid}, ulid},
+		{[]string{"run:" + ulid, "run:zzz"}, ulid},
+		{[]string{"run:abc", "run:zzz"}, "zzz"},
+		{[]string{"run:zzz", "run:abc"}, "zzz"},
+		{[]string{"run:x machine=far"}, "invalid-run:"},
+	} {
+		_, b, _, bd := pair(t, "x-1")
+		n := bd.beads["x-1"]
+		n.Status, n.Labels = "in_progress", slices.Clone(tc.labels)
+		out, err := intent.Claim(bg, b.env, "x-1", false)
+		if err != nil || out.Outcome != intent.OutcomeRefused || !strings.Contains(out.Reason, "carries run:"+tc.run) || strings.Contains(out.Reason, " machine=") {
+			t.Errorf("%q: %v, %+v", tc.labels, err, out)
+		}
 	}
 }
 
@@ -2224,6 +2715,17 @@ func TestLandDecidesOnTheRef(t *testing.T) {
 		a.git.offline = true
 		out, err := intent.Land(bg, a.env, "x-1", intent.LandOpts{Ref: prRef, SHA: prSHA})
 		if lock.CodeOf(err) != lock.CodeUnreachable || out.Outcome != intent.OutcomeUnreachable || n.Metadata != nil {
+			t.Fatalf("%+v, %v", out, err)
+		}
+	})
+	t.Run("forge refused", func(t *testing.T) {
+		remote, bd := bareRemote(t), newBD()
+		n := bd.add("x-1")
+		a := client(t, remote, "A", bd)
+		mustClaim(t, a, "x-1")
+		a.git.forge = "Repository 'o/r' is disabled. Please ask the owner to check their account."
+		out, err := intent.Land(bg, a.env, "x-1", intent.LandOpts{Ref: prRef, SHA: prSHA})
+		if lock.CodeOf(err) != lock.CodeForgeRefused || out.Outcome != intent.OutcomeError || n.Metadata != nil {
 			t.Fatalf("%+v, %v", out, err)
 		}
 	})
@@ -2791,14 +3293,97 @@ func TestSessionStartReportsDeferredHolds(t *testing.T) {
 	}
 }
 
-// A landing whose hold has a write in flight is not swept.
+// A landing whose hold is not at the landing's sha (here a claim push in
+// flight, whose entry has no sha yet, which nothing settles before sweep) is
+// not swept.
 func TestSweepLeavesABeadWithAnIntentInFlight(t *testing.T) {
 	a, bd := landed(t)
 	sha := liveSHA(t, a, "x-1")
-	writeEntry(t, a.dir, "A", "x-1", runstate.Entry{Phase: runstate.PhaseHeld, SHA: sha, Intended: "2222222222222222222222222222222222222222"})
+	writeEntry(t, a.dir, "A", "x-1", runstate.Entry{Phase: runstate.PhasePushing, Intended: "2222222222222222222222222222222222222222"})
 	out, err := intent.Sweep(bg, rigAt(t, a.dir, "A", bd).env, mergedForge{}, false)
 	if err != nil || strings.Join(out.Pending, ",") != "x-1" || liveSHA(t, a, "x-1") != sha || bd.beads["x-1"].Status == "closed" {
 		t.Fatalf("%+v, %v", out, err)
+	}
+	// A write that is neither the hold's landing nor the landing itself is
+	// another claim of the bead: hold_changed, with no write_in_flight warning.
+	if len(out.Warnings) != 0 || len(eventsAt(t, "hold_changed")) != 1 || len(eventsAt(t, "write_in_flight")) != 0 {
+		t.Errorf("want hold_changed and no warning: %+v", out)
+	}
+}
+
+// With no landing ref left, a bead still labelled bops:landing whose hold has
+// a write in flight is left as before: the write is not the landing's, so it
+// is hold_changed, never write_in_flight, and never closed.
+func TestSweepLeavesALabelledLandingWithNoRefWhoseHoldHasAWriteInFlight(t *testing.T) {
+	a, bd := landed(t)
+	sha := liveSHA(t, a, "x-1")
+	if res, err := a.env.Lock.Delete(bg, "x-1", sha); err != nil || res.Outcome != lock.Gone {
+		t.Fatal(res, err)
+	}
+	if !slices.Contains(bd.beads["x-1"].Labels, "bops:landing") {
+		t.Fatalf("want the landing label: %v", bd.beads["x-1"].Labels)
+	}
+	writeEntry(t, a.dir, "A", "x-1", runstate.Entry{Phase: runstate.PhasePushing, Intended: "2222222222222222222222222222222222222222"})
+	out, err := intent.Sweep(bg, rigAt(t, a.dir, "A", bd).env, mergedForge{}, false)
+	if err != nil || strings.Join(out.Pending, ",") != "x-1" || len(out.Warnings) != 0 || bd.beads["x-1"].Status == "closed" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if len(eventsAt(t, "hold_changed")) != 1 || len(eventsAt(t, "write_in_flight")) != 0 {
+		t.Errorf("want hold_changed only: %+v", allEvents(t))
+	}
+}
+
+// A landing whose hold is at the landing's sha but has a write in flight (a
+// refresh killed as it pushed) is not swept while that write is unsettled:
+// here the read that would settle it fails, though the remote is back by the
+// time sweep would delete the ref, so only the hold's Intended stops it. The
+// refresh's commit is a held claim in this clone, or no longer here. So is
+// one whose hold is still at its claim and whose write in flight is the
+// landing itself (its push landed and its reply was lost). Sweep warns,
+// naming the write, and logs write_in_flight, not hold_changed.
+func TestSweepLeavesALandingWhoseWriteInFlightCouldNotBeSettled(t *testing.T) {
+	for _, tc := range []string{"commit here", "commit gone", "landing in flight"} {
+		t.Run(tc, func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			mustClaim(t, a, "x-1")
+			claim := liveSHA(t, a, "x-1") // a held claim commit of this clone
+			landAndFinish(t, a, "x-1")
+			sha := liveSHA(t, a, "x-1")
+			hold, intended := sha, claim
+			switch tc {
+			case "commit gone":
+				intended = "2222222222222222222222222222222222222222"
+			case "landing in flight":
+				hold, intended = claim, sha
+			}
+			writeEntry(t, a.dir, "A", "x-1", runstate.Entry{Phase: runstate.PhaseHeld, SHA: hold, Intended: intended})
+			r := rigAt(t, a.dir, "A", bd)
+			r.git.afterSeen = func() { r.git.offline = true }   // the settling read fails
+			r.git.beforePush = func() { r.git.offline = false } // a ref delete would land
+			out, err := intent.Sweep(bg, r.env, mergedForge{}, false)
+			// One warning, from the hold check, not a failed finishRelease: it
+			// names the unsettled write and what settles it.
+			if err != nil || strings.Join(out.Pending, ",") != "x-1" || len(out.Closed) != 0 || len(out.Warnings) != 1 || bd.beads["x-1"].Status == "closed" {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			if w := out.Warnings[0]; !strings.HasPrefix(w, "x-1: its hold has a write in flight (to "+intended+")") || !strings.Contains(w, "bops sync settles it once the remote is reachable, and a later sweep then closes the landing") {
+				t.Errorf("warning = %q", w)
+			}
+			if evs := eventsAt(t, "write_in_flight"); len(evs) != 1 || evs[0].Command != "sweep" || evs[0].Bead != "x-1" || evs[0].Outcome != "deferred" || evs[0].SHA != sha {
+				t.Errorf("write_in_flight events = %+v", evs)
+			}
+			if evs := eventsAt(t, "hold_changed"); len(evs) != 0 {
+				t.Errorf("the hold did not change: %+v", evs)
+			}
+			if liveSHA(t, a, "x-1") != sha {
+				t.Error("the landing ref must stay")
+			}
+			if e, ok := openStore(t, a.dir, "A").Entry("x-1"); !ok || e.SHA != hold || e.Intended != intended {
+				t.Errorf("the hold must be kept as it was: %+v", e)
+			}
+		})
 	}
 }
 
@@ -3410,6 +3995,78 @@ func TestForcedHolderIsFencedByTheLaterGeneration(t *testing.T) {
 	}
 }
 
+// sync names the run that forced a lost claim, with its later generation, in
+// lost_claims_detail beside lost_claims; session-start gives the generation
+// only, leaving the ref's free-text actor and run out of an agent's context.
+func TestSyncNamesTheLaterGenerationOfALostClaim(t *testing.T) {
+	force := func(t *testing.T) *rig {
+		a, b, _, _ := pair(t, "x-1")
+		mustClaim(t, a, "x-1")
+		later(b, 3*time.Hour)
+		mustForce(t, b, "x-1")
+		return a
+	}
+	t.Run("sync", func(t *testing.T) {
+		out, err := intent.Sync(bg, force(t).env, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := out.LostClaimsDetail
+		if !slices.Equal(out.LostClaims, intent.IDList{"x-1"}) || len(d) != 1 || d[0].ID != "x-1" || d[0].Holder == nil ||
+			d[0].Holder.Run != "B" || d[0].Holder.Generation != 2 {
+			t.Errorf("lost_claims = %v, detail = %+v", out.LostClaims, d)
+		}
+	})
+	t.Run("session-start", func(t *testing.T) {
+		out, err := intent.SessionStart(bg, force(t).env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(out.LostClaims, intent.IDList{"x-1"}) || !slices.Equal(out.LostClaimsDetail, []intent.LostGeneration{{ID: "x-1", Generation: 2}}) {
+			t.Errorf("lost_claims = %v, detail = %+v", out.LostClaims, out.LostClaimsDetail)
+		}
+		if b, _ := json.Marshal(out); strings.Contains(string(b), `"run":"B"`) {
+			t.Errorf("session-start names the holder's run: %s", b)
+		}
+	})
+}
+
+// A done release whose ledger push failed keeps its hold release pending;
+// when sync finds its ref taken meanwhile, lost_claims_detail names the run
+// that took it, with that ref's generation.
+func TestSyncNamesTheHolderOfAReleasePendingLostClaim(t *testing.T) {
+	a, b, bdA, _ := pair(t, "x-1")
+	down := donePushFails(t, a, bdA)
+	if _, err := b.env.Lock.Read(bg, "x-1"); err != nil { // B has A's ref commit, so its takeover counts from it
+		t.Fatal(err)
+	}
+	takeOver(t, b, "x-1")
+	*down = false
+	out, err := intent.Sync(bg, a.env, false)
+	if err != nil || !slices.Equal(out.LostClaims, intent.IDList{"x-1"}) {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if d := out.LostClaimsDetail; len(d) != 1 || d[0].ID != "x-1" || d[0].Holder == nil || d[0].Holder.Run != "B" || d[0].Holder.Generation != 2 {
+		t.Errorf("detail = %+v", d)
+	}
+}
+
+// The same, when the ref is gone rather than taken: the lost claim has no
+// holder, not an empty one.
+func TestSyncReleasePendingLostClaimWithRefGoneHasNoHolder(t *testing.T) {
+	a, b, bdA, _ := pair(t, "x-1")
+	down := donePushFails(t, a, bdA)
+	git(t, b.dir, "push", "-q", "--no-verify", "origin", ":refs/bops/claims/x-1")
+	*down = false
+	out, err := intent.Sync(bg, a.env, false)
+	if err != nil || !slices.Equal(out.LostClaims, intent.IDList{"x-1"}) {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if d := out.LostClaimsDetail; len(d) != 1 || d[0].ID != "x-1" || d[0].Holder != nil {
+		t.Errorf("detail = %+v, want x-1 with no holder", d)
+	}
+}
+
 // claim --resume from another machine is a takeover by another run: it writes
 // the next generation, and the run it displaced answers lost naming it.
 func TestResumeWritesTheNextGeneration(t *testing.T) {
@@ -3813,7 +4470,9 @@ func TestSweepFinishesAPendingDoneReleaseFirst(t *testing.T) {
 	}
 }
 
-// A landing ref gone because sweep closed the bead elsewhere is no lost claim.
+// A landing ref gone because the bead was closed elsewhere (by sweep, or by
+// hand and then gc deleted the ref) is no lost claim, and the display still
+// owed is written without bops:landing, as when the ref is there.
 func TestReleaseDonePendingWhoseBeadClosedIsNotALostClaim(t *testing.T) {
 	remote, bd := bareRemote(t), newBD()
 	bd.add("x-1")
@@ -3828,13 +4487,16 @@ func TestReleaseDonePendingWhoseBeadClosedIsNotALostClaim(t *testing.T) {
 	if _, ok := a.store.Entry("x-1"); ok {
 		t.Error("hold kept")
 	}
+	closedReleased(t, bd.beads["x-1"], "A")
 }
 
 // A bead closed by hand while its done release still owed the display, its
-// landing ref still there, gets no display: bops:landing on a closed bead is
-// never taken off, as sweep reads in-progress beads only. sync drops the
-// hold without writing it and leaves the ref, which gc then deletes.
-func TestReleaseDonePendingWhoseBeadWasClosedByHandWritesNoDisplay(t *testing.T) {
+// landing ref still there, gets the display without bops:landing: no
+// assignee, no run label and the bops:released comment, so it no longer
+// reads as claimed. bops:landing on a closed bead would never be taken off,
+// as sweep reads in-progress beads only. sync drops the hold and leaves the
+// ref, which gc then deletes.
+func TestReleaseDonePendingWhoseBeadWasClosedByHandIsCleanedUp(t *testing.T) {
 	remote, bd := bareRemote(t), newBD()
 	bd.add("x-1")
 	a := client(t, remote, "A", bd)
@@ -3850,13 +4512,10 @@ func TestReleaseDonePendingWhoseBeadWasClosedByHandWritesNoDisplay(t *testing.T)
 	if _, ok := a.store.Entry("x-1"); ok {
 		t.Error("hold kept")
 	}
-	for _, c := range bd.calls[before:] {
-		if (c[0] == "update" || c[0] == "comments" || c[0] == "label") && slices.Contains(c, "x-1") {
-			t.Errorf("sync wrote the display of a closed bead: bd %v", c)
-		}
-	}
-	if slices.Contains(n.Labels, "bops:landing") || strings.Contains(strings.Join(n.Comments, "\n"), "bops:released") {
-		t.Errorf("ledger = %+v", n)
+	noLandingAdded(t, bd, before, "x-1")
+	closedReleased(t, n, "A")
+	if strings.Contains(strings.Join(n.Comments, "\n"), "shipped") {
+		t.Errorf("comments = %q; sync has no release text", n.Comments)
 	}
 	if ref, err := a.env.Lock.Read(bg, "x-1"); err != nil || ref == nil || ref.State != lock.StateLanding {
 		t.Fatalf("ref = %+v, %v; the landing ref stays for gc", ref, err)
@@ -3869,20 +4528,23 @@ func TestReleaseDonePendingWhoseBeadWasClosedByHandWritesNoDisplay(t *testing.T)
 }
 
 // The next command on the bead does the same: a repeat of the release writes
-// no display on the closed bead and answers refused, as the run holds it no
-// longer.
-func TestReleaseDoneRepeatOnABeadClosedByHandWritesNoDisplay(t *testing.T) {
+// the display without bops:landing on the closed bead, with its own op and
+// text, so it finds its record and answers replayed.
+func TestReleaseDoneRepeatOnABeadClosedByHandIsReplayed(t *testing.T) {
 	remote, bd := bareRemote(t), newBD()
 	bd.add("x-1")
 	a := client(t, remote, "A", bd)
-	doneDisplayFails(t, a, bd, "")()
+	doneDisplayFails(t, a, bd, "shipped")()
 	bd.beads["x-1"].Status = "closed"
-	out, err := intent.Release(bg, a.env, "x-1", "done")
-	if err != nil || out.Outcome != intent.OutcomeRefused {
+	before := len(bd.calls)
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "done", "shipped")
+	if err != nil || out.Outcome != intent.OutcomeReleased || !out.Replayed || out.SavedTo != "" {
 		t.Fatalf("%+v, %v", out, err)
 	}
-	if n := bd.beads["x-1"]; slices.Contains(n.Labels, "bops:landing") || strings.Contains(strings.Join(n.Comments, "\n"), "bops:released") {
-		t.Errorf("ledger = %+v", n)
+	noLandingAdded(t, bd, before, "x-1")
+	closedReleased(t, bd.beads["x-1"], "A")
+	if c := bd.beads["x-1"].Comments; !strings.HasSuffix(c[len(c)-1], "op="+out.OpID+"\nshipped") {
+		t.Errorf("comment = %q", c[len(c)-1])
 	}
 	if _, ok := a.store.Entry("x-1"); ok {
 		t.Error("hold kept")
@@ -3890,6 +4552,146 @@ func TestReleaseDoneRepeatOnABeadClosedByHandWritesNoDisplay(t *testing.T) {
 	if ref, err := a.env.Lock.Read(bg, "x-1"); err != nil || ref == nil || ref.State != lock.StateLanding {
 		t.Errorf("ref = %+v, %v", ref, err)
 	}
+}
+
+// A done release whose display was half written (the update adding
+// bops:landing landed, the bops:released comment failed), on a bead then
+// closed by hand, has that bops:landing taken off when sync finishes it, as
+// sweep does after its close, and the comment written.
+func TestReleaseDoneHalfWrittenOnABeadClosedByHandLosesTheLanding(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	markLanded(bd.beads["x-1"])
+	failing := true
+	bd.fail = func(args []string) error {
+		if failing && args[0] == "comments" && args[1] == "add" && strings.HasPrefix(args[3], "bops:released") {
+			return errors.New("signal: terminated")
+		}
+		return nil
+	}
+	if out, err := intent.Release(bg, a.env, "x-1", "done"); err != nil || !out.LedgerPending {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	n := bd.beads["x-1"]
+	if !slices.Contains(n.Labels, "bops:landing") {
+		t.Fatalf("labels = %v; want the display half written", n.Labels)
+	}
+	failing = false
+	n.Status = "closed"
+	if out, err := intent.Sync(bg, a.env, false); err != nil || len(out.LostClaims) != 0 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	closedReleased(t, n, "A")
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	landingStays(t, a, "x-1")
+}
+
+// A display on a closed bead whose write fails keeps the hold, its display
+// still owed, so the next sync writes it, once.
+func TestReleaseDonePendingOnAClosedBeadWhoseWriteFailsIsKept(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "")()
+	bd.beads["x-1"].Status = "closed"
+	failing := true
+	bd.fail = func(args []string) error {
+		if failing && args[0] == "comments" && args[1] == "add" {
+			return errors.New("signal: terminated")
+		}
+		return nil
+	}
+	if out, err := intent.Sync(bg, a.env, false); err != nil || len(out.LostClaims) != 0 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if e, ok := a.store.Entry("x-1"); !ok || !e.LedgerPending {
+		t.Fatalf("hold = %+v, %v; want it kept, display owed", e, ok)
+	}
+	failing = false
+	if out, err := intent.Sync(bg, a.env, false); err != nil || len(out.LostClaims) != 0 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	closedReleased(t, bd.beads["x-1"], "A")
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
+
+// A display on a closed bead whose comment lands and whose update fails
+// keeps the hold, the claim still shown; the retry clears the claim and
+// writes the comment again (a release stopped part way may write it twice,
+// as releaseDisplayAs may), and the run's repeat still replays.
+func TestReleaseDonePendingOnAClosedBeadWhoseUpdateFailsIsRetried(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "")()
+	n := bd.beads["x-1"]
+	n.Status = "closed"
+	failing := true
+	bd.fail = func(args []string) error {
+		if failing && args[0] == "update" && slices.Contains(args, "x-1") {
+			return errors.New("bd: database is locked")
+		}
+		return nil
+	}
+	_, _ = intent.Sync(bg, a.env, false)
+	if e, ok := a.store.Entry("x-1"); !ok || !e.LedgerPending {
+		t.Fatalf("hold = %+v, %v; want it kept, display owed", e, ok)
+	}
+	if !slices.Contains(n.Labels, "run:A") {
+		t.Fatalf("labels = %v; want the claim still shown", n.Labels)
+	}
+	failing = false
+	if out, err := intent.Sync(bg, a.env, false); err != nil || len(out.LostClaims) != 0 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if n.Assignee != "" || slices.Contains(n.Labels, "run:A") || slices.Contains(n.Labels, "bops:landing") {
+		t.Errorf("ledger = %+v; want the claim cleared", n)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	out, err := intent.Release(bg, a.env, "x-1", "done")
+	if err != nil || out.Outcome != intent.OutcomeReleased || !out.Replayed {
+		t.Fatalf("repeat: %+v, %v; want it replayed", out, err)
+	}
+}
+
+// A first done release on a closed bead whose display write fails fails and
+// keeps the hold, its claim ref held; its repeat writes the display once.
+func TestReleaseDoneOnAClosedBeadWhoseWriteFailsIsRetried(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	markLanded(bd.beads["x-1"])
+	bd.beads["x-1"].Status = "closed"
+	failing := true
+	bd.fail = func(args []string) error {
+		if failing && args[0] == "comments" && args[1] == "add" {
+			return errors.New("signal: terminated")
+		}
+		return nil
+	}
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "done", "shipped")
+	if err == nil || out.Outcome != intent.OutcomeError || out.SavedTo == "" {
+		t.Fatalf("%+v, %v; want an error, the text saved", out, err)
+	}
+	if _, ok := a.store.Entry("x-1"); !ok {
+		t.Fatal("hold dropped")
+	}
+	failing = false
+	out, err = intent.ReleaseWithText(bg, a.env, "x-1", "done", "shipped")
+	if err != nil || out.Outcome != intent.OutcomeReleased || out.SavedTo != "" || !strings.Contains(out.Detail, "closed") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	closedReleased(t, bd.beads["x-1"], "A")
+	claimRefDeleted(t, a, "x-1")
 }
 
 // A done release whose display was written before the bead was closed by
@@ -3920,8 +4722,8 @@ func TestReleaseDonePushPendingOnABeadClosedByHandIsPushed(t *testing.T) {
 }
 
 // A done release that stopped before marking its hold, on a bead then closed
-// by hand, gets no display either when sync finishes it.
-func TestSyncFinishesAnUnmarkedDoneReleaseOfAClosedBeadWithoutADisplay(t *testing.T) {
+// by hand, gets the display without bops:landing too when sync finishes it.
+func TestSyncFinishesAnUnmarkedDoneReleaseOfAClosedBeadWithoutLanding(t *testing.T) {
 	remote, bd := bareRemote(t), newBD()
 	bd.add("x-1")
 	a := client(t, remote, "A", bd)
@@ -3934,9 +4736,7 @@ func TestSyncFinishesAnUnmarkedDoneReleaseOfAClosedBeadWithoutADisplay(t *testin
 	if out, err := intent.Sync(bg, a.env, false); err != nil || len(out.LostClaims) != 0 {
 		t.Fatalf("%+v, %v", out, err)
 	}
-	if n := bd.beads["x-1"]; slices.Contains(n.Labels, "bops:landing") || strings.Contains(strings.Join(n.Comments, "\n"), "bops:released") {
-		t.Errorf("ledger = %+v", n)
-	}
+	closedReleased(t, bd.beads["x-1"], "A")
 	if _, ok := a.store.Entry("x-1"); ok {
 		t.Error("hold kept")
 	}
@@ -3969,6 +4769,650 @@ func TestSyncFinishesADoneReleaseThatStoppedBeforeMarkingItsHold(t *testing.T) {
 	}
 	if bd.count("heartbeat") != beats {
 		t.Error("sync heartbeat a landing")
+	}
+}
+
+// stopBeforeMarking leaves what a release --reason done killed after its ref
+// went landing and before it marked the hold leaves: a hold not given away,
+// whose live ref is landing at the hold's sha.
+func stopBeforeMarking(t *testing.T, a *rig, bd *fakeBD, id string) {
+	t.Helper()
+	mustClaim(t, a, id)
+	markLanded(bd.beads[id])
+	if res, err := a.env.Lock.Replace(bg, id, liveSHA(t, a, id), lock.StateLanding); err != nil || res.Outcome == lock.Lost {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	if e, ok := a.store.Entry(id); !ok || e.Given() {
+		t.Fatalf("hold = %+v, %v; want one not marked", e, ok)
+	}
+}
+
+// landingStays checks the ref is still the landing the release wrote.
+func landingStays(t *testing.T, a *rig, id string) {
+	t.Helper()
+	if ref, err := a.env.Lock.Read(bg, id); err != nil || ref == nil || ref.State != lock.StateLanding {
+		t.Errorf("ref = %+v, %v; want it still landing", ref, err)
+	}
+}
+
+// landingFoundBy checks the unmarked landing was logged (step ref_check,
+// outcome landing) under cmd, the command that found it, and under no other.
+func landingFoundBy(t *testing.T, cmd string) {
+	t.Helper()
+	var got []string
+	for _, ev := range eventsAt(t, "ref_check") {
+		if ev.Outcome == "landing" {
+			got = append(got, ev.Command)
+		}
+	}
+	if len(got) == 0 || slices.ContainsFunc(got, func(c string) bool { return c != cmd }) {
+		t.Errorf("ref_check landing logged by %q; want %q", got, cmd)
+	}
+}
+
+// note on such a hold finishes the done release rather than refresh the ref,
+// which would turn the landing back into a held claim.
+func TestNoteFinishesADoneReleaseThatStoppedBeforeMarkingItsHold(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	stopBeforeMarking(t, a, bd, "x-1")
+	out, err := intent.Note(bg, a.env, "x-1", "late\n\nNEXT: none")
+	if err != nil || out.Outcome != intent.OutcomeRefused {
+		t.Fatalf("%+v, %v; want refused, as the run holds it no longer", out, err)
+	}
+	landingFoundBy(t, "note")
+	landingStays(t, a, "x-1")
+	doneReleased(t, bd.beads["x-1"], "A")
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	if s, err := intent.Sync(bg, a.env, false); err != nil || len(s.LostClaims) != 0 {
+		t.Errorf("sync = %+v, %v", s, err)
+	}
+}
+
+// One killed after its landing push landed and before it recorded that (the
+// landing still in flight in the journal) is finished the same way.
+func TestNoteFinishesADoneReleaseWhoseLandingWriteWasNotConfirmed(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	markLanded(bd.beads["x-1"])
+	held := liveSHA(t, a, "x-1")
+	res, err := a.env.Lock.Replace(bg, "x-1", held, lock.StateLanding)
+	if err != nil || res.Outcome == lock.Lost {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	writeEntry(t, a.dir, "A", "x-1", runstate.Entry{Phase: runstate.PhaseHeld, SHA: held, Intended: res.SHA})
+	r := rigAt(t, a.dir, "A", bd)
+	out, err := intent.Note(bg, r.env, "x-1", "late\n\nNEXT: none")
+	if err != nil || out.Outcome != intent.OutcomeRefused {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	landingStays(t, r, "x-1")
+	doneReleased(t, bd.beads["x-1"], "A")
+	if _, ok := r.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
+
+// A done release cut off as it pushed its landing leaves that write in flight; a
+// note while still offline notes with a warning, as any offline note does,
+// rather than fail on the landing check.
+func TestNoteOfflineAfterAnOfflineDoneReleaseStillNotes(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	markLanded(bd.beads["x-1"])
+	a.git.beforePush = func() { a.git.offline = true } // the network goes as the landing is pushed
+	if _, err := intent.Release(bg, a.env, "x-1", "done"); lock.CodeOf(err) != lock.CodeUnreachable {
+		t.Fatalf("release: %v", err)
+	}
+	if e, _ := a.store.Entry("x-1"); e.Intended == "" {
+		t.Fatalf("hold = %+v; want the landing write in flight", e)
+	}
+	out, err := intent.Note(bg, a.env, "x-1", "offline\n\nNEXT: none")
+	if err != nil || out.Outcome != intent.OutcomeNoted || len(out.Warnings) == 0 {
+		t.Fatalf("%+v, %v; want noted with a warning", out, err)
+	}
+}
+
+// A landing write that never reached the remote (the ref is still the held
+// claim) is no landing: note settles it and refreshes the claim as before.
+func TestNoteRefreshesAClaimWhoseLandingWriteNeverLanded(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	held := liveSHA(t, a, "x-1")
+	res, err := a.env.Lock.Replace(bg, "x-1", held, lock.StateLanding)
+	if err != nil || res.Outcome == lock.Lost {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	git(t, a.dir, "push", "-q", "-f", "origin", held+":refs/bops/claims/x-1")
+	writeEntry(t, a.dir, "A", "x-1", runstate.Entry{Phase: runstate.PhaseHeld, SHA: held, Intended: res.SHA})
+	r := rigAt(t, a.dir, "A", bd)
+	out, err := intent.Note(bg, r.env, "x-1", "hi\n\nNEXT: none")
+	if err != nil || out.Outcome != intent.OutcomeNoted {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if ref, err := r.env.Lock.Read(bg, "x-1"); err != nil || ref == nil || ref.State != lock.StateHeld || ref.SHA == held {
+		t.Errorf("ref = %+v, %v; want a refreshed held claim", ref, err)
+	}
+	if strings.Contains(strings.Join(bd.beads["x-1"].Comments, "\n"), "bops:released") {
+		t.Error("a release was written for a landing that never happened")
+	}
+}
+
+// claim on such a hold finishes the release too, and does not take the
+// landing back.
+func TestClaimFinishesADoneReleaseThatStoppedBeforeMarkingItsHold(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	stopBeforeMarking(t, a, bd, "x-1")
+	if out, err := intent.Claim(bg, a.env, "x-1", false); err == nil && out.Outcome == intent.OutcomeClaimed {
+		t.Fatalf("%+v; want the landing bead not claimed", out)
+	}
+	landingFoundBy(t, "claim")
+	landingStays(t, a, "x-1")
+	doneReleased(t, bd.beads["x-1"], "A")
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
+
+// land does the same, and logs the landing as its own; so does claim
+// --resume, which then takes the bead back.
+func TestLandFinishesADoneReleaseThatStoppedBeforeMarkingItsHold(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	stopBeforeMarking(t, a, bd, "x-1")
+	if out, err := intent.Land(bg, a.env, "x-1", intent.LandOpts{Ref: "https://github.com/o/r/pull/2", SHA: "def5678"}); err == nil && out.Outcome == intent.OutcomeLanded {
+		t.Fatalf("%+v; want a released bead not landed again", out)
+	}
+	landingFoundBy(t, "land")
+	doneReleased(t, bd.beads["x-1"], "A")
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
+
+func TestClaimResumeLogsTheUnmarkedLandingItFinishes(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	stopBeforeMarking(t, a, bd, "x-1")
+	// The display is written locally first, so the resume takes the bead back.
+	if out, err := intent.ClaimResume(bg, a.env, "x-1"); err != nil || out.Outcome != intent.OutcomeClaimed {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	landingFoundBy(t, "claim")
+	if !strings.Contains(strings.Join(bd.beads["x-1"].Comments, "\n"), "bops:released run=A reason=done") {
+		t.Errorf("comments = %q; want the release's display written before the resume", bd.beads["x-1"].Comments)
+	}
+}
+
+// session-start marks it owed as sync does, and logs the landing as its own.
+func TestSessionStartLogsTheUnmarkedLandingItFinds(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	stopBeforeMarking(t, a, bd, "x-1")
+	if _, err := intent.SessionStart(bg, a.env); err != nil {
+		t.Fatal(err)
+	}
+	landingFoundBy(t, "session-start")
+	if e, ok := a.store.Entry("x-1"); ok && !e.Given() {
+		t.Errorf("hold = %+v; want it marked owed", e)
+	}
+}
+
+// A done release of a stranded hold that stopped before marking it is
+// finished as the releasing run's (the landing names it), not as the
+// stranded run's, so that run's repeat writes its text and replays.
+func TestStrandedDoneReleaseThatStoppedBeforeMarkingIsTheReleasingRuns(t *testing.T) {
+	bd := newBD()
+	remote := bareRemote(t)
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	git(t, a.dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init")
+	wt := filepath.Join(t.TempDir(), "wt")
+	git(t, a.dir, "worktree", "add", "-q", wt, "-b", "wt")
+	mustClaim(t, rigAt(t, wt, "SIB", bd), "x-1")
+	git(t, a.dir, "worktree", "remove", "--force", wt)
+	markLanded(bd.beads["x-1"])
+	main := rigAt(t, a.dir, "A", bd)
+	if res, err := main.env.Lock.Replace(bg, "x-1", liveSHA(t, main, "x-1"), lock.StateLanding); err != nil || res.Outcome == lock.Lost {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	// Another command on the bead gets there first.
+	if out, err := intent.Note(bg, main.env, "x-1", "late\n\nNEXT: none"); err != nil || out.Outcome == intent.OutcomeNoted {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	doneReleased(t, bd.beads["x-1"], "A")
+	if strings.Contains(strings.Join(bd.beads["x-1"].Comments, "\n"), "run=SIB reason=done") {
+		t.Error("the release was written as the stranded run's")
+	}
+	out, err := intent.ReleaseWithText(bg, main.env, "x-1", "done", "shipped")
+	if err != nil || out.Outcome != intent.OutcomeReleased || !out.Replayed {
+		t.Fatalf("%+v, %v; want the releasing run's repeat replayed", out, err)
+	}
+	landingStays(t, main, "x-1")
+}
+
+// A held refresh left in flight over such a hold (a note by a bops before
+// this check, killed as it pushed) does not hide the landing.
+func TestNoteFinishesAnUnmarkedLandingUnderAHeldWriteThatNeverLanded(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	stopBeforeMarking(t, a, bd, "x-1")
+	landing := liveSHA(t, a, "x-1")
+	res, err := a.env.Lock.Replace(bg, "x-1", landing, lock.StateHeld)
+	if err != nil || res.Outcome == lock.Lost {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	git(t, a.dir, "push", "-q", "-f", "origin", landing+":refs/bops/claims/x-1")
+	writeEntry(t, a.dir, "A", "x-1", runstate.Entry{Phase: runstate.PhaseHeld, SHA: landing, Intended: res.SHA})
+	r := rigAt(t, a.dir, "A", bd)
+	if out, err := intent.Note(bg, r.env, "x-1", "late\n\nNEXT: none"); err != nil || out.Outcome == intent.OutcomeNoted {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	landingStays(t, r, "x-1")
+	doneReleased(t, bd.beads["x-1"], "A")
+	if _, ok := r.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
+
+// renew does the same.
+func TestRenewFinishesADoneReleaseThatStoppedBeforeMarkingItsHold(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	stopBeforeMarking(t, a, bd, "x-1")
+	out, err := intent.Renew(bg, a.env, []string{"x-1"})
+	if err != nil || out.Beads[0].Outcome == intent.OutcomeRenewed {
+		t.Fatalf("%+v, %v; want not renewed", out, err)
+	}
+	landingFoundBy(t, "renew")
+	landingStays(t, a, "x-1")
+	doneReleased(t, bd.beads["x-1"], "A")
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
+
+// sweep from the same clone writes the owed display before it closes the
+// bead, so it is not closed with the claim still shown and reported lost by
+// the next sync.
+func TestSweepFinishesADoneReleaseThatStoppedBeforeMarkingItsHold(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	stopBeforeMarking(t, a, bd, "x-1")
+	bd.beads["x-1"].Metadata = json.RawMessage(`{"bops":{"landed":[{"ref":"https://github.com/o/r/pull/1","sha":"abc1234","run":"A","at":"t"}]}}`)
+	out, err := intent.Sweep(bg, a.env, mergedForge{}, false)
+	if err != nil || strings.Join(out.Closed, ",") != "x-1" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	landingFoundBy(t, "sweep")
+	b := bd.beads["x-1"]
+	if b.Status != "closed" || b.Assignee != "" || slices.Contains(b.Labels, "run:A") ||
+		!strings.Contains(strings.Join(b.Comments, "\n"), "bops:released run=A reason=done") {
+		t.Errorf("ledger = %+v", b)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept after sweep")
+	}
+	if s, err := intent.Sync(bg, a.env, false); err != nil || len(s.LostClaims) != 0 {
+		t.Errorf("sync = %+v, %v", s, err)
+	}
+}
+
+// A repeat of the release by its run finishes it with its own text, and
+// replays.
+func TestReleaseDoneRepeatAfterStoppingBeforeMarkingItsHoldIsReplayed(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	stopBeforeMarking(t, a, bd, "x-1")
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "done", "shipped")
+	if err != nil || out.Outcome != intent.OutcomeReleased || !out.Replayed {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	landingFoundBy(t, "release")
+	doneReleased(t, bd.beads["x-1"], "A")
+	if !strings.Contains(strings.Join(bd.beads["x-1"].Comments, "\n"), "shipped") {
+		t.Errorf("comments = %q; want the release text", bd.beads["x-1"].Comments)
+	}
+	landingStays(t, a, "x-1")
+}
+
+// The repeat on a bead closed by hand meanwhile writes the display without
+// bops:landing, as finishDone does an owed display on a closed bead, and
+// answers replayed.
+func TestReleaseDoneRepeatAfterStoppingBeforeMarkingOnAClosedBeadIsReplayed(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	stopBeforeMarking(t, a, bd, "x-1")
+	bd.beads["x-1"].Status = "closed"
+	out, err := intent.Release(bg, a.env, "x-1", "done")
+	if err != nil || out.Outcome != intent.OutcomeReleased || !out.Replayed {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	closedReleased(t, bd.beads["x-1"], "A")
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	landingStays(t, a, "x-1")
+}
+
+// A first done release by the holder of a bead closed by hand reaches its
+// display directly, not through finishDone, and gets what finishDone gives
+// one: the display without bops:landing, with its text, pushed, and the hold
+// dropped. Its claim ref is not made landing: one written after the close
+// would look to gc like a reopened bead's claim and be kept for good; the
+// held ref is gc's to delete. It answers released, and its repeat replays.
+func TestReleaseDoneOnABeadClosedByHandIsCleanedUp(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	markLanded(bd.beads["x-1"])
+	bd.beads["x-1"].Status = "closed"
+	before, pushes := len(bd.calls), bd.count("dolt push")
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "done", "shipped")
+	if err != nil || out.Outcome != intent.OutcomeReleased || out.Replayed || out.LedgerPending || out.SavedTo != "" || !strings.Contains(out.Detail, "closed") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	noLandingAdded(t, bd, before, "x-1")
+	closedReleased(t, bd.beads["x-1"], "A")
+	if c := bd.beads["x-1"].Comments; !strings.HasSuffix(c[len(c)-1], "op="+out.OpID+"\nshipped") {
+		t.Errorf("comment = %q", c[len(c)-1])
+	}
+	if bd.count("dolt push") == pushes {
+		t.Error("the display was not pushed")
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	again, err := intent.ReleaseWithText(bg, a.env, "x-1", "done", "shipped")
+	if err != nil || again.Outcome != intent.OutcomeReleased || !again.Replayed || again.SavedTo != "" {
+		t.Fatalf("repeat: %+v, %v; want it replayed", again, err)
+	}
+	closedReleased(t, bd.beads["x-1"], "A")
+	claimRefDeleted(t, a, "x-1")
+}
+
+// A first done release on a closed bead whose ledger push fails still
+// answers released, with the display written locally and the hold dropped,
+// and says once that its push is pending (ledger_pending); bops sync
+// publishes it.
+// Its repeat replays.
+func TestReleaseDoneOnABeadClosedByHandWhosePushFailsWarns(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	markLanded(bd.beads["x-1"])
+	bd.beads["x-1"].Status = "closed"
+	down := true
+	var refAtPush []string
+	pushFails(t, bd, a, "x-1", &down, &refAtPush)
+	out, err := intent.Release(bg, a.env, "x-1", "done")
+	if err != nil || out.Outcome != intent.OutcomeReleased || !out.LedgerPending || !strings.Contains(out.Detail, "closed") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	n := 0
+	for _, w := range out.Warnings {
+		if strings.Contains(w, "ledger push pending") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("warnings = %v; want one saying the ledger is not published", out.Warnings)
+	}
+	closedReleased(t, bd.beads["x-1"], "A")
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	down = false
+	again, err := intent.Release(bg, a.env, "x-1", "done")
+	if err != nil || again.Outcome != intent.OutcomeReleased || !again.Replayed {
+		t.Fatalf("repeat: %+v, %v; want it replayed", again, err)
+	}
+	closedReleased(t, bd.beads["x-1"], "A")
+}
+
+// A pending done release on a closed bead whose display is written and whose
+// push fails keeps the hold, its display no longer owed, so the next sync
+// pushes it without writing the comment again.
+func TestReleaseDonePendingOnAClosedBeadWhosePushFailsIsPushedOnce(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "")()
+	bd.beads["x-1"].Status = "closed"
+	down := true
+	var refAtPush []string
+	pushFails(t, bd, a, "x-1", &down, &refAtPush)
+	if out, _ := intent.Sync(bg, a.env, false); out == nil || len(out.LostClaims) != 0 {
+		t.Fatalf("%+v", out) // the sync's own push fails too
+	}
+	if e, ok := a.store.Entry("x-1"); !ok || e.LedgerPending {
+		t.Fatalf("hold = %+v, %v; want it kept, the display written", e, ok)
+	}
+	closedReleased(t, bd.beads["x-1"], "A")
+	down = false
+	pushes := bd.count("dolt push")
+	if out, err := intent.Sync(bg, a.env, false); err != nil || len(out.LostClaims) != 0 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if bd.count("dolt push") == pushes {
+		t.Error("not pushed")
+	}
+	closedReleased(t, bd.beads["x-1"], "A")
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
+
+// closedReleased checks a closed bead shows a done release by run without
+// bops:landing: still closed, no assignee, no run label, and one
+// bops:released comment.
+func closedReleased(t *testing.T, b *bead, run string) {
+	t.Helper()
+	n := 0
+	for _, c := range b.Comments {
+		if strings.HasPrefix(c, "bops:released run="+run+" reason=done ") {
+			n++
+		}
+	}
+	runLabel := slices.ContainsFunc(b.Labels, func(l string) bool { return strings.HasPrefix(l, "run:") })
+	if b.Status != "closed" || b.Assignee != "" || runLabel || slices.Contains(b.Labels, "bops:landing") || n != 1 {
+		t.Errorf("ledger = %+v, %d released comments; want the done release shown once, without bops:landing", b, n)
+	}
+}
+
+// noLandingAdded checks no bd call since before added bops:landing to id.
+func noLandingAdded(t *testing.T, bd *fakeBD, before int, id string) {
+	t.Helper()
+	for _, c := range bd.calls[before:] {
+		if slices.Contains(c, id) && (c[0] == "update" || c[0] == "label") && slices.Contains(c, "--add-label") && slices.Contains(c, "bops:landing") {
+			t.Errorf("bops:landing added to a closed bead: bd %v", c)
+		}
+		if len(c) > 1 && c[0] == "label" && c[1] == "add" && slices.Contains(c, id) && slices.Contains(c, "bops:landing") {
+			t.Errorf("bops:landing added to a closed bead: bd %v", c)
+		}
+	}
+}
+
+// claimRefDeleted checks a done release that ended on a closed bead deleted
+// the claim ref it verified, rather than leave it for gc: a ref renewed
+// after the close is one gc would keep for good.
+func claimRefDeleted(t *testing.T, a *rig, id string) {
+	t.Helper()
+	if ref, err := a.env.Lock.Read(bg, id); err != nil || ref != nil {
+		t.Fatalf("ref = %+v, %v; want the claim ref deleted", ref, err)
+	}
+}
+
+// closedCleanedUp checks a done release of a closed bead answered released
+// and left the display without bops:landing and no hold.
+func closedCleanedUp(t *testing.T, out *intent.ReleaseOut, err error, bd *fakeBD, store *runstate.Store, id, run string) {
+	t.Helper()
+	if err != nil || out.Outcome != intent.OutcomeReleased || out.LedgerPending || !strings.Contains(out.Detail, "closed") {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	closedReleased(t, bd.beads[id], run)
+	if _, ok := store.Entry(id); ok {
+		t.Error("hold kept")
+	}
+}
+
+// The same holds with no state store to mark the hold in, and with no
+// ledger remote to publish to.
+func TestReleaseDoneOnABeadClosedByHandWithoutAStoreOrARemoteIsCleanedUp(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(a *rig, bd *fakeBD)
+	}{
+		{"no store", func(a *rig, _ *fakeBD) { a.env.Store = nil }},
+		{"no ledger remote", func(_ *rig, bd *fakeBD) { bd.remotes = "[]" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			mustClaim(t, a, "x-1")
+			markLanded(bd.beads["x-1"])
+			bd.beads["x-1"].Status = "closed"
+			tc.setup(a, bd)
+			out, err := intent.Release(bg, a.env, "x-1", "done")
+			closedCleanedUp(t, out, err, bd, a.store, "x-1", "A")
+			for i, w := range out.Warnings {
+				if slices.Index(out.Warnings, w) != i {
+					t.Errorf("warning %q given twice: %v", w, out.Warnings)
+				}
+			}
+			claimRefDeleted(t, a, "x-1")
+		})
+	}
+}
+
+// On a bead still in progress the same releases write the display as
+// before: the closed check passes them through.
+func TestReleaseDoneWithoutAStoreOrARemoteStillWritesTheDisplay(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(a *rig, bd *fakeBD)
+	}{
+		{"no store", func(a *rig, _ *fakeBD) { a.env.Store = nil }},
+		{"no ledger remote", func(_ *rig, bd *fakeBD) { bd.remotes = "[]" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			mustClaim(t, a, "x-1")
+			markLanded(bd.beads["x-1"])
+			tc.setup(a, bd)
+			out, err := intent.Release(bg, a.env, "x-1", "done")
+			if err != nil || out.Outcome != intent.OutcomeReleased || strings.Contains(out.Detail, "closed") {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			doneReleased(t, bd.beads["x-1"], "A")
+			if _, ok := a.store.Entry("x-1"); ok {
+				t.Error("hold kept")
+			}
+			landingStays(t, a, "x-1")
+		})
+	}
+}
+
+// pushesFail fails every git push while down is set, as an unreachable
+// remote would.
+type pushesFail struct {
+	lock.Git
+	down *bool
+}
+
+func (p *pushesFail) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
+	if *p.down && c.Args[0] == "push" {
+		return lock.Output{Stderr: "fatal: unable to access remote"}, errors.New("exit status 128")
+	}
+	return p.Git.Run(ctx, c)
+}
+
+// A repeat by the releasing run whose hold was never marked (its first
+// attempt stopped at the ref write) also reaches the display directly, and
+// on a bead closed by hand meanwhile writes it without bops:landing too.
+func TestReleaseDoneRepeatWhoseHoldWasNeverMarkedOnAClosedBeadIsCleanedUp(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	markLanded(bd.beads["x-1"])
+	down := true
+	a.env.Lock.Git = &pushesFail{Git: a.env.Lock.Git, down: &down}
+	if out, err := intent.Release(bg, a.env, "x-1", "done"); err == nil || out.Outcome == intent.OutcomeReleased {
+		t.Fatalf("%+v, %v; want the ref write to fail", out, err)
+	}
+	if e, ok := a.store.Entry("x-1"); !ok || e.Given() {
+		t.Fatalf("hold = %+v, %v; want one not marked", e, ok)
+	}
+	down = false
+	bd.beads["x-1"].Status = "closed"
+	out, err := intent.Release(bg, a.env, "x-1", "done")
+	if err != nil || out.Outcome != intent.OutcomeReleased || out.LedgerPending {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	closedReleased(t, bd.beads["x-1"], "A")
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	claimRefDeleted(t, a, "x-1")
+}
+
+// countingGit counts git commands by name.
+type countingGit struct {
+	lock.Git
+	calls map[string]int
+}
+
+func (g *countingGit) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
+	g.calls[c.Args[0]]++
+	return g.Git.Run(ctx, c)
+}
+
+// A plain claim is not read on the remote to look for a landing: note
+// refreshes it as before, with one ls-remote for its own check.
+func TestNoteOnAPlainClaimReadsNoLandingState(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	before := liveSHA(t, a, "x-1")
+	counted := &countingGit{Git: a.env.Lock.Git, calls: map[string]int{}}
+	a.env.Lock.Git = counted
+	if out, err := intent.Note(bg, a.env, "x-1", "hi\n\nNEXT: none"); err != nil || out.Outcome != intent.OutcomeNoted {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if counted.calls["fetch"] != 0 || counted.calls["ls-remote"] != 1 {
+		t.Errorf("git calls = %v; want one ls-remote and no fetch", counted.calls)
+	}
+	if liveSHA(t, a, "x-1") == before {
+		t.Error("the ref was not refreshed")
+	}
+	if ref, err := a.env.Lock.Read(bg, "x-1"); err != nil || ref == nil || ref.State != lock.StateHeld {
+		t.Errorf("ref = %+v, %v", ref, err)
 	}
 }
 
@@ -4033,8 +5477,338 @@ func TestSweepDefersWhileADoneReleaseStillOwesItsDisplay(t *testing.T) {
 	}
 }
 
+// A done release marked without an op (by an older bops) whose landing ref
+// gc deleted on a bead closed by hand still shows its claim, so it gets the
+// display without bops:landing too.
+func TestReleaseDonePendingWithoutAnOpWhoseRefWentOnAClosedBeadIsCleanedUp(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	markLanded(bd.beads["x-1"])
+	if err := a.store.SetReleaseOwed("x-1", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	git(t, a.dir, "push", "-q", "origin", "--delete", "refs/bops/claims/x-1")
+	bd.beads["x-1"].Status = "closed"
+	if out, err := intent.Sync(bg, a.env, false); err != nil || len(out.LostClaims) != 0 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	closedReleased(t, bd.beads["x-1"], "A")
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
+
+// A done release whose display is still owed, whose landing ref went and
+// whose bead was reopened, claimed by another run and closed again, leaves
+// that run's claim display alone: the hold is only dropped, with a warning
+// that names no landing ref.
+func TestReleaseDonePendingWhoseRefWentLeavesAnotherRunsClaimOnAClosedBead(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "")()
+	git(t, a.dir, "push", "-q", "origin", "--delete", "refs/bops/claims/x-1")
+	n := bd.beads["x-1"]
+	n.Status, n.Assignee, n.Labels = "closed", "someone", []string{"run:B"}
+	before := len(bd.calls)
+	out, err := intent.Sync(bg, a.env, false)
+	if err != nil || len(out.LostClaims) != 0 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	foreignClaimLeft(t, a, bd, before, out.Warnings, "sync", false)
+}
+
+// A repeat of the done release itself, its landing ref gone, leaves another
+// run's claim shown on the closed bead as sync does, and answers refused
+// with a detail that says its display was not written, as the warning does,
+// not that the earlier release is done now.
+func TestReleaseDoneRepeatWhoseRefWentLeavesAnotherRunsClaimOnAClosedBead(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "shipped")()
+	git(t, a.dir, "push", "-q", "origin", "--delete", "refs/bops/claims/x-1")
+	n := bd.beads["x-1"]
+	n.Status, n.Assignee, n.Labels = "closed", "someone", []string{"run:B"}
+	before := len(bd.calls)
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "done", "shipped")
+	if err != nil || out.Outcome != intent.OutcomeRefused || out.Replayed {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	foreignClaimLeft(t, a, bd, before, out.Warnings, "release", false)
+	foreignClaimDetail(t, out.Detail)
+}
+
+// A release of another reason meets the dropped display as a repeat of the
+// done release does, landing ref gone or standing: another run's claim left,
+// the hold dropped with the warning, and the same refused detail.
+func TestReleaseScopeOfAPendingDoneLeavesAnotherRunsClaimOnAClosedBead(t *testing.T) {
+	for _, ref := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ref=%v", ref), func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			doneDisplayFails(t, a, bd, "shipped")()
+			if !ref {
+				git(t, a.dir, "push", "-q", "origin", "--delete", "refs/bops/claims/x-1")
+			}
+			n := bd.beads["x-1"]
+			n.Status, n.Assignee, n.Labels = "closed", "someone", []string{"run:B"}
+			before := len(bd.calls)
+			out, err := intent.Release(bg, a.env, "x-1", "scope")
+			if err != nil || out.Outcome != intent.OutcomeRefused || out.Replayed {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			foreignClaimLeft(t, a, bd, before, out.Warnings, "release", ref)
+			foreignClaimDetail(t, out.Detail)
+		})
+	}
+}
+
+// A done release marked owed with no op (an older bops), its landing ref
+// gone, on a bead closed showing another run's claim cannot be told from a
+// release that was not a done one: the hold is dropped and nothing written,
+// with no warning of a done display and no detail claiming one, whatever
+// the command. A documented limit of the warning.
+func TestReleaseDonePendingWithoutAnOpBesideAnotherRunsClaimIsNotWarnedOf(t *testing.T) {
+	for _, c := range []struct{ name, reason string }{{"sync", ""}, {"release", "done"}, {"release", "scope"}} {
+		t.Run(c.name+"/"+c.reason, func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			mustClaim(t, a, "x-1")
+			markLanded(bd.beads["x-1"])
+			if err := a.store.SetReleaseOwed("x-1", "", ""); err != nil {
+				t.Fatal(err)
+			}
+			git(t, a.dir, "push", "-q", "origin", "--delete", "refs/bops/claims/x-1")
+			n := bd.beads["x-1"]
+			n.Status, n.Assignee, n.Labels = "closed", "someone", []string{"run:B"}
+			before := len(bd.calls)
+			var warnings []string
+			if c.name == "sync" {
+				out, err := intent.Sync(bg, a.env, false)
+				if err != nil || len(out.LostClaims) != 0 {
+					t.Fatalf("%+v, %v", out, err)
+				}
+				warnings = out.Warnings
+			} else {
+				out, err := intent.Release(bg, a.env, "x-1", c.reason)
+				if err != nil || out.Outcome != intent.OutcomeRefused || strings.Contains(out.Detail, "was not written") {
+					t.Fatalf("%+v, %v", out, err)
+				}
+				warnings = out.Warnings
+			}
+			for _, call := range bd.calls[before:] {
+				if slices.Contains([]string{"update", "label", "close", "reopen"}, call[0]) && slices.Contains(call, "x-1") {
+					t.Errorf("wrote over another run's claim: bd %v", call)
+				}
+			}
+			if _, ok := a.store.Entry("x-1"); ok {
+				t.Error("hold kept")
+			}
+			if slices.ContainsFunc(warnings, func(w string) bool { return strings.Contains(w, "release --reason done") }) {
+				t.Errorf("warnings = %q; want none naming a done display", warnings)
+			}
+		})
+	}
+}
+
+// The same no-op done release whose own claim the closed bead still shows,
+// beside another run's, is read as a done release, as finishDone reads it:
+// warned of, and refused with the detail that says so, whatever the
+// release's own reason.
+func TestReleaseDonePendingWithoutAnOpShowingItsClaimBesideAnotherRunsIsWarnedOf(t *testing.T) {
+	for _, c := range []struct{ cmd, reason string }{{"sync", ""}, {"release", "done"}, {"release", "scope"}} {
+		t.Run(c.cmd+"/"+c.reason, func(t *testing.T) {
+			cmd := c.cmd
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			mustClaim(t, a, "x-1")
+			markLanded(bd.beads["x-1"])
+			if err := a.store.SetReleaseOwed("x-1", "", ""); err != nil {
+				t.Fatal(err)
+			}
+			git(t, a.dir, "push", "-q", "origin", "--delete", "refs/bops/claims/x-1")
+			n := bd.beads["x-1"]
+			n.Status, n.Assignee, n.Labels = "closed", "someone", []string{"run:" + a.env.Run.ID, "run:B"}
+			before := len(bd.calls)
+			if cmd == "sync" {
+				out, err := intent.Sync(bg, a.env, false)
+				if err != nil || len(out.LostClaims) != 0 {
+					t.Fatalf("%+v, %v", out, err)
+				}
+				foreignClaimLeft(t, a, bd, before, out.Warnings, cmd, false)
+				return
+			}
+			out, err := intent.Release(bg, a.env, "x-1", c.reason)
+			if err != nil || out.Outcome != intent.OutcomeRefused || out.Replayed {
+				t.Fatalf("%+v, %v", out, err)
+			}
+			foreignClaimLeft(t, a, bd, before, out.Warnings, cmd, false)
+			foreignClaimDetail(t, out.Detail)
+		})
+	}
+}
+
+// foreignClaimDetail checks a release's refused detail for a hold dropped
+// beside another run's claim on a closed bead: it says the display was not
+// written, never that the earlier release is done now.
+func foreignClaimDetail(t *testing.T, detail string) {
+	t.Helper()
+	if strings.Contains(detail, "that is done now") || !strings.Contains(detail, "was not written") || !strings.Contains(detail, "another run's claim") {
+		t.Errorf("detail = %q; want it to say the display was not written beside another run's claim", detail)
+	}
+}
+
+// The same with the hold's landing ref still standing: finishDone, reached
+// through the landing-ref branch, leaves another run's claim shown on the
+// closed bead as the no-ref branch does, and only drops the hold.
+func TestReleaseDonePendingWhoseRefStandsLeavesAnotherRunsClaimOnAClosedBead(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "")()
+	if liveSHA(t, a, "x-1") == "" {
+		t.Fatal("landing ref gone before the test")
+	}
+	n := bd.beads["x-1"]
+	n.Status, n.Assignee, n.Labels = "closed", "someone", []string{"run:B"}
+	before := len(bd.calls)
+	out, err := intent.Sync(bg, a.env, false)
+	if err != nil || len(out.LostClaims) != 0 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	foreignClaimLeft(t, a, bd, before, out.Warnings, "sync", true)
+}
+
+// A repeat of the done release itself, with its landing ref still standing,
+// leaves another run's claim shown on the closed bead as sync does: nothing
+// written, so not replayed, and a warning that its display, text and all, is
+// not on the ledger.
+func TestReleaseDoneRepeatLeavesAnotherRunsClaimOnAClosedBead(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "shipped")()
+	n := bd.beads["x-1"]
+	n.Status, n.Assignee, n.Labels = "closed", "someone", []string{"run:B"}
+	before := len(bd.calls)
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "done", "shipped")
+	if err != nil || out.Outcome != intent.OutcomeRefused || out.Replayed {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	foreignClaimLeft(t, a, bd, before, out.Warnings, "release", true)
+	foreignClaimDetail(t, out.Detail)
+}
+
+// foreignClaimLeft checks that x-1, closed with run B's claim shown, got no
+// ledger write (update, label, close, reopen or a comment) since call
+// before, keeps that claim, and that a's hold is dropped with a warning
+// saying so, logged as ref_check closed under cmd only. With ref, the hold's
+// landing ref still stands, left for gc, and the warning says so; without,
+// the ref is gone and the warning names none.
+func foreignClaimLeft(t *testing.T, a *rig, bd *fakeBD, before int, warnings []string, cmd string, ref bool) {
+	t.Helper()
+	for _, c := range bd.calls[before:] {
+		write := slices.Contains([]string{"update", "label", "close", "reopen"}, c[0]) || c[0] == "comments" && slices.Contains(c, "add")
+		if write && slices.Contains(c, "x-1") {
+			t.Errorf("wrote over another run's claim: bd %v", c)
+		}
+	}
+	if n := bd.beads["x-1"]; n.Assignee != "someone" || !slices.Contains(n.Labels, "run:B") {
+		t.Errorf("assignee %q, labels %v; want another run's claim left as it is", n.Assignee, n.Labels)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	i := slices.IndexFunc(warnings, func(w string) bool { return strings.Contains(w, "shows another run's claim") })
+	if i < 0 {
+		t.Errorf("warnings = %q; want the dropped display named", warnings)
+	} else if strings.Contains(warnings[i], "landing ref") != ref {
+		t.Errorf("warning = %q; want the landing ref named only while it stands (%v)", warnings[i], ref)
+	}
+	if ref {
+		landingStays(t, a, "x-1")
+	} else if live := liveSHA(t, a, "x-1"); live != "" {
+		t.Errorf("landing ref at %s; want it gone", live)
+	}
+	var by []string
+	for _, ev := range eventsAt(t, "ref_check") {
+		if ev.Outcome == "closed" {
+			by = append(by, ev.Command)
+		}
+	}
+	if !slices.Equal(by, []string{cmd}) {
+		t.Errorf("ref_check closed logged by %q; want %q, the command that found it", by, cmd)
+	}
+}
+
+// A pending done release whose ledger read fails while it checks for a close
+// keeps its hold and writes nothing, rather than read the bead as open and
+// add bops:landing; the next sync, with the bead closed, cleans it up.
+func TestReleaseDonePendingWhoseClosedCheckFailsKeepsTheHold(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "")()
+	bd.beads["x-1"].Status = "closed"
+	failing := true
+	bd.fail = func(args []string) error {
+		if failing && args[0] == "show" && slices.Contains(args, "x-1") {
+			return errors.New("bd: database is locked")
+		}
+		return nil
+	}
+	before := len(bd.calls)
+	_, _ = intent.Sync(bg, a.env, false)
+	if e, ok := a.store.Entry("x-1"); !ok || !e.LedgerPending {
+		t.Fatalf("hold = %+v, %v; want it kept, display owed", e, ok)
+	}
+	noLandingAdded(t, bd, before, "x-1")
+	failing = false
+	if out, err := intent.Sync(bg, a.env, false); err != nil || len(out.LostClaims) != 0 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	noLandingAdded(t, bd, before, "x-1")
+	closedReleased(t, bd.beads["x-1"], "A")
+}
+
+// The same reap's release on a bead closed showing another run's claim is
+// dropped with no warning of a done display: it never owed one.
+func TestReapPendingReleaseBesideAnotherRunsClaimOnAClosedBeadWarnsOfNoDoneDisplay(t *testing.T) {
+	a, b, bdB := reapWorld(t, "x-1")
+	down := true
+	var refAtPush []string
+	pushFails(t, bdB, a, "x-1", &down, &refAtPush)
+	if out, err := intent.Reap(bg, b.env, intent.ReapOpts{}); err != nil || len(out.Released) != 1 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if err := b.store.SetLedgerPending("x-1", true); err != nil {
+		t.Fatal(err)
+	}
+	git(t, a.dir, "push", "-q", "origin", "--delete", "refs/bops/claims/x-1")
+	n := bdB.beads["x-1"]
+	n.Status, n.Assignee, n.Labels = "closed", "someone", []string{"run:Z"}
+	down = false
+	s, err := intent.Sync(bg, b.env, false)
+	if err != nil || len(s.LostClaims) != 0 {
+		t.Fatalf("%+v, %v", s, err)
+	}
+	if _, ok := b.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	if slices.ContainsFunc(s.Warnings, func(w string) bool { return strings.Contains(w, "release --reason done") }) {
+		t.Errorf("warnings = %q; want none naming a done display a reap never owed", s.Warnings)
+	}
+}
+
 // A reap's pending release whose ref went because the bead was closed is no
-// lost claim either.
+// lost claim either. It is not a done release, so even with a ledger_pending
+// left on its hold it records no op and gets no done display.
 func TestReapPendingReleaseWhoseBeadClosedIsNotALostClaim(t *testing.T) {
 	a, b, bdB := reapWorld(t, "x-1")
 	down := true
@@ -4043,14 +5817,73 @@ func TestReapPendingReleaseWhoseBeadClosedIsNotALostClaim(t *testing.T) {
 	if out, err := intent.Reap(bg, b.env, intent.ReapOpts{}); err != nil || len(out.Released) != 1 {
 		t.Fatalf("%+v, %v", out, err)
 	}
+	if err := b.store.SetLedgerPending("x-1", true); err != nil {
+		t.Fatal(err)
+	}
 	git(t, a.dir, "push", "-q", "origin", "--delete", "refs/bops/claims/x-1")
 	bdB.beads["x-1"].Status = "closed"
 	down = false
+	before := len(bdB.calls)
 	s, err := intent.Sync(bg, b.env, false)
 	if err != nil || len(s.LostClaims) != 0 {
 		t.Fatalf("%+v, %v", s, err)
 	}
 	if _, ok := b.store.Entry("x-1"); ok {
 		t.Error("hold kept")
+	}
+	for _, c := range bdB.calls[before:] {
+		if (c[0] == "update" || c[0] == "comments") && slices.Contains(c, "x-1") {
+			t.Errorf("a release that was not a done one written as one: bd %v", c)
+		}
+	}
+	if strings.Contains(strings.Join(bdB.beads["x-1"].Comments, "\n"), "reason=done") {
+		t.Errorf("comments = %q", bdB.beads["x-1"].Comments)
+	}
+	var by []string
+	for _, ev := range eventsAt(t, "ref_check") {
+		if ev.Outcome == "closed" {
+			by = append(by, ev.Command)
+		}
+	}
+	if !slices.Equal(by, []string{"sync"}) {
+		t.Errorf("ref_check closed logged by %q; want sync, the command that found it", by)
+	}
+}
+
+// The race --only <id>@<sha> closes: a preview judged one landing; before the
+// real run another machine resumed the bead and landed another commit, which
+// merged. The real run, handed the preview's would_close_only entries, leaves
+// the bead pending (negative) with its ref; the bare id closes it through the
+// new landing.
+func TestSweepOnlyPinSkipsALandingThePreviewDidNotShow(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	landAndFinish(t, a, "x-1")
+	dry, err := intent.Sweep(bg, a.env, mergedForge{}, true)
+	if err != nil || !slices.Equal(dry.WouldCloseOnly, []string{"x-1@" + prSHA}) {
+		t.Fatalf("preview: %+v, %v", dry, err)
+	}
+	b := client(t, remote, "B", bd)
+	if out, err := intent.ClaimResume(bg, b.env, "x-1"); err != nil || out.Outcome != intent.OutcomeClaimed {
+		t.Fatalf("resume: %+v, %v", out, err)
+	}
+	if out, err := intent.Land(bg, b.env, "x-1", intent.LandOpts{Ref: prRef, SHA: "def5678"}); err != nil || out.Outcome != intent.OutcomeLanded {
+		t.Fatalf("land: %+v, %v", out, err)
+	}
+	if out, err := intent.Release(bg, b.env, "x-1", "done"); err != nil || out.Outcome != intent.OutcomeReleased {
+		t.Fatalf("release: %+v, %v", out, err)
+	}
+	out, err := intent.SweepOnly(bg, a.env, mergedForge{}, false, dry.WouldCloseOnly)
+	if err != nil || len(out.Closed) != 0 || !slices.Equal(out.Pending, []string{"x-1"}) || !out.Negative() {
+		t.Fatalf("pinned: %+v, %v", out, err)
+	}
+	if liveSHA(t, a, "x-1") == "" || bd.beads["x-1"].Status == "closed" {
+		t.Fatal("a pinned run closed the bead through a landing the preview did not show")
+	}
+	out, err = intent.SweepOnly(bg, a.env, mergedForge{}, false, []string{"x-1"})
+	if err != nil || !slices.Equal(out.Closed, []string{"x-1"}) {
+		t.Errorf("bare id: %+v, %v", out, err)
 	}
 }

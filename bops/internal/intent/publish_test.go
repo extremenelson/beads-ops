@@ -452,6 +452,7 @@ func TestStatusPublicationEdges(t *testing.T) {
 func TestLockOffStatusReadsNoPublication(t *testing.T) {
 	bd := newBD()
 	r := lockOffRig(t, "A", bd)
+	r.env.Lock.Git.(*noGit).local = true // its local branches, never the network
 	st, err := intent.Status(bg, r.env, intent.StatusOpts{})
 	if err != nil {
 		t.Fatal(err)

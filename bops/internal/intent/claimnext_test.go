@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,9 +16,18 @@ import (
 
 // readyRows is a bd ready reply listing ids in order, all workable.
 func readyRows(ids ...string) []byte {
+	return readyPrio(nil, ids...)
+}
+
+// readyPrio is readyRows with the priorities prio names (2 for the rest).
+func readyPrio(prio map[string]int, ids ...string) []byte {
 	var rows []string
 	for k, id := range ids {
-		rows = append(rows, fmt.Sprintf(`{"id":%q,"title":"t","description":"d","acceptance_criteria":"ac","status":"open","priority":2,"issue_type":"task","owner":"o","created_at":"2026-10-%02dT00:00:00Z","updated_at":"2026-10-01T00:00:00Z"}`, id, k+1))
+		p, ok := prio[id]
+		if !ok {
+			p = 2
+		}
+		rows = append(rows, fmt.Sprintf(`{"id":%q,"title":"t","description":"d","acceptance_criteria":"ac","status":"open","priority":%d,"issue_type":"task","owner":"o","created_at":"2026-10-%02dT00:00:00Z","updated_at":"2026-10-01T00:00:00Z"}`, id, p, k+1))
 	}
 	return []byte("[" + strings.Join(rows, ",") + "]")
 }
@@ -59,6 +69,31 @@ func TestNextSkipsAClaimTheLedgerHasNotCaughtUpWith(t *testing.T) {
 	if len(out.Warnings) != 0 {
 		t.Errorf("warnings = %v", out.Warnings)
 	}
+}
+
+// next's W14 reason names the claim ref's actor, which anyone with push access
+// sets, in a form no shell acts on.
+func TestNextW14EscapesAShellActor(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	other := &lock.Lock{Git: a.git, Journal: newMemJournal(), Run: "R", Actor: "d;$(id)"}
+	if _, err := other.Acquire(bg, "x-1"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := intent.Next(bg, a.env, intent.NextOpts{N: 5, IncludeUnworkable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range out.Candidates {
+		if c.ID == "x-1" {
+			if why := strings.Join(c.WhyNot, ";"); !strings.Contains(why, `W14: claimed by invalid-actor:d\x3b\x24\x28id\x29`) {
+				t.Errorf("x-1 why_not = %v", c.WhyNot)
+			}
+			return
+		}
+	}
+	t.Fatalf("x-1 not listed: %+v", out.Candidates)
 }
 
 // A ref B saw at its last sync and A has since released no longer holds the
@@ -232,8 +267,11 @@ func TestClaimNextStopsAfterFiveTries(t *testing.T) {
 	if len(out.Skipped) != 5 || out.Skipped[4].ID != "x-5" || out.Skipped[0].Outcome != intent.OutcomeRefused {
 		t.Errorf("skipped = %+v", out.Skipped)
 	}
-	if out.NextCandidate != "x-6" || !strings.Contains(out.Reason, "stopped after 5 tries") {
+	if out.NextCandidate != "x-6" || !strings.Contains(out.Reason, "stopped after 5 tries (6 workable beads seen)") {
 		t.Errorf("next_candidate %q, reason %q", out.NextCandidate, out.Reason)
+	}
+	if n := bd.count("ready"); n != 1 {
+		t.Errorf("bd ready ran %d times, want 1: only a lost race runs next again", n)
 	}
 }
 
@@ -250,6 +288,23 @@ func TestClaimNextRefusesWhenEveryCandidateIsTaken(t *testing.T) {
 	}
 	if len(out.Skipped) != 2 || !strings.Contains(out.Reason, "all 2 workable candidates were skipped") || out.NextCandidate != "" {
 		t.Errorf("%+v", out)
+	}
+}
+
+// A lasting forge refusal stops the walk too, with no retry advice.
+func TestClaimNextStopsOnForgeRefusal(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	bd.add("x-2")
+	a := client(t, remote, "A", bd)
+	a.git.forge = "This repository was archived so it is read-only."
+
+	out, err := intent.ClaimNext(bg, a.env)
+	if lock.CodeOf(err) != lock.CodeForgeRefused || out == nil || out.Outcome != intent.OutcomeError || out.Retry != "" || out.ID != "x-1" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if len(out.Skipped) != 0 || bd.count("show x-2") != 0 {
+		t.Errorf("walk went on past a forge refusal: %+v, calls %v", out, bd.calls)
 	}
 }
 
@@ -479,5 +534,327 @@ func TestClaimNextReturnsTheErrorWhenEveryTryFailsInBD(t *testing.T) {
 	a := client(t, remote, "A", bd)
 	if out, err := intent.ClaimNext(bg, a.env); err == nil || out != nil {
 		t.Fatalf("%+v, %v", out, err)
+	}
+}
+
+// Each run starts at its own place among beads of equal priority, never
+// before a bead of higher priority.
+func TestClaimNextRotatesAmongEqualPriority(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	ids := []string{"x-1", "x-2", "x-3", "x-4"}
+	for _, id := range ids {
+		bd.add(id)
+	}
+	bd.ready = readyPrio(map[string]int{"x-1": 1}, ids...)
+	a := client(t, remote, "A", bd)
+	a.env.ClaimSeed = func() uint64 { return 2 }
+	out, err := intent.ClaimNext(bg, a.env)
+	if err != nil || out.Outcome != intent.OutcomeClaimed || out.ID != "x-1" {
+		t.Fatalf("the P1 bead must come first: %+v, %v", out, err)
+	}
+	bdB := newBD()
+	for _, id := range ids[1:] {
+		bdB.add(id)
+	}
+	bdB.ready = readyRows(ids[1:]...)
+	b := client(t, bareRemote(t), "B", bdB)
+	b.env.ClaimSeed = func() uint64 { return 2 }
+	out, err = intent.ClaimNext(bg, b.env)
+	if err != nil || out.Outcome != intent.OutcomeClaimed || out.ID != "x-4" {
+		t.Fatalf("seed 2 over three P2 beads starts at the third: %+v, %v", out, err)
+	}
+}
+
+// After a lost race claim --next runs next again: a bead taken meanwhile is
+// left out rather than lost to as well.
+func TestClaimNextRefreshesTheCandidatesAfterALostRace(t *testing.T) {
+	remote := bareRemote(t)
+	bdA, bdB, bdC := newBD(), newBD(), newBD()
+	bdA.add("x-1")
+	bdC.add("x-2")
+	for _, id := range []string{"x-1", "x-2", "x-3"} {
+		bdB.add(id)
+	}
+	bdB.ready = readyRows("x-1", "x-2", "x-3")
+	a, b, c := client(t, remote, "A", bdA), client(t, remote, "B", bdB), client(t, remote, "C", bdC)
+	b.git.beforePush = func() { // A and C win between B's next and B's first push
+		mustClaim(t, a, "x-1")
+		mustClaim(t, c, "x-2")
+	}
+	out, err := intent.ClaimNext(bg, b.env)
+	if err != nil || out.Outcome != intent.OutcomeClaimed || out.ID != "x-3" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if len(out.Skipped) != 1 || out.Skipped[0].ID != "x-1" || out.Skipped[0].Outcome != intent.OutcomeLost {
+		t.Errorf("skipped = %+v, want only the lost x-1", out.Skipped)
+	}
+	if n := bdB.count("ready"); n != 2 {
+		t.Errorf("bd ready ran %d times, want 2 (next, then the refresh)", n)
+	}
+}
+
+// A refresh that fails warns, and the walk goes on with the old list.
+func TestClaimNextWalksTheOldListWhenTheRefreshFails(t *testing.T) {
+	remote := bareRemote(t)
+	bdA, bdB := newBD(), newBD()
+	bdA.add("x-1")
+	bdB.add("x-1")
+	bdB.add("x-2")
+	a, b := client(t, remote, "A", bdA), client(t, remote, "B", bdB)
+	b.git.beforePush = func() { mustClaim(t, a, "x-1") }
+	readies := 0
+	bdB.fail = func(args []string) error {
+		if args[0] == "ready" {
+			if readies++; readies > 1 {
+				return errors.New("bd ready broke")
+			}
+		}
+		return nil
+	}
+	out, err := intent.ClaimNext(bg, b.env)
+	if err != nil || out.Outcome != intent.OutcomeClaimed || out.ID != "x-2" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if !strings.Contains(strings.Join(out.Warnings, ";"), "candidates not refreshed after a lost race: bd ready broke") {
+		t.Errorf("warnings = %v", out.Warnings)
+	}
+}
+
+// When every bead seen was skipped or has left next since, the refusal
+// counts both.
+func TestClaimNextCountsBeadsThatLeftNextDuringTheWalk(t *testing.T) {
+	remote := bareRemote(t)
+	bdA, bdB := newBD(), newBD()
+	bdA.add("x-1")
+	bdA.add("x-2")
+	bdB.add("x-1")
+	bdB.add("x-2")
+	a, b := client(t, remote, "A", bdA), client(t, remote, "B", bdB)
+	b.git.beforePush = func() {
+		mustClaim(t, a, "x-1")
+		mustClaim(t, a, "x-2")
+	}
+	out, err := intent.ClaimNext(bg, b.env)
+	if err != nil || out.Outcome != intent.OutcomeRefused {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if out.Reason != "no free bead: skipped 1 of the 2 workable beads seen; next no longer lists the rest as workable" || len(out.Skipped) != 1 {
+		t.Errorf("reason %q, skipped %+v", out.Reason, out.Skipped)
+	}
+}
+
+// raceGit holds every client's first push until all have run next, the
+// worst case for a race, then lets one push through at a time.
+type raceGit struct {
+	lock.Git
+	first   *bool
+	ready   *sync.WaitGroup
+	release chan struct{}
+	push    *sync.Mutex
+}
+
+func (g raceGit) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
+	if c.Args[0] != "push" {
+		return g.Git.Run(ctx, c)
+	}
+	if !*g.first {
+		*g.first = true
+		g.ready.Done()
+		<-g.release
+	}
+	g.push.Lock()
+	defer g.push.Unlock()
+	return g.Git.Run(ctx, c)
+}
+
+// race runs claim --next on racers clients at once over beads free beads,
+// each client's seed from seed, and returns the beads claimed and the races
+// lost.
+func race(t *testing.T, racers, beads int, seed func(k int) uint64) (claimed []string, lost int) {
+	t.Helper()
+	remote := bareRemote(t)
+	var ids []string
+	for k := 1; k <= beads; k++ {
+		ids = append(ids, fmt.Sprintf("x-%d", k))
+	}
+	var ready sync.WaitGroup
+	ready.Add(racers)
+	release, push := make(chan struct{}), &sync.Mutex{}
+	rigs := make([]*rig, racers)
+	for k := range rigs {
+		bd := newBD()
+		for _, id := range ids {
+			bd.add(id)
+		}
+		bd.ready = readyRows(ids...)
+		r := client(t, remote, fmt.Sprintf("R%d", k), bd)
+		s := seed(k)
+		r.env.ClaimSeed = func() uint64 { return s }
+		r.env.Lock.Git = raceGit{Git: r.env.Lock.Git, first: new(bool), ready: &ready, release: release, push: push}
+		rigs[k] = r
+	}
+	go func() { ready.Wait(); close(release) }()
+	firsts := make([]*bool, racers)
+	for k, r := range rigs {
+		firsts[k] = r.env.Lock.Git.(raceGit).first
+	}
+	outs := make([]*intent.ClaimOut, racers)
+	errs := make([]error, racers)
+	var done sync.WaitGroup
+	for k, r := range rigs {
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			outs[k], errs[k] = intent.ClaimNext(bg, r.env)
+			if !*firsts[k] { // never pushed: let the others' first pushes go
+				ready.Done()
+			}
+		}()
+	}
+	done.Wait()
+	for k, out := range outs {
+		if errs[k] != nil || out == nil {
+			t.Fatalf("racer %d: %+v, %v", k, out, errs[k])
+		}
+		if out.Outcome == intent.OutcomeClaimed {
+			claimed = append(claimed, out.ID)
+		}
+		for _, s := range out.Skipped {
+			if s.Outcome == intent.OutcomeLost {
+				lost++
+			}
+		}
+	}
+	return claimed, lost
+}
+
+// Six runs racing claim --next over eight free beads: with one shared order
+// all six push for the same first bead and five lose; with a seed per run
+// they start at different beads, none loses, and each gets its own bead
+// without nearing the try cap.
+func TestClaimNextSpreadsRacingRuns(t *testing.T) {
+	const racers, beads = 6, 8
+	_, sharedLost := race(t, racers, beads, func(int) uint64 { return 0 })
+	if sharedLost < racers-1 {
+		t.Errorf("one shared order lost %d races, want at least %d", sharedLost, racers-1)
+	}
+	claimed, lost := race(t, racers, beads, func(k int) uint64 { return uint64(k + 1) })
+	slices.Sort(claimed)
+	if len(slices.Compact(claimed)) != racers {
+		t.Errorf("claimed %v, want %d different beads", claimed, racers)
+	}
+	if lost != 0 {
+		t.Errorf("spread runs lost %d races, shared order %d", lost, sharedLost)
+	}
+}
+
+// Lost race after lost race: each try runs next again, the cap still stops
+// the walk at 5, and the refusal counts every workable bead any next listed,
+// one only a refresh showed included.
+func TestClaimNextStopsAfterFiveLostRaces(t *testing.T) {
+	remote := bareRemote(t)
+	ids := []string{"x-1", "x-2", "x-3", "x-4", "x-5", "x-6"}
+	bdA, bdB := newBD(), newBD()
+	for _, id := range append(slices.Clone(ids), "x-7") {
+		bdA.add(id)
+		bdB.add(id)
+	}
+	bdB.ready = readyRows(ids...)
+	a, b := client(t, remote, "A", bdA), client(t, remote, "B", bdB)
+	k := 0
+	var steal func()
+	steal = func() { // A takes the bead B is about to push for, every time
+		mustClaim(t, a, ids[k])
+		k++
+		if k == 1 { // a bead that only the refreshes list
+			bdB.ready = readyRows(append(slices.Clone(ids), "x-7")...)
+		}
+		b.git.beforePush = steal
+	}
+	b.git.beforePush = steal
+	out, err := intent.ClaimNext(bg, b.env)
+	if err != nil || out.Outcome != intent.OutcomeRefused {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if len(out.Skipped) != 5 {
+		t.Fatalf("skipped = %+v", out.Skipped)
+	}
+	for j, s := range out.Skipped {
+		if s.ID != ids[j] || s.Outcome != intent.OutcomeLost {
+			t.Errorf("skipped[%d] = %+v, want %s lost", j, s, ids[j])
+		}
+	}
+	if out.NextCandidate != "x-6" || out.Reason != "stopped after 5 tries (7 workable beads seen)" {
+		t.Errorf("next_candidate %q, reason %q", out.NextCandidate, out.Reason)
+	}
+	if n := bdB.count("ready"); n != 5 {
+		t.Errorf("bd ready ran %d times, want 5 (next, then a refresh after each lost race but the last)", n)
+	}
+}
+
+// A lost race with under twice nextClaimReserve of the budget left runs no
+// second next, so a slow fetch cannot spend the budget: the walk goes on with
+// the old list.
+func TestClaimNextSkipsTheRefreshWhenTheBudgetIsLow(t *testing.T) {
+	remote := bareRemote(t)
+	bdA, bdB := newBD(), newBD()
+	bdA.add("x-1")
+	bdB.add("x-1")
+	bdB.add("x-2")
+	a, b := client(t, remote, "A", bdA), client(t, remote, "B", bdB)
+	ctx, cancel := context.WithTimeout(bg, 50*time.Second)
+	defer cancel()
+	b.git.beforePush = func() { mustClaim(t, a, "x-1") }
+	out, err := intent.ClaimNext(ctx, b.env)
+	if err != nil || out.Outcome != intent.OutcomeClaimed || out.ID != "x-2" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if n := bdB.count("ready"); n != 1 {
+		t.Errorf("bd ready ran %d times, want 1: no refresh on a low budget", n)
+	}
+}
+
+// A bead whose epic has work in progress stays ahead of the rest of its
+// priority whatever the seed: the rotation stays inside each part.
+func TestClaimNextKeepsAStartedEpicFirst(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	ids := []string{"x-1", "x-2", "x-3", "x-4"}
+	for _, id := range ids {
+		bd.add(id)
+	}
+	bd.add("s-1").Parent = "e-1"
+	bd.beads["s-1"].Status = "in_progress"
+	ready := string(readyRows(ids...))
+	for _, id := range []string{"x-3", "x-4"} {
+		ready = strings.Replace(ready, `"id":"`+id+`",`, `"id":"`+id+`","parent":"e-1",`, 1)
+	}
+	bd.ready = []byte(ready)
+	a := client(t, remote, "A", bd)
+	a.env.ClaimSeed = func() uint64 { return 2 } // over all four it would start at x-3's rival x-1
+	out, err := intent.ClaimNext(bg, a.env)
+	if err != nil || out.Outcome != intent.OutcomeClaimed || out.ID != "x-3" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+}
+
+// A refresh that could not read the claim refs keeps the old list: its own
+// would screen out no claimed bead.
+func TestClaimNextKeepsTheOldListWhenTheRefreshCannotReadClaims(t *testing.T) {
+	remote := bareRemote(t)
+	bdA, bdB := newBD(), newBD()
+	bdA.add("x-1")
+	bdB.add("x-1")
+	bdB.add("x-2")
+	a, b := client(t, remote, "A", bdA), client(t, remote, "B", bdB)
+	b.git.beforePush = func() {
+		mustClaim(t, a, "x-1")
+		b.git.seenFail = true
+	}
+	out, err := intent.ClaimNext(bg, b.env)
+	if err != nil || out.Outcome != intent.OutcomeClaimed || out.ID != "x-2" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if !strings.Contains(strings.Join(out.Warnings, ";"), "candidates not refreshed after a lost race: could not read local claims") {
+		t.Errorf("warnings = %v", out.Warnings)
 	}
 }

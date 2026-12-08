@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,6 +34,7 @@ type Run struct {
 	Actor     string    `json:"actor"`
 	StartedAt time.Time `json:"started_at"`
 	Held      Held      `json:"held,omitempty"` // the journal of this run's holds
+	unknown   string    // members this bops does not know, kept for its writes (unknown.go)
 }
 
 // Journal phases. A pushing entry has never been confirmed on the remote, so
@@ -60,10 +62,71 @@ type Entry struct {
 	// done marked owed (SetReleaseOwed), so whoever finishes its display
 	// writes it as that release: a run that released another run's stranded
 	// hold must find its own record when it repeats. They are additive: a
-	// bops without them ignores them and drops them on its next write, and a
-	// hold without them is finished as the hold's own run's release.
+	// bops without them ignores them, one from before unknown-field retention
+	// (unknown.go) drops them on its next write, and a hold without them is
+	// finished as the hold's own run's release. On a
+	// hold not given away they are a done release's write-ahead
+	// (SetReleaseIntent), recorded before its ref goes landing, so a release
+	// killed before it marked the hold is still finished as its own.
 	ReleaseRun string `json:"release_run,omitempty"`
 	ReleaseOp  string `json:"release_op,omitempty"`
+	// ReleaseSHA is, with a done release's write-ahead, the hold's sha it was
+	// written over: the record is that release's only on the landing that
+	// replaced this sha (Confirm drops it on any later write). A bops before
+	// it and before unknown-field retention drops the field on its next
+	// write (a later one keeps it unchanged), so a landing that bops writes
+	// later as the same run, over a write-ahead whose own landing never
+	// landed, is not taken for the recorded release. Additive, as
+	// release_run is; an owed hold's record (SetReleaseOwed) has none.
+	ReleaseSHA string `json:"release_sha,omitempty"`
+	// Resumed is, on a claim --resume hold whose pull stopped on
+	// ledger_conflict and whose put-back of the replaced ref failed, that
+	// ref's run: the display owed carries resumed=<run>, as the resume's own
+	// would have, and status lists the hold. It is cleared with
+	// ledger_pending, and survives a confirmed refresh of the hold (renew,
+	// note), which leaves the display owed, but not a write by another run of
+	// the clone (a takeover). Additive, as
+	// release_run is: a bops without it, from before unknown-field
+	// retention, drops it, and the display it then
+	// writes only lacks the annotation.
+	Resumed string `json:"resumed,omitempty"`
+	// Claim is the claim id this hold's bops:claimed comment carries
+	// (claim=<id>, ClaimNonce): a lock-off sync writes a done release's owed
+	// display only while the bead's latest bops:claimed comment carries it,
+	// so a claim another clone made under the same run is never marked done.
+	// It goes with the hold, kept by a refresh or by another worktree
+	// settling the hold, and a confirmed write over a given hold (a new
+	// claim) clears it. Additive, as
+	// release_run is: a bops without it, from before unknown-field
+	// retention, drops it, and the display that hold
+	// owes is then never written over the claim shown.
+	Claim string `json:"claim,omitempty"`
+	// ClaimedAt is when this hold's claim was made (RFC3339, UTC, to the
+	// second), and ClaimedSHA the hold's sha it is good for: a claim comment
+	// sync writes late carries it (claimed_at=, ClaimTime). A write that
+	// starts a claim (a new hold, one over a given hold, or another run of
+	// this clone taking the hold over) is stamped when it is journaled
+	// (Intend), in PendingClaimAt and PendingClaimSHA, the sha of that write:
+	// Confirm of that sha makes it the hold's ClaimedAt, so a write sync
+	// adopts later is not timed by the sync, and any other confirm, or an
+	// Abandon, drops it, leaving the standing claim's stamp as it was. Each
+	// later write this bops confirms on the same claim (a refresh, a
+	// landing, Settle adopting a sibling run's own refresh) carries
+	// ClaimedSHA to its sha. Strings, so an Entry stays comparable with ==
+	// (Matches). Additive: a bops that does not know them keeps them
+	// unchanged through its own writes, which move sha and not claimed_sha
+	// (nor pending_claim_sha to the sha it confirms), so a stamp such a bops
+	// left behind a new claim is seen as stale and not used (ClaimTime), and
+	// a bops from before unknown-field retention drops them. No state
+	// version bump: a stale stamp is never used, so an older bops leaves at
+	// worst no stamp, and the claim is timed as before.
+	ClaimedAt       string `json:"claimed_at,omitempty"`
+	ClaimedSHA      string `json:"claimed_sha,omitempty"`
+	PendingClaimAt  string `json:"pending_claim_at,omitempty"`
+	PendingClaimSHA string `json:"pending_claim_sha,omitempty"`
+	// unknown is the members of the hold this bops does not know, kept as
+	// read and written back after its own (unknown.go).
+	unknown string
 }
 
 // Given reports whether the hold was released and waits only on its ledger
@@ -72,6 +135,29 @@ func (e Entry) Given() bool { return e.DeletePending || e.ReleasePending }
 
 // Legacy reports whether the entry was taken before the lock existed.
 func (e Entry) Legacy() bool { return e.Phase == PhaseHeld && e.SHA == "" }
+
+// ClaimTime is when the hold's claim was made (ClaimedAt), or zero when
+// unknown: no stamp, one that does not read, or one not tied to the hold's
+// confirmed sha (a hold a bops before claimed_at took or wrote last, which
+// may be a new claim).
+func (e Entry) ClaimTime() time.Time {
+	if e.ClaimedAt == "" || e.SHA == "" || e.ClaimedSHA != e.SHA {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339, e.ClaimedAt)
+	if err != nil {
+		return time.Time{}
+	}
+	return t.UTC()
+}
+
+// At reports whether the hold is at sha: the value its write in flight
+// intends, or the one it confirmed with no other write in flight. A hold
+// confirmed at sha that intends another value (a claim --force or refresh
+// pushing over sha) is not at sha: that write may be the one that won.
+func (e Entry) At(sha string) bool {
+	return sha != "" && (e.Intended == sha || (e.SHA == sha && e.Intended == ""))
+}
 
 // Held is a run's journal, keyed by bead id. It also decodes the list of ids
 // written by versions before the lock.
@@ -100,6 +186,12 @@ func (h *Held) UnmarshalJSON(b []byte) error {
 
 // stateVersion is written to state.json. A newer file is refused rather than
 // rewritten by a binary that would drop what it does not understand.
+// A field added to a run or a hold needs no bump only if its value stays right
+// when a bops that does not know it keeps it unchanged (unknown.go) through
+// every write that bops makes, a new claim over a given hold and a takeover
+// included, or a newer bops can tell it is stale (as release_sha ties
+// release_run to the sha it was written over). A field such a write would
+// have to clear, as a new claim clears claim, needs a bump.
 //
 // Version 3 adds no field: it marks a clone whose bops processes serialize
 // each bead (LockBead), so an older bops, which does not, refuses the file
@@ -117,7 +209,8 @@ func (h *Held) UnmarshalJSON(b []byte) error {
 // run's live holds as stranded, so it refuses the file instead.
 //
 // Version 6 adds release_pending to a hold: a release written to the local
-// ledger whose push has not landed (reap's). A bops before it would read
+// ledger whose push has not landed (reap's at first; now any release but
+// done). A bops before it would read
 // such a hold as a live claim, show it again and heartbeat it, and drop the
 // flag on its next write, so it refuses the file instead.
 const stateVersion = 6
@@ -131,7 +224,18 @@ const (
 	Read Mode = iota
 	// Write holds the clone's lock until Close.
 	Write
+	// ReadOnly sees the current state and never writes the state file: a run
+	// with none recorded gets one in memory only, an older file is not
+	// stamped, and every later write is refused (ErrReadOnly). A bops older
+	// than min_bops opens its reads and previews this way, so a write by it
+	// cannot drop state fields it does not know. Only state.json is covered:
+	// the ledger conflict and pull failure records beside it are written as
+	// in Read, which no read or preview does today, since none pulls.
+	ReadOnly
 )
+
+// ErrReadOnly is a write to a Store opened ReadOnly.
+var ErrReadOnly = errors.New("run state is read-only for this bops, which is older than min_bops; the state file is left as it is")
 
 const lockStale = 5 * time.Minute
 
@@ -143,13 +247,15 @@ type Hold struct {
 	ID       string
 	Run      string
 	Worktree string
-	Stranded bool // the worktree that took this hold no longer exists
+	Name     string // the BOPS_RUN name of a named run; "" for a worktree's own
+	Stranded bool   // the worktree that took this hold no longer exists
 	Entry    Entry
 }
 
 type state struct {
 	Version int             `json:"version"`
 	Runs    map[string]*Run `json:"runs"` // keyed by runKey
+	unknown string          // members this bops does not know, kept for its writes (unknown.go)
 }
 
 // runSep joins a worktree root and a run name in a state key. A worktree's
@@ -170,6 +276,16 @@ func keyWorktree(key string) string {
 		return key[:i]
 	}
 	return key
+}
+
+// keyName is the run name of a state key; "" for a worktree's own run, or
+// for a name BOPS_RUN could not hold (an edited state file), so none goes
+// into a command bops advises.
+func keyName(key string) string {
+	if i := strings.LastIndex(key, runSep); i >= 0 && runNamePattern.MatchString(key[i+len(runSep):]) {
+		return key[i+len(runSep):]
+	}
+	return ""
 }
 
 // runNamePattern is what BOPS_RUN may be: short, and plain enough to sit in
@@ -198,7 +314,27 @@ type Store struct {
 	st       state
 	run      *Run
 	locked   bool
+	readOnly bool   // opened ReadOnly: the state file is never written
 	token    string // proves the lock file on disk is this Store's
+	// pruneStuck is set whenever a busy LockBead could not take the prune
+	// gate shared: its wait ran out (a stopped prune), or the gate cannot be
+	// used at all (no gate on Windows, one that cannot be opened). While it
+	// is set, later ones in this process try the gate without waiting; it is
+	// cleared once one takes the gate.
+	pruneStuck atomic.Bool
+	// Now is the clock a hold's claim time is stamped with (Entry.ClaimedAt);
+	// nil is the system clock.
+	Now func() time.Time
+}
+
+// claimStamp is a claim time as claimed_at= carries it: RFC3339, UTC, to
+// the second.
+func (s *Store) claimStamp() string {
+	now := time.Now
+	if s.Now != nil {
+		now = s.Now
+	}
+	return now().UTC().Format(time.RFC3339)
 }
 
 // locate finds the clone and worktree containing dir. Outside a git
@@ -239,6 +375,13 @@ func Open(start string, mode Mode) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A root holding runSep would key its own run as a named run of the
+	// prefix (keyWorktree, keyName), and its live holds would read as
+	// stranded, so it is refused rather than escaped: no key format change
+	// (bops-1tym).
+	if strings.Contains(worktree, runSep) {
+		return nil, fmt.Errorf("worktree root %s contains %q, which bops uses to key named runs in its run state; move or rename the worktree to a path without it (holds an older bops took here are misread by the clone's other worktrees, as stranded or as another run's)", worktree, runSep)
+	}
 	dir, err := stateDir(commonDir)
 	if err != nil {
 		return nil, err
@@ -247,7 +390,7 @@ func Open(start string, mode Mode) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{dir: dir, worktree: worktree, name: name, key: runKey(worktree, name)}
+	s := &Store{dir: dir, worktree: worktree, name: name, key: runKey(worktree, name), readOnly: mode == ReadOnly}
 	if mode == Write {
 		if err := s.lock(); err != nil {
 			return nil, err
@@ -263,7 +406,7 @@ func Open(start string, mode Mode) (*Store, error) {
 	// rather than run beside this one unserialized (bops-j9k). It comes
 	// before the actor override, which is this process's alone. A read-only
 	// command that cannot stamp still reads; a later command stamps.
-	if s.st.Version < stateVersion {
+	if s.st.Version < stateVersion && !s.readOnly {
 		if err := s.stamp(mode); err != nil {
 			s.Close()
 			return nil, err
@@ -320,6 +463,10 @@ func (s *Store) ensureRun() error {
 	if s.st.Runs[s.key] != nil {
 		return nil
 	}
+	if s.readOnly { // this process's run, recorded nowhere
+		s.st.Runs[s.key] = s.newRun()
+		return nil
+	}
 	if !s.locked {
 		if err := s.lock(); err != nil {
 			return err
@@ -331,8 +478,13 @@ func (s *Store) ensureRun() error {
 			return nil
 		}
 	}
-	s.st.Runs[s.key] = &Run{ID: NewID(), Name: s.name, Machine: hostname(), Actor: Actor(), StartedAt: time.Now().UTC()}
+	s.st.Runs[s.key] = s.newRun()
 	return s.write()
+}
+
+// newRun is a new run for this Store's key.
+func (s *Store) newRun() *Run {
+	return &Run{ID: NewID(), Name: s.name, Machine: hostname(), Actor: Actor(), StartedAt: time.Now().UTC()}
 }
 
 func (s *Store) read() error {
@@ -361,11 +513,19 @@ func (s *Store) load() (state, error) {
 	if st.Runs == nil {
 		st.Runs = map[string]*Run{}
 	}
+	for key, r := range st.Runs {
+		if r == nil { // a run written as null holds nothing: read it as absent
+			delete(st.Runs, key)
+		}
+	}
 	return st, nil
 }
 
 // write replaces the state file atomically. The lock must be held.
 func (s *Store) write() error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	s.st.Version = stateVersion
 	b, err := json.MarshalIndent(s.st, "", "  ")
 	if err != nil {
@@ -450,6 +610,9 @@ func (s *Store) Close() {
 // for that long, so a command never holds it across a network call. A Store
 // opened with Write already holds the lock and keeps it.
 func (s *Store) update(fn func()) error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	if !s.locked {
 		if err := s.lock(); err != nil {
 			return err
@@ -489,6 +652,26 @@ func (s *Store) refresh() error {
 // holder returns the run whose journal has id, preferring this worktree's,
 // so a stranded hold can be finished from any worktree of the clone.
 func (s *Store) holder(id string) *Run {
+	return s.holderOf("", id)
+}
+
+// holderOf is holder for the hold of id that run (a run id) has: with two
+// runs of this clone holding id, a stranded hold and a live sibling's, the
+// one a command found and acts on, not whichever holder picks. "" is any
+// run's, as holder. When run holds no id it is an empty journal, so a write
+// finds nothing to change.
+func (s *Store) holderOf(run, id string) *Run {
+	if run != "" {
+		if _, ok := s.run.Held[id]; ok && s.run.ID == run {
+			return s.run
+		}
+		for _, r := range s.st.Runs {
+			if _, ok := r.Held[id]; ok && r.ID == run {
+				return r
+			}
+		}
+		return &Run{}
+	}
 	if _, ok := s.run.Held[id]; ok {
 		return s.run
 	}
@@ -498,6 +681,28 @@ func (s *Store) holder(id string) *Run {
 		}
 	}
 	return s.run
+}
+
+// holderAt is holder for the hold of id at sha (Entry.At): this run's if
+// it is at sha, else another run's that is. Two runs' holds both at sha
+// (one confirmed there, one intending it) are not told apart; each write
+// to a ref is a new commit, so that takes one run's write landing on
+// another's. When no run's is it is an
+// empty journal, so a write finds nothing to change. "" is any run's, as
+// holder.
+func (s *Store) holderAt(id, sha string) *Run {
+	if sha == "" {
+		return s.holder(id)
+	}
+	if e, ok := s.run.Held[id]; ok && e.At(sha) {
+		return s.run
+	}
+	for _, r := range s.st.Runs {
+		if e, ok := r.Held[id]; ok && e.At(sha) {
+			return r
+		}
+	}
+	return &Run{}
 }
 
 func (r *Run) put(id string, e Entry) {
@@ -520,8 +725,16 @@ func (s *Store) Intend(id, sha string) error {
 	return s.update(func() {
 		r := s.holder(id)
 		e, ok := r.Held[id]
+		// A write that starts a claim (a new hold, one over a given hold, or
+		// another run of this clone taking the hold over) stamps its time,
+		// pending until that write is confirmed (Entry.ClaimedAt). Any other
+		// write (the claim's own refresh or landing) drops a pending stamp.
+		e.PendingClaimAt, e.PendingClaimSHA = "", ""
 		if !ok {
 			e = Entry{Phase: PhasePushing}
+		}
+		if !ok || e.Given() || r != s.run {
+			e.PendingClaimAt, e.PendingClaimSHA = s.claimStamp(), sha
 		}
 		e.Intended = sha
 		r.put(id, e)
@@ -532,11 +745,43 @@ func (s *Store) Intend(id, sha string) error {
 func (s *Store) Confirm(id, sha string) error {
 	return s.update(func() {
 		r := s.holder(id)
-		e := r.Held[id]
+		e, held := r.Held[id]
+		// A write that starts a claim takes the time Intend stamped for it,
+		// before its push; with none (a write journaled by a bops before
+		// claimed_at) its time is unknown, not this confirm's, which may be a
+		// sync adopting the write long after. A later write on the same
+		// claim, or Settle adopting a sibling run's own refresh, carries a
+		// stamp good for the sha it replaces.
+		switch {
+		case sha == "":
+		case e.PendingClaimSHA == sha && e.PendingClaimAt != "":
+			e.ClaimedAt, e.ClaimedSHA = e.PendingClaimAt, sha
+		case !held || (e.Phase == PhasePushing && e.SHA == "") || e.Given():
+			e.ClaimedAt, e.ClaimedSHA = "", ""
+		case e.ClaimedSHA != "" && e.ClaimedSHA == e.SHA:
+			e.ClaimedSHA = sha
+		}
+		e.PendingClaimAt, e.PendingClaimSHA = "", ""
 		// A confirmed write supersedes a delete that never finished: the ref
-		// is this claim now, and sync must not go on to delete it.
+		// is this claim now, and sync must not go on to delete it. What a
+		// given hold recorded of its release goes with it; a done release's
+		// write-ahead stays, as the write confirmed may be its landing.
+		// That write-ahead is the release's only while this write replaces
+		// the sha it was recorded over: a write over any later sha is not
+		// its landing, and one with no sha recorded (a bops before
+		// release_sha, which drops it) is not tied to one.
+		if e.Given() {
+			e.Claim = "" // a new claim, which writes its own bops:claimed comment
+		}
+		if e.Given() || e.ReleaseSHA != e.SHA {
+			e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = "", "", ""
+		}
 		e.SHA, e.Intended, e.Phase, e.DeletePending, e.ReleasePending = sha, "", PhaseHeld, false, false
-		e.ReleaseRun, e.ReleaseOp = "", ""
+		if r != s.run {
+			// Another run of this clone took the bead over (claim --force,
+			// reap): the hold's resume is not this claim's.
+			e.Resumed = ""
+		}
 		r.put(id, e)
 	})
 }
@@ -554,17 +799,27 @@ func (s *Store) Abandon(id string) error {
 			delete(r.Held, id)
 			return
 		}
-		e.Intended = ""
+		// The write did not land: a time it stamped is no claim's, and the
+		// standing claim keeps its own.
+		e.Intended, e.PendingClaimAt, e.PendingClaimSHA = "", "", ""
 		r.Held[id] = e
 	})
 }
 
-// IntendDelete records that this run is deleting its ref. Deleting a ref this
-// clone holds no entry for, as sweep does, records nothing.
-func (s *Store) IntendDelete(id string) error {
+// IntendDelete records that this run is deleting the ref of id at sha, on
+// the hold of id confirmed at sha with no other write in flight (holderAt;
+// "" is any run's, as holder). Deleting a ref this clone holds no such entry
+// for, as sweep does, records nothing: a hold at another sha, or one that
+// only intends sha, is not the claim the delete leases on, and sync, which
+// finishes a delete pending leased on the hold's confirmed sha, must not go
+// on to delete it.
+func (s *Store) IntendDelete(id, sha string) error {
 	return s.update(func() {
-		r := s.holder(id)
-		if e, ok := r.Held[id]; ok {
+		r := s.holderAt(id, sha)
+		if e, ok := r.Held[id]; ok && (sha == "" || e.SHA == sha) {
+			if !e.Given() { // not a done release: drop a done release's write-ahead
+				e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = "", "", ""
+			}
 			e.DeletePending = true
 			r.Held[id] = e
 		}
@@ -572,24 +827,102 @@ func (s *Store) IntendDelete(id string) error {
 }
 
 // SetLedgerPending records whether the ledger display still needs writing.
+// A display no longer owed owes no resumed= annotation either.
 func (s *Store) SetLedgerPending(id string, pending bool) error {
+	return s.SetLedgerPendingOf("", id, pending)
+}
+
+// SetLedgerPendingOf is SetLedgerPending on holder's hold of id only
+// (holderOf): "" is any run's, as SetLedgerPending.
+func (s *Store) SetLedgerPendingOf(holder, id string, pending bool) error {
 	return s.update(func() {
-		r := s.holder(id)
+		r := s.holderOf(holder, id)
 		if e, ok := r.Held[id]; ok {
 			e.LedgerPending = pending
+			if !pending {
+				e.Resumed = ""
+			}
 			r.Held[id] = e
 		}
 	})
 }
 
-// SetReleasePending records whether a release of id waits on its ledger push.
-// Marking a bead no run here holds is an error: nothing would finish it.
-func (s *Store) SetReleasePending(id string, pending bool) error {
+// ClaimNonce returns the claim id of run's hold of id (Entry.Claim), first
+// recording a new one if the hold has none, so the claim's bops:claimed
+// comment carries it and a retry of that comment finds it again. "" when
+// run does not hold id in this clone: such a comment carries none.
+func (s *Store) ClaimNonce(id, run string) (string, error) {
+	if r := s.holder(id); r.ID != run {
+		return "", nil // not run's hold: nothing to record
+	} else if e, ok := r.Held[id]; !ok {
+		return "", nil
+	} else if e.Claim != "" {
+		return e.Claim, nil // recorded already: nothing to write
+	}
+	var nonce string
+	err := s.update(func() {
+		r := s.holder(id)
+		e, ok := r.Held[id]
+		if !ok || r.ID != run {
+			return
+		}
+		if e.Claim == "" {
+			e.Claim = newNonce()
+			r.Held[id] = e
+		}
+		nonce = e.Claim
+	})
+	return nonce, err
+}
+
+// newNonce is a short random claim id: 12 hex digits.
+func newNonce() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// SetResumeHeld marks id's hold as a claim --resume that holds the bead
+// after ledger_conflict, its display owed with resumed=<run> (Entry.Resumed).
+func (s *Store) SetResumeHeld(id, run string) error {
 	found := false
 	err := s.update(func() {
 		r := s.holder(id)
 		if e, ok := r.Held[id]; ok {
 			found = true
+			e.LedgerPending, e.Resumed = true, run
+			r.Held[id] = e
+		}
+	})
+	if err == nil && !found {
+		err = fmt.Errorf("no hold of %s to mark resumed", id)
+	}
+	return err
+}
+
+// SetReleasePending records whether a release of id waits on its ledger push.
+// Marking a release pending on a hold not given away also clears its
+// ledger_pending in the same write: the release's display is written whole
+// by then. Marking a bead no run here holds is an error: nothing would
+// finish it.
+func (s *Store) SetReleasePending(id string, pending bool) error {
+	return s.SetReleasePendingOf("", id, pending)
+}
+
+// SetReleasePendingOf is SetReleasePending on holder's hold of id only
+// (holderOf): "" is any run's, as SetReleasePending.
+func (s *Store) SetReleasePendingOf(holder, id string, pending bool) error {
+	found := false
+	err := s.update(func() {
+		r := s.holderOf(holder, id)
+		if e, ok := r.Held[id]; ok {
+			found = true
+			if pending && !e.Given() { // not a done release: drop a done release's write-ahead
+				e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = "", "", ""
+				// Its display is written whole: the claim's display, and the
+				// release's write-ahead (ledger pending), are owed no more.
+				e.LedgerPending = false
+			}
 			e.ReleasePending = pending
 			r.Held[id] = e
 		}
@@ -604,17 +937,25 @@ func (s *Store) SetReleasePending(id string, pending bool) error {
 // still to write, in one write: a release --reason done records this before
 // its ledger writes (and sync for one that stopped before it could), so a
 // process killed or a write that fails part way leaves a hold sync finishes.
-// run and op are the release's, which whoever finishes it writes; "" for a
-// release that stopped before it could record them (sync's), which is then
-// written as the hold's own run's.
+// run and op are the release's, which whoever finishes it writes. For one
+// that stopped before it marked the hold, sync and the other commands pass
+// the release's write-ahead or the landing commit's run (landingReleaser);
+// "" only when that commit names no run fit for an event line, and the
+// release is then written as the hold's own run's (owedDoneBy).
 func (s *Store) SetReleaseOwed(id, run, op string) error {
+	return s.SetReleaseOwedOf("", id, run, op)
+}
+
+// SetReleaseOwedOf is SetReleaseOwed on holder's hold of id only
+// (holderOf): "" is any run's, as SetReleaseOwed.
+func (s *Store) SetReleaseOwedOf(holder, id, run, op string) error {
 	found := false
 	err := s.update(func() {
-		r := s.holder(id)
+		r := s.holderOf(holder, id)
 		if e, ok := r.Held[id]; ok {
 			found = true
 			e.ReleasePending, e.LedgerPending = true, true
-			e.ReleaseRun, e.ReleaseOp = run, op
+			e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = run, op, ""
 			r.Held[id] = e
 		}
 	})
@@ -624,9 +965,60 @@ func (s *Store) SetReleaseOwed(id, run, op string) error {
 	return err
 }
 
+// SetReleaseIntent records, on id's hold, the run and op of a release
+// --reason done before its ref goes landing (write-ahead): one killed before
+// it marks the hold owed (SetReleaseOwed) is then finished as that release,
+// not as the hold's own run's. It records the hold's sha with it
+// (ReleaseSHA) and marks nothing pending. A confirmed write over that sha
+// keeps it (the landing's own) and any later one drops it; SetReleaseOwed
+// replaces it, and a release that is not a done one (SetReleasePending,
+// IntendDelete) drops it.
+func (s *Store) SetReleaseIntent(id, run, op string) error {
+	found := false
+	err := s.update(func() {
+		r := s.holder(id)
+		if e, ok := r.Held[id]; ok {
+			found = true
+			e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = run, op, e.SHA
+			r.Held[id] = e
+		}
+	})
+	if err == nil && !found {
+		err = fmt.Errorf("no hold of %s to record a release on", id)
+	}
+	return err
+}
+
 // Drop forgets id for every run in this clone.
 func (s *Store) Drop(id string) error {
 	return s.update(func() { s.DropHold(id) })
+}
+
+// DropAt forgets id for every run whose hold of it is at sha (Entry.At),
+// and leaves a hold at any other sha or with another write in flight: a
+// delete the lease refused, as the ref had moved, drops the holds of the
+// value it leased on, never a fresh hold of the value that beat it. "" is
+// every run's, as Drop.
+func (s *Store) DropAt(id, sha string) error {
+	if sha == "" {
+		return s.Drop(id)
+	}
+	return s.update(func() {
+		for _, r := range s.st.Runs {
+			if e, ok := r.Held[id]; ok && e.At(sha) {
+				r.Drop(id)
+			}
+		}
+	})
+}
+
+// DropOf forgets id for holder (a run id) only, so finishing one run's hold
+// leaves another run's hold of the same bead. "" is every run's, as Drop.
+func (s *Store) DropOf(holder, id string) error {
+	if holder == "" {
+		return s.Drop(id)
+	}
+	return s.update(func() { s.holderOf(holder, id).Drop(id) })
 }
 
 // Matches reports whether run's journal, as this Store last read the file,
@@ -646,6 +1038,10 @@ func (s *Store) Matches(run, id string, expect Entry) bool {
 // ErrBeadBusy is LockBead's answer when another process holds the bead.
 var ErrBeadBusy = errors.New("another bops process on this machine is working on this bead")
 
+// errLockFileReplaced is lockFile's busy answer when the path kept naming a
+// new file each time it locked one: something else keeps removing it.
+var errLockFileReplaced = fmt.Errorf("%w: its lock file keeps being replaced", ErrBeadBusy)
+
 // ErrBeadLockUnsupported is LockBead's answer when the state directory's file
 // system has no file locks (some network and FUSE mounts).
 var ErrBeadLockUnsupported = errors.New("the state directory's file system does not support file locks")
@@ -653,9 +1049,14 @@ var ErrBeadLockUnsupported = errors.New("the state directory's file system does 
 // LockBead takes this clone's lock on bead id for as long as the caller works
 // on it, network calls included, so two bops processes sharing the clone
 // (two worktrees, or two sessions in one checkout, which share its run) never
-// write one bead's claim at once (bops-yph). It never waits: a held lock is
-// ErrBeadBusy. The operating system releases it when the process exits, so a
-// crash leaves nothing to clean up. Call the returned function to release it.
+// write one bead's claim at once (bops-yph). A held lock is ErrBeadBusy:
+// when the lock is busy it waits only for any prune holding the prune gate,
+// up to pruneGateWait, and tries once more, so a prune that has the file
+// locked for a moment is not taken for a holder; once a wait runs out (a
+// stopped prune), later calls in this process do not wait until the gate
+// is free. The operating system releases
+// it when the process exits, so a crash leaves nothing to clean up. Call the
+// returned function to release it.
 //
 // The file is named by a digest of the id, so every name is short and plain:
 // no id is a device name on Windows (nul, con), too long for the file
@@ -668,8 +1069,33 @@ func (s *Store) LockBead(id string) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
+	release, err := lockFile(path)
+	if !errors.Is(err, ErrBeadBusy) || errors.Is(err, errLockFileReplaced) {
+		return release, err
+	}
+	// A prune locks each file it may remove for a moment, which is not
+	// another bops process working on the bead, yet gc, sweep and sync try a
+	// bead once and would defer it. Wait for any prune to finish and look
+	// again: with the gate held shared no prune holds a bead's file, so busy
+	// now is a real holder.
+	wait := pruneGateWait
+	if s.pruneStuck.Load() {
+		wait = 0
+	}
+	done, ok := shareAfterPrune(s.dir, wait)
+	s.pruneStuck.Store(!ok)
+	if !ok {
+		return nil, err
+	}
+	defer done()
 	return lockFile(path)
 }
+
+// pruneGateWait bounds how long a busy LockBead waits for a prune to finish.
+// A prune locks only files, and briefly, so this is ample unless the pruning
+// process is stopped; LockBead then answers busy, as it did before the gate.
+// Tests shorten it.
+var pruneGateWait = 500 * time.Millisecond
 
 // beadLockPath is the lock file for bead id in the state directory dir.
 func beadLockPath(dir, id string) string {
@@ -683,7 +1109,8 @@ var beadLockName = regexp.MustCompile(`^[0-9a-f]{32}\.lock$`)
 
 // PruneBeadLocks removes the lock files of beads no run in this clone holds,
 // which would otherwise pile up, one per bead ever touched (bops-exb). It
-// never waits: a file another process has locked is left for a later prune.
+// never waits: a file another process has locked is left for a later prune,
+// and so is a file it meets while a busy LockBead is looking again.
 // It removes a file only while holding its lock, and LockBead re-checks after
 // locking that its path still names the file it locked, so no two processes
 // of this version hold one bead's lock on two files. An older bops does not
@@ -718,13 +1145,23 @@ func (s *Store) PruneBeadLocks() (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	// The gate tells a busy LockBead that its bead may be held only by this
+	// prune, so it waits rather than defer the bead. It is held around each
+	// file, so that wait is one file's work. A busy gate is a LockBead
+	// looking again, or another prune: leave that file to a later prune.
+	gate := openPruneGate(s.dir)
+	defer gate.close()
 	n := 0
 	var first error
 	for _, e := range entries {
 		if keep[e.Name()] || !beadLockName.MatchString(e.Name()) {
 			continue
 		}
+		if !gate.hold() {
+			continue
+		}
 		removed, err := pruneLockFile(filepath.Join(dir, e.Name()))
+		gate.release()
 		if removed {
 			n++
 		}
@@ -811,6 +1248,9 @@ func (s *Store) Run() *Run { return s.run }
 // Worktree is the root of the worktree this Store's run belongs to.
 func (s *Store) Worktree() string { return s.worktree }
 
+// Dir is the directory that holds this clone's run state (state.json).
+func (s *Store) Dir() string { return s.dir }
+
 // Holds lists every bead held by any run in this clone, ordered by bead id.
 func (s *Store) Holds() []Hold {
 	out := []Hold{}
@@ -818,7 +1258,7 @@ func (s *Store) Holds() []Hold {
 		worktree := keyWorktree(key)
 		_, err := os.Stat(worktree)
 		for id, e := range r.Held {
-			out = append(out, Hold{ID: id, Run: r.ID, Worktree: worktree, Stranded: errors.Is(err, os.ErrNotExist), Entry: e})
+			out = append(out, Hold{ID: id, Run: r.ID, Worktree: worktree, Name: keyName(key), Stranded: errors.Is(err, os.ErrNotExist), Entry: e})
 		}
 	}
 	sort.Slice(out, func(a, b int) bool {
@@ -899,10 +1339,44 @@ func hostname() string {
 	return h
 }
 
+// IsID reports whether s is an identifier as NewID writes it: 26 characters
+// of its uppercase Crockford-base32 alphabet, the first at most 7 (the top
+// two of its 130 bits are zero). Such ids sort lexically in time order.
+func IsID(s string) bool {
+	if len(s) != 26 || s[0] < '0' || s[0] > '7' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !strings.ContainsRune(idAlphabet, rune(s[i])) {
+			return false
+		}
+	}
+	return true
+}
+
+// IDTime is when an identifier as NewID writes it says it was made: the
+// 48-bit milliseconds since the Unix epoch its first ten characters encode.
+// ok is false when s is not such an id (see IsID). The time is the maker's
+// clock, or whatever a hand-written id claims.
+func IDTime(s string) (t time.Time, ok bool) {
+	if !IsID(s) {
+		return time.Time{}, false
+	}
+	var ms int64
+	for i := 0; i < 10; i++ {
+		ms = ms<<5 | int64(strings.IndexByte(idAlphabet, s[i]))
+	}
+	return time.UnixMilli(ms), true
+}
+
+// idAlphabet is the Crockford base32 alphabet NewID writes, in ascending
+// byte order.
+const idAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
 // NewID returns a 26-char, time-ordered, Crockford-base32 identifier
 // (ULID layout: 48-bit ms timestamp + 80 random bits) with no dependency.
 func NewID() string {
-	const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+	const alphabet = idAlphabet
 	var b [16]byte
 	ms := uint64(time.Now().UnixMilli())
 	for i := 5; i >= 0; i-- {

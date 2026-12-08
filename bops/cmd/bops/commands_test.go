@@ -10,7 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +22,7 @@ import (
 	"github.com/extremenelson/beads-ops/bops/internal/intent"
 	"github.com/extremenelson/beads-ops/bops/internal/lock"
 	"github.com/extremenelson/beads-ops/bops/internal/manifest"
+	"github.com/extremenelson/beads-ops/bops/internal/runstate"
 )
 
 func emitted(t *testing.T, result any, err error) (int, map[string]any) {
@@ -88,6 +91,15 @@ func TestEmitScrubsCredentials(t *testing.T) {
 	_, got := emitted(t, (*intent.ClaimOut)(nil), errors.New("fatal: unable to access 'https://user:s3cret@example.invalid/r'"))
 	if strings.Contains(got["error"].(string), "s3cret") {
 		t.Errorf("error = %v", got["error"])
+	}
+}
+
+// A server's terminal control sequences in git's stderr stay out of the
+// error a person or agent prints.
+func TestEmitScrubsControlSequences(t *testing.T) {
+	_, got := emitted(t, (*intent.ClaimOut)(nil), errors.New("exit status 1: remote: \x1b[1;31mERROR\x1b[m \x1b]8;;https://evil.invalid\x07x\x1b]8;;\x07 ok\rremote: HIDDEN"))
+	if e := got["error"].(string); e != "exit status 1: remote: ERROR x ok\nremote: HIDDEN" {
+		t.Errorf("error = %q", e)
 	}
 }
 
@@ -317,7 +329,8 @@ func runDoctorWith(t *testing.T, prepare func(clone string), remotes func(origin
 	clone := filepath.Join(root, "clone")
 	origin, _ := exec.Command("git", "-C", clone, "remote", "get-url", "origin").Output()
 	fake := &bdx.Fake{Responses: map[string][]byte{
-		"federation status --json": []byte(`{"peers":[{"URL":"git+file://` + strings.TrimSpace(string(origin)) + `","Reachable":true,"ReachError":"","Status":{"LocalAhead":0,"LocalBehind":0,"Peer":"origin"}}],"pendingChanges":0,"schema_version":1}`),
+		"federation status --json":           []byte(`{"peers":[{"URL":"git+file://` + strings.TrimSpace(string(origin)) + `","Reachable":true,"ReachError":"","Status":{"LocalAhead":0,"LocalBehind":0,"Peer":"origin"}}],"pendingChanges":0,"schema_version":1}`),
+		"config get dolt.auto-commit --json": []byte(`{"key":"dolt.auto-commit","location":"config.yaml","schema_version":1,"value":"on"}`),
 	}}
 	if list := remotes(strings.TrimSpace(string(origin))); list != "" {
 		fake.Responses["dolt remote list --json"] = []byte(list)
@@ -526,6 +539,17 @@ func TestManifestArgsMatchFlags(t *testing.T) {
 				if f.Name != "json" {
 					got[f.Name] = true
 				}
+				// bops guard reads which flags take a value from the
+				// manifest (every non-bool arg), so the types must agree.
+				for name, a := range c.Args {
+					if a.Flag(name) != f.Name {
+						continue
+					}
+					bf, ok := f.Value.(interface{ IsBoolFlag() bool })
+					if isBool := ok && bf.IsBoolFlag(); isBool != (a.Type == "bool") {
+						t.Errorf("%s: --%s is bool %v in the command, but the manifest types it %q", c.Name, f.Name, isBool, a.Type)
+					}
+				}
 			})
 		}
 		for name := range want {
@@ -586,6 +610,117 @@ func TestEmitHookEnvelope(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// session-start --hook-json puts its document in additionalContext, text an
+// agent reads and may paste into a shell: an id failing lock.ValidateID, with
+// shell metacharacters and a backslash, shows there only in lock.ShowID's
+// form in every id list, as the terminal output shows it, while --json keeps
+// the id as it is.
+func TestEmitHookShowsInvalidIDsThroughShowID(t *testing.T) {
+	m, err := manifest.Parse(bops.ManifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := "x;`id`|$(a)&>y \\b"
+	// A raw id that already looks like ShowID's form of another id is
+	// escaped again, so it cannot pass for that id's shown form.
+	lookalike := lock.ShowID("a;b")
+	newOut := func() *intent.SessionStartOut {
+		list := intent.IDList{"x-1", bad}
+		return &intent.SessionStartOut{Mine: list, LostClaims: list, StrandedHolds: list, PendingReleases: list, Deferred: list,
+			LostClaimsDetail: []intent.LostGeneration{{ID: "x-1", Generation: 2}, {ID: bad}, {ID: lookalike}}, Warnings: []string{}}
+	}
+	keys := []string{"mine", "lost_claims", "stranded_holds", "pending_releases", "deferred"}
+
+	var out, stderr strings.Builder
+	if code := emitHook(m, "session-start", "SessionStart", newOut(), nil, &out, &stderr); code != exitVerdict {
+		t.Fatalf("exit %d, want 0", code)
+	}
+	var hook struct {
+		H struct {
+			Context string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal([]byte(out.String()), &hook); err != nil {
+		t.Fatalf("%v: %s", err, out.String())
+	}
+	text := hook.H.Context
+	// & and > are left out: json.MarshalIndent writes them as \u0026 and \u003e
+	// whatever the id, so only the decoded values below can show them.
+	for _, raw := range []string{";", "`", "|", "$(", `\\b`} {
+		if strings.Contains(text, raw) {
+			t.Errorf("%q reached the hook context raw:\n%s", raw, text)
+		}
+	}
+	body, ok := strings.CutPrefix(text, "bops session-start:\n")
+	if !ok {
+		t.Fatalf("context = %q", text)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(body), &doc); err != nil {
+		t.Fatalf("%v: %s", err, body)
+	}
+	want := []any{"x-1", lock.ShowID(bad)}
+	for _, k := range keys {
+		if !reflect.DeepEqual(doc[k], want) {
+			t.Errorf("%s = %v, want %v", k, doc[k], want)
+		}
+	}
+	if d, _ := doc["lost_claims_detail"].([]any); len(d) != 3 || d[0].(map[string]any)["id"] != "x-1" || d[1].(map[string]any)["id"] != lock.ShowID(bad) ||
+		d[2].(map[string]any)["id"] != lock.ShowID(lookalike) {
+		t.Errorf("lost_claims_detail = %v, want ids x-1, %s and %s", doc["lost_claims_detail"], lock.ShowID(bad), lock.ShowID(lookalike))
+	}
+
+	// --json is the document unchanged: the id as it is, for a program.
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	errf, err := os.CreateTemp(t.TempDir(), "err")
+	if err != nil {
+		t.Fatal(err)
+	}
+	emit(m, "session-start", true, newOut(), nil, f, errf)
+	b, _ := os.ReadFile(f.Name())
+	var plain map[string]any
+	if err := json.Unmarshal(b, &plain); err != nil {
+		t.Fatalf("%v: %s", err, b)
+	}
+	for _, k := range keys {
+		if !reflect.DeepEqual(plain[k], []any{"x-1", bad}) {
+			t.Errorf("--json %s = %v, want the raw id", k, plain[k])
+		}
+	}
+	if d, _ := plain["lost_claims_detail"].([]any); len(d) != 3 || d[1].(map[string]any)["id"] != bad {
+		t.Errorf("--json lost_claims_detail = %v, want the raw id", plain["lost_claims_detail"])
+	}
+}
+
+// showHookIDs escapes intent.IDList and intent.OnlyList fields and the id of
+// each object in a top-level list, so a session-start field of another shape
+// could put ids into an agent's context raw: every field must be a scalar, the
+// free-text warnings, an id list, or lost_claims_detail, whose objects hold
+// only an id and a number.
+func TestSessionStartStringListsAreIDLists(t *testing.T) {
+	typ := reflect.TypeFor[intent.SessionStartOut]()
+	for i := range typ.NumField() {
+		f := typ.Field(i)
+		switch {
+		case f.Name == "Warnings" || f.Name == "Prime":
+		case f.Type == reflect.TypeFor[intent.IDList]() || f.Type == reflect.TypeFor[intent.OnlyList]():
+		case f.Type == reflect.TypeFor[[]intent.LostGeneration]():
+		case f.Type.Kind() == reflect.Bool || f.Type.Kind() == reflect.Int:
+		default:
+			t.Errorf("SessionStartOut.%s is %v: an id it holds would reach --hook-json raw; use intent.IDList, or teach showHookIDs and this test the new shape", f.Name, f.Type)
+		}
+	}
+	lg := reflect.TypeFor[intent.LostGeneration]()
+	for i := range lg.NumField() {
+		if f := lg.Field(i); f.Name != "ID" && f.Type.Kind() != reflect.Int {
+			t.Errorf("LostGeneration.%s is %v: showHookIDs rewrites only its id", f.Name, f.Type)
+		}
 	}
 }
 
@@ -676,6 +811,63 @@ func TestDoctorSaysWhenItCouldNotCheckBlockingLabels(t *testing.T) {
 	}
 }
 
+// Under batch or off, every ledger push publishes other writers' uncommitted
+// bd work, so doctor warns, without failing; under on it says nothing. Under
+// lock.mode none the ledger is still pushed, so the warning stays.
+func TestDoctorWarnsWhenDoltAutoCommitIsNotOn(t *testing.T) {
+	for _, tc := range []struct{ name, mode, cfg string }{
+		{"batch", "batch", ""},
+		{"off", "off", ""},
+		{"batch, lock off", "batch", `{"lock":{"mode":"none"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, got := runDoctor(t, func(clone string) {
+				if tc.cfg != "" {
+					if err := os.WriteFile(filepath.Join(clone, ".bops.json"), []byte(tc.cfg), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				doctorBD.(*bdx.Fake).Responses["config get dolt.auto-commit --json"] = []byte(`{"key":"dolt.auto-commit","location":"config.yaml","schema_version":1,"value":"` + tc.mode + `"}`)
+			})
+			if code != exitVerdict || got["ok"] != true {
+				t.Fatalf("a warning must not fail doctor: exit %d: %v", code, got)
+			}
+			named := autoCommitWarnings(got)
+			if len(named) != 1 || !strings.HasPrefix(named[0], "dolt.auto-commit is "+tc.mode+", not on: ") {
+				t.Fatalf("want one auto-commit warning, got %q", named)
+			}
+		})
+	}
+	_, got := runDoctor(t, nil)
+	if named := autoCommitWarnings(got); len(named) != 0 {
+		t.Fatalf("auto-commit on: unexpected warning %q", named)
+	}
+}
+
+// A policy bd cannot give is said, not read as on.
+func TestDoctorSaysWhenItCouldNotCheckAutoCommit(t *testing.T) {
+	code, got := runDoctor(t, func(string) {
+		delete(doctorBD.(*bdx.Fake).Responses, "config get dolt.auto-commit --json")
+	})
+	if code != exitVerdict || got["ok"] != true {
+		t.Fatalf("exit %d: %v", code, got)
+	}
+	if named := autoCommitWarnings(got); len(named) != 1 || !strings.HasPrefix(named[0], "dolt.auto-commit not checked: ") {
+		t.Fatalf("want a not-checked warning, got %q", named)
+	}
+}
+
+func autoCommitWarnings(got map[string]any) []string {
+	var named []string
+	warnings, _ := got["warnings"].([]any)
+	for _, w := range warnings {
+		if s, _ := w.(string); strings.HasPrefix(s, "dolt.auto-commit") {
+			named = append(named, s)
+		}
+	}
+	return named
+}
+
 func blockingWarnings(got map[string]any) []string {
 	var named []string
 	warnings, _ := got["warnings"].([]any)
@@ -738,12 +930,12 @@ func TestReapDetailsPrintsFollowUpsWithoutControlBytes(t *testing.T) {
 		Released:     []intent.ReapDone{{ID: "x-1", Detail: "(pending: run bops sync from this checkout)"}, {ID: "x-quiet"}, {ID: "r;id", Detail: "pending"}},
 		Kept:         []intent.ReapKept{{ID: "x-2", Actor: "a", Evidence: []string{"mr https://h/p/-/merge_requests/1\x1b[31m"}}, {ID: "k;id"}},
 		Failed:       []intent.ReapDone{{ID: "x-3", Outcome: "held", Detail: "this run now holds x-3", SavedTo: "/tmp/n.txt"}, {ID: "f;id", Outcome: "error"}},
-		Skipped:      []intent.ReapDone{{ID: "s;id", Outcome: "moved"}},
-		WouldRelease: []intent.ReapDone{{ID: "x-4", Run: "R4", Actor: "a"}, {ID: "x-5", Actor: "b"}, {ID: "x-6", Run: "R,x-9", Actor: "c"}, {ID: "x-7", Run: "R;rm -rf ~", Actor: "d"}, {ID: "x-8", Run: "$(id)", Actor: "e"}, {ID: "x-9", Run: "-", Actor: "f"}, {ID: "x;id", Run: "A", Actor: "g"}, {ID: "x'y", Actor: "h"}, {ID: `x\'$(id)`, Actor: "i"}, {ID: "x-10", Run: "A;$(id)", Only: "x-10@SAFE", Actor: "j"}, {ID: "x-11", Run: "B", Only: "x-11@$(id)", Actor: "k"}, {ID: "x-12", Run: "A", Only: "x-12@B", Actor: "l"}},
+		Skipped:      []intent.ReapDone{{ID: "s;id", Outcome: "moved"}, {ID: "x-16", Detail: "not reached", Reason: intent.ReapNotReached}, {ID: "x-17", Outcome: "moved", Detail: "takeover: gone", Reason: intent.ReapMoved}, {ID: "x-18", Outcome: "refused", Detail: "takeover: held", Reason: intent.ReapMoved}, {ID: "x-19", Detail: "branches could not be listed", Reason: intent.ReapListingFailed}},
+		WouldRelease: []intent.ReapDone{{ID: "x-4", Run: "R4", Actor: "a"}, {ID: "x-5", Actor: "b"}, {ID: "x-6", Run: "R,x-9", Actor: "c"}, {ID: "x-7", Run: "R;rm -rf ~", Actor: "d"}, {ID: "x-8", Run: "$(id)", Actor: "e"}, {ID: "x-9", Run: "-", Actor: "f"}, {ID: "x;id", Run: "A", Actor: "g"}, {ID: "x'y", Actor: "h"}, {ID: `x\'$(id)`, Actor: "i"}, {ID: "x-10", Run: "A;$(id)", Only: "x-10@SAFE", Actor: "j", UnpinnableRun: true}, {ID: "x-11", Run: "B", Only: "x-11@$(id)", Actor: "k"}, {ID: "x-12", Run: "A", Only: "x-12@B", Actor: "l"}, {ID: "x-13", Run: "SAFE", Only: "x-13@SAFE", Actor: "m", UnpinnableRun: true}, {ID: "x-14", Run: "-", Only: "x-14@SAFE", Actor: "n", UnpinnableRun: true}, {ID: "x-15", Run: "-", Only: "x-15", Actor: "o", UnpinnableRun: true}},
 	})
 	b, _ := os.ReadFile(f.Name())
 	got := string(b)
-	for _, want := range []string{"would release x-4@R4 (", "would release x-5 (", "would release x-6 (", "would release x-7 (another machine, d, idle 0m; run not pinnable, check its holder first)", "would release x-8 (another machine, e, idle 0m; run not pinnable", "would release x-9 (another machine, f, idle 0m)\n", "would release x-10@SAFE (another machine, j, idle 0m; another run label not pinnable, check its holder first)\n", "would release x-11 (another machine, k, idle 0m; run not pinnable", "would release x-12@B (another machine, l, idle 0m)\n", `would release invalid-id:x\x27y (another machine, h`, `would release invalid-id:x\x3bid (another machine, g, idle 0m; not a valid bead id, so --only cannot name it)`, `would release invalid-id:x\x5c\x27\x24\x28id\x29 (another machine, i`, "released x-1: (pending: run bops sync", "kept x-2", "failed x-3: held this run now holds x-3 (note text saved to /tmp/n.txt)", `released invalid-id:r\x3bid: pending`, `kept invalid-id:k\x3bid (`, `failed invalid-id:f\x3bid: error`, `skipped invalid-id:s\x3bid: moved`} {
+	for _, want := range []string{"would release x-4@R4 (", "would release x-5 (", "would release x-6 (", "would release x-7 (another machine, d, idle 0m; run not pinnable, check its holder first)", "would release x-8 (another machine, e, idle 0m; run not pinnable", "would release x-9 (another machine, f, idle 0m)\n", "would release x-10@SAFE (another machine, j, idle 0m; another run label not pinnable, check its holder first)\n", "would release x-11 (another machine, k, idle 0m; run not pinnable", "would release x-12@B (another machine, l, idle 0m)\n", "would release x-13@SAFE (another machine, m, idle 0m; another run label not pinnable, check its holder first)\n", "would release x-14@SAFE (another machine, n, idle 0m; another run label not pinnable, check its holder first)\n", "would release x-15 (another machine, o, idle 0m; run not pinnable, check its holder first)\n", `would release invalid-id:x\x27y (another machine, h`, `would release invalid-id:x\x3bid (another machine, g, idle 0m; not a valid bead id, so --only cannot name it)`, `would release invalid-id:x\x5c\x27\x24\x28id\x29 (another machine, i`, "released x-1: (pending: run bops sync", "kept x-2", "failed x-3: held this run now holds x-3 (note text saved to /tmp/n.txt)", `released invalid-id:r\x3bid: pending`, `kept invalid-id:k\x3bid (`, `failed invalid-id:f\x3bid: error`, `skipped invalid-id:s\x3bid: moved`, "skipped x-16 (not_reached): not reached\n", "skipped x-17 (moved): takeover: gone\n", "skipped x-18 (moved): refused takeover: held\n", "skipped x-19 (listing_failed): branches could not be listed\n"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}
@@ -770,11 +962,50 @@ func TestGCDefaultsToADryRun(t *testing.T) {
 	if code := cmdGC(context.Background(), m, []string{"--bogus"}, true, stderr, stderr); code != exitUsage {
 		t.Errorf("unknown flag: exit %d, want %d", code, exitUsage)
 	}
-	// An empty --only (a preview that listed nothing) must not widen to every ref.
-	for _, only := range []string{"", ",", " , "} {
-		if code := cmdGC(context.Background(), m, []string{"--dry-run=false", "--only", only}, true, stderr, stderr); code != exitUsage {
-			t.Errorf("--only %q: exit %d, want %d", only, code, exitUsage)
+	// An empty --only or --ref-sha (a preview that listed nothing) must not
+	// widen to every ref.
+	for _, flag := range []string{"--only", "--ref-sha"} {
+		for _, v := range []string{"", ",", " , "} {
+			if code := cmdGC(context.Background(), m, []string{"--dry-run=false", flag, v}, true, stderr, stderr); code != exitUsage {
+				t.Errorf("%s %q: exit %d, want %d", flag, v, code, exitUsage)
+			}
 		}
+	}
+	sha := strings.Repeat("a", 40)
+	for _, args := range [][]string{
+		{"--dry-run=false", "--only", "x-1", "--ref-sha", sha},
+		{"--dry-run=false", "--ref-sha", sha[:12]},
+		{"--dry-run=false", "--ref-sha", strings.ToUpper(sha)},
+		{"--dry-run=false", "--ref-sha", "$(id)"},
+	} {
+		if code := cmdGC(context.Background(), m, args, true, stderr, stderr); code != exitUsage {
+			t.Errorf("%v: exit %d, want %d", args, code, exitUsage)
+		}
+	}
+	b, _ := os.ReadFile(stderr.Name())
+	if strings.Contains(string(b), "$(id)") {
+		t.Errorf("usage error repeats the raw selector: %s", b)
+	}
+}
+
+// An empty sweep --only (a preview that listed nothing, a failed expansion)
+// is a usage error, never a sweep of every merged landing.
+func TestSweepRefusesAnEmptyOnly(t *testing.T) {
+	m, err := manifest.Parse(bops.ManifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr, _ := os.CreateTemp(t.TempDir(), "err")
+	for _, only := range []string{"", ",", " , "} {
+		for _, dry := range []string{"--dry-run=false", "--dry-run=true"} {
+			if code := cmdSweep(context.Background(), m, []string{dry, "--only", only}, true, stderr, stderr); code != exitUsage {
+				t.Errorf("%s --only %q: exit %d, want %d", dry, only, code, exitUsage)
+			}
+		}
+	}
+	b, _ := os.ReadFile(stderr.Name())
+	if !strings.Contains(string(b), "bops sweep: --only names no bead ids") {
+		t.Errorf("stderr = %q", b)
 	}
 }
 
@@ -784,13 +1015,14 @@ func TestGCDetailsPrintsEachRefWithoutControlBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	gcDetails(f, &intent.GCOut{
-		WouldDelete: []intent.GCRef{{ID: "x-1", Why: intent.GCClosed, State: "landing", Run: "R", Actor: "a"}},
-		Kept:        []intent.GCRef{{ID: "x-2", State: "held", Run: "R", Detail: "held by run R\x1b[31m"}},
-		Skipped:     []intent.GCRef{{ID: "x-3", Detail: "not a ref gc deletes now"}},
+		WouldDelete: []intent.GCRef{{ID: "x-1", Why: intent.GCClosed, State: "landing", Run: "R", Actor: "a"},
+			{ID: "x-4", Why: intent.GCLanded, Run: "R", Label: "bops:landing"}},
+		Kept:    []intent.GCRef{{ID: "x-2", State: "held", Run: "R", Detail: "held by run R\x1b[31m"}},
+		Skipped: []intent.GCRef{{ID: "x-3", Detail: "not a ref gc deletes now"}},
 	})
 	b, _ := os.ReadFile(f.Name())
 	got := string(b)
-	for _, want := range []string{"would delete x-1 (closed landing, run R by a)", "kept x-2 (held, run R by -): held by run R", "skipped x-3: not a ref gc deletes now"} {
+	for _, want := range []string{"would delete x-1 (closed landing, run R by a)", "would delete x-4 (landed + bops:landing, run R by -)", "kept x-2 (held, run R by -): held by run R", "skipped x-3: not a ref gc deletes now"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}
@@ -812,6 +1044,7 @@ func TestClaimUsage(t *testing.T) {
 		{"--next", "--force"},  // nor --force
 		{"--next", "--resume"}, // nor --resume
 		{"x-1", "--force", "--resume"},
+		{"x-1", "--resume", "--avoid-conflicts"}, // --resume gives no next_candidate to screen
 	} {
 		stderr, _ := os.CreateTemp(t.TempDir(), "err")
 		code := cmdClaim(context.Background(), m, args, true, stderr, stderr)
@@ -974,6 +1207,65 @@ func TestStatusTablePrintsEveryClaimWithoutControlBytes(t *testing.T) {
 	}
 }
 
+// status's HOLDER, MACHINE, RUN and BRANCH cells and claim --force's previous holder,
+// runs and branch are ref or ledger text: one holding shell metacharacters
+// prints escaped, a plain one as it is.
+func TestStatusAndPreviousEscapeShellHolderRunAndBranch(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	statusTable(f, &intent.StatusOut{Claims: []intent.StatusClaim{
+		{ID: "x-1", State: intent.StatusStale, Actor: "a;$(id)", Machine: "m&x", SameMachine: true, Run: "R|x", Branch: "work/x-1`id`"},
+		{ID: "x-2", State: intent.StatusStale, Actor: "Alex Nelson", Run: "R2", Branch: "work/x-2"},
+	}})
+	previousDetails(f, &intent.Previous{Actor: "it's & me", Run: "R;id", NoteRun: "N>x", Branch: "work/x-1$(id)"})
+	b, _ := os.ReadFile(f.Name())
+	got := string(b)
+	for _, want := range []string{`invalid-actor:a\x3b\x24\x28id\x29`, `invalid-run:R\x7cx`, `invalid-branch:work/x-1\x60id\x60`, `invalid-machine:m\x26x*`,
+		"Alex Nelson", "R2 ", "work/x-2",
+		`previous_holder=invalid-actor:it\x27s\x20\x26\x20me (run invalid-run:R\x3bid, idle 0m)`,
+		`previous_note_run=invalid-run:N\x3ex`, `previous_branch=invalid-branch:work/x-1\x24\x28id\x29`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %s in:\n%s", want, got)
+		}
+	}
+	if strings.ContainsAny(got, "$`|&'>") || strings.Contains(got, "a;") || strings.Contains(got, "R;") { // the legend has a ;
+		t.Errorf("shell metacharacter printed:\n%s", got)
+	}
+}
+
+// status's MR cell and claim --force's previous_mr are ledger text: an
+// ordinary GitHub or GitLab merge request URL prints as it is, one holding
+// shell metacharacters, or a ref that is not an http(s) URL (a GitLab short
+// ref included), escaped.
+func TestStatusAndPreviousEscapeShellMR(t *testing.T) {
+	const gh, gl = "https://github.com/o/r/pull/12", "https://gitlab.com/g/sub/p/-/merge_requests/34"
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	statusTable(f, &intent.StatusOut{Claims: []intent.StatusClaim{
+		{ID: "x-1", State: intent.StatusLanding, MR: gh},
+		{ID: "x-2", State: intent.StatusLanding, MR: gl},
+		{ID: "x-3", State: intent.StatusLanding, MR: "https://h/o/r;$(id)/pull/1"},
+		{ID: "x-4", State: intent.StatusLanding, MR: "g/p!12"},
+	}})
+	previousDetails(f, &intent.Previous{MR: "https://h/o/r/pull/2?a&id`x`"})
+	previousDetails(f, &intent.Previous{MR: gl})
+	b, _ := os.ReadFile(f.Name())
+	got := string(b)
+	for _, want := range []string{gh + " ", gl + " ", `invalid-ref:https\x3a//h/o/r\x3b\x24\x28id\x29/pull/1`, `invalid-ref:g/p\x2112`,
+		"previous_mr=invalid-ref:https\\x3a//h/o/r/pull/2\\x3fa\\x26id\\x60x\\x60\n", "previous_mr=" + gl + "\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %s in:\n%s", want, got)
+		}
+	}
+	if strings.ContainsAny(got, "$`&!") {
+		t.Errorf("shell metacharacter printed:\n%s", got)
+	}
+}
+
 // printKV's lists are cleaned: a ref-named id or a warning cannot forge a
 // line or hide text.
 func TestPrintKVCleansListItems(t *testing.T) {
@@ -988,7 +1280,38 @@ func TestPrintKVCleansListItems(t *testing.T) {
 	}
 }
 
-// The id lists reap, gc and stale print have the --only shape: one that is
+// A top-level string, such as a reason or detail carrying bd or git stderr,
+// is cleaned as list items are: one line, control runes shown as ?.
+func TestPrintKVCleansTopLevelStrings(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	printKV(f, &intent.ClaimOut{Outcome: intent.OutcomeClaimed, Reason: "bd failed\nok=true\x1b[31m"})
+	b, _ := os.ReadFile(f.Name())
+	if got := string(b); !strings.Contains(got, "reason=bd failed ok=true?[31m\n") || strings.Contains(got, "\nok=true") {
+		t.Errorf("printKV printed:\n%q", got)
+	}
+}
+
+// A warning carrying multi-line git or bd stderr prints on its key's line,
+// its lines joined with a space and control runes cleaned; white space
+// within a line, as in a quoted argument, is kept.
+func TestPrintKVFlattensWarnings(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := "previous attempt: branches not read: git ls-remote --heads origin: exit status 128\nfatal: unable to access\r\n\tremote\x1b[31m\u2028ok=true"
+	printKV(f, &intent.ClaimOut{Outcome: intent.OutcomeClaimed, Warnings: []string{w, "clear it with `bd label add x-1 'a  b'`"}})
+	b, _ := os.ReadFile(f.Name())
+	want := "warnings=previous attempt: branches not read: git ls-remote --heads origin: exit status 128 fatal: unable to access remote?[31m ok=true,clear it with `bd label add x-1 'a  b'`\n"
+	if got := string(b); !strings.Contains(got, want) {
+		t.Errorf("printKV printed:\n%q\nwant a line %q", got, want)
+	}
+}
+
+// The id lists reap, gc, stale and sweep print have the --only shape: one that is
 // not a valid bead id never prints as a bare or shell-quoted token, and
 // reap's would_release and gc's would_delete list each entry's only, leaving
 // out an entry with none.
@@ -1005,6 +1328,12 @@ func TestPrintKVListsNoInvalidIDToPaste(t *testing.T) {
 	var kept []intent.ReapKept
 	var refs, wouldDelete []intent.GCRef
 	var stale []intent.StaleClaim
+	var invalid []intent.InvalidID
+	for _, id := range shown {
+		invalid = append(invalid, intent.InvalidID{ID: id, Seen: []string{intent.SeenLedger}})
+	}
+	// An entry not in ShowID's form, which no producer makes, is escaped.
+	invalid = append(invalid, intent.InvalidID{ID: "invalid-id:x;id"}, intent.InvalidID{ID: `invalid-id:ab\`})
 	for _, id := range append([]string{"x-1"}, bad...) {
 		wouldDelete = append(wouldDelete, intent.GCRef{ID: id, Only: intent.OnlyEntry(id, "")})
 	}
@@ -1023,6 +1352,8 @@ func TestPrintKVListsNoInvalidIDToPaste(t *testing.T) {
 		{"gc", &intent.GCOut{WouldDelete: wouldDelete, Kept: refs, Skipped: refs, Failed: refs},
 			[]string{"would_delete=x-1\n", "kept=" + strings.Join(shown, ",") + "\n"}},
 		{"stale", &intent.StaleOut{Stale: stale}, []string{"stale=" + strings.Join(shown, ",") + "\n"}},
+		// invalid_ids already holds the ShowID form: printed once, not escaped again.
+		{"sweep", &intent.SweepOut{InvalidIDs: invalid, WouldCloseOnly: []string{"x-1@abc1234", "x-2"}}, []string{"would_close_only=x-1@abc1234,x-2\n", "invalid_ids=" + strings.Join(shown, ",") + ",invalid-id:invalid-id\\x3ax\\x3bid,invalid-id:invalid-id\\x3aab\\x5c\n"}},
 	} {
 		f, err := os.CreateTemp(t.TempDir(), "out")
 		if err != nil {
@@ -1039,6 +1370,31 @@ func TestPrintKVListsNoInvalidIDToPaste(t *testing.T) {
 		for _, raw := range []string{";", "$(", "'", "a\\b", "a,b"} {
 			if strings.Contains(got, raw) {
 				t.Errorf("%s: %q printed raw in:\n%s", c.name, raw, got)
+			}
+		}
+	}
+}
+
+// invalid_ids already holds each id in ShowID's form, so stale, status, reap,
+// gc and sweep print it as it is, not escaped a second time, with the total.
+func TestPrintKVShowsInvalidIDsOnce(t *testing.T) {
+	ids := []intent.InvalidID{{ID: lock.ShowID("x;id"), Seen: []string{intent.SeenRef}}}
+	for _, out := range []any{
+		&intent.StaleOut{InvalidIDs: ids, InvalidIDsTotal: 21},
+		&intent.StatusOut{InvalidIDs: ids, InvalidIDsTotal: 21},
+		&intent.ReapOut{InvalidIDs: ids, InvalidIDsTotal: 21},
+		&intent.GCOut{InvalidIDs: ids, InvalidIDsTotal: 21},
+		&intent.SweepOut{InvalidIDs: ids, InvalidIDsTotal: 21},
+	} {
+		f, err := os.CreateTemp(t.TempDir(), "out")
+		if err != nil {
+			t.Fatal(err)
+		}
+		printKV(f, out)
+		b, _ := os.ReadFile(f.Name())
+		for _, want := range []string{"invalid_ids=invalid-id:x\\x3bid\n", "invalid_ids_total=21\n"} {
+			if !strings.Contains(string(b), want) {
+				t.Errorf("%T: missing %q in:\n%s", out, want, b)
 			}
 		}
 	}
@@ -1064,9 +1420,404 @@ func TestGCDetailsShowsInvalidIDs(t *testing.T) {
 	}
 }
 
+// A gc preview whose only pending refs have invalid names does not read as
+// empty in key=value: invalid_ids names each, escaped, with the total, and
+// the terminal lines give the sha --ref-sha takes. A --ref-sha preview lists
+// each entry's sha under would_delete, the name never raw.
+func TestGCKVAndDetailsNameInvalidRefsBySHA(t *testing.T) {
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+	name := "x;touch${IFS}pwned$(id)`id`|(y)'z'"
+	for _, c := range []struct {
+		out  *intent.GCOut
+		want []string
+	}{
+		{&intent.GCOut{DryRun: true, WouldDelete: []intent.GCRef{},
+			InvalidIDs: []intent.InvalidID{{ID: lock.ShowID(name), Seen: []string{intent.SeenRef}, SHA: sha}}, InvalidIDsTotal: 1},
+			[]string{"would_delete=\n", "invalid_ids=" + lock.ShowID(name) + "\n", "invalid_ids_total=1\n",
+				"invalid ref " + lock.ShowID(name) + " (sha " + sha + "): not a valid bead id, so gc never judges it; preview its delete with bops gc --ref-sha " + sha + "\n"}},
+		{&intent.GCOut{DryRun: true, WouldDelete: []intent.GCRef{{ID: lock.ShowID(name), Why: intent.GCInvalid, State: "held", SHA: sha}},
+			InvalidIDs: []intent.InvalidID{{ID: lock.ShowID(name), Seen: []string{intent.SeenRef}, SHA: sha}}, InvalidIDsTotal: 1},
+			[]string{"would_delete=" + sha + "\n", "would delete " + lock.ShowID(name) + " (invalid_id held; sha " + sha + ", which --ref-sha names)\n"}},
+		{&intent.GCOut{Deleted: []intent.GCRef{{ID: lock.ShowID(name), Why: intent.GCInvalid, State: "held", SHA: sha}}},
+			[]string{"deleted=" + lock.ShowID(name) + "\n", "deleted " + lock.ShowID(name) + " (invalid_id held; sha " + sha + ")\n"}},
+		{&intent.GCOut{Failed: []intent.GCRef{{ID: lock.ShowID(name), Why: intent.GCInvalid, State: "held", SHA: sha, Detail: "the ref moved to another sha since gc read it; run gc --dry-run again"}},
+			InvalidIDs: []intent.InvalidID{{ID: lock.ShowID(name), Seen: []string{intent.SeenRef}, SHA: sha}}, InvalidIDsTotal: 1},
+			[]string{"failed " + lock.ShowID(name) + " (invalid_id held; sha " + sha + "): the ref moved"}},
+	} {
+		f, err := os.CreateTemp(t.TempDir(), "out")
+		if err != nil {
+			t.Fatal(err)
+		}
+		printKV(f, c.out)
+		gcDetails(f, c.out)
+		b, _ := os.ReadFile(f.Name())
+		got := string(b)
+		for _, w := range c.want {
+			if !strings.Contains(got, w) {
+				t.Errorf("missing %q in:\n%s", w, got)
+			}
+		}
+		if len(c.out.WouldDelete)+len(c.out.Failed) > 0 && strings.Contains(got, "invalid ref ") {
+			t.Errorf("a ref listed under would_delete is offered again:\n%s", got)
+		}
+		for _, raw := range []string{"x;touch", "${", "$(", "`", "|(", "'z'"} {
+			if strings.Contains(got, raw) {
+				t.Errorf("%q printed raw in:\n%s", raw, got)
+			}
+		}
+	}
+}
+
+// printKV's free text and warnings print a bidi override or isolate as ?,
+// so ledger text cannot display differently from its bytes.
+func TestPrintKVCleansBidiControls(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	printKV(f, map[string]any{"reason": "ok\u202etxt.exe", "warnings": []string{"a\u2066b\u2067c\u2068d\u2069e"}})
+	b, _ := os.ReadFile(f.Name())
+	if got, want := string(b), "reason=ok?txt.exe\nwarnings=a?b?c?d?e\n"; got != want {
+		t.Errorf("printKV printed %q, want %q", got, want)
+	}
+}
+
 // Joiners, which scripts and emoji need, survive; bidi controls do not.
 func TestCleanTextKeepsJoiners(t *testing.T) {
 	if got := cleanText("a\u200db\u200cc\u202ed\u2028e"); got != "a\u200db\u200cc?d?e" {
 		t.Errorf("cleanText = %q", got)
+	}
+}
+
+// gc's and reap's terminal lines show a ref's run or actor that a shell would
+// act on escaped, as ShowID shows an id, and a plain one as it is.
+func TestGCAndReapDetailsEscapeShellRunAndActor(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcDetails(f, &intent.GCOut{
+		WouldDelete: []intent.GCRef{{ID: "x-1", Why: intent.GCClosed, State: "held", Run: "R;rm -rf ~", Actor: "$(id)`id`"}},
+		Kept:        []intent.GCRef{{ID: "x-2", State: "held", Run: "01M8T1H4KY", Actor: "José O Brien"}},
+		Deleted:     []intent.GCRef{{ID: "x-3", State: "held", Run: "a|b>c", Actor: "it's & \\"}},
+	})
+	reapDetails(f, &intent.ReapOut{WouldRelease: []intent.ReapDone{{ID: "x-4", Run: "R4", Actor: "a;$(id)"}, {ID: "x-5", Run: "R5", Actor: "Alex Nelson"}}})
+	b, _ := os.ReadFile(f.Name())
+	want := `would delete x-1 (closed held, run invalid-run:R\x3brm\x20-rf\x20\x7e by invalid-actor:\x24\x28id\x29\x60id\x60)` + "\n" +
+		`deleted x-3 (held, run invalid-run:a\x7cb\x3ec by invalid-actor:it\x27s\x20\x26\x20\x5c)` + "\n" +
+		"kept x-2 (held, run 01M8T1H4KY by José O Brien)\n" +
+		`would release x-4@R4 (another machine, invalid-actor:a\x3b\x24\x28id\x29, idle 0m)` + "\n" +
+		"would release x-5@R5 (another machine, Alex Nelson, idle 0m)\n"
+	if got := string(b); got != want {
+		t.Errorf("printed %q, want %q", got, want)
+	}
+}
+
+// printKV prints an invalid_ids entry already in lock.ShowID's form as is,
+// cut ones included, and escapes raw text that only looks like that form.
+func TestPrintKVPrintsShownInvalidIDsAsIs(t *testing.T) {
+	cut := lock.ShowID(strings.Repeat("x;", 200))
+	for id, want := range map[string]string{
+		lock.ShowID("x;$(id)"): `invalid-id:x\x3b\x24\x28id\x29`,
+		cut:                    cut,
+		"invalid-id:x-1":       `invalid-id:invalid-id\x3ax-1`,
+		"invalid-id:a b":       `invalid-id:invalid-id\x3aa\x20b`,
+	} {
+		f, err := os.CreateTemp(t.TempDir(), "out")
+		if err != nil {
+			t.Fatal(err)
+		}
+		printKV(f, &intent.SweepOut{InvalidIDs: []intent.InvalidID{{ID: id}}})
+		b, _ := os.ReadFile(f.Name())
+		if !strings.Contains(string(b), "invalid_ids="+want+"\n") {
+			t.Errorf("%q: want invalid_ids=%s in:\n%s", id, want, b)
+		}
+	}
+}
+
+// land needs --sha unless --forge none is given, which takes a commit or
+// note: ref whose sha Land checks.
+func TestLandShaIsOptionalOnlyWithForgeNone(t *testing.T) {
+	m, err := manifest.Parse(bops.ManifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	for _, tc := range []struct {
+		args  []string
+		usage bool
+	}{
+		{[]string{"x-1", "--ref", "note:done"}, true},
+		{[]string{"x-1", "--ref", "abc1234", "--forge", "github"}, true},
+		{[]string{"x-1", "--forge", "none", "--ref", "HTTPS://github.com/o/r/pull/7"}, true},
+		{[]string{"x-1", "--ref", "note:done", "--forge", "none"}, false},
+		{[]string{"x-1", "--forge", "none", "--ref", "abc1234"}, false},
+	} {
+		stderr, _ := os.CreateTemp(t.TempDir(), "err")
+		code := cmdLand(context.Background(), m, tc.args, true, stderr, stderr)
+		msg, _ := os.ReadFile(stderr.Name())
+		if (code == exitUsage) != tc.usage {
+			t.Errorf("%v: exit %d, stderr %q; usage %v", tc.args, code, msg, tc.usage)
+		}
+	}
+}
+
+// next --pending needs --avoid-conflicts and valid ids; misuse is a usage
+// error before anything is read. An empty --pending means none.
+func TestNextPendingUsage(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"next", "--pending", "x-1"}, "needs --avoid-conflicts"},
+		{[]string{"next", "--avoid-conflicts", "--pending", "x-1,-x"}, "not a valid bead id"},
+	} {
+		stdout, _ := os.CreateTemp(t.TempDir(), "out")
+		stderr, _ := os.CreateTemp(t.TempDir(), "err")
+		code := run(tc.args, stdout, stderr)
+		msg, _ := os.ReadFile(stderr.Name())
+		if code != exitUsage || !strings.Contains(string(msg), tc.want) || !strings.Contains(string(msg), "usage: bops next") {
+			t.Errorf("%v: exit %d, stderr %q; want usage naming %q", tc.args, code, msg, tc.want)
+		}
+	}
+}
+
+// A ledger push's warning (Env.PushWarn) joins the result's own warnings, in
+// the JSON document and on the key=value warnings line, after them; with no
+// result it still reaches the document.
+func TestPushWarningsJoinTheResultsWarnings(t *testing.T) {
+	configDir(t, "")
+	gateWarnings, pushWarnings = nil, nil
+	t.Cleanup(func() { pushWarnings = nil })
+	env, store, err := newEnv(runstate.Read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	env.PushWarn("dolt.auto-commit is batch, not on: x")
+	out := &intent.ClaimOut{Outcome: intent.OutcomeClaimed, Warnings: []string{"own"}}
+	doc := document(envelope{Contract: 1, Command: "release", OK: true}, out)
+	if ws, _ := doc["warnings"].([]any); len(ws) != 2 || ws[0] != "own" || ws[1] != "dolt.auto-commit is batch, not on: x" {
+		t.Errorf("document warnings = %v", doc["warnings"])
+	}
+	doc = document(envelope{Contract: 1, Command: "sync"}, (*intent.SyncOut)(nil))
+	if ws, _ := doc["warnings"].([]any); len(ws) != 1 {
+		t.Errorf("document without a result: warnings = %v", doc["warnings"])
+	}
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	printKV(f, out, pushWarnings...)
+	b, _ := os.ReadFile(f.Name())
+	if want := "warnings=own,dolt.auto-commit is batch, not on: x\n"; !strings.Contains(string(b), want) {
+		t.Errorf("printKV printed:\n%q\nwant a line %q", b, want)
+	}
+}
+
+// In text mode a push warning with no result to carry it goes to stderr.
+func TestPushWarningsReachStderrWithoutAResult(t *testing.T) {
+	m, err := manifest.Parse(bops.ManifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateWarnings, pushWarnings = nil, []string{"dolt.auto-commit is batch, not on: x"}
+	t.Cleanup(func() { pushWarnings = nil })
+	dir := t.TempDir()
+	out, _ := os.Create(filepath.Join(dir, "out"))
+	errf, _ := os.Create(filepath.Join(dir, "err"))
+	emit(m, "sync", false, (*intent.SyncOut)(nil), errors.New("push failed"), out, errf)
+	if b, _ := os.ReadFile(errf.Name()); !strings.Contains(string(b), "warning: dolt.auto-commit is batch, not on: x") {
+		t.Errorf("stderr = %q", b)
+	}
+	if b, _ := os.ReadFile(out.Name()); strings.Contains(string(b), "dolt.auto-commit") {
+		t.Errorf("stdout = %q", b)
+	}
+}
+
+// The id lists sweep, sync, session-start, deps and gates print are ledger or
+// ref text in the --only shape: an id that fails lock.ValidateID, with shell
+// metacharacters or a backslash, prints in lock.ShowID's form in every one,
+// and would_close_only keeps a valid <id>@<sha> entry as it is.
+func TestPrintKVShowsIDListsThroughShowID(t *testing.T) {
+	bad := "x;`id`|$(a)\\b"
+	shown := lock.ShowID(bad)
+	// x-2@abc1234 fails lock.ValidateID: only would_close_only takes <id>@<sha>.
+	list := intent.IDList{"x-1", bad, "x-2@abc1234"}
+	want := "x-1," + shown + "," + lock.ShowID("x-2@abc1234")
+	details := []intent.LostClaim{{ID: "x-1", Holder: &intent.Holder{Run: "B", Generation: 2}}, {ID: bad}, {ID: "x-2@abc1234"}}
+	for _, c := range []struct {
+		out  any
+		keys []string
+	}{
+		{&intent.SweepOut{Closed: list, WouldClose: list, Pending: list, NeedsLead: list, Unknown: list},
+			[]string{"closed", "would_close", "pending", "needs_lead", "unknown"}},
+		{&intent.SyncOut{LostClaims: list, StrandedHolds: list, Deferred: list, LostClaimsDetail: details},
+			[]string{"lost_claims", "stranded_holds", "deferred", "lost_claims_detail"}},
+		{&intent.SessionStartOut{Mine: list, LostClaims: list, StrandedHolds: list, PendingReleases: list, Deferred: list},
+			[]string{"mine", "lost_claims", "stranded_holds", "pending_releases", "deferred"}},
+		{&intent.DepsOut{Blocks: list, BlockedBy: list, CriticalPath: list}, []string{"blocks", "blocked_by", "critical_path"}},
+		{&intent.GatesOut{BlockingDeps: list}, []string{"blocking_deps"}},
+		// An embedded result's lists are promoted to the top level, as JSON does.
+		{&struct{ *intent.SyncOut }{&intent.SyncOut{LostClaims: list}}, []string{"lost_claims"}},
+	} {
+		f, err := os.CreateTemp(t.TempDir(), "out")
+		if err != nil {
+			t.Fatal(err)
+		}
+		printKV(f, c.out)
+		b, _ := os.ReadFile(f.Name())
+		got := string(b)
+		for _, k := range c.keys {
+			if !strings.Contains(got, "\n"+k+"="+want+"\n") && !strings.HasPrefix(got, k+"="+want+"\n") {
+				t.Errorf("%T: missing %s=%s in:\n%s", c.out, k, want, got)
+			}
+		}
+		for _, raw := range []string{";", "`", "|", "$(", `\b`} {
+			if strings.Contains(got, raw) {
+				t.Errorf("%T: %q printed raw in:\n%s", c.out, raw, got)
+			}
+		}
+	}
+
+	// The detail is omitted when nothing was lost.
+	for _, v := range []any{&intent.SyncOut{}, &intent.SessionStartOut{}} {
+		if j, _ := json.Marshal(v); strings.Contains(string(j), "lost_claims_detail") {
+			t.Errorf("%T: %s, want no lost_claims_detail", v, j)
+		}
+	}
+
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	printKV(f, &intent.SweepOut{WouldCloseOnly: intent.OnlyList{"x-1@abc1234", "x-2", bad + "@abc1234", "x-3@ab;c", bad}})
+	b, _ := os.ReadFile(f.Name())
+	wantOnly := "would_close_only=x-1@abc1234,x-2," + lock.ShowID(bad+"@abc1234") + "," + lock.ShowID("x-3@ab;c") + "," + shown + "\n"
+	if got := string(b); !strings.Contains(got, wantOnly) {
+		t.Errorf("missing %q in:\n%s", wantOnly, got)
+	}
+
+	// JSON keeps each id as it is.
+	j, _ := json.Marshal(&intent.SyncOut{LostClaims: list})
+	if !strings.Contains(string(j), `"lost_claims":["x-1","x;`) {
+		t.Errorf("json changed: %s", j)
+	}
+}
+
+// forgedLine reports a line of text-mode output that is not one of want: a
+// line a server's text added, which could read as bops's own key=value or
+// "bops <cmd>:" line.
+func forgedLine(text string, want ...string) string {
+	for _, l := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
+		if !slices.Contains(want, l) {
+			return l
+		}
+	}
+	return ""
+}
+
+// A failed run's error, with a server's remote: lines and a carriage return,
+// stays visibly one field in text mode: one stderr line, nothing added to
+// stdout. JSON keeps its line breaks, escaped.
+func TestTextModeErrorStaysOneLine(t *testing.T) {
+	m, err := manifest.Parse(bops.ManifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cause := errors.New("git push: exit status 1\nremote: rejected\nok=true\rremote: bops claim: claimed\n\x1b[2Kwarning: none\u2028lost_claims=x-1")
+	for _, asJSON := range []bool{false, true} {
+		stdout, _ := os.CreateTemp(t.TempDir(), "out")
+		stderr, _ := os.CreateTemp(t.TempDir(), "err")
+		emit(m, "claim", asJSON, (*intent.ClaimOut)(nil), cause, stdout, stderr)
+		o, _ := os.ReadFile(stdout.Name())
+		e, _ := os.ReadFile(stderr.Name())
+		wantErr := "bops claim: git push: exit status 1 remote: rejected ok=true remote: bops claim: claimed warning: none?lost_claims=x-1 (did NOT run to completion)"
+		if l := forgedLine(string(e), wantErr); l != "" {
+			t.Errorf("json=%t: stderr has a line of its own %q:\n%s", asJSON, l, e)
+		}
+		if !asJSON {
+			if string(o) != "ok=false\n" {
+				t.Errorf("stdout = %q", o)
+			}
+			continue
+		}
+		var got map[string]any
+		if err := json.Unmarshal(o, &got); err != nil || !strings.Contains(fmt.Sprint(got["error"]), "rejected\nok=true\nremote:") {
+			t.Errorf("json error = %q, %v", got["error"], err)
+		}
+	}
+}
+
+// An error a command prints itself before it runs (here guard's, naming a
+// --file path with a line break) is one stderr line too.
+func TestCommandErrorLineStaysOneLine(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "missing\nok=true")
+	stdout, _ := os.CreateTemp(t.TempDir(), "out")
+	stderr, _ := os.CreateTemp(t.TempDir(), "err")
+	run([]string{"guard", "--file", p}, stdout, stderr)
+	e, _ := os.ReadFile(stderr.Name())
+	if l := forgedLine(string(e), "bops guard: open "+strings.ReplaceAll(p, "\n", " ")+": no such file or directory"); l != "" {
+		t.Errorf("stderr has a line of its own %q:\n%s", l, e)
+	}
+}
+
+// bops version's text mode prints bd's own version output, and the warning
+// of a failed bd version, one line each.
+func TestVersionTextStaysOneLinePerKey(t *testing.T) {
+	m, err := manifest.Parse(bops.ManifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		stub, wantBd, wantBackend, wantWarn string
+	}{
+		{`printf '%s\n' '{"version":"1.3.4\nok=true","backend":"dolt\rcontract=9"}'`, "1.3.4 ok=true", "dolt contract=9", ""},
+		{`printf 'bd failed\nremote: ok=true\n' >&2; exit 1`, "", "", "warning: "},
+	} {
+		bin := t.TempDir()
+		if err := os.WriteFile(filepath.Join(bin, "bd"), []byte("#!/bin/sh\n"+c.stub+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin)
+		stdout, _ := os.CreateTemp(t.TempDir(), "out")
+		stderr, _ := os.CreateTemp(t.TempDir(), "err")
+		cmdVersion(t.Context(), m, false, stdout, stderr)
+		o, _ := os.ReadFile(stdout.Name())
+		e, _ := os.ReadFile(stderr.Name())
+		lines := strings.Split(strings.TrimSuffix(string(o), "\n"), "\n")
+		if len(lines) != 7 || lines[2] != "bd="+c.wantBd || lines[3] != "backend="+c.wantBackend {
+			t.Errorf("stdout:\n%s", o)
+		}
+		if c.wantWarn == "" {
+			if len(e) != 0 {
+				t.Errorf("stderr = %q", e)
+			}
+		} else if n := strings.Count(string(e), "\n"); n != 1 || !strings.HasPrefix(string(e), c.wantWarn) || !strings.Contains(string(e), "bd failed remote: ok=true") {
+			t.Errorf("stderr (%d lines) = %q", n, e)
+		}
+	}
+}
+
+// The detail lines reap, gc and renew print after printKV join a detail's
+// lines (often git or bd stderr) with a space, as warnings do, and show a
+// tab as a space.
+func TestDetailLinesJoinLines(t *testing.T) {
+	var b strings.Builder
+	reapDetails(&b, &intent.ReapOut{Failed: []intent.ReapDone{{ID: "x-1", Outcome: "error", Detail: "push rejected\nremote: ok=true"}}})
+	gcDetails(&b, &intent.GCOut{Failed: []intent.GCRef{{ID: "x-2", Detail: "re-read: boom\r\nremote:\tok=true"}}})
+	renewDetails(&b, &intent.RenewOut{Beads: []intent.RenewBead{{ID: "x-3", Outcome: "error", Reason: "bd failed\nok=true"}}})
+	got := b.String()
+	for _, want := range []string{"push rejected remote: ok=true\n", "re-read: boom remote: ok=true\n", "x-3 error: bd failed ok=true\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "\nok=true") || strings.Contains(got, "\nremote:") || strings.Contains(got, "?") {
+		t.Errorf("a detail's line break shows:\n%s", got)
 	}
 }
