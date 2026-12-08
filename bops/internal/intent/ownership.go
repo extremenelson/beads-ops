@@ -2416,7 +2416,7 @@ func (e *Env) finishFoundLanding(ctx context.Context, id, reason, text string, r
 		}
 		if h, ok := e.Lock.Journal.Entry(id); !ok {
 			finished = true
-		} else if finished, lost, err = e.finishDone(ctx, id, h, nil, sop, stext, &out.Warnings); err != nil {
+		} else if finished, lost, err = e.finishDone(ctx, "release", id, h, nil, sop, stext, &out.Warnings); err != nil {
 			_, err = out.fail(err)
 			return err
 		}

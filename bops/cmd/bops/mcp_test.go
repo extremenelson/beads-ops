@@ -273,20 +273,31 @@ func TestRunSelfStopsWithSIGTERM(t *testing.T) {
 	dir := t.TempDir()
 	ready := filepath.Join(dir, "ready")
 	self := filepath.Join(dir, "self")
-	body := "#!/bin/sh\ntrap 'printf \"%s\\n\" \"{\\\"stopped\\\":true}\"; exit 1' TERM\n: > '" + ready + "'\nwhile :; do sleep 0.1; done\n"
+	// The ready path reaches the script through its environment, not its
+	// text, so a temp directory holding ' or $ cannot break the script.
+	t.Setenv("BOPS_TEST_READY", ready)
+	body := "#!/bin/sh\ntrap 'printf \"%s\\n\" \"{\\\"stopped\\\":true}\"; exit 1' TERM\n: > \"$BOPS_TEST_READY\"\nwhile :; do sleep 0.1; done\n"
 	if err := os.WriteFile(self, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	became := make(chan bool, 1)
 	go func() {
+		ok := false
 		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 			if _, err := os.Stat(ready); err == nil {
+				ok = true
 				break
 			}
 		}
+		became <- ok
 		cancel()
 	}()
 	got, isErr := runSelf(ctx, self, nil, nil)
+	if !<-became {
+		t.Fatalf("the stand-in never wrote its ready file, so no SIGTERM was tested; runSelf = %q", got)
+	}
 	if !isErr || got != `{"stopped":true}` {
 		t.Errorf("runSelf = %q, error %v; want the child's own report of SIGTERM", got, isErr)
 	}
