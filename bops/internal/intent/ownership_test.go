@@ -394,6 +394,7 @@ type flakyGit struct {
 	seenFail   bool   // every read of refs/bops/seen fails
 	failReads  int    // the next this many ls-remote reads fail as offline
 	fetchLock  int    // the next this many fetches fail as a locked local ref
+	lockStderr string // fetchLock's stderr, if not a loose ref's lock
 }
 
 func (g *flakyGit) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
@@ -404,6 +405,9 @@ func (g *flakyGit) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
 	}
 	if c.Args[0] == "fetch" && g.fetchLock > 0 {
 		g.fetchLock--
+		if g.lockStderr != "" {
+			return lock.Output{Stderr: g.lockStderr}, errors.New("exit status 1")
+		}
 		return lock.Output{Stderr: "error: cannot lock ref 'refs/bops/seen/x-1': is at 0 but expected 1"}, errors.New("exit status 1")
 	}
 	if c.Args[0] == "ls-remote" && g.failReads > 0 {
