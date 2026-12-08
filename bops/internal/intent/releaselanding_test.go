@@ -137,7 +137,8 @@ func TestReleaseScopeFoundLandingLeavesAnotherRunsClaimOnAClosedBead(t *testing.
 	if r.git.failReads != 0 {
 		t.Fatal("the first ref read did not fail")
 	}
-	foreignClaimLeft(t, r, bd, before, out.Warnings)
+	foreignClaimLeft(t, r, bd, before, out.Warnings, "release", true)
+	foreignClaimDetail(t, out.Detail)
 }
 
 // On a bead a person parked meanwhile it is finished as a done release on a

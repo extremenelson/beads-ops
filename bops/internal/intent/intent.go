@@ -474,9 +474,17 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string, war
 			}
 			// Nothing owed (sweep closed it after the display landed), or
 			// another run's claim since: the hold is only dropped, and
-			// that run's hold kept.
+			// that run's hold kept. A done release's display still owed
+			// (read as above: its op, or its claim shown) is dropped with
+			// it, text and all, so that is warned of as finishDone does.
+			// A release that was not a done one never owed one; nor can a
+			// done release by an older bops, which records no op, be told
+			// from it once its claim is off, so that one is not warned of.
 			if err := e.dropEntry(id, h); err != nil {
 				return false, nil, err
+			}
+			if h.LedgerPending && foreign && (opIDPattern.MatchString(h.ReleaseOp) || cur.HasLabel("run:"+holder)) {
+				e.addWarning(warnings, foreignClosedWarning(id, false))
 			}
 			e.event(cmd, id, "ref_check", "closed", "", nil)
 			return true, nil, nil
@@ -675,7 +683,7 @@ func (e *Env) finishDone(ctx context.Context, cmd, id string, h runstate.Entry, 
 			if err := e.dropEntry(id, h); err != nil {
 				return false, nil, err
 			}
-			e.addWarning(warnings, foreignClosedWarning(id))
+			e.addWarning(warnings, foreignClosedWarning(id, true))
 			e.event(cmd, id, "ref_check", "closed", h.SHA, nil)
 			return true, nil, nil
 		}
@@ -813,9 +821,21 @@ func settledDoneBy(run string) string {
 
 // foreignClosedWarning is the warning that a done release's owed display was
 // not written because the bead, closed, shows another run's claim
-// (finishDone): its text, if any, is not on the ledger.
-func foreignClosedWarning(id string) string {
-	return lock.ShowID(id) + " is closed and shows another run's claim (reopened and claimed since), so the owed release --reason done display was not written and its hold is dropped; its landing ref is left for gc"
+// (finishDone with the landing ref standing, ref; settleReleaseAs with it
+// gone): its text, if any, is not on the ledger.
+func foreignClosedWarning(id string, ref bool) string {
+	w := lock.ShowID(id) + " is closed and shows another run's claim (reopened and claimed since), so the owed release --reason done display was not written and its hold is dropped"
+	if ref {
+		w += "; its landing ref is left for gc"
+	}
+	return w
+}
+
+// droppedForeign reports whether warnings say a done release's owed display
+// of id was dropped beside another run's claim on the closed bead
+// (foreignClosedWarning), with its landing ref standing or gone.
+func droppedForeign(warnings []string, id string) bool {
+	return slices.Contains(warnings, foreignClosedWarning(id, true)) || slices.Contains(warnings, foreignClosedWarning(id, false))
 }
 
 // addWarning is warnTo that leaves out a warning warnings already has.
