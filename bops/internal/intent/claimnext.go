@@ -59,6 +59,9 @@ type ClaimSkip struct {
 //	refused    error (stops)
 //	(none workable)
 func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
+	if err := env.claimIdentity(); err != nil {
+		return (&ClaimOut{Run: env.Run.ID, Warnings: []string{}}).fail(err)
+	}
 	// A retry whose first reply was lost must not take a second bead, and a
 	// run shared with an orchestrator must not be handed a bead another agent
 	// works: a run that already holds any bead is refused, naming them.
