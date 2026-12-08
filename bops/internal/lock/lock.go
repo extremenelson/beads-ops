@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -919,12 +920,7 @@ type stderrLine struct {
 func messages(stderr string) []stderrLine {
 	var out []stderrLine
 	inPath, inURL := false, false // inside a quoted path, or an unquoted URL, a newline split
-	lines := stderrLines(stderr)
-	echo := trace2Echo(lines)
-	for i, raw := range lines {
-		if echo[i] {
-			continue
-		}
+	for _, raw := range stderrLines(dropTrace2(stderr)) {
 		if !inPath { // a line inside git's quoted path is the path's, whatever it holds
 			cut, ok := untraced(raw)
 			if !ok {
@@ -1326,73 +1322,195 @@ var (
 // timed ("07:35:09.809558 usage.c:73   error <msg>") and brief ("error <msg>"),
 // and as its perf target does, timed or brief ("... usage.c:73   | d0 | main
 // | error   | | | | | <msg>", "d0 | main  | error | | | | | <msg>"), with the
-// first line of git's message.
-var trace2Error = regexp.MustCompile(`^(?:(?:\d\d:\d\d:\d\d\.\d{6} +[\w./-]+\.c:\d+ +)?\|?\s*d\d+\s*\|[^|]*\|\s*error +\|(?:[^|]*\|){4} ?|\d\d:\d\d:\d\d\.\d{6} +[\w./-]+\.c:\d+ +error |error )(.*)$`)
+// first line of git's message. trace2AfterReturn is the first carriage return
+// that such an event follows (after git's progress line).
+var (
+	trace2Error       = regexp.MustCompile(`^` + trace2Open + `(.*)$`)
+	trace2AfterReturn = regexp.MustCompile(`\r` + trace2Open)
+)
+
+const trace2Open = `(?:(?:\d\d:\d\d:\d\d\.\d{6} +[\w./-]+\.c:\d+ +)?\|?\s*d\d+\s*\|[^|]*\|\s*error +\|(?:[^|]*\|){4} ?|\d\d:\d\d:\d\d\.\d{6} +[\w./-]+\.c:\d+ +error |error )`
+
+// gitReportMax is the most of a message, with its "fatal: " or "error: "
+// prefix, that git prints: vreportf writes both into a 4096-byte buffer whose
+// last byte ends the string, then a newline, so a longer message is cut there
+// (mid-line, or mid-rune), and trace2 traces it whole. trace2Echo counts a
+// copy cut only where git's bytes come to exactly this, or one less where the
+// cut falls at a line's end.
+const gitReportMax = 4095
+
+// cutRune drops the U+FFFD that a rune git's cut split reads as, one for each
+// of its up to three bytes.
+func cutRune(s string) string {
+	for range 3 {
+		s = strings.TrimSuffix(s, string(utf8.RuneError))
+	}
+	return s
+}
+
+// gitCut reports whether printed, one line of git's copy of a message with a
+// split rune dropped (cutRune), is full cut short: a strict prefix of it.
+func gitCut(printed, full string) bool {
+	return printed != "" && len(printed) < len(full) && strings.HasPrefix(full, printed)
+}
+
+// dropTrace2 is stderr without GIT_TRACE2's copies of git's errors
+// (trace2Echo), found in the lines as git wrote them, so messages and Scrub
+// drop the same text before either changes any. A progress line before an
+// event stays.
+func dropTrace2(stderr string) string {
+	lines := strings.Split(stderr, "\n") // a return before a newline is a message's text, which git prints as ?
+	drop := trace2Echo(lines)
+	kept := lines[:0]
+	for i, line := range lines {
+		if drop[i] == 0 {
+			continue
+		}
+		if drop[i] > 0 {
+			line = strings.TrimSuffix(line[:drop[i]], "\r")
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
+}
 
 // trace2Echo marks the lines of GIT_TRACE2's error events (trace2Error), with
 // the blank and continuation lines of their message ("Please make sure you
-// have the correct access rights"), which trace2 writes unprefixed. Git
-// traces an error just before it prints it, once for each target, so a line
-// counts only where git's own line for the same message ("fatal: <msg>" or
-// "error: <msg>") is the next of git's, and every line between is blank,
-// tracing (untraced), another target's error event for it, or the next of
-// the continuation lines git repeats after its own line. Lines are compared
-// with control runes but tab as ?, as git prints a message and trace2 does
-// not. It reads each line a bounded number of times, since a server's lines
-// can open with "error " over ssh.
-func trace2Echo(lines []string) []bool {
+// have the correct access rights"), which trace2 writes unprefixed. It reads
+// stderr's lines as git wrote them, split at newlines only: a carriage return
+// or escape sequence in a message is its text, which trace2 writes raw and
+// git prints as ?, so lines are compared with every control rune but tab as
+// ?, as git prints them. Git traces an error just before it prints it, once
+// for each target, so a line counts only where git's own line for the same
+// message ("fatal: <msg>" or "error: <msg>") comes later, and every line
+// between is blank, tracing (untraced), another target's error event for it,
+// or the next of the continuation lines git repeats after its own line, even
+// one that opens as git's own lines do. Where git's copy is cut at its buffer
+// (gitReportMax, gitCut), the traced lines past the cut have no copy and count
+// too, but for one with a piece, between carriage returns, that opens as
+// git's own or as ssh's refusal of the key (sshDenial), which stays: a server
+// can write a traced line and make git's copy that long. An event can follow
+// git's progress line, which a carriage return ends, on its line: it is read
+// from the first return it follows (trace2AfterReturn), as a later one can be
+// the message's own. It returns, for each line, -1 to keep it, or the byte at
+// which its tracing starts (0 for all of it). It reads each line a bounded
+// number of times, since a server's lines can open with "error " over ssh.
+func trace2Echo(lines []string) []int {
 	n := len(lines)
-	echo := make([]bool, n)
-	text := make([]string, n)
-	for i, line := range lines {
-		text[i] = strings.Map(func(r rune) rune {
+	clean := func(s string) string { // masked as git prints it, then trimmed
+		return strings.TrimSpace(strings.Map(func(r rune) rune {
 			if r != '\t' && unicode.IsControl(r) {
 				return '?'
 			}
 			return r
-		}, strings.TrimSpace(line))
+		}, s))
 	}
-	nextOwn := make([]int, n+1) // the index of git's next own line from i on, or n
-	nextOwn[n] = n
-	for i := n - 1; i >= 0; i-- {
-		if nextOwn[i] = nextOwn[i+1]; gitsOwn(text[i]) {
-			nextOwn[i] = i
+	staysPastCut := func(line string) bool { // a piece between returns opens as git's own or ssh's refusal
+		for _, piece := range strings.Split(line, "\r") {
+			if p := clean(piece); gitsOwn(p) || sshDenial.MatchString(strings.ToLower(p)) {
+				return true
+			}
+		}
+		return false
+	}
+	drop := make([]int, n)
+	text := make([]string, n)   // as git prints it, to compare
+	cutKey := make([]string, n) // text with a split rune dropped (cutRune)
+	event := make([]int, n)     // the byte at which an error event starts, or -1
+	eventMsg := make([]string, n)
+	size := make([]int, n+1)  // the bytes before line i, a newline after each
+	own := map[string][]int{} // git's own lines by text, in order
+	var long []int            // git's own lines as long as a cut copy
+	body := map[int]string{}  // a long line's message, after its prefix
+	for i, line := range lines {
+		drop[i], event[i] = -1, -1
+		text[i] = clean(line)
+		cutKey[i] = cutRune(text[i])
+		if m := trace2Error.FindStringSubmatch(text[i]); m != nil {
+			event[i], eventMsg[i] = 0, strings.TrimSpace(m[1])
+		} else if loc := trace2AfterReturn.FindStringIndex(line); loc != nil {
+			// The first return: a later one may be the message's own.
+			if m := trace2Error.FindStringSubmatch(clean(line[loc[0]+1:])); m != nil {
+				event[i], eventMsg[i] = loc[0]+1, strings.TrimSpace(m[1])
+			}
+		}
+		size[i+1] = size[i] + len(line) + 1
+		if gitsOwn(text[i]) {
+			own[text[i]] = append(own[text[i]], i)
+			if len(line) == gitReportMax {
+				long = append(long, i)
+				// "fatal:" and "error:", which gitsOwn reads, are both 6 bytes.
+				body[i] = cutRune(strings.TrimSpace(text[i][len("fatal:"):]))
+			}
 		}
 	}
+	nextText := make([]int, n+1) // the index of the next line from i on that is not blank, or n
+	nextText[n] = n
+	for i := n - 1; i >= 0; i-- {
+		if nextText[i] = nextText[i+1]; text[i] != "" {
+			nextText[i] = i
+		}
+	}
+	firstAfter := func(at []int, i int) int { // the first of at past i, or n
+		if p, _ := slices.BinarySearch(at, i+1); p < len(at) {
+			return at[p]
+		}
+		return n
+	}
+	printed := func(from, to int) int { return size[to+1] - size[from] - 1 } // the bytes of lines from to to
+
 	afterOf, k := -1, 0 // the git line after lists the lines after, read up to k
 	var after []int     // the lines after git's line afterOf, not blank
+	var stay []int      // lines past a cut that stay (git's own, ssh's)
 	for i := 0; i < n; i++ {
-		m := trace2Error.FindStringSubmatch(text[i])
-		if m == nil {
+		if event[i] < 0 {
 			continue
 		}
-		msg := strings.TrimSpace(m[1])
-		j := nextOwn[i+1]
-		if j == n || text[j] != "fatal: "+msg && text[j] != "error: "+msg {
+		msg := eventMsg[i]
+		j := min(firstAfter(own["fatal: "+msg], i), firstAfter(own["error: "+msg], i))
+		cutFirst := false // git's own line is cut, so it printed no continuation line
+		if l := firstAfter(long, i); l < j && gitCut(body[l], msg) {
+			j, cutFirst = l, true
+		}
+		if j == n {
 			continue
 		}
 		if afterOf != j {
 			afterOf, k, after = j, j+1, after[:0]
 		}
-		next, x := 0, i+1
+		next, cut, x := 0, cutFirst, i+1
+		stay = stay[:0]
 		for ; x < j; x++ {
-			if m := trace2Error.FindStringSubmatch(text[x]); m != nil && strings.TrimSpace(m[1]) == msg {
-				next = 0 // another target's event: its continuation lines follow
+			if event[x] >= 0 && eventMsg[x] == msg {
+				next, cut = 0, cutFirst // another target's event: its continuation lines follow
 				continue
 			}
 			if _, kept := untraced(text[x]); text[x] == "" || !kept {
-				continue
+				continue // blank, or tracing
 			}
-			for ; next >= len(after) && k < n; k++ {
-				if text[k] != "" {
-					after = append(after, k)
+			if !cut {
+				for ; next >= len(after) && k < n; k++ {
+					if k = nextText[k]; k < n {
+						after = append(after, k)
+					}
 				}
+				if next < len(after) && text[x] == text[after[next]] {
+					next++
+					continue
+				}
+				last := j // git's last line that matched: its copy is cut at its end, or inside the next
+				if next > 0 {
+					last = after[next-1]
+				}
+				if p := printed(j, last); p != gitReportMax-1 && p != gitReportMax && (next == len(after) || printed(j, after[next]) != gitReportMax || !gitCut(cutKey[after[next]], text[x])) {
+					break
+				}
+				cut = true
 			}
-			if next < len(after) && text[x] == text[after[next]] {
-				next++
-				continue
+			// Past the end of git's cut copy.
+			if staysPastCut(lines[x]) {
+				stay = append(stay, x)
 			}
-			break
 		}
 		if x < j {
 			// Every event for msg from here to x reaches x as this one did, at
@@ -1401,11 +1519,16 @@ func trace2Echo(lines []string) []bool {
 			continue
 		}
 		for x := i; x < j; x++ {
-			echo[x] = true
+			if drop[x] = 0; event[x] > 0 && eventMsg[x] == msg {
+				drop[x] = event[x] // git's progress line before it stays
+			}
+		}
+		for _, x := range stay {
+			drop[x] = -1
 		}
 		i = j
 	}
-	return echo
+	return drop
 }
 
 // untraced returns line without git's tracing (traceCut, traceBare), and
@@ -1445,18 +1568,14 @@ var secretHeader = regexp.MustCompile(func() string {
 // tracing from the lines it reads (messages), but waitNamed reads the raw
 // text for a traced Retry-After, before Scrub drops it.
 func Scrub(s string) string {
+	s = dropTrace2(s)
 	s = urlCredentials.ReplaceAllString(s, "://***@")
 	s = controlSeq.ReplaceAllStringFunc(s, func(seq string) string {
 		return strings.Repeat("@", strings.Count(seq, "@")) // a URL's @ the sequence held, for the second pass
 	})
 	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
-	lines := strings.Split(s, "\n")
-	echo := trace2Echo(lines)
 	var kept []string
-	for i, line := range lines {
-		if echo[i] {
-			continue
-		}
+	for _, line := range strings.Split(s, "\n") {
 		if line, ok := untraced(line); ok {
 			kept = append(kept, line)
 		}
