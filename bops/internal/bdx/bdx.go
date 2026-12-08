@@ -72,8 +72,14 @@ func (e Exec) Run(ctx context.Context, args ...string) ([]byte, error) {
 
 // TermGrace is how long bd has to exit after SIGTERM, when a command's time
 // runs out, before it is killed. A kill can land inside a Dolt merge or
-// commit; SIGTERM first gives bd the chance to stop between steps
-// (bops-9rb). Whether bd uses it is not measured. Tests shorten it.
+// commit, so SIGTERM comes first (bops-9rb). On bd 1.3.4, measured on a
+// small local ledger (bops-ube2, docs/research/2026-11-ledger-contention.md,
+// Pulls killed part way), a SIGTERM 50 ms into bd dolt pull stopped it while
+// it opened the store; one at 150 to 400 ms did not, and the grace let the
+// pull run on to finish. Run still reports such a pull as failed, because
+// os/exec returns the context's error once the SIGTERM was sent. No pull
+// killed there, by SIGTERM or SIGKILL, left the store mid-merge; a larger
+// merge was not tried. Tests shorten it.
 var TermGrace = 5 * time.Second
 
 // foregroundMaintenance keeps git's automatic maintenance from detaching.

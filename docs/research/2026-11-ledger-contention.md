@@ -870,6 +870,123 @@ bash docs/research/2026-11-ledger-contention.sh dirty /tmp/dirty-s notes-samecel
   merging pull commit those leftovers; a command killed in the middle of a
   multi-table write or of a merge was not measured. A store left mid-merge
   could make every retry's pull fail for a reason no pull clears; that is
-  the same on every bops build and was not tried.
+  the same on every bops build and was not tried here. It was tried
+  later: [Pulls killed part way](#pulls-killed-part-way-2026-12-08) found
+  no kill that left the store mid-merge.
 - Only the `issues`, `labels` and `comments` tables were left uncommitted;
   dependencies, events and config were not.
+
+## Pulls killed part way (2026-12-08)
+
+> **Measured 2026-12-08** on the same Mac, bd 1.3.4 (Homebrew, embedded
+> Dolt), a local bare git repository as the remote, two clones of it per
+> case. A's edit and the killed pull ran under bd's default auto-commit
+> policy (the script unsets every `BD_*` variable and sets none for them);
+> A's later pull, commit and push ran with `dolt.auto-commit` on. The Dolt
+> CLI 2.7.8 only read copies of a store (bops-ube2).
+
+### Question
+
+A `bd dolt pull` that bops runs is cut off when the context it passes to
+`bdx.Exec.Run` ends: a command's budget, session-start's pull reserve, or a
+signal to bops. bdx then sends bd SIGTERM and, after `bdx.TermGrace` (5 s),
+SIGKILL. (`withLockRetry` adds no deadline of its own.) `pushLedgerTries`
+does not retry a pull cut off that way: with the context done, it stops
+its loop and returns the error. The next pull is a later command's, such as
+the next `pushLedger`, `bops sync` or a session-start pull. If a pull cut
+off in its merge left the store mid-merge, every one of those pulls could
+fail for a reason that is not a merge conflict, and no command would push.
+What does a killed pull leave, and does the next `bd dolt pull` go through?
+
+### Answer
+
+- **No kill left the store mid-merge, and every next pull went through.**
+  In 24 cases, a SIGTERM or SIGKILL landed from 50 ms to 1.3 s into a pull
+  that had to merge (A and B had each committed an edit to a different
+  bead). After every one, a copy of A's store read `is_merging` 0 in
+  `dolt_merge_status` and nothing in `dolt_status`; A's next `bd dolt pull`
+  exited 0, `bd dolt commit` printed `Nothing to commit.`, A's push went
+  through and B read A's note from the remote.
+- **A SIGKILL leaves the store either before the merge or after it, never
+  between.** Killed up to 350 ms in (on the second run; 250 ms on the
+  first), A's head was still its own `bd: update` commit; from 370 ms (400
+  ms on the first run) it was the `Merge branch 'origin/main' into main`
+  commit, even where bd was still running and died with 137. A 20 ms grid
+  over 270-500 ms found no third state. The merge and its commit land
+  together.
+- **In these runs a SIGTERM stopped bd only while it opened the store.**
+  At 50 ms the pull exited 1 with `failed to open database: ... context
+  canceled` and the store was as before. At 150, 250 and 400 ms, bd ran on
+  to `Pull complete.` and exited 0: it did not stop a pull it had started.
+  (At 600 ms and later the SIGKILL rows show the pull had already
+  finished, so those SIGTERMs most likely reached no process; the script
+  does not record whether `kill` found one.) These pulls finished well
+  inside the 5 s grace before the SIGKILL; a slow pull, the kind a
+  deadline cuts off, was not measured. bops still
+  counts it as failed: Go's `os/exec` returns the context's error once its
+  cancel (bdx's SIGTERM) has been sent, even when bd then exits 0 (read in
+  Go 1.27.4's `exec.go`, `watchCtx`, not measured). So the merge commit is
+  in the store, but `pushLedger` logs `ledger_push` failed and the commit
+  waits for the next command's push.
+- **The store's lock files are not a sign of a stuck store.**
+  `.beads/embeddeddolt.gate.lock`, `.dolt/noms/LOCK` and the git remote
+  cache's `init.lock` and `.dolt-gc.lock` were there after every kill and
+  after every clean pull alike, and none stopped the next pull: they are
+  held as locks while a process runs, not left as markers.
+- **So, as measured, `pushLedger` needs no recovery for a killed pull on
+  bd 1.3.4.** The later command's commit and pull find a store that is
+  either still behind (and merges as any pull does) or already merged (and
+  pulls nothing). The acceptance's "if the next pull fails" did not arise,
+  so no code changed. A bd whose pull left a merge open, or a larger merge
+  that a kill can land inside (Limits), would change this: nothing in
+  `pushLedger` detects an open merge, so re-run `killpull` on a new bd.
+
+### Results
+
+`kill.tsv`, per case: A's push before the pull was rejected
+(non-fast-forward) in all 24. "Head after the kill" is A's newest Dolt
+commit, from a copy of its store. Every case then read `is_merging` 0 and
+nothing uncommitted, A's next pull, commit and push exited 0 (the commit
+with `Nothing to commit.`), and B's pull read A's note.
+
+| Run | Signal | Killed at (ms) | Killed pull exit | Head after the kill |
+|---|---|---|---|---|
+| 1 | TERM | 50 | 1 (`context canceled` opening the store) | A's own commit |
+| 1 | TERM | 150, 250, 400, 600, 900, 1300 | 0 (`Pull complete.`) | merge |
+| 1 | KILL | 50, 150, 250 | 137 | A's own commit |
+| 1 | KILL | 400 | 137 | merge |
+| 1 | KILL | 600, 900, 1300 | 0 (finished first) | merge |
+| 2 | KILL | 270, 290, 310, 330, 350 | 137 | A's own commit |
+| 2 | KILL | 370, 390, 420, 450 | 137 | merge |
+| 2 | KILL | 500 | 0 (finished first) | merge |
+
+### Method
+
+[`2026-11-ledger-contention.sh`](2026-11-ledger-contention.sh) `killpull`:
+
+```sh
+bash docs/research/2026-11-ledger-contention.sh killpull /tmp/kill1     # TERM and KILL, 50-1300 ms
+MEASURE_KILL_SIGS=KILL MEASURE_KILL_MS="270 290 310 330 350 370 390 420 450 500" \
+  bash docs/research/2026-11-ledger-contention.sh killpull /tmp/kill2
+```
+
+The killed pull runs the real bd, not the script's shim, so the signal
+reaches bd itself. Each case starts from its own copy of the seeded remote.
+
+### Limits
+
+- bd 1.3.4 only, one host, a local remote, a two-bead ledger: the merge
+  took tens of milliseconds. A larger merge, or one over a slow link, has
+  a longer window, and a kill inside it was not landed on a grid of 20 ms.
+  Why no kill was seen part way was not read from Dolt's source: that the
+  merge and its commit land together is what the results show, not a
+  guarantee.
+- Only a clean merge was killed. A pull that would stop on a merge
+  conflict aborts its merge itself (above), and was not killed.
+- The killed pull ran under bd's default auto-commit policy, which was not
+  set or read; A's edit was committed before the pull.
+- Only SIGTERM and SIGKILL sent to bd's own pid were tried. bdx does not
+  give bd its own process group, so a Ctrl-C at a terminal, or a group
+  kill, reaches bd at the same moment bops cancels; and a second Ctrl-C
+  makes bops exit without the SIGKILL. Neither was measured, nor what a
+  kill does to git processes bd has started.
