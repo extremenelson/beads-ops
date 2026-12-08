@@ -246,6 +246,22 @@ else
   for p in "${PASSES[@]:-}"; do [ -n "$p" ] && echo "  PASS $p"; done
   for w in "${WARNS[@]:-}";  do [ -n "$w" ] && echo "  WARN $w"; done
   for x in "${FAILS[@]:-}";  do [ -n "$x" ] && echo "  FAIL $x"; done
-  if [ $RC -eq 0 ]; then echo "-- workable: bd update $ID --claim"; else echo "-- NOT workable (${#FAILS[@]} fail)"; fi
+  # On a bops ledger a raw bd claim bypasses the claim lock and the bops guard
+  # refuses it, so point at bops claim. A bops ledger here is bops on PATH and
+  # a claim lock that is on: the repo root's .bops.json does not set lock.mode
+  # to none (only that file may turn it off). No network, no bops call.
+  # A .bops.json that is not JSON, or names a mode bops does not know, fails
+  # bops's config load: bops claim fails and the guard allows the raw claim.
+  CLAIM="bd update $ID --claim"
+  if command -v bops >/dev/null 2>&1; then
+    ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || ROOT=""
+    [ -n "$ROOT" ] || ROOT="$PWD"
+    MODE=""
+    if [ -e "$ROOT/.bops.json" ]; then
+      MODE="$(jq -r '(.lock.mode? // .["lock.mode"]?) // empty' "$ROOT/.bops.json" 2>/dev/null)" || MODE="unreadable"
+    fi
+    case "$MODE" in ""|ref) CLAIM="bops claim $ID" ;; esac
+  fi
+  if [ $RC -eq 0 ]; then echo "-- workable: $CLAIM"; else echo "-- NOT workable (${#FAILS[@]} fail)"; fi
 fi
 exit $RC
