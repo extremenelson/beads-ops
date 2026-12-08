@@ -121,6 +121,25 @@ func TestReleaseScopeFinishesALandingItsFirstReadMissedOnAClosedBead(t *testing.
 	}
 }
 
+// One whose closed bead shows another run's claim leaves that claim alone:
+// no done display and no scope display, only the hold dropped, with a
+// warning.
+func TestReleaseScopeFoundLandingLeavesAnotherRunsClaimOnAClosedBead(t *testing.T) {
+	r, bd := inFlightLanding(t)
+	n := bd.beads["x-1"]
+	n.Status, n.Assignee, n.Labels = "closed", "someone", []string{"run:B"}
+	before := len(bd.calls)
+	r.git.failReads = 1
+	out, err := intent.Release(bg, r.env, "x-1", "scope")
+	if err != nil || out.Outcome != intent.OutcomeRefused {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if r.git.failReads != 0 {
+		t.Fatal("the first ref read did not fail")
+	}
+	foreignClaimLeft(t, r, bd, before, out.Warnings)
+}
+
 // On a bead a person parked meanwhile it is finished as a done release on a
 // bead not in progress is (doneOffProgress): given back without bops:landing,
 // the status left, and no scope display, which would have set it open.

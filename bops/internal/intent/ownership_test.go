@@ -5525,6 +5525,69 @@ func TestReleaseDonePendingWhoseRefWentLeavesAnotherRunsClaimOnAClosedBead(t *te
 	}
 }
 
+// The same with the hold's landing ref still standing: finishDone, reached
+// through the landing-ref branch, leaves another run's claim shown on the
+// closed bead as the no-ref branch does, and only drops the hold.
+func TestReleaseDonePendingWhoseRefStandsLeavesAnotherRunsClaimOnAClosedBead(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "")()
+	if liveSHA(t, a, "x-1") == "" {
+		t.Fatal("landing ref gone before the test")
+	}
+	n := bd.beads["x-1"]
+	n.Status, n.Assignee, n.Labels = "closed", "someone", []string{"run:B"}
+	before := len(bd.calls)
+	out, err := intent.Sync(bg, a.env, false)
+	if err != nil || len(out.LostClaims) != 0 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	foreignClaimLeft(t, a, bd, before, out.Warnings)
+}
+
+// A repeat of the done release itself, with its landing ref still standing,
+// leaves another run's claim shown on the closed bead as sync does: nothing
+// written, so not replayed, and a warning that its display, text and all, is
+// not on the ledger.
+func TestReleaseDoneRepeatLeavesAnotherRunsClaimOnAClosedBead(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "shipped")()
+	n := bd.beads["x-1"]
+	n.Status, n.Assignee, n.Labels = "closed", "someone", []string{"run:B"}
+	before := len(bd.calls)
+	out, err := intent.ReleaseWithText(bg, a.env, "x-1", "done", "shipped")
+	if err != nil || out.Outcome != intent.OutcomeRefused || out.Replayed {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	foreignClaimLeft(t, a, bd, before, out.Warnings)
+}
+
+// foreignClaimLeft checks that x-1, closed with run B's claim shown, got no
+// ledger write (update, label, close, reopen or a comment) since call
+// before, keeps that claim, and that a's hold is dropped with a warning
+// saying so.
+func foreignClaimLeft(t *testing.T, a *rig, bd *fakeBD, before int, warnings []string) {
+	t.Helper()
+	for _, c := range bd.calls[before:] {
+		write := slices.Contains([]string{"update", "label", "close", "reopen"}, c[0]) || c[0] == "comments" && slices.Contains(c, "add")
+		if write && slices.Contains(c, "x-1") {
+			t.Errorf("wrote over another run's claim: bd %v", c)
+		}
+	}
+	if n := bd.beads["x-1"]; n.Assignee != "someone" || !slices.Contains(n.Labels, "run:B") {
+		t.Errorf("assignee %q, labels %v; want another run's claim left as it is", n.Assignee, n.Labels)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	if !slices.ContainsFunc(warnings, func(w string) bool { return strings.Contains(w, "shows another run's claim") }) {
+		t.Errorf("warnings = %q; want the dropped display named", warnings)
+	}
+}
+
 // A pending done release whose ledger read fails while it checks for a close
 // keeps its hold and writes nothing, rather than read the bead as open and
 // add bops:landing; the next sync, with the bead closed, cleans it up.
