@@ -1245,6 +1245,56 @@ func TestBadRunNameIsRefused(t *testing.T) {
 	}
 }
 
+// A worktree whose root contains the run separator would have its own run's
+// key read back as a named run of the prefix, and its live holds as stranded,
+// so run state refuses to open there, in every mode, and records nothing
+// (bops-1tym).
+func TestWorktreeRootWithRunSeparatorIsRefused(t *testing.T) {
+	root, stateHome := repo(t)
+	s := open(t, root, Write)
+	s.Run().Hold("own-1")
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	before, err := os.ReadFile(stateFiles(t, stateHome)[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wt := filepath.Join(filepath.Dir(root), "wt#run=x")
+	git(t, root, "worktree", "add", "-q", wt, "-b", "wt-sep")
+	for _, name := range []string{"", "loop"} {
+		t.Setenv("BOPS_RUN", name)
+		for _, mode := range []Mode{Read, Write, ReadOnly} {
+			bad, err := Open(wt, mode)
+			if err == nil {
+				bad.Close()
+				t.Fatalf("BOPS_RUN %q, mode %d: run state opened in a worktree whose root contains %q", name, mode, runSep)
+			}
+			// The root as git prints it, which may differ from wt by a
+			// symlinked temp dir, so match its last element.
+			if !strings.Contains(err.Error(), runSep) || !strings.Contains(err.Error(), "wt#run=x") {
+				t.Errorf("the refusal must name the problem and the root: %v", err)
+			}
+		}
+	}
+	t.Setenv("BOPS_RUN", "")
+
+	after, err := os.ReadFile(stateFiles(t, stateHome)[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Errorf("a refused open must not write the state file:\nbefore %s\nafter  %s", before, after)
+	}
+	for _, h := range open(t, root, Read).Holds() {
+		if h.Stranded || h.Worktree != s.Worktree() {
+			t.Errorf("no hold may be keyed under the refused root or read stranded: %+v", h)
+		}
+	}
+}
+
 // A named run whose worktree is removed is stranded like any other, and
 // pruned once it holds nothing.
 func TestNamedRunOfARemovedWorktreeIsStranded(t *testing.T) {
