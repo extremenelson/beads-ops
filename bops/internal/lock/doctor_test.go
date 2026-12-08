@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -135,7 +136,7 @@ func TestDoctorAuthNextNamesAccessPathAndNetwork(t *testing.T) {
 				[]string{"credentials", "read access", "misspelled repository path in origin's URL", "allowed network", "`git ls-remote origin`", noPrompt},
 				[]string{"write access"}},
 			{"push", "push", func(c Cmd, _ int) bool { return isPush(c) },
-				[]string{"credentials", "write access", "misspelled repository path in origin's push URL if `git remote get-url --push origin` differs", "allowed network", "`git push --dry-run origin HEAD`", noPrompt},
+				[]string{"credentials", "write access", "misspelled repository path in origin's push URLs, which `git remote get-url --push --all origin` lists", "allowed network", "`git push --dry-run origin HEAD`", noPrompt},
 				[]string{"read access"}},
 			{"lock first push", "lock", func(_ Cmd, creates int) bool { return creates == 1 }, lockWant, lockNever},
 			{"lock second push", "lock", func(_ Cmd, creates int) bool { return creates == 2 }, lockWant, lockNever},
@@ -187,6 +188,129 @@ func TestDoctorPushAuthFailure(t *testing.T) {
 	}
 	if left := probeRefs(t, r); left != "" {
 		t.Errorf("probe left on the remote: %s", left)
+	}
+}
+
+// addPushURLs gives origin each URL as a push URL, in order.
+func addPushURLs(t *testing.T, dir string, urls ...string) {
+	t.Helper()
+	for _, u := range urls {
+		sh(t, dir, "config", "--add", "remote.origin.pushurl", u)
+	}
+}
+
+// isDryRun reports whether c is doctor's push dry run.
+func isDryRun(c Cmd) bool { return isPush(c) && c.Args[1] == "--dry-run" }
+
+// One dry run by the remote's name reaches each push URL in turn: a second
+// push URL git cannot reach fails the check, though the first accepted.
+func TestDoctorPushURLsSecondUnreachable(t *testing.T) {
+	s, r := doctorSide(t)
+	missing := filepath.Join(t.TempDir(), "missing.git")
+	addPushURLs(t, s.dir, r, missing)
+	d := s.lock.Doctor(ctx)
+	wantStatuses(t, d, map[string]string{"origin": CheckOK, "fetch": CheckOK, "push": CheckFail, "lock": CheckSkip})
+	c := checkOf(t, d, "push")
+	if c.Code != CodeUnreachable || !strings.Contains(c.Detail, missing) || !strings.Contains(c.Next, "push URLs") {
+		t.Errorf("push = %+v", c)
+	}
+	if left := probeRefs(t, r); left != "" {
+		t.Errorf("probe left on the remote: %s", left)
+	}
+}
+
+// git prints a "To <url>" block per push URL; a refusal in the second block,
+// after the first accepted, fails the check and names that URL alone,
+// whether git exits 1 (rejected) or 0 (a ref already there, "=").
+func TestDoctorPushURLsSecondRefusing(t *testing.T) {
+	const first, second = "https://h/first.git", "https://h/second.git"
+	for _, tc := range []struct {
+		name, flag, summary string
+		err                 error
+	}{
+		{"rejected", "!", "[rejected] (stale info)", errors.New("exit status 1")},
+		{"up to date", "=", "[up to date]", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := doctorSide(t)
+			s.git.before = func(c Cmd) (Output, error, bool) {
+				if isDryRun(c) {
+					last := c.Args[len(c.Args)-1]
+					return Output{Stdout: "To " + first + "\n*\t" + last + "\t[new reference]\nDone\nTo " + second + "\n" + tc.flag + "\t" + last + "\t" + tc.summary + "\nDone\n"}, tc.err, true
+				}
+				return Output{}, nil, false
+			}
+			d := s.lock.Doctor(ctx)
+			wantStatuses(t, d, map[string]string{"push": CheckFail, "lock": CheckSkip})
+			c := checkOf(t, d, "push")
+			if !strings.Contains(c.Detail, second+": "+tc.summary) || strings.Contains(c.Detail, first) {
+				t.Errorf("push = %+v", c)
+			}
+		})
+	}
+}
+
+// Every push URL accepting passes the check, which counts them, and the
+// probe then writes and removes its ref at each.
+func TestDoctorSeveralPushURLsAccepting(t *testing.T) {
+	s, r := doctorSide(t)
+	other := bare(t)
+	addPushURLs(t, s.dir, r, other)
+	d := s.lock.Doctor(ctx)
+	wantStatuses(t, d, map[string]string{"origin": CheckOK, "fetch": CheckOK, "push": CheckOK, "lock": CheckOK})
+	if c := checkOf(t, d, "push"); !strings.Contains(c.Detail, "each of its 2 push URLs") {
+		t.Errorf("push = %+v", c)
+	}
+	for _, u := range []string{r, other} {
+		if left := probeRefs(t, u); left != "" {
+			t.Errorf("probe left on %s: %s", u, left)
+		}
+	}
+}
+
+// The code and next step are the most serious refusal's: a block git
+// rejected, then a URL that refused the credentials, reads git_auth, and the
+// detail still names the rejecting URL.
+func TestDoctorPushURLsReportTheWorstRefusal(t *testing.T) {
+	const first, second = "https://h/first.git", "https://h/second.git"
+	s, _ := doctorSide(t)
+	s.git.before = func(c Cmd) (Output, error, bool) {
+		if isDryRun(c) {
+			last := c.Args[len(c.Args)-1]
+			return Output{Stdout: "To " + first + "\n!\t" + last + "\t[rejected] (stale info)\nDone\n", Stderr: "fatal: Authentication failed for '" + second + "'"}, errors.New("exit status 128"), true
+		}
+		return Output{}, nil, false
+	}
+	c := checkOf(t, s.lock.Doctor(ctx), "push")
+	if c.Status != CheckFail || c.Code != CodeAuth || !strings.Contains(c.Next, "get-url --push --all") ||
+		!strings.Contains(c.Detail, first+": [rejected] (stale info)") || !strings.Contains(c.Detail, second) {
+		t.Errorf("push = %+v", c)
+	}
+}
+
+// A dry run that printed the ref as pushed but then failed did not pass.
+func TestDoctorDryRunThatFailsAfterItsStatus(t *testing.T) {
+	s, _ := doctorSide(t)
+	s.git.before = func(c Cmd) (Output, error, bool) {
+		if isDryRun(c) {
+			last := c.Args[len(c.Args)-1]
+			return Output{Stdout: "To h:o/r.git\n*\t" + last + "\t[new reference]\nDone\n", Stderr: "fatal: the remote end hung up unexpectedly"}, errors.New("exit status 128"), true
+		}
+		return Output{}, nil, false
+	}
+	if c := checkOf(t, s.lock.Doctor(ctx), "push"); c.Status != CheckFail || c.Code != CodeUnreachable {
+		t.Errorf("push = %+v", c)
+	}
+}
+
+// porcelainBlocks reads one status per "To <url>" block, in order; a status
+// before any block is the remote's.
+func TestPorcelainBlocks(t *testing.T) {
+	const ref = "refs/bops/doctor/p"
+	got := porcelainBlocks("*\tabc:"+ref+"\t[new reference]\nTo a\n*\tabc:"+ref+"\t[new reference]\n*\tabc:refs/other\t[new reference]\nDone\nTo b\n!\tabc:"+ref+"\t[rejected] (stale info)\nDone\n", ref, "origin")
+	want := []pushBlock{{"origin", "[new reference]", pushed}, {"a", "[new reference]", pushed}, {"b", "[rejected] (stale info)", rejected}}
+	if !slices.Equal(got, want) {
+		t.Errorf("porcelainBlocks = %+v, want %+v", got, want)
 	}
 }
 

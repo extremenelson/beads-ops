@@ -86,7 +86,8 @@ func nextFor(err error, remote string, write bool, auth, other string) string {
 // gitolite DENIED, GitLab's "could not be found or you don't have
 // permission", also its answer for an IP restriction) looks the same as bad
 // credentials. A fetch needs only read access; a push needs write access,
-// and its URL can differ from the one fetch used (pushurl). lock runs only
+// and its URLs can differ from the one fetch used (pushurl, which may be set
+// more than once; get-url --push without --all prints only the first). lock runs only
 // once the push dry run passed, and a hook's per-ref refusal there reads as
 // lock_unsupported, so its git_auth is credentials that stopped working
 // during the probe, or a server that checks write access only on a real push.
@@ -98,7 +99,7 @@ func authNext(remote, check string) string {
 			"'s URL, or, behind a GitLab IP restriction, connect from an allowed network: `git ls-remote " + remote + "`" + noPrompt
 	case "push":
 		return "fix the credentials for " + remote + " (SSH keys or the credential helper), get this user write access to the repository, correct a misspelled repository path in " + remote +
-			"'s push URL if `git remote get-url --push " + remote + "` differs from its URL, or, behind a GitLab IP restriction, connect from an allowed network: `git push --dry-run " + remote + " HEAD`" + noPrompt
+			"'s push URLs, which `git remote get-url --push --all " + remote + "` lists, or, behind a GitLab IP restriction, connect from an allowed network: `git push --dry-run " + remote + " HEAD`" + noPrompt
 	case "lock":
 		return "the push check's dry run passed, so either the credentials for " + remote + " stopped working during the probe (expired, revoked, or a flaky credential helper) or " + remote +
 			" checks write access only on a real push, which a dry run does not make: fix the credentials or get this user write access to the repository, then rerun bops doctor, whose probe makes that real push"
@@ -147,14 +148,10 @@ func (l *Lock) Doctor(ctx context.Context) *Diagnosis {
 		return d
 	}
 
-	if err := l.dryRun(ctx, d.ProbeRef, first); err != nil {
-		d.Add(failed("push", err, nextFor(err, r, true,
-			authNext(r, "push"),
-			"check the network and "+r+"'s URL: `git push --dry-run "+r+" HEAD`")))
+	if !d.Add(l.pushCheck(ctx, d.ProbeRef, first)) {
 		d.skip("lock")
 		return d
 	}
-	d.Add(Check{ID: "push", Status: CheckOK, Detail: r + " accepts a push from this account (dry run, nothing written)"})
 
 	d.Add(l.probeLock(ctx, d.ProbeRef, first))
 	if warning := l.removeProbe(ctx, d.ProbeRef); warning != "" {
@@ -163,15 +160,73 @@ func (l *Lock) Doctor(ctx context.Context) *Diagnosis {
 	return d
 }
 
-func (l *Lock) dryRun(ctx context.Context, ref, sha string) error {
+// pushCheck dry-runs the probe's create-only push to the lock remote by its
+// name, as the lock pushes. git pushes to each of the remote's push URLs in
+// turn and prints a "To <url>" block for each it reaches: a refusal there
+// does not stop it, while a URL it cannot reach ends the push, in an error
+// that names that URL (git 2.56). The check passes only when git exits 0 and
+// every block says the ref would be pushed. A failure's detail names each
+// URL whose block refused the ref; its code is git's whole output's, read as
+// failure reads a lock push's, so the most serious refusal sets it: refused
+// credentials, then a reason the forge named, then an unreachable remote.
+func (l *Lock) pushCheck(ctx context.Context, ref, sha string) Check {
+	r := l.remote()
 	out, err := l.Git.Run(ctx, Cmd{Args: []string{
-		"push", "--dry-run", "--porcelain", "--no-verify", l.remote(),
+		"push", "--dry-run", "--porcelain", "--no-verify", r,
 		"--force-with-lease=" + ref + ":", sha + ":" + ref,
 	}})
-	if parsePorcelain(out.Stdout, ref) == pushed {
-		return nil
+	blocks := porcelainBlocks(out.Stdout, ref, r)
+	var refused []string
+	for _, b := range blocks {
+		if b.status != pushed {
+			refused = append(refused, Scrub(b.url)+": "+Scrub(b.summary))
+		}
 	}
-	return l.failure(out, err)
+	if err == nil && len(blocks) > 0 && len(refused) == 0 {
+		detail := r + " accepts a push from this account (dry run, nothing written)"
+		if len(blocks) > 1 {
+			detail = fmt.Sprintf("%s accepts a push from this account at each of its %d push URLs (dry run, nothing written)", r, len(blocks))
+		}
+		return Check{ID: "push", Status: CheckOK, Detail: detail}
+	}
+	if err == nil && len(refused) > 0 {
+		err = errors.New("git refused the ref at a push URL") // "=": the ref is already there
+	}
+	fail := l.failure(out, err)
+	c := failed("push", fail, nextFor(fail, r, true,
+		authNext(r, "push"),
+		"check the network and "+r+"'s push URLs: `git push --dry-run "+r+" HEAD`"))
+	if len(refused) > 0 {
+		c.Detail = r + " refused the dry run at " + strings.Join(refused, "; ") + "; " + c.Detail
+	}
+	return c
+}
+
+// pushBlock is the status git gave ref at one push URL.
+type pushBlock struct {
+	url, summary string
+	status       pushStatus
+}
+
+// porcelainBlocks reads git's porcelain push output for ref one "To <url>"
+// block at a time, in order: a push to a remote with several push URLs
+// prints a block for each URL it reaches. A status before any block is
+// remote's. summary is the status line's "<summary> (<reason>)".
+func porcelainBlocks(stdout, ref, remote string) []pushBlock {
+	var blocks []pushBlock
+	url := remote
+	for _, line := range strings.Split(stdout, "\n") {
+		if u, ok := strings.CutPrefix(line, "To "); ok {
+			url = u
+			continue
+		}
+		st := parsePorcelain(line, ref)
+		if st == noStatus {
+			continue
+		}
+		blocks = append(blocks, pushBlock{url: url, summary: strings.Join(strings.Split(line, "\t")[2:], " "), status: st})
+	}
+	return blocks
 }
 
 // probeLock makes the pushes the lock makes: a create-only push, which must
