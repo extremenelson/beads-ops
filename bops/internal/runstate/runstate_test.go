@@ -729,6 +729,110 @@ func TestSetReleaseOwedSetsBothFlagsAtOnce(t *testing.T) {
 	}
 }
 
+// A release's write-ahead records its event line with ledger_pending, tied to
+// the hold's sha: it is the hold's while ledger pending at that sha, and goes
+// once the release is whole, the claim is shown again, or the ref moves.
+func TestSetPartReleaseIsTheHoldsOnlyAtItsSHA(t *testing.T) {
+	const ev = "bops:released run=A reason=scope op=o-1"
+	for _, tc := range []struct {
+		name string
+		then func(s *Store) error
+	}{
+		{"release whole", func(s *Store) error { return s.SetReleasePendingOf("", "x-1", true) }},
+		{"claim shown again", func(s *Store) error { return s.SetLedgerPendingOf("", "x-1", false) }},
+		{"delete", func(s *Store) error { return s.IntendDelete("x-1", "aaa") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, _ := repo(t)
+			s := open(t, root, Read)
+			if err := s.Confirm("x-1", "aaa"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SetPartReleaseOf("", "x-1", ev); err != nil {
+				t.Fatal(err)
+			}
+			if e, _ := open(t, root, Read).Entry("x-1"); !e.LedgerPending || e.PartRelease() != ev || e.PartSHA != "aaa" {
+				t.Fatalf("reopened entry = %+v", e)
+			}
+			if err := tc.then(s); err != nil {
+				t.Fatal(err)
+			}
+			if e, _ := open(t, root, Read).Entry("x-1"); e.PartEvent != "" || e.PartSHA != "" || e.PartRelease() != "" {
+				t.Fatalf("entry after = %+v", e)
+			}
+		})
+	}
+	// The hold's own refresh carries it to the new sha; another run's
+	// takeover does not.
+	t.Run("refresh then takeover", func(t *testing.T) {
+		root, _ := repo(t)
+		s := open(t, root, Read)
+		if err := s.Confirm("x-1", "aaa"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetPartReleaseOf("", "x-1", ev); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Intend("x-1", "bbb"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Confirm("x-1", "bbb"); err != nil {
+			t.Fatal(err)
+		}
+		if e, _ := open(t, root, Read).Entry("x-1"); e.PartRelease() != ev || e.PartSHA != "bbb" {
+			t.Fatalf("after the hold's refresh: %+v", e)
+		}
+		t.Setenv("BOPS_RUN", "other")
+		other := open(t, root, Read)
+		t.Setenv("BOPS_RUN", "")
+		if err := other.Intend("x-1", "ccc"); err != nil {
+			t.Fatal(err)
+		}
+		if err := other.Confirm("x-1", "ccc"); err != nil {
+			t.Fatal(err)
+		}
+		if e, _ := open(t, root, Read).Entry("x-1"); e.PartEvent != "" || e.PartSHA != "" {
+			t.Fatalf("after a takeover: %+v", e)
+		}
+	})
+	// A sibling run's own refresh, its confirm never journaled, adopted by
+	// Settle in this run (a confirm with no claim stamp) carries it too; a
+	// refresh in flight does not hide it.
+	t.Run("sibling refresh adopted", func(t *testing.T) {
+		root, _ := repo(t)
+		t.Setenv("BOPS_RUN", "sib")
+		sib := open(t, root, Read)
+		t.Setenv("BOPS_RUN", "")
+		if err := sib.Confirm("x-1", "aaa"); err != nil {
+			t.Fatal(err)
+		}
+		if err := sib.SetPartReleaseOf("", "x-1", ev); err != nil {
+			t.Fatal(err)
+		}
+		if err := sib.Intend("x-1", "bbb"); err != nil {
+			t.Fatal(err)
+		}
+		if e, _ := open(t, root, Read).Entry("x-1"); e.Intended != "bbb" || e.PartRelease() != ev {
+			t.Fatalf("with its refresh in flight: %+v", e)
+		}
+		if err := open(t, root, Read).Confirm("x-1", "bbb"); err != nil {
+			t.Fatal(err)
+		}
+		if e, _ := open(t, root, Read).Entry("x-1"); e.PartRelease() != ev || e.PartSHA != "bbb" {
+			t.Fatalf("after Settle adopted the sibling's refresh: %+v", e)
+		}
+	})
+	// Kept by a bops that does not know it, through a write to another sha,
+	// it is stale.
+	if e := (Entry{SHA: "bbb", Phase: PhaseHeld, LedgerPending: true, PartEvent: ev, PartSHA: "aaa"}); e.PartRelease() != "" {
+		t.Error("a record over another sha read as the hold's")
+	}
+	root, _ := repo(t)
+	if err := open(t, root, Read).SetPartReleaseOf("", "x-none", ev); err == nil {
+		t.Error("recorded a release on a bead not held")
+	}
+}
+
 // A resume kept after ledger_conflict records the replaced ref's run with its
 // display owed; writing the display clears it, a refresh does not.
 func TestSetResumeHeldIsClearedWithItsDisplay(t *testing.T) {

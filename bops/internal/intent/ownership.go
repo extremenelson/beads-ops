@@ -1092,7 +1092,8 @@ func (e *Env) alreadyHeld(ctx context.Context, id string, out *ClaimOut) (bool, 
 		if entry.LedgerPending {
 			// A release of this hold stopped part way may be on this
 			// machine's ledger, which only the hold finds: superseded by the
-			// new holder's display before the hold goes, or the hold kept.
+			// new holder's display before the hold goes, or with the ref
+			// gone finished, or the hold kept.
 			ref, err := e.Lock.Read(ctx, id)
 			if err == nil {
 				err = e.supersedeBeforeDrop(ctx, "claim", id, e.Run.ID, entry, ref)
@@ -1315,8 +1316,9 @@ func (e *Env) checkHold(ctx context.Context, id string) (runstate.Entry, bool, e
 // dropLost forgets entry, a hold checkHold found gone (as it read it before
 // settling it), and says who has the bead now. A release of the hold on
 // this machine's ledger, pending its push or stopped part way, is
-// superseded by the new holder's display first (supersedeBeforeDrop), since
-// only the hold finds it; when that cannot be done, or the ref cannot be
+// superseded by the new holder's display first (supersedeBeforeDrop), or
+// with the ref gone a part-way one finished, since only the hold finds it;
+// when that cannot be done, or the ref cannot be
 // read to do it, the hold is kept and the error returned, for the next
 // command to try again. The journal is not read again here: a hold settling
 // discarded is gone, and the hold it would find instead is another run's.
@@ -1931,7 +1933,10 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string) 
 		// ledger pending, so the next ledger push from this clone shows the
 		// claim again first (supersedeMootReleases) rather than publish half
 		// a release while the ref is held; SetReleasePendingOf clears it.
-		if err := env.Store.SetLedgerPendingOf(hold.run, id, true); err != nil {
+		// The release's event line goes with it, so one whose ref is then
+		// gone, with no claim to show again, is finished instead
+		// (finishPartRelease).
+		if err := env.Store.SetPartReleaseOf(hold.run, id, releasedEvent(env.Run.ID, reason, op)); err != nil {
 			return out.fail(&lock.Error{Code: lock.CodeJournal, Err: err})
 		}
 		if err := env.releaseDisplay(ctx, id, reason, text, op, false); err != nil {
@@ -2460,7 +2465,8 @@ func (e *Env) verifyHold(ctx context.Context, id, reason, text string, entry run
 	if state == lock.Displaced || state == lock.Discarded {
 		// A release of this hold stopped part way (this one's rerun) is on
 		// this machine's ledger, which only this hold finds: superseded by
-		// the new holder's display before the hold goes.
+		// the new holder's display before the hold goes, or with the ref
+		// gone finished.
 		if err := e.supersedeBeforeDrop(ctx, "release", id, e.holdRun(id), entry, ref); err != nil {
 			_, err = out.fail(err)
 			return "", true, err
@@ -2580,8 +2586,7 @@ func (e *Env) releaseDisplayAs(ctx context.Context, id, run, reason, text, op st
 	// Always written, even when an earlier comment carries op: that may be
 	// an earlier hold's release by this run, whose record must not stand in
 	// for this one. A release that stopped part way may so write it twice.
-	ev := fmt.Sprintf("%s run=%s reason=%s op=%s", evReleased, run, reason, op)
-	if err := e.addReleasedComment(ctx, id, ev, text); err != nil {
+	if err := e.addReleasedComment(ctx, id, releasedEvent(run, reason, op), text); err != nil {
 		return err
 	}
 	if !publish {
@@ -2598,6 +2603,11 @@ func (e *Env) releaseDisplayAs(ctx context.Context, id, run, reason, text, op st
 		h, _ = e.Lock.Journal.Entry(id)
 	}
 	return e.closedSincePush(ctx, id, h, run, nil)
+}
+
+// releasedEvent is the event line of run's release with reason and op.
+func releasedEvent(run, reason, op string) string {
+	return fmt.Sprintf("%s run=%s reason=%s op=%s", evReleased, run, reason, op)
 }
 
 // addReleasedComment writes the release event. The fixed-vocabulary line
@@ -3235,10 +3245,12 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 	if found {
 		live = ref.SHA
 	}
+	underLock := false // live read again under the bead lock, not from the fetch
 	if h.entry.Intended != "" || h.entry.Phase == runstate.PhasePushing {
 		// The refs were fetched before this bead's lock, while its writer
 		// may still have been pushing; a writer that died since freed the
 		// lock with its push landed. Settle against the ref as it is now.
+		underLock = true
 		now, err := e.Lock.Read(ctx, h.id)
 		if err != nil {
 			out.Warnings = append(out.Warnings, lock.ShowID(h.id)+": "+lock.Scrub(err.Error()))
@@ -3322,15 +3334,35 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 	}
 	if live != h.entry.SHA {
 		var now *Holder
+		var refp *lock.Ref
 		if found {
-			now = e.holder(&ref)
-			// A release of this hold stopped part way is on this machine's
-			// ledger, which only this hold finds: superseded by the new
-			// holder's display before the hold goes, or the hold kept.
-			if err := e.supersedeBeforeDrop(ctx, name, h.id, h.run, h.entry, &ref); err != nil {
-				out.Warnings = append(out.Warnings, lock.ShowID(h.id)+": "+lock.Scrub(err.Error()))
+			now, refp = e.holder(&ref), &ref
+		} else if h.entry.LedgerPending && !underLock {
+			// Not in the fetch, taken before the bead lock: read it again,
+			// so a part-way release is finished only when it is gone (a ref
+			// read under the lock above is not read twice).
+			r, err := e.Lock.Read(ctx, h.id)
+			if err != nil {
+				out.Warnings = append(out.Warnings, fmt.Sprintf("%s: its claim ref could not be read to check a release of it on this machine's ledger, so the hold is kept: %s", lock.ShowID(h.id), lock.Scrub(err.Error())))
 				return false
 			}
+			if r != nil && r.SHA == h.entry.SHA {
+				return false // still the hold's own (missed by the fetch only): kept, for the next sync
+			}
+			if r != nil {
+				// Another run holds it: found after all, so the drop below
+				// does not clear the display as if the ref were gone.
+				ref, found, live = *r, true, r.SHA
+				now, refp = e.holder(&ref), &ref
+			}
+		}
+		// A release of this hold stopped part way is on this machine's
+		// ledger, which only this hold finds: superseded by the new holder's
+		// display before the hold goes, or with the ref gone finished, or the
+		// hold kept.
+		if err := e.supersedeBeforeDrop(ctx, name, h.id, h.run, h.entry, refp); err != nil {
+			out.Warnings = append(out.Warnings, lock.ShowID(h.id)+": "+lock.Scrub(err.Error()))
+			return false
 		}
 		out.lost(h.id, now)
 		e.event(name, h.id, "ref_check", OutcomeLost, live, nil)
