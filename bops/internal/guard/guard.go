@@ -298,6 +298,14 @@ type budget struct {
 	// extglob is set when the line may turn extglob on (see extglobOn):
 	// then @( among array words may be a pattern, not an error.
 	extglob bool
+	// arith is set just before scan reads the text of an unquoted $(( ))
+	// inside its word, and cleared by that scan, which starts inside the
+	// arithmetic.
+	arith bool
+	// pending is set as each scan returns: whether a heredoc it opened was
+	// still waiting for its body. An unquoted substitution read inside its
+	// word that leaves one is read again as the guard read it before.
+	pending bool
 }
 
 // bugQuote caps how much of a command, or of a panic's text, a Bug quotes,
@@ -1811,6 +1819,11 @@ type simpleCmd struct {
 // shift. A command substitution inside double quotes is read by the same
 // rules up to its closing ) or `, and its commands are appended; when the
 // guard knows its output (subOutput), that is the text it puts in the word.
+// An unquoted one (or a $(( ))) outside an array is read up to its closing
+// rune at the same level, and the word goes on after it with none of its
+// output, so a leading assignment that holds one stays the prefix of its
+// command; the earlier reading (see inspect) ends the command at it
+// instead.
 func simpleCommands(r []rune, b *budget) []*simpleCmd {
 	cmds, _ := scan(r, 0, 0, 0, b)
 	return cmds
@@ -1818,7 +1831,8 @@ func simpleCommands(r []rune, b *budget) []*simpleCmd {
 
 // maxNest bounds command substitutions nested in expanded text (double
 // quotes or an unquoted heredoc body); past it a substitution is read as
-// quoted text.
+// quoted text. It bounds unquoted ones read inside their word too; past it
+// such a one ends the command, as the earlier reading's does.
 const maxNest = 16
 
 // openGroup is a group scan has read the start of: ( or {.
@@ -1862,6 +1876,15 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 		alts     []altSplice // where bash's output of a substitution differs from zsh's
 		spliced  []altSplice // the words' substitutions' output: word and n only
 	)
+	if b.arith { // the text of a $(( )) read inside its word (see b.arith)
+		arith, b.arith = 1, false
+	}
+	// fb is the index in parens of a $( ) frame read as the guard read it
+	// before, after its inline read left a heredoc pending (see
+	// b.pending); inside it nothing is read inline, so each substitution
+	// is read at most twice. skip is the rune where that frame opens.
+	fb, skip := -1, -1
+	defer func() { b.pending = len(heredocs) > 0 }()
 	add := func(c *simpleCmd) {
 		c.level = b.level
 		cmds = append(cmds, c)
@@ -1999,6 +2022,9 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			deep--
 		}
 		parens = parens[:n]
+		if fb >= n { // the frame read as before is closed
+			fb = -1
+		}
 		pall -= params
 		popen = popen[:len(popen)-params]
 		params = pstack[n]
@@ -2187,6 +2213,51 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 				return cmds, len(r)
 			}
 			i = k - 1 // the newline is read next
+		case !b.earlier && !inArray() && arith == 0 && nest < maxNest && fb < 0 && i != skip && inline(r, i, raw):
+			// An unquoted $( ), backtick text or $(( )), outside an array:
+			// its text is read by a scan of its own, at this level as
+			// before (no nesting level is spent), up to its closing rune,
+			// and the word it is in goes on after it, so
+			// BEADS_DIR=$(pwd)/.beads bd update x --claim is one command,
+			// bd's, the assignment its prefix. Its output, which the shell
+			// splits into words, is not read. A $(( )) is scanned from its
+			// text, inside arithmetic (<< is a shift there), quotes and
+			// substitutions in it read as anywhere else, its words as
+			// commands as before, to the ) its ) follows. The earlier
+			// reading ends the command at it, as the guard did before.
+			var sub []*simpleCmd
+			var end int
+			switch {
+			case c == '`':
+				end = ticksEnd(r, i)
+				sub, _ = scan(unescapeTicks(r[i+1:end], false), 0, 0, nest+1, b)
+			case i+1 < len(r) && r[i+1] == '(': // $(( ))
+				b.arith = true
+				sub, end = scan(r, i+2, ')', nest+1, b)
+				if end+1 < len(r) && r[end+1] == ')' {
+					end++
+				}
+			default:
+				sub, end = scan(r, i+1, ')', nest+1, b)
+			}
+			if b.pending && b.left >= 0 {
+				// A heredoc it opened waits for a body after it: read it
+				// again from here as the guard read it before, which ends
+				// the command at it and keeps the heredoc pending.
+				if c == '(' {
+					fb = len(parens) // the frame the next case pushes
+				}
+				skip = i
+				i--
+				break
+			}
+			if c == '(' {
+				dropDollar() // the $ before it is not part of the word
+				inWord = cur.Len() > 0 || quotedAt >= 0
+			}
+			cmds = append(cmds, sub...)
+			i = end
+			raw = 0
 		case c == '(':
 			kind := byte('p')
 			switch raw {
@@ -2229,8 +2300,11 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			// level and nesting, like the text around it: the text is
 			// shorter at each step, and only a \` left after the escapes
 			// drop opens a backtick inside it, so the depth stays
-			// logarithmic. The earlier reading (see inspect) reads it in
-			// line, a backtick opening or closing it.
+			// logarithmic. Outside the earlier reading, this branch reads
+			// only the backticks the inline case above leaves (in an array,
+			// in (( )) or past maxNest); that case reads them the same way
+			// but keeps the word going. The earlier reading (see inspect)
+			// reads it in line, a backtick opening or closing it.
 			if b.earlier {
 				if n := len(parens); n > 0 && parens[n-1] == 't' {
 					pop()
@@ -2703,6 +2777,21 @@ func dollarOpens(r []rune, i int) bool {
 		n--
 	}
 	return n%2 == 1
+}
+
+// inline reports that the unquoted r[i] opens an expansion that scan reads
+// inside the word it is in: a backtick, or the ( of a $( or $(( (not $$( ,
+// nor one whose $ a \ newline joins to it); raw is the rune written before
+// it. A <( or >( is not: a < or > glued to a word starts a word of its own
+// (x>f), so its word is not the assignment's.
+func inline(r []rune, i int, raw rune) bool {
+	switch r[i] {
+	case '`':
+		return true
+	case '(':
+		return raw == '$' && i > 0 && r[i-1] == '$' && dollarOpens(r, i)
+	}
+	return false
 }
 
 // ticksEnd is the index of the backtick that closes the backtick text
