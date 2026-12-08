@@ -40,7 +40,7 @@ const maxPushTries = 5
 const (
 	retryAdvice       = "retry after 30 seconds, at most 3 times, then stop and report it"
 	waitAdvice        = "the remote asked to wait: retry after retry_after seconds, doubling the wait each time to at most 900, at most 3 times, then stop and report it"
-	contentionAdvice  = "another process is updating this bead; retry in a few seconds, at most 3 times, then stop and report it"
+	contentionAdvice  = "a git or bops process on this clone is updating this bead or its refs; retry in a few seconds, at most 3 times, then stop and report it"
 	sideEffectsAdvice = "no ledger writes were made; if the ref was written, the local journal records it and the next claim or sync settles it"
 )
 

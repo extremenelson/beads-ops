@@ -1213,10 +1213,45 @@ func waitNamed(stderr string, passing bool) int {
 	return 0
 }
 
-// localFailure also separates contention on a local ref from a network fault.
+// localLockSigns are git's own words, lower-cased with their quoted path
+// emptied (messages), for a ref store another git process on this clone (a
+// worktree of it) holds or moved, from git 2.56's strings:
+//   - "cannot lock ref '<ref>': ..." for a loose ref, and the reftable
+//     backend's "cannot lock references" for its stack's lock;
+//   - lockfile's "unable to create '<path>.lock': file exists.", which a
+//     concurrent fetch --prune's packed-refs.lock gives as "error: could not
+//     delete reference <ref>: unable to create ...";
+//   - reftable's "data is locked" and "data concurrently modified" (the stack
+//     moved under the write), only after git's "reftable: transaction
+//     prepare: " or "reftable: transaction failure: ", so a credential
+//     helper's "fatal:" line with the same words is not read as one.
+//
+// A stale lock file, left by a git that died, matches too: next retries it
+// once and then fails its screen closed, as for a live holder.
+var localLockSigns = []string{"cannot lock ref", "unable to create '': file exists"}
+
+var reftableLockSign = regexp.MustCompile(`reftable: transaction (?:prepare|failure): data (?:is locked|concurrently modified)`)
+
+// localFailure also separates contention on a local ref store from a network
+// fault. Only git's own lines count: a server's line can say anything. A lock
+// path a newline split leaves git's text before it and after it on two own
+// lines ("... unable to create " and ": file exists."), read as one.
 func (l *Lock) localFailure(out Output, err error) error {
-	if strings.Contains(out.Stderr, "cannot lock ref") {
-		return &Error{Code: CodeContention, Err: fmt.Errorf("%w: %s", err, Scrub(out.Stderr))}
+	lines := messages(out.Stderr)
+	for i, line := range lines {
+		if !line.own {
+			continue
+		}
+		hit := reftableLockSign.MatchString(line.text)
+		for _, sign := range localLockSigns {
+			hit = hit || strings.Contains(line.text, sign)
+		}
+		if strings.HasSuffix(line.text, "unable to create ") && i+1 < len(lines) && lines[i+1].own && strings.HasPrefix(lines[i+1].text, ": file exists") {
+			hit = true
+		}
+		if hit {
+			return &Error{Code: CodeContention, Err: fmt.Errorf("%w: %s", err, Scrub(out.Stderr))}
+		}
 	}
 	return l.failure(out, err)
 }
