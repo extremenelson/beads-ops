@@ -2433,6 +2433,10 @@ func (e *Env) releaseSettled(ctx context.Context, out *ReleaseOut, text string, 
 		out.Outcome, out.Detail = OutcomeRefused, "an earlier release --reason done of "+id+" had not finished, and its display was not written: the bead is closed and shows another run's claim, and this run no longer holds it"
 		return true
 	}
+	if droppedForeignWritten(out.Warnings, id) {
+		out.Outcome, out.Detail = OutcomeRefused, "an earlier release --reason done of "+id+" had not finished: its display was written on this machine's ledger and may not have been pushed, the bead is closed and shows another run's claim, and this run no longer holds it"
+		return true
+	}
 	out.Outcome, out.Detail = OutcomeRefused, "an earlier release of "+id+" had not finished; that is done now, and this run no longer holds it"
 	return true
 }
