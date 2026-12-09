@@ -76,8 +76,9 @@ func (e Exec) Run(ctx context.Context, args ...string) ([]byte, error) {
 // small local ledger (bops-ube2 and bops-qy2c,
 // docs/research/2026-11-ledger-contention.md, Pulls killed part way), a
 // SIGTERM 70 ms into bd dolt pull stopped it while it opened the store; one
-// at 165 ms, with the merge not yet committed, did not, and the grace let
-// the pull run on to finish. Run still reports such a pull as failed,
+// at 165 ms did not stop bd, which ran on to finish (that the merge was
+// not yet committed then is read from a SIGKILL at 167 ms, a separate
+// case). Run still reports such a pull as failed,
 // because os/exec returns the context's error once the SIGTERM was sent. No pull
 // killed there, by SIGTERM or SIGKILL, left the store mid-merge; a larger
 // merge was not tried. Tests shorten it.
