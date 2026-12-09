@@ -967,6 +967,10 @@ func (e *Env) claimedAt(ctx context.Context, c StaleClaim) func() time.Time {
 		if c.Source == "ledger" && c.issue != nil {
 			runs = c.issue.LabelsWithPrefix("run:")
 		}
+		if len(runs) > resumeWalkBudget {
+			// Labels are ledger text too: each is a walk of its own.
+			return time.Time{}
+		}
 		for _, run := range runs {
 			t := resumedClaimedAt(comments, run)
 			if t.IsZero() {
@@ -1093,12 +1097,18 @@ func runClaim(comments []bdComment, run string, bounded bool, before time.Time) 
 //
 // A run named more than once is timed once for each cutoff: one reference
 // that finds nothing does not hide another with a wider window. Distinct
-// cutoffs are ledger text too, so the walk times at most as many runs as
-// the bead has comments; past that the time is unknown (zero), which keeps
-// the claim.
+// cutoffs are ledger text too, so the walk times at most resumeWalkBudget
+// runs, whatever the bead's comment count; past that the time is unknown
+// (zero), which keeps the claim.
 func resumedClaimedAt(comments []bdComment, run string) time.Time {
-	return resumedClaimedAtWithin(comments, run, len(comments))
+	return resumedClaimedAtWithin(comments, run, resumeWalkBudget)
 }
+
+// resumeWalkBudget is how many resumed runs (one per run and cutoff)
+// resumedClaimedAt times. Real resume chains are short; a constant, not the
+// comment count, keeps a bead with tens of thousands of comments from making
+// the walk quadratic.
+const resumeWalkBudget = 64
 
 // resumedClaimedAtWithin is resumedClaimedAt timing at most budget resumed
 // runs (one per run and cutoff), zero past it. A reference is checked when
