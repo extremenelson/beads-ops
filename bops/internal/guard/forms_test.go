@@ -641,6 +641,22 @@ func TestCheckRefusesAnArrayHoldingTextBashRejects(t *testing.T) {
 		"echo a=\\(x\\;y\\)",
 		"cat <<'EOF'\na=(x;y)\nEOF",
 	})
+	// The refusal says what it refused and what to do instead.
+	h, ok := Check("a=(x <<'E'\necho hi\nE\ny)")
+	if !ok {
+		t.Fatal("array with << was not refused")
+	}
+	for _, want := range []string{"array assignment", "holding text bash rejects"} {
+		if !strings.Contains(h.Matched, want) {
+			t.Errorf("Matched = %q, want it to contain %q", h.Matched, want)
+		}
+	}
+	if !strings.Contains(h.Why, "<<") || !strings.Contains(h.Why, "inside its parentheses") {
+		t.Errorf("Why = %q, want it to name << and the parentheses", h.Why)
+	}
+	if !strings.Contains(h.Use, "quote that text") || !strings.Contains(h.Use, "move it out of the array") {
+		t.Errorf("Use = %q, want it to say to quote the text or move it out of the array", h.Use)
+	}
 }
 
 // The shell cuts backtick text at its first unescaped backtick, quotes or

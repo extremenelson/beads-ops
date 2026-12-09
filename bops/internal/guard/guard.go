@@ -124,7 +124,7 @@ var (
 	// arrayRejected is the refusal of an array assignment that holds text
 	// bash 5.x rejects (see arrayError). It is found only where no command
 	// of the line is a hit of its own, which is named instead.
-	arrayRejected = Hit{"name=( ... ) holding text bash rejects", "has a ; & | < > or ( among an array's words, which bash rejects before it runs the lines after it as commands the guard cannot read with certainty", "quote the word or close the array first, or put each command on its own line outside the array", "", ""}
+	arrayRejected = Hit{"an array assignment name=( ... ) holding text bash rejects", "holds an unquoted << or other ; & | < > ( inside its parentheses, which bash rejects before it runs the lines after it as commands the guard cannot read with certainty", "quote that text (for example 'x;y' or \\<\\<) or move it out of the array, and put each command on its own line outside the parentheses", "", ""}
 )
 
 // Check returns the first raw claim, real reap or gc, or person-only
