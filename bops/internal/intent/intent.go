@@ -1933,6 +1933,8 @@ func Land(ctx context.Context, env *Env, id string, o LandOpts) (*LandOut, error
 	switch {
 	case kind == "":
 		return nil, fmt.Errorf("%w: ref %s is not an http(s) URL, a commit sha or note:<text> (letters, digits and ._:/#-, no spaces or //)", ErrPrecondition, ShowRef(o.Ref))
+	case kind == refMR && shellActiveRef(o.Ref):
+		return nil, fmt.Errorf("%w: ref %s holds a shell-active character (a semicolon, dollar sign, parenthesis, exclamation mark, quote, backtick and the like), which would be stored in the ledger as it is, so use the merge request's plain URL (& and = are allowed)", ErrPrecondition, ShowRef(o.Ref))
 	case kind != refMR && !o.NoForge:
 		return nil, fmt.Errorf("%w: ref %s is not an http(s) URL; a commit or note: ref, for work with no merge request, needs --forge none", ErrPrecondition, ShowRef(o.Ref))
 	case kind == refNote && o.SHA == "":
@@ -2142,6 +2144,16 @@ const (
 	refCommit = "commit"
 	refNote   = "note"
 )
+
+// shellActiveRef reports a merge request ref holding a character ShowRef would
+// escape other than & (decided 2026-12-08, bops-ma7p): ; $ ( ) ! ' " \ | < >
+// a backtick and the like substitute, quote or split in a shell that expands
+// the stored value. It reads ShowRef's own allowlist, so the two cannot drift.
+// & and = stay, so a URL with a query string lands; ShowRef still escapes the &
+// wherever it prints one.
+func shellActiveRef(ref string) bool {
+	return strings.ContainsFunc(ref, func(r rune) bool { return r != '&' && !refURLRune(r) })
+}
 
 var noteRef = regexp.MustCompile(`^note:[A-Za-z0-9][A-Za-z0-9._:/#-]{0,199}$`)
 
