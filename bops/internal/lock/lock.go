@@ -960,6 +960,18 @@ type stderrLine struct {
 // tracing starts mid-line: on git's own line, or a line of a path a newline
 // split, the match may sit inside git's quoted URL or path, and a cut there
 // would leave the quote open.
+//
+// Known limit, decided by the owner (bops-f5zm; closingQuote repeats it): a
+// quoted path that a newline splits and that also holds a quote inside a word
+// ("o'neil") is misread. The first line has no closing quote, so the fallback
+// below takes the last quote on the line, the one inside the word, as the
+// closing one. inPath is then never set, the path's next line (such as
+// "remote: Invalid username or token/r.git' does not appear") is read as the
+// server's, and the failure may classify git_auth where unreachable is right.
+// The fallback exists for text such as "(got 'u@h.(none)')", so it stays as it
+// is. The misread needs a remote URL or path holding both a quote inside a
+// word and a newline, which the bead (bops-f5zm) rates as rare; it was seen
+// only when a test's TMPDIR held such a quote.
 func messages(stderr string) []stderrLine {
 	var out []stderrLine
 	inPath, inURL := false, false // inside a quoted path, or an unquoted URL, a newline split
@@ -1029,7 +1041,9 @@ func openingQuote(line string) int {
 // closingQuote returns the index of line's last quote, at or after from, that
 // can close git's quote, which a space, a colon or the line's end follows
 // ("'<path>' does not appear", "'<url>': ..."); -1 if none. A quote inside a
-// word ("o'neil", "it's") cannot.
+// word ("o'neil", "it's") cannot. Known limit: a path a newline splits that
+// holds such a quote gets no closing quote on its first line, and messages
+// then misreads it (see the limit in messages' comment).
 func closingQuote(line string, from int) int {
 	for i := len(line) - 1; i >= from; i-- {
 		if line[i] == '\'' && (i == len(line)-1 || line[i+1] == ' ' || line[i+1] == ':') {
@@ -1304,6 +1318,50 @@ func (l *Lock) RemoteURL(ctx context.Context) (string, error) {
 		return "", &Error{Code: CodeNoOrigin, Err: fmt.Errorf("the lock needs a git remote named %s (lock.remote): %s", l.remote(), Scrub(out.Stderr))}
 	}
 	return strings.TrimSpace(out.Stdout), nil
+}
+
+// PushURLs returns the URLs one `git push` to the lock remote sends to: its
+// pushurl values, or with none its url values, in git's order.
+func (l *Lock) PushURLs(ctx context.Context) ([]string, error) {
+	out, err := l.Git.Run(ctx, Cmd{Args: []string{"remote", "get-url", "--push", "--all", l.remote()}})
+	if err != nil {
+		return nil, &Error{Code: CodeGit, Err: fmt.Errorf("git remote get-url --push --all %s: %w: %s", l.remote(), err, Scrub(out.Stderr))}
+	}
+	var urls []string
+	for _, line := range strings.Split(out.Stdout, "\n") {
+		if u := strings.TrimSpace(line); u != "" {
+			urls = append(urls, u)
+		}
+	}
+	return urls, nil
+}
+
+// CheckPushURLs refuses a lock remote with more than one push URL, decided by
+// the owner (bops-azhj). One push goes to each URL in turn, so a claim would
+// be won on the first and lost, or never reach, a later one, and several URLs
+// are several arbiters for one claim. The error is lock_unsupported and names
+// every URL, without credentials. A remote whose URLs cannot be listed fails
+// closed with git_failed, so an unlistable remote is never claimed against.
+func (l *Lock) CheckPushURLs(ctx context.Context) error {
+	urls, err := l.PushURLs(ctx)
+	if err != nil {
+		return err
+	}
+	if len(urls) < 2 {
+		return nil
+	}
+	return &Error{Code: CodeLockUnsupported, Err: errors.New(severalPushURLs(l.remote(), urls))}
+}
+
+// severalPushURLs is the refusal's text: what is wrong, then the fix.
+func severalPushURLs(remote string, urls []string) string {
+	shown := make([]string, len(urls))
+	for i, u := range urls {
+		shown[i] = Scrub(u)
+	}
+	return fmt.Sprintf("the lock remote %s has %d push URLs (%s), and the claim lock supports one: a push goes to each in turn, so a claim could win at one and lose at another; "+
+		"leave a single push URL (`git remote get-url --push --all %s` lists them; `git config --unset-all remote.%s.pushurl` then `git remote set-url --push %s <url>`, or with no pushurl remove the extra url values)",
+		remote, len(urls), strings.Join(shown, ", "), remote, remote, remote)
 }
 
 var scpURL = regexp.MustCompile(`^(?:[^@/]+@)?([^/:]+):(.+)$`)
