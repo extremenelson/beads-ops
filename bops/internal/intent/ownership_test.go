@@ -5784,13 +5784,15 @@ func TestReleaseDoneRepeatLeavesAnotherRunsClaimOnAClosedBead(t *testing.T) {
 // ledger write (update, label, close, reopen or a comment) since call
 // before, keeps that claim, and that a's hold is dropped with a warning
 // saying so, logged as ref_check closed under cmd only. With ref, the hold's
-// landing ref still stands, left for gc, and the warning says so; without,
-// the ref is gone and the warning names none.
+// landing ref stood, deleted now (bops-x9m6), and the warning says so;
+// without, the ref was gone and the warning names none. The only write
+// allowed is one taking this run's own run: label off.
 func foreignClaimLeft(t *testing.T, a *rig, bd *fakeBD, before int, warnings []string, cmd string, ref bool) {
 	t.Helper()
 	for _, c := range bd.calls[before:] {
 		write := slices.Contains([]string{"update", "label", "close", "reopen"}, c[0]) || c[0] == "comments" && slices.Contains(c, "add")
-		if write && slices.Contains(c, "x-1") {
+		ownOff := c[0] == "update" && slices.Equal(c[2:], []string{"--remove-label", "run:" + a.env.Run.ID})
+		if write && !ownOff && slices.Contains(c, "x-1") {
 			t.Errorf("wrote over another run's claim: bd %v", c)
 		}
 	}
@@ -5806,9 +5808,7 @@ func foreignClaimLeft(t *testing.T, a *rig, bd *fakeBD, before int, warnings []s
 	} else if strings.Contains(warnings[i], "landing ref") != ref {
 		t.Errorf("warning = %q; want the landing ref named only while it stands (%v)", warnings[i], ref)
 	}
-	if ref {
-		landingStays(t, a, "x-1")
-	} else if live := liveSHA(t, a, "x-1"); live != "" {
+	if live := liveSHA(t, a, "x-1"); live != "" {
 		t.Errorf("landing ref at %s; want it gone", live)
 	}
 	var by []string

@@ -464,8 +464,8 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string, war
 			} // otherwise a failed read is not closed
 		}
 		if cur != nil && cur.Status == "closed" {
-			holder := e.holdRun(id)
-			foreign := e.foreignClaim(cur, id, h, "")
+			holder := e.holdRunOf(id, h)
+			foreign := e.foreignClaim(ctx, cur, id, h, "")
 			if h.LedgerPending && !foreign && (opIDPattern.MatchString(h.ReleaseOp) || cur.HasLabel("run:"+holder)) {
 				// A done release's display still owed, its landing ref
 				// deleted by gc or sweep elsewhere: doneOnClosed writes it,
@@ -493,10 +493,19 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string, war
 			// A release that was not a done one never owed one; nor can a
 			// done release by an older bops, which records no op, be told
 			// from it once its claim is off, so that one is not warned of.
+			// What a done release owed is not written, but its own
+			// leftovers are taken off (takeOwnOffBesideForeign) before the
+			// hold, which is what finds them, is dropped.
+			owedForeign := h.LedgerPending && foreign && (opIDPattern.MatchString(h.ReleaseOp) || cur.HasLabel("run:"+holder))
+			if owedForeign {
+				if err := e.takeOwnOffBesideForeign(ctx, id, h, cur, ""); err != nil {
+					return false, nil, err
+				}
+			}
 			if err := e.dropEntry(id, h); err != nil {
 				return false, nil, err
 			}
-			if h.LedgerPending && foreign && (opIDPattern.MatchString(h.ReleaseOp) || cur.HasLabel("run:"+holder)) {
+			if owedForeign {
 				e.addWarning(warnings, foreignClosedWarning(id, false))
 			}
 			if !h.LedgerPending && foreign && opIDPattern.MatchString(h.ReleaseOp) {
@@ -671,8 +680,9 @@ func landingReleaser(id string, h runstate.Entry, ref *lock.Ref) (run, op string
 // text. A display still owed on a bead this clone's ledger shows closed
 // meanwhile is written by doneOnClosed, without bops:landing (one a
 // half-written display left is taken off), unless that closed bead shows
-// another run's claim (foreignClaim), which is left alone: the hold is only
-// dropped, with a warning through warnings, and what the command found is
+// another run's claim (foreignClaim), which is left alone: doneBesideForeign
+// takes only this run's own leftovers off, deletes the landing ref and drops
+// the hold, with a warning through warnings, and what the command found is
 // logged under cmd. A display already written is pushed as before. cur is
 // the bead as the caller read it, or nil.
 //
@@ -693,18 +703,12 @@ func (e *Env) finishDone(ctx context.Context, cmd, id string, h runstate.Entry, 
 				return false, nil, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", lock.ShowID(id), errDoneUnfinished, err)
 			}
 		}
-		if cur.Status == "closed" && e.foreignClaim(cur, id, h, run) {
+		if cur.Status == "closed" && e.foreignClaim(ctx, cur, id, h, run) {
 			// Another run's claim shown (the bead reopened and claimed
 			// since, closed again) is never overwritten. Reached with the
 			// landing ref standing (settleReleaseAs drops a hold whose ref
-			// went before it gets here): the hold is only dropped, with a
-			// warning, and the landing ref, on a closed bead, left for gc.
-			if err := e.dropEntry(id, h); err != nil {
-				return false, nil, err
-			}
-			e.addWarning(warnings, foreignClosedWarning(id, true))
-			e.event(cmd, id, "ref_check", "closed", h.SHA, nil)
-			return true, nil, nil
+			// went before it gets here).
+			return e.doneBesideForeign(ctx, cmd, id, h, cur, run, warnings)
 		}
 		var err error
 		if closed, err = e.doneOnClosed(ctx, id, h, cur, run, dop, dtext); err != nil {
@@ -744,6 +748,38 @@ func (e *Env) finishDone(ctx context.Context, cmd, id string, h runstate.Entry, 
 	return true, nil, nil
 }
 
+// doneBesideForeign finishes a release --reason done whose display is still
+// owed on a closed bead that shows another run's claim (foreignClaim), its
+// landing ref standing: the display is not written, with a warning, and the
+// claim is left as it is, but the hold's own leftovers are taken off the
+// bead and pushed (takeOwnOffBesideForeign), and then the landing ref is
+// deleted, leased on the hold's sha, as doneOffProgress does for a parked
+// bead, which drops the hold, instead of left for gc to keep until
+// stale_minutes. A failed write or push is an error that keeps the hold, still
+// owed; a failed delete one that keeps it marked delete pending, so the next
+// command or sync deletes the ref. A ref another run took meanwhile returns
+// that run as the holder, with the hold dropped and no warning.
+func (e *Env) doneBesideForeign(ctx context.Context, cmd, id string, h runstate.Entry, cur *ledger.Issue, run string, warnings *[]string) (bool, *Holder, error) {
+	if err := e.takeOwnOffBesideForeign(ctx, id, h, cur, run); err != nil {
+		return false, nil, err
+	}
+	res, err := e.Lock.Delete(ctx, id, h.SHA)
+	if err != nil {
+		return false, nil, fmt.Errorf("the release --reason done of %s found the bead closed and showing another run's claim, so did not write its display, and its landing ref is not deleted yet (bops sync deletes it): %w: %w", lock.ShowID(id), errDoneUnfinished, err)
+	}
+	if res.Outcome == lock.Lost {
+		e.event("release", id, "ref_delete", OutcomeLost, h.SHA, nil)
+		holder := e.holder(res.Holder)
+		if holder == nil {
+			holder = &Holder{gone: true}
+		}
+		return true, holder, nil
+	}
+	e.addWarning(warnings, foreignClosedWarning(id, true))
+	e.event(cmd, id, "ref_check", "closed", h.SHA, nil)
+	return true, nil, nil
+}
+
 // doneOffProgress finishes a release --reason done whose display is still
 // owed on a bead a person moved off in_progress meanwhile, to blocked,
 // deferred or open (cur, read under the bead's lock): a done display is
@@ -768,7 +804,7 @@ func (e *Env) finishDone(ctx context.Context, cmd, id string, h runstate.Entry, 
 // release.
 func (e *Env) doneOffProgress(ctx context.Context, id string, h runstate.Entry, cur *ledger.Issue, run, op, text string, own bool, warnings *[]string) (bool, *Holder, error) {
 	warn, armed := func() {}, false
-	if !e.foreignClaim(cur, id, h, run) {
+	if !e.foreignClaim(ctx, cur, id, h, run) {
 		if err := e.giveBackShown(ctx, id, h, "", cur, run, "done", op, text, true); err != nil {
 			return false, nil, err
 		}
@@ -843,9 +879,9 @@ func settledDoneBy(run string) string {
 // (finishDone with the landing ref standing, ref; settleReleaseAs with it
 // gone): its text, if any, is not on the ledger.
 func foreignClosedWarning(id string, ref bool) string {
-	w := lock.ShowID(id) + " is closed and shows another run's claim (reopened and claimed since), so the owed release --reason done display was not written and its hold is dropped"
+	w := lock.ShowID(id) + " is closed and shows another run's claim (reopened and claimed since), so the owed release --reason done display was not written and its hold is dropped, and what it left of its own on the bead is taken off"
 	if ref {
-		w += "; its landing ref is left for gc"
+		w += "; its landing ref is deleted"
 	}
 	return w
 }
@@ -915,7 +951,7 @@ func (e *Env) doneOnClosedAs(ctx context.Context, id string, h runstate.Entry, c
 	if cur.Status != "closed" {
 		return false, nil
 	}
-	if comment && !e.foreignClaim(cur, id, h, run) {
+	if comment && !e.foreignClaim(ctx, cur, id, h, run) {
 		// A sweep elsewhere closed it on an earlier landing, merged in
 		// before this display: reopened, it gets the display as usual.
 		reopened, err := e.reopenUnjudged(ctx, id, cur, run, nil)
@@ -981,15 +1017,133 @@ func unfinished(reason string) error {
 	return errReleaseUnfinished
 }
 
-// foreignClaim reports whether cur shows a run: label of a run other than
-// the hold's own (holdRun), the release's that marked it (ReleaseRun) and
-// run (when given): another run's claim, the bead reopened and claimed
-// since, which a done release's cleanup on a closed bead never touches.
-func (e *Env) foreignClaim(cur *ledger.Issue, id string, h runstate.Entry, run string) bool {
-	holder := e.holdRun(id)
+// foreignClaim reports whether cur shows another run's claim: a run: label of
+// a run other than the hold's own (holdRunOf), the release's that marked it
+// (ReleaseRun) and run (when given), whose claim is newer than h's. The bead
+// was then reopened and claimed since, and a done release's cleanup on a
+// closed bead never touches that claim. A label whose newest bops:claimed
+// comment is not newer than the hold's claim (claimedAfter) is a leftover (a
+// lock-off or never-cleaned claim), not a claim: it never suppresses the
+// display for good.
+func (e *Env) foreignClaim(ctx context.Context, cur *ledger.Issue, id string, h runstate.Entry, run string) bool {
+	return e.foreignClaimBy(ctx, cur, e.holdRunOf(id, h), h, run)
+}
+
+// foreignClaimBy is foreignClaim for the hold h of holder's run, which a
+// caller that has the hold's run (cloneHold) gives rather than have it
+// looked up.
+func (e *Env) foreignClaimBy(ctx context.Context, cur *ledger.Issue, holder string, h runstate.Entry, run string) bool {
+	since := h.ClaimTime()
 	return slices.ContainsFunc(cur.LabelsWithPrefix("run:"), func(r string) bool {
-		return r != holder && r != h.ReleaseRun && (run == "" || r != run)
+		return r != holder && r != h.ReleaseRun && (run == "" || r != run) && e.claimedAfter(ctx, cur, r, since)
 	})
+}
+
+// claimedAfter reports whether run's claim on cur may be newer than since,
+// the time of a hold's claim: the newest bops:claimed comment naming run
+// (its claimed_at= when sync wrote it late, else its creation, to the second)
+// is after since. It says yes whenever it cannot tell: a hold with no claim
+// time, comments that cannot be read, no such comment, or one with no time. A
+// claim that may be newer is never overwritten.
+func (e *Env) claimedAfter(ctx context.Context, cur *ledger.Issue, run string, since time.Time) bool {
+	if since.IsZero() {
+		return true
+	}
+	comments, ok := e.claimComments(ctx, cur)
+	if !ok {
+		return true
+	}
+	var newest time.Time
+	found := false
+	for _, c := range comments {
+		if kind, f := eventFields(c.Text); kind == evClaimed && f["run"] == run {
+			t := commentClaimTime(c)
+			if t.IsZero() {
+				return true // a comment of that run with no time hides behind none
+			}
+			if !found || t.After(newest) {
+				newest, found = t, true
+			}
+		}
+	}
+	return !found || newest.Truncate(time.Second).After(since)
+}
+
+// claimComments is cur's comments, from the show when it read them all
+// (CommentsRead), else read here; false when that read fails.
+func (e *Env) claimComments(ctx context.Context, cur *ledger.Issue) ([]bdComment, bool) {
+	if !cur.CommentsRead {
+		cs, err := e.comments(ctx, cur.ID)
+		return cs, err == nil
+	}
+	out := make([]bdComment, 0, len(cur.Comments))
+	for _, c := range cur.Comments {
+		at, _ := time.Parse(time.RFC3339Nano, c.CreatedAt) // one that does not parse is zero: no time
+		out = append(out, bdComment{Text: c.Text, CreatedAt: at})
+	}
+	return out, true
+}
+
+// takeOwnOffBesideForeign is the narrowed give-back of a done release's owed
+// display on a closed bead that shows another run's claim (foreignClaim): the
+// display is not written, and the claim is left as it is, assignee and run:
+// label both, but what this run left there is taken off, and the ledger
+// pushed so that goes out: its own run: label (the hold's, the release's, or
+// run's) and a bops:landing of its own landing (a half-written display's),
+// never another run's. The bops:released comment is not written, nor taken
+// back if a half-written display left it. A failed write or push is an error
+// that keeps the hold, still owed, which the next command does again.
+func (e *Env) takeOwnOffBesideForeign(ctx context.Context, id string, h runstate.Entry, cur *ledger.Issue, run string) error {
+	holder := e.holdRunOf(id, h)
+	own := func(r string) bool { return r != "" && (r == holder || r == h.ReleaseRun || r == run) }
+	var labels labelOps
+	for _, r := range cur.LabelsWithPrefix("run:") {
+		if own(r) {
+			labels.remove = append(labels.remove, "run:"+r)
+		}
+	}
+	if cur.HasLabel("bops:landing") {
+		if landed, err := cur.Landed(); err == nil && len(landed) > 0 && own(landed[len(landed)-1].Run) {
+			labels.remove = append(labels.remove, "bops:landing")
+		}
+	}
+	if !labels.empty() {
+		if _, err := e.BD.Run(ctx, append([]string{"update", id}, labels.args()...)...); err != nil {
+			return fmt.Errorf("the release --reason done of %s found the bead closed and showing another run's claim, and its own leftovers are not off the ledger yet: %w: %w", lock.ShowID(id), errDoneUnfinished, err)
+		}
+	}
+	if err := e.pushLedger(ctx); err != nil {
+		return fmt.Errorf("the release --reason done of %s found the bead closed and showing another run's claim, and took its own leftovers off on this machine's ledger, which is not on the remote yet: %w: %w: %w", lock.ShowID(id), errReleasePush, errDoneUnfinished, err)
+	}
+	return nil
+}
+
+// holdRunOf is the run whose hold h is: this run's when its journal holds h
+// for id, else the run of this clone whose hold of id is h (a stranded one
+// before a live one), else holdRun's. holdRun alone is the first hold of id
+// in the clone, so a legacy hold (no ReleaseRun) beside a live sibling's
+// would read its own run: label as another run's.
+func (e *Env) holdRunOf(id string, h runstate.Entry) string {
+	if e.Run != nil && e.Run.ID != "" {
+		if mine, ok := e.Run.Held[id]; ok && mine == h {
+			return e.Run.ID
+		}
+	}
+	found := ""
+	for _, x := range e.holds() {
+		if x.ID == id && x.Entry == h {
+			if x.Stranded {
+				return x.Run
+			}
+			if found == "" {
+				found = x.Run
+			}
+		}
+	}
+	if found != "" {
+		return found
+	}
+	return e.holdRun(id)
 }
 
 // errClosedCleanup marks a done release whose display is pushed but whose
@@ -1024,7 +1178,7 @@ func (e *Env) closedSincePush(ctx context.Context, id string, h runstate.Entry, 
 		}
 		return fmt.Errorf("the release --reason done of %s is pushed, but its bead could not be read again to check for a close another clone pushed meanwhile: %w: %w: %w", lock.ShowID(id), errClosedCleanup, errDoneUnfinished, err)
 	}
-	if cur.Status != "closed" || e.foreignClaim(cur, id, h, run) {
+	if cur.Status != "closed" || e.foreignClaim(ctx, cur, id, h, run) {
 		return nil
 	}
 	if l, ok := e.unjudgedLanding(cur, run); ok {
@@ -1188,7 +1342,7 @@ func (e *Env) owedDoneBy(id string, h runstate.Entry, holder string) (run, op st
 	if !opIDPattern.MatchString(run) || !opIDPattern.MatchString(op) {
 		run, op = holder, "" // none recorded, or not fit for an event line
 		if run == "" {
-			run = e.holdRun(id)
+			run = e.holdRunOf(id, h)
 		}
 	}
 	if op == "" {

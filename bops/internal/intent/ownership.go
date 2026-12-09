@@ -2201,7 +2201,7 @@ func (e *Env) releasedNotInProgress(ctx context.Context, out *ReleaseOut, text s
 	if !ok {
 		return false, nil
 	}
-	if out.Reason == "done" && cur.Status == "closed" && !e.foreignClaim(cur, out.ID, h, e.Run.ID) && e.unjudged(cur, e.Run.ID) {
+	if out.Reason == "done" && cur.Status == "closed" && !e.foreignClaim(ctx, cur, out.ID, h, e.Run.ID) && e.unjudged(cur, e.Run.ID) {
 		// A sweep elsewhere closed it on an earlier landing, merged in
 		// under this run's landing before the release.
 		switch {
@@ -3162,7 +3162,7 @@ func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold, op, text string
 		}
 		h.entry.ReleaseRun, h.entry.ReleaseOp = run, op
 	}
-	if cur.Status == "closed" && !e.foreignClaim(cur, h.id, h.entry, run) {
+	if cur.Status == "closed" && !e.foreignClaimBy(ctx, cur, h.run, h.entry, run) {
 		// A sweep elsewhere closed it on an earlier landing: reopened, it
 		// gets the display as on a bead in progress.
 		if _, err := e.reopenUnjudged(ctx, h.id, cur, run, nil); err != nil {
