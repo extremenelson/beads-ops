@@ -134,6 +134,18 @@ func (l *Lock) Doctor(ctx context.Context) *Diagnosis {
 	}
 	d.Add(Check{ID: "fetch", Status: CheckOK, Detail: "read refs under " + claimsRoot + " from " + r})
 
+	// Several push URLs are several arbiters for one claim (bops-azhj): refuse
+	// before any probe is pushed.
+	if err := l.CheckPushURLs(ctx); err != nil {
+		next := "leave one push URL on " + r + ": `git remote get-url --push --all " + r + "` lists them, `git remote set-url --delete --push " + r + " <url>` removes one (a remote with no pushurl pushes to each of its url values instead), then rerun bops doctor"
+		if CodeOf(err) == CodeGit {
+			next = "git could not list " + r + "'s push URLs: run `git remote get-url --push --all " + r + "` and fix what it reports, then rerun bops doctor"
+		}
+		d.Add(failed("push", err, next))
+		d.skip("lock")
+		return d
+	}
+
 	nonce := make([]byte, 6)
 	if _, err := rand.Read(nonce); err != nil {
 		d.Add(failed("push", &Error{Code: CodeGit, Err: err}, "rerun bops doctor"))
