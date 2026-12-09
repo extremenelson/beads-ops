@@ -37,6 +37,13 @@ type Env struct {
 	// (bd update --claim, the assignee and run: label, updated_at), with no
 	// git ref and no network for locking. Only for a ledger on one machine.
 	LockOff bool
+	// BDActor answers the actor bd would resolve now for a write that names
+	// none (--actor, BEADS_ACTOR, git user.name, $USER): the assignee of
+	// `bd update --claim`. A claim by a run whose actor differs is refused
+	// (claimIdentity), so bd never writes an assignee other than the one bops
+	// checked and put in the claim ref. Nil, or an empty answer, skips the
+	// check.
+	BDActor func() string
 	Now     func() time.Time
 	Sleep   func(time.Duration) // injectable for the sync retry
 	// BeadWait is how long a command waits for a bead another bops process on

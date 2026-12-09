@@ -418,8 +418,13 @@ func (e *Env) display(ctx context.Context, cur *ledger.Issue, actor, run string,
 	}
 	var fields []string
 	switch {
-	case cur.Assignee == "" && (cur.Status == "open" || cur.Status == "ready"):
+	case cur.Assignee == "" && (cur.Status == "open" || cur.Status == "ready") && !e.bdActorDiffers(actor):
 		fields = []string{"--claim"}
+	case cur.Assignee == "" && (cur.Status == "open" || cur.Status == "ready"):
+		// bd's actor has drifted from this actor, so a bare --claim would write
+		// the wrong one. Without --force, bd refuses an assignee another actor
+		// took since cur was read, as --claim does.
+		fields = []string{"--assignee", actor, "--status", "in_progress"}
 	case keepParked && parkedStatus(cur.Status):
 		// A person parked a held bead after the claim; sync repairs who holds
 		// it, never its status (bops-yr2).
@@ -440,6 +445,18 @@ func (e *Env) display(ctx context.Context, cur *ledger.Issue, actor, run string,
 		return after, nil
 	}
 	return after, e.addClaimComment(ctx, cur, actor, run, extra)
+}
+
+// bdActorDiffers reports that a bare `bd update --claim` would now write an
+// assignee other than actor: bd resolves its own actor, and a repair of an
+// earlier claim (sync) can run after the environment drifted. display then
+// names actor itself.
+func (e *Env) bdActorDiffers(actor string) bool {
+	if e.BDActor == nil {
+		return false
+	}
+	got := e.BDActor()
+	return got != "" && got != actor
 }
 
 // resumedExtra is the claim comment's resumed=<run> for a hold a claim
@@ -817,6 +834,14 @@ func (e *Env) claimIdentity() error {
 	for _, a := range actor {
 		if dash(a) {
 			return &lock.Error{Code: lock.CodeBadConfig, Err: fmt.Errorf("the actor %s (BEADS_ACTOR, else the one stored for the run: the BEADS_ACTOR an earlier command of the run ran under, or git user.name or the OS user when it began) starts with '-', which a command line reads as an option, so this run takes no bead: set BEADS_ACTOR to a name that does not", ShowActor(a))}
+		}
+	}
+	// bd writes its own actor as the assignee of the claim's display write, so
+	// a run whose actor is not the one bd would resolve now would leave the
+	// ledger naming one actor and the claim ref and comment another.
+	if e.BDActor != nil && e.Run != nil {
+		if got := e.BDActor(); got != "" && got != e.Run.Actor {
+			return &lock.Error{Code: lock.CodeBadConfig, Err: fmt.Errorf("this run's actor is %s, but bd would now write %s as the assignee (--actor, BEADS_ACTOR, git user.name, then $USER), so the ledger and the claim ref would name different actors and this run takes no bead: set BEADS_ACTOR to %s, or restore git user.name or $USER to it, and run the command again", ShowActor(e.Run.Actor), ShowActor(got), ShowActor(e.Run.Actor))}
 		}
 	}
 	return nil
