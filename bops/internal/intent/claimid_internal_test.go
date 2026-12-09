@@ -437,7 +437,7 @@ func TestClaimedCommentReadersParseTheClaimID(t *testing.T) {
 		{Text: "bops:claimed run=R1 actor=a machine=box claim=0123456789ab", CreatedAt: at},
 		{Text: "bops:claimed run=R1 actor=a machine=far claim=ba9876543210 takeover=R0", CreatedAt: at.Add(time.Hour)},
 	}
-	if m, when := claimedBy(comments, "R1"); m != "far" || !when.Equal(at.Add(time.Hour)) {
+	if m, when, _ := claimedBy(comments, "R1"); m != "far" || !when.Equal(at.Add(time.Hour)) {
 		t.Errorf("claimedBy = %q, %v", m, when)
 	}
 	if !anyClaimedHere(comments, []string{"R1"}, "box") || !anyClaimedHere(comments, []string{"R1"}, "far") || anyClaimedHere(comments, []string{"R1"}, "elsewhere") {
@@ -493,7 +493,7 @@ func TestClaimedCommentReadersParseAClaimedAtField(t *testing.T) {
 	if id := claimID(text); id != "0123456789ab" {
 		t.Errorf("claimID = %q", id)
 	}
-	if m, when := claimedBy(comments, "R1"); m != "box" || !when.Equal(at.Add(-3*time.Hour)) {
+	if m, when, _ := claimedBy(comments, "R1"); m != "box" || !when.Equal(at.Add(-3*time.Hour)) {
 		t.Errorf("claimedBy = %q, %v; want the claimed_at", m, when)
 	}
 	if !anyClaimedHere(comments, []string{"R1"}, "box") {
@@ -567,11 +567,11 @@ func TestRunClaimedAtTrustsClaimedAtOnlyBeforeItsComment(t *testing.T) {
 		t.Errorf("a comment before the floor: runClaimedAt = %v, want its created_at", got)
 	}
 	// status's age takes the same run-start floor.
-	if _, when := claimedBy([]bdComment{c}, run); !when.Equal(born.Add(-time.Minute).Truncate(time.Second)) {
+	if _, when, _ := claimedBy([]bdComment{c}, run); !when.Equal(born.Add(-time.Minute).Truncate(time.Second)) {
 		t.Errorf("claimedBy within claimSkew = %v", when)
 	}
 	c.Text = "bops:claimed run=" + run + " actor=a machine=box claimed_at=1970-01-02T00:00:00Z"
-	if _, when := claimedBy([]bdComment{c}, run); !when.Equal(born.Add(-claimSkew)) {
+	if _, when, _ := claimedBy([]bdComment{c}, run); !when.Equal(born.Add(-claimSkew)) {
 		t.Errorf("claimedBy before the run = %v, want %v", when, born.Add(-claimSkew))
 	}
 }
@@ -585,7 +585,7 @@ func TestClaimedByPicksTheNewestCommentByCreatedAt(t *testing.T) {
 		{Text: "bops:claimed run=R1 actor=a machine=far claimed_at=2026-12-01T08:00:00Z", CreatedAt: at.Add(time.Hour)},
 		{Text: "bops:claimed run=R1 actor=a machine=box", CreatedAt: at},
 	}
-	if m, when := claimedBy(comments, "R1"); m != "far" || !when.Equal(at.Add(-2*time.Hour)) {
+	if m, when, _ := claimedBy(comments, "R1"); m != "far" || !when.Equal(at.Add(-2*time.Hour)) {
 		t.Errorf("claimedBy = %q, %v; want far at its claimed_at", m, when)
 	}
 }
@@ -634,7 +634,7 @@ func TestRunClaimedAtIgnoresAZeroClaimedAt(t *testing.T) {
 	if got := resumedClaimedAt(comments, "R1"); !got.Equal(t1) {
 		t.Errorf("runClaimedAt = %v, want %v", got, t1)
 	}
-	if _, when := claimedBy(comments[1:2], "R1"); !when.Equal(t1.Add(time.Hour)) {
+	if _, when, _ := claimedBy(comments[1:2], "R1"); !when.Equal(t1.Add(time.Hour)) {
 		t.Errorf("claimedBy = %v, want the comment's created_at", when)
 	}
 }

@@ -565,6 +565,14 @@ BEADS_ACTOR='<actor from the ref>' bops release <id> --reason scope
 
 The ref is deleted and the bead goes back to the pool behind the usual `bops:hold`. The actor is not authenticated ([SPEC §3.0](../SPEC.md#30-the-claim-lock-ownership)), so this is a deliberate act: add the takeover comment above.
 
+**A landing whose ref actor starts with `-`.** `claim --resume` cannot take it back: bops refuses any run whose actor starts with `-` (`bad_config`, before the ref is read), so it is refused under that actor, and under another one the actor-match rule refuses it. Such a ref is one made before bops refused dash actors, or by a `land` or refresh run after `BEADS_ACTOR` was changed to a dash name. `claim --resume`'s refusal names the way out, with the bead's id, and it is by hand: remove `bops:landing` and reopen the bead, then let `bops gc` delete the leftover landing ref (it does when the bead is not in progress, carries no `bops:landing`, and its comments show the ref's run's `release --reason done`; preview first, as above), and claim the bead as usual. A plain claim meets that ref until then. Where gc keeps the ref (an older landing with no such comment), confirm by hand and delete it as for an orphan ref below.
+
+```bash
+bd label remove <id> bops:landing
+bd update <id> --status open
+bops gc                                     # preview; then bops gc --dry-run=false --only <id>
+```
+
 **An orphan ref** (`state=held` naming a run with no claim on the ledger, for example after `hold_not_recorded`). `bops stale` lists it under `orphans` once it is older than `--older-than`; a ref whose blocked or deferred bead still carries the ref's `run:` label is under `parked` instead, and is not an orphan: leave it to its holder, or, if the holder is gone, a lead takes it over as above. An `open` bead still carrying the claim, or a blocked or deferred one carrying only the ref's actor as assignee, is not parked: its ref is an orphan, and when `bops gc` deletes the ref it takes the leftover `run:` label off, with the assignee, and keeps an assignee that comes with no `run:` label (List what is stuck, above). A plain claim reports `lost` to that run. An orphan need not be dead: a claim whose ledger write has not reached this ledger (`ledger_pending`) looks the same from another machine, which is why `bops gc` keeps one whose bead shows work. First confirm it is an orphan, because deleting a live ref takes the bead from its holder:
 
 ```bash
