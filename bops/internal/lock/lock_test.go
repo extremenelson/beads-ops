@@ -277,6 +277,57 @@ func TestFailedRefreshIsNotLost(t *testing.T) {
 	}
 }
 
+// A journal entry at the live sha does not make another run's held claim
+// this hold's: Settle finds it displaced, and adopts nothing (bops-z6k5). A
+// landing at that sha is not judged by its run: a stranded hold's done
+// release is landed by whichever run finishes it.
+func TestSettleOfAnotherRunsHeldRefAtTheHoldsSHAIsDisplaced(t *testing.T) {
+	// writer is the run whose Replace wrote the ref; a given hold (a release
+	// pending) and a ref naming the Lock's own run are not judged foreign.
+	for _, c := range []struct {
+		writer   string
+		state    string
+		intended bool
+		given    bool
+		want     Reconcile
+	}{
+		{"B", StateHeld, false, false, Displaced},
+		{"B", StateHeld, true, false, Displaced},
+		{"B", StateLanding, false, false, Unchanged},
+		{"B", StateHeld, false, true, Unchanged},
+		{"A", StateHeld, false, false, Unchanged},
+	} {
+		t.Run(fmt.Sprintf("%s %s intended=%v given=%v", c.writer, c.state, c.intended, c.given), func(t *testing.T) {
+			r := bare(t)
+			a, b := client(t, r, "A"), client(t, r, "B")
+			sha := acquire(t, a, "x-1")
+			w := b
+			if c.writer == "A" {
+				w = a
+			}
+			res, err := w.lock.Replace(ctx, "x-1", sha, c.state)
+			if err != nil || res.Outcome != Owned {
+				t.Fatalf("replace: %+v, %v", res, err)
+			}
+			if ref, err := a.lock.Read(ctx, "x-1"); err != nil || ref == nil || ref.Run != c.writer {
+				t.Fatalf("read: %+v, %v", ref, err)
+			}
+			e := runstate.Entry{SHA: res.SHA, Phase: runstate.PhaseHeld, DeletePending: c.given}
+			if c.intended {
+				e = runstate.Entry{SHA: sha, Intended: res.SHA, Phase: runstate.PhaseHeld}
+			}
+			a.jr.entries["x-1"] = e
+			out, err := a.lock.Settle("x-1", res.SHA)
+			if err != nil || out != c.want {
+				t.Fatalf("settle = %v, %v; want %v", out, err, c.want)
+			}
+			if got := a.jr.entries["x-1"]; got != e {
+				t.Errorf("entry = %+v; want it left as %+v", got, e)
+			}
+		})
+	}
+}
+
 func TestReplaceWithStaleLeaseIsLost(t *testing.T) {
 	r := bare(t)
 	a, b := client(t, r, "A"), client(t, r, "B")

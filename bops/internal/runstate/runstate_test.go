@@ -92,6 +92,61 @@ func TestWorktreeHasOwnRunInTheCloneState(t *testing.T) {
 	}
 }
 
+// A run recorded under one hostname, read from a worktree whose run was
+// recorded under another (the machine renamed between them), is still this
+// machine's: the clone's state is on this host (bops-z6k5).
+func TestARunRecordedUnderAnOldHostnameIsThisMachines(t *testing.T) {
+	root, _ := repo(t)
+	t.Setenv("BOPS_MACHINE", "Alexs-MacBook-Pro.local")
+	old := open(t, root, Read).Run()
+	t.Setenv("BOPS_MACHINE", "Alexs-MacBook-Pro-3.local")
+	s := open(t, worktree(t, root, "wt"), Read)
+	if s.Run().Machine == old.Machine {
+		t.Fatalf("both runs recorded %q; want the rename between them", old.Machine)
+	}
+	for _, c := range []struct {
+		run, machine string
+		want         bool
+	}{
+		{old.ID, old.Machine, true},
+		{old.ID, "", true},
+		{"", old.Machine, true},
+		{"elsewhere", old.Machine, true},
+		{s.Run().ID, s.Run().Machine, true},
+		{"elsewhere", "far", false},
+		{"", "", false},
+	} {
+		if got := s.OnThisMachine(c.run, c.machine); got != c.want {
+			t.Errorf("OnThisMachine(%q, %q) = %v, want %v", c.run, c.machine, got, c.want)
+		}
+	}
+}
+
+// With several other runs of the clone holding one bead, every lookup picks
+// the same hold, so the entry Settle reads and the run it judges a claim
+// against are one hold's (bops-z6k5), not two map iterations' picks.
+func TestTheHoldOfABeadManyRunsHoldIsPickedTheSameEveryTime(t *testing.T) {
+	root, _ := repo(t)
+	for _, name := range []string{"wt-a", "wt-b", "wt-c", "wt-d"} {
+		s := open(t, worktree(t, root, name), Write)
+		s.Run().Hold("x-1")
+		if err := s.Save(); err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+	}
+	s := open(t, root, Read)
+	first := s.HolderRun("x-1")
+	if first == "" {
+		t.Fatal("HolderRun found no hold of x-1")
+	}
+	for i := 0; i < 200; i++ {
+		if got := s.HolderRun("x-1"); got != first {
+			t.Fatalf("HolderRun call %d = %q, first = %q; want one hold every time", i, got, first)
+		}
+	}
+}
+
 func TestHoldsAreVisibleAcrossWorktrees(t *testing.T) {
 	root, _ := repo(t)
 	wt := worktree(t, root, "wt")

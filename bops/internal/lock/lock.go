@@ -540,10 +540,18 @@ const (
 // Settle compares the journal entry for id with live, the ref's current value
 // ("" if absent), and updates the journal to match. Displaced entries are left
 // for the caller, which reports them. Legacy entries have no ref to compare.
+// A live value the entry has, or intends, is still displaced when its commit
+// is a held claim naming a run that is neither the hold's nor this Lock's
+// (ForeignHeld): the sha alone does not make the claim the hold's
+// (bops-z6k5). That check is a local git read (cat-file) with no network,
+// so it runs without a caller's context.
 func (l *Lock) Settle(id, live string) (Reconcile, error) {
 	e, ok := l.Journal.Entry(id)
 	if !ok {
 		return Discarded, nil
+	}
+	if live != "" && !e.Legacy() && !e.Given() && (live == e.SHA || live == e.Intended) && l.ForeignHeld(context.Background(), id, live) {
+		return Displaced, nil
 	}
 	var err error
 	var out Reconcile
@@ -589,15 +597,50 @@ func (l *Lock) Live(ctx context.Context, id string) (sha string, found bool, err
 // not a readable claim. It is a hint for which refs are worth reading, never
 // an ownership decision: the ref on the remote decides that.
 func (l *Lock) LocalState(ctx context.Context, sha string) string {
-	if sha == "" || strings.HasPrefix(sha, "-") {
-		return ""
+	return l.localMessage(ctx, sha).State
+}
+
+// localMessage is the claim message of the commit sha in the local object
+// store, with no network; empty when sha is empty, not here, or not a claim.
+func (l *Lock) localMessage(ctx context.Context, sha string) Message {
+	if sha == "" || strings.HasPrefix(sha, "-") || l.Git == nil {
+		return Message{}
 	}
 	out, err := l.Git.Run(ctx, Cmd{Args: []string{"cat-file", "commit", sha}})
 	if err != nil {
-		return ""
+		return Message{}
 	}
 	_, body, _ := strings.Cut(out.Stdout, "\n\n")
-	return ParseMessage(body).State
+	return ParseMessage(body)
+}
+
+// holderRunner is a Journal that names the run whose hold of a bead it
+// returns (runstate.Store). One that does not is taken as this Lock's run's.
+type holderRunner interface {
+	HolderRun(id string) string
+}
+
+// ForeignHeld reports whether the commit sha, read locally, is a held claim
+// whose run= is neither the run of the journal's hold of id nor this Lock's
+// run: another run's claim, though this clone's journal has its sha. A run's
+// claim ref write over another run of the clone's hold is journalled on that
+// hold (runstate's holder), so a sync or renew from the hold's run would
+// otherwise take the sha for its own and refresh it back to its own run
+// (bops-z6k5). A landing commit is not judged here: a stranded hold's done
+// release is landed by whichever run finishes it. A commit not here, or one
+// naming no run, is not foreign: there is nothing to tell by.
+func (l *Lock) ForeignHeld(ctx context.Context, id, sha string) bool {
+	m := l.localMessage(ctx, sha)
+	if m.State != StateHeld || m.Run == "" || m.Run == l.Run {
+		return false
+	}
+	hold := l.Run
+	if h, ok := l.Journal.(holderRunner); ok {
+		if r := h.HolderRun(id); r != "" {
+			hold = r
+		}
+	}
+	return m.Run != hold
 }
 
 // Read fetches the ref from the remote and returns it, or nil if it is absent.
