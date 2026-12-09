@@ -1078,6 +1078,7 @@ func (s *Store) SetReleaseOwedOf(holder, id, run, op string) error {
 			found = true
 			e.ReleasePending, e.LedgerPending = true, true
 			e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = run, op, ""
+			e.Resumed = "" // the hold has landed: its display is the release's
 			r.Held[id] = e
 		}
 	})
