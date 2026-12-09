@@ -22,7 +22,7 @@ func warnHelper(name string) bool {
 // shownBy are the calls whose result shows a bead id safely. Another Show
 // function (ShowRun, ShowBranch) escapes in its own grammar, not ShowID's, so
 // an id handed to it is still raw.
-var shownBy = map[string]bool{"ShowID": true, "ShowOnlyEntry": true, "listIDs": true, "showIDs": true, "invalidHoldAdvice": true}
+var shownBy = map[string]bool{"ShowID": true, "ShowOnlyEntry": true, "listIDs": true, "showIDs": true, "invalidHoldAdvice": true, "invalidHoldSkipped": true}
 
 // warnList reports whether a list appended to holds warning text: a
 // result's warnings, claimOverlaps' ws, or a candidate's why_not.
