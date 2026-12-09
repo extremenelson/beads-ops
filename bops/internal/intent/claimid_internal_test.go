@@ -107,6 +107,28 @@ func TestResumedClaimedAtCountsClaimsToTheNamingCommentsCreatedAt(t *testing.T) 
 	}
 }
 
+// Two references to one run with the same claim time but different
+// created_at are two cutoffs (bops-lik6): the wider claim window can find a
+// claim the narrower one misses, so each is walked, and each spends a place
+// in the walk's budget. Dropping created_at from the walk's key would merge
+// them into one and fit both in a budget of one.
+func TestResumedClaimedAtKeysCutoffsByTheirCreatedAt(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	h := func(n int) time.Time { return at.Add(time.Duration(n) * time.Hour) }
+	stamp := h(4).Format(time.RFC3339)
+	comments := []bdComment{
+		{Text: "bops:claimed run=R0 actor=a machine=box", CreatedAt: h(1)},
+		{Text: "bops:claimed run=R2 actor=a machine=far resumed=R0 claimed_at=" + stamp, CreatedAt: h(8)},
+		{Text: "bops:claimed run=R2 actor=a machine=far resumed=R0 claimed_at=" + stamp, CreatedAt: h(9)},
+	}
+	if got := resumedClaimedAtWithin(comments, "R2", 1); !got.IsZero() {
+		t.Errorf("resumedClaimedAtWithin with a budget of 1 = %v, want zero: two cutoffs differing only by created_at are two walks", got)
+	}
+	if got := resumedClaimedAtWithin(comments, "R2", 2); !got.Equal(h(1)) {
+		t.Errorf("resumedClaimedAtWithin with a budget of 2 = %v, want R0's claim %v", got, h(1))
+	}
+}
+
 // A run named twice, whose first reference gives no time (its window holds
 // none of its comments), is still timed from a later, wider one.
 func TestResumedClaimedAtRetriesARunNamedTwice(t *testing.T) {
