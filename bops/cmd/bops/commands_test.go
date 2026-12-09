@@ -711,6 +711,7 @@ func TestSessionStartStringListsAreIDLists(t *testing.T) {
 		case f.Name == "Warnings" || f.Name == "Prime":
 		case f.Type == reflect.TypeFor[intent.IDList]() || f.Type == reflect.TypeFor[intent.OnlyList]():
 		case f.Type == reflect.TypeFor[[]intent.LostGeneration]():
+		case f.Type == reflect.TypeFor[[]intent.InvalidID](): // its ids are lock.ShowID's form already
 		case f.Type.Kind() == reflect.Bool || f.Type.Kind() == reflect.Int:
 		default:
 			t.Errorf("SessionStartOut.%s is %v: an id it holds would reach --hook-json raw; use intent.IDList, or teach showHookIDs and this test the new shape", f.Name, f.Type)
