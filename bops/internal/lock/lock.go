@@ -917,6 +917,18 @@ type stderrLine struct {
 // tracing starts mid-line: on git's own line, or a line of a path a newline
 // split, the match may sit inside git's quoted URL or path, and a cut there
 // would leave the quote open.
+//
+// Known limit, decided by the owner (bops-f5zm; closingQuote repeats it): a
+// quoted path that a newline splits and that also holds a quote inside a word
+// ("o'neil") is misread. The first line has no closing quote, so the fallback
+// below takes the last quote on the line, the one inside the word, as the
+// closing one. inPath is then never set, the path's next line (such as
+// "remote: Invalid username or token/r.git' does not appear") is read as the
+// server's, and the failure may classify git_auth where unreachable is right.
+// The fallback exists for text such as "(got 'u@h.(none)')", so it stays as it
+// is. The misread needs a remote URL or path holding both a quote inside a
+// word and a newline, which the bead (bops-f5zm) rates as rare; it was seen
+// only when a test's TMPDIR held such a quote.
 func messages(stderr string) []stderrLine {
 	var out []stderrLine
 	inPath, inURL := false, false // inside a quoted path, or an unquoted URL, a newline split
@@ -986,7 +998,9 @@ func openingQuote(line string) int {
 // closingQuote returns the index of line's last quote, at or after from, that
 // can close git's quote, which a space, a colon or the line's end follows
 // ("'<path>' does not appear", "'<url>': ..."); -1 if none. A quote inside a
-// word ("o'neil", "it's") cannot.
+// word ("o'neil", "it's") cannot. Known limit: a path a newline splits that
+// holds such a quote gets no closing quote on its first line, and messages
+// then misreads it (see the limit in messages' comment).
 func closingQuote(line string, from int) int {
 	for i := len(line) - 1; i >= from; i-- {
 		if line[i] == '\'' && (i == len(line)-1 || line[i+1] == ' ' || line[i+1] == ':') {
