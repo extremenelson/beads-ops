@@ -65,7 +65,10 @@
 // What the guard did not read before (env -S, bundled wrapper options,
 // ionice and caffeinate, function and coproc NAME bodies, the runners) is
 // read in a third and fourth reading of their own, as each of the first
-// two reads the line, so it cannot hide what the first two refuse.
+// two reads the line, so it cannot hide what the first two refuse. A fifth
+// (inline) reading reads an unquoted $( ), backtick text or $(( )) inside
+// the word it is in, so a leading assignment that holds one stays the
+// prefix of its command (see inspect); it too only adds refusals.
 //
 // A bug in the guard fails open for the least it can: a panic while reading
 // one simple command counts as no hit for that command only, and the
@@ -167,8 +170,8 @@ func InspectManifest(m *manifest.Manifest, cmd string) Result {
 	return inspect(cmd, commandsOf(m))
 }
 
-// A command line is read up to four times, each reading with its own
-// budget, at most four times hardFactor*total in all, and a hit in any is
+// A command line is read up to five times, each reading with its own
+// budget, at most five times hardFactor*total in all, and a hit in any is
 // refused. The
 // first reading follows bash 5.x inside arrays, $( ), ${ } and backticks:
 // it reads the heredoc bodies pending on a line at a newline inside an
@@ -200,16 +203,26 @@ func InspectManifest(m *manifest.Manifest, cmd string) Result {
 // flock l bd reclaim); it runs only when the first three find nothing.
 // The third and fourth each run only when the reading they add runners to
 // met something they read differently (see budget.differ): otherwise they
-// would read the line as it did, and find nothing it did not.
+// would read the line as it did, and find nothing it did not. The fifth
+// (inline) is the first reading, except that an unquoted $( ), backtick
+// text or $(( )) outside an array is read inside the word it is in rather
+// than ending the command there, so a leading assignment that holds one
+// (BEADS_DIR=$(pwd)/.beads bd update x --claim) stays the prefix of its
+// command. It runs only when the first four find nothing and the first met
+// such a substitution (see budget.glued); it only adds refusals, since the
+// four before it read the line as they did before it.
 func inspect(cmd string, cmds map[string]bopsCmd) Result {
 	total := max(minWork, workPerByte*len(cmd))
 	extglob := extglobOn.MatchString(cmd)
 	b := &budget{left: hardFactor * total, total: total, cmds: cmds, extglob: extglob}
 	h, ok := check([]rune(cmd), 0, b)
 	differ := [2]bool{b.differ} // the first and second readings' differ: may the third and fourth read more?
-	for _, next := range []budget{{earlier: true}, {runners: true, extglob: extglob}, {earlier: true, runners: true}} {
+	for _, next := range []budget{{earlier: true}, {runners: true, extglob: extglob}, {earlier: true, runners: true}, {inline: true, extglob: extglob}} {
 		if ok {
 			break
+		}
+		if next.inline && !b.glued { // the first reading met no unquoted substitution
+			continue
 		}
 		was := 0 // the reading next adds runners to
 		if next.earlier {
@@ -221,7 +234,7 @@ func inspect(cmd string, cmds map[string]bopsCmd) Result {
 		w := &next
 		w.left, w.total, w.cmds = hardFactor*total, total, cmds
 		h, ok = check([]rune(cmd), 0, w)
-		if !next.runners {
+		if !next.runners && !next.inline {
 			differ[was] = w.differ
 		}
 		for _, bug := range w.bugs { // a bug two readings hit is one bug
@@ -298,6 +311,24 @@ type budget struct {
 	// extglob is set when the line may turn extglob on (see extglobOn):
 	// then @( among array words may be a pattern, not an error.
 	extglob bool
+	// inline marks the fifth reading (see inspect): an unquoted $( ),
+	// backtick text or $(( )) outside an array is read inside its word.
+	inline bool
+	// glued is set when a reading without inline meets an unquoted $( ) or
+	// backtick that the inline reading would read inside its word.
+	glued bool
+	// arith is set just before the inline reading's scan reads the text of
+	// an unquoted $(( )), and cleared by that scan, which starts inside the
+	// arithmetic.
+	arith bool
+	// pending is set as each scan returns: whether a heredoc it opened was
+	// still waiting for its body. In the inline reading a substitution that
+	// leaves one is read again as the first reading reads it.
+	pending bool
+	// reread counts the substitutions being read again that way: while it
+	// is above 0 nothing is read inside its word, backtick text included,
+	// so each substitution is read at most twice.
+	reread int
 }
 
 // bugQuote caps how much of a command, or of a panic's text, a Bug quotes,
@@ -1811,6 +1842,11 @@ type simpleCmd struct {
 // shift. A command substitution inside double quotes is read by the same
 // rules up to its closing ) or `, and its commands are appended; when the
 // guard knows its output (subOutput), that is the text it puts in the word.
+// In the inline reading (see inspect) an unquoted one (or a $(( )))
+// outside an array is read up to its closing rune at the same level, and
+// the word goes on after it with none of its output, so a leading
+// assignment that holds one stays the prefix of its command; the other
+// readings end the command at it.
 func simpleCommands(r []rune, b *budget) []*simpleCmd {
 	cmds, _ := scan(r, 0, 0, 0, b)
 	return cmds
@@ -1818,7 +1854,9 @@ func simpleCommands(r []rune, b *budget) []*simpleCmd {
 
 // maxNest bounds command substitutions nested in expanded text (double
 // quotes or an unquoted heredoc body); past it a substitution is read as
-// quoted text.
+// quoted text. It bounds the unquoted ones the inline reading reads inside
+// their word too; past it such a one ends the command, as in the other
+// readings.
 const maxNest = 16
 
 // openGroup is a group scan has read the start of: ( or {.
@@ -1862,6 +1900,20 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 		alts     []altSplice // where bash's output of a substitution differs from zsh's
 		spliced  []altSplice // the words' substitutions' output: word and n only
 	)
+	if b.arith { // the text of a $(( )) read inside its word (see b.arith)
+		arith, b.arith = 1, false
+	}
+	// fb is the index in parens of a $( ) frame read as the first reading
+	// reads it, after its inline read left a heredoc pending (see
+	// b.pending); while it is open b.reread counts it. skip is the rune
+	// where that frame, or such backtick text, opens.
+	fb, skip := -1, -1
+	defer func() {
+		b.pending = len(heredocs) > 0
+		if fb >= 0 { // returned with the frame open
+			b.reread--
+		}
+	}()
 	add := func(c *simpleCmd) {
 		c.level = b.level
 		cmds = append(cmds, c)
@@ -1999,6 +2051,10 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			deep--
 		}
 		parens = parens[:n]
+		if fb >= n { // the frame read again is closed
+			fb = -1
+			b.reread--
+		}
 		pall -= params
 		popen = popen[:len(popen)-params]
 		params = pstack[n]
@@ -2065,6 +2121,9 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			return cmds, len(r)
 		}
 		c := r[i]
+		if !b.inline && !b.earlier && !b.glued && (c == '(' || c == '`') && !inArray() && arith == 0 && inline(r, i, raw) {
+			b.glued = true // the inline reading may read this line otherwise (see inspect)
+		}
 		switch {
 		case stop != 0 && c == stop && (stop != ')' || (len(parens) == 0 && (b.earlier || params == 0))): // a ) in a ${ } is part of the word
 			endCmd()
@@ -2187,6 +2246,52 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 				return cmds, len(r)
 			}
 			i = k - 1 // the newline is read next
+		case b.inline && !inArray() && arith == 0 && nest < maxNest && b.reread == 0 && i != skip && inline(r, i, raw):
+			// The inline reading (see inspect): an unquoted $( ), backtick
+			// text or $(( )), outside an array: its text is read by a scan
+			// of its own, at this level (no nesting level is spent), up to
+			// its closing rune, and the word it is in goes on after it, so
+			// BEADS_DIR=$(pwd)/.beads bd update x --claim is one command,
+			// bd's, the assignment its prefix. Its output, which the shell
+			// splits into words, is not read. A $(( )) is scanned from its
+			// text, inside arithmetic (<< is a shift there), quotes and
+			// substitutions in it read as anywhere else, its words as
+			// commands, to the ) its ) follows. The other readings end the
+			// command at it.
+			var sub []*simpleCmd
+			var end int
+			switch {
+			case c == '`':
+				end = ticksEnd(r, i)
+				sub, _ = scan(unescapeTicks(r[i+1:end], false), 0, 0, nest+1, b)
+			case i+1 < len(r) && r[i+1] == '(': // $(( ))
+				b.arith = true
+				sub, end = scan(r, i+2, ')', nest+1, b)
+				if end+1 < len(r) && r[end+1] == ')' {
+					end++
+				}
+			default:
+				sub, end = scan(r, i+1, ')', nest+1, b)
+			}
+			if b.pending && b.left >= 0 {
+				// A heredoc it opened waits for a body after it: read it
+				// again from here as the first reading reads it, which ends
+				// the command at it and keeps the heredoc pending.
+				if c == '(' {
+					fb = len(parens) // the frame the next case pushes
+					b.reread++
+				}
+				skip = i
+				i--
+				break
+			}
+			if c == '(' {
+				dropDollar() // the $ before it is not part of the word
+				inWord = cur.Len() > 0 || quotedAt >= 0
+			}
+			cmds = append(cmds, sub...)
+			i = end
+			raw = 0
 		case c == '(':
 			kind := byte('p')
 			switch raw {
@@ -2229,8 +2334,10 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			// level and nesting, like the text around it: the text is
 			// shorter at each step, and only a \` left after the escapes
 			// drop opens a backtick inside it, so the depth stays
-			// logarithmic. The earlier reading (see inspect) reads it in
-			// line, a backtick opening or closing it.
+			// logarithmic. The inline reading reads most backticks in the
+			// case above instead, the same way but keeping the word going.
+			// The earlier reading (see inspect) reads it in line, a
+			// backtick opening or closing it.
 			if b.earlier {
 				if n := len(parens); n > 0 && parens[n-1] == 't' {
 					pop()
@@ -2240,7 +2347,14 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 				break
 			}
 			end := ticksEnd(r, i)
-			sub, _ := scan(unescapeTicks(r[i+1:end], false), 0, 0, nest, b)
+			sub := func() []*simpleCmd {
+				if i == skip { // the inline reading reads it again (see b.reread)
+					b.reread++
+					defer func() { b.reread-- }() // a panic in the scan too
+				}
+				sub, _ := scan(unescapeTicks(r[i+1:end], false), 0, 0, nest, b)
+				return sub
+			}()
 			cmds = append(cmds, sub...)
 			i = end
 		case (c == '&' || c == '|') && raw == '>',
@@ -2703,6 +2817,21 @@ func dollarOpens(r []rune, i int) bool {
 		n--
 	}
 	return n%2 == 1
+}
+
+// inline reports that the unquoted r[i] opens an expansion that scan reads
+// inside the word it is in: a backtick, or the ( of a $( or $(( (not $$( ,
+// nor one whose $ a \ newline joins to it); raw is the rune written before
+// it. A <( or >( is not: a < or > glued to a word starts a word of its own
+// (x>f), so its word is not the assignment's.
+func inline(r []rune, i int, raw rune) bool {
+	switch r[i] {
+	case '`':
+		return true
+	case '(':
+		return raw == '$' && i > 0 && r[i-1] == '$' && dollarOpens(r, i)
+	}
+	return false
 }
 
 // ticksEnd is the index of the backtick that closes the backtick text
