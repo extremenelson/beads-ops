@@ -235,8 +235,8 @@ func porcelainBlocks(stdout, ref, remote string) []pushBlock {
 			continue
 		}
 		if st := parsePorcelain(line, ref); st != noStatus {
-			_, summary, _ := strings.Cut(line[strings.Index(line, "\t")+1:], "\t")
-			blocks = append(blocks, pushBlock{url: url, summary: summary, status: st})
+			f := strings.SplitN(line, "\t", 3) // parsePorcelain saw at least 3 fields
+			blocks = append(blocks, pushBlock{url: url, summary: f[2], status: st})
 		}
 	}
 	return blocks
