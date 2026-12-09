@@ -56,6 +56,33 @@ func TestClaimRefusesARunOrActorStartingWithDash(t *testing.T) {
 	}
 }
 
+// claim --resume of a landing bead whose ref names a dash actor stays
+// refused (bops-w8jq, the owner's option b), and the refusal names the manual
+// route: remove bops:landing by hand and reopen the bead, then claim it.
+func TestResumeRefusalUnderADashActorNamesTheManualRoute(t *testing.T) {
+	for _, name := range []string{"run actor", "ref actor"} {
+		t.Run(name, func(t *testing.T) {
+			remote, bd := bareRemote(t), newBD()
+			bd.add("x-1")
+			a := client(t, remote, "A", bd)
+			if name == "run actor" {
+				a.env.Run.Actor, a.env.Lock.Actor = "-x", "-x"
+			} else {
+				a.env.Lock.Actor = "-x"
+			}
+			_, err := intent.ClaimResume(bg, a.env, "x-1")
+			if lock.CodeOf(err) != lock.CodeBadConfig || err == nil {
+				t.Fatalf("err = %v, want bad_config", err)
+			}
+			for _, want := range []string{"claim --resume", "bd label remove", "bops:landing", "bd update", "--status open", "bops gc"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("err = %v, want it to name %q", err, want)
+				}
+			}
+		})
+	}
+}
+
 // A hold whose ref names a run or actor starting with '-', made before bops
 // refused them, is still released, landed (then done) and renewed by its
 // own run.

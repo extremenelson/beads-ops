@@ -817,6 +817,9 @@ func Claim(ctx context.Context, env *Env, id string, force bool) (*ClaimOut, err
 // of the run ran under (runstate saves the override), or git user.name or
 // the OS user when it began. A hold such a run already has is still
 // released, landed and reaped as any other: only taking a bead is refused.
+// That includes claim --resume of a landing bead whose ref names such an
+// actor (bops-w8jq, option b): it stays refused, and the refusal names the
+// manual route, which PROCESS §12 also gives.
 func (e *Env) claimIdentity() error {
 	var run, actor []string // the ledger's, then the claim ref's
 	if e.Run != nil {
@@ -833,7 +836,7 @@ func (e *Env) claimIdentity() error {
 	}
 	for _, a := range actor {
 		if dash(a) {
-			return &lock.Error{Code: lock.CodeBadConfig, Err: fmt.Errorf("the actor %s (BEADS_ACTOR, else the one stored for the run: the BEADS_ACTOR an earlier command of the run ran under, or git user.name or the OS user when it began) starts with '-', which a command line reads as an option, so this run takes no bead: set BEADS_ACTOR to a name that does not", ShowActor(a))}
+			return &lock.Error{Code: lock.CodeBadConfig, Err: fmt.Errorf("the actor %s (BEADS_ACTOR, else the one stored for the run: the BEADS_ACTOR an earlier command of the run ran under, or git user.name or the OS user when it began) starts with '-', which a command line reads as an option, so this run takes no bead: set BEADS_ACTOR to a name that does not; a landing bead whose claim ref names such an actor cannot be taken back with claim --resume under that actor or another, so to rework it run `bd label remove <id> bops:landing` and `bd update <id> --status open` by hand, then run `bops gc --dry-run=false --only <id>` to delete the leftover landing ref (gc keeps it unless the bead's comments show that run's release --reason done; then see PROCESS.md section 12, an orphan ref), then claim it", ShowActor(a))}
 		}
 	}
 	// bd writes its own actor as the assignee of the claim's display write, so
