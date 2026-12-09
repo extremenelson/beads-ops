@@ -500,6 +500,12 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string, war
 			if h.LedgerPending && foreign && (opIDPattern.MatchString(h.ReleaseOp) || cur.HasLabel("run:"+holder)) {
 				e.addWarning(warnings, foreignClosedWarning(id, false))
 			}
+			if !h.LedgerPending && foreign && opIDPattern.MatchString(h.ReleaseOp) {
+				// The display was written here but not pushed: the bead shows
+				// the other run's claim now, yet that display stays on this
+				// ledger. Only a done release records an op.
+				e.addWarning(warnings, foreignClosedWrittenWarning(id))
+			}
 			e.event(cmd, id, "ref_check", "closed", "", nil)
 			return true, nil, nil
 		}
@@ -843,6 +849,21 @@ func foreignClosedWarning(id string, ref bool) string {
 		w += "; its landing ref is left for gc"
 	}
 	return w
+}
+
+// foreignClosedWrittenWarning is the warning that a done release's display,
+// written on this machine's ledger but not pushed, is left there while its
+// landing ref is gone and the bead, closed, shows another run's claim: the
+// hold is dropped, and nothing here supersedes the display.
+func foreignClosedWrittenWarning(id string) string {
+	return lock.ShowID(id) + " is closed and shows another run's claim (reopened and claimed since), and the release --reason done display written on this machine's ledger may not have been pushed (a hold with no display owed does not say whether it was): its hold is dropped, but a display left unpushed stays on this machine's ledger, where a later ledger push may publish it over that run's state"
+}
+
+// droppedForeignWritten reports whether warnings say a done release's
+// display, written here and maybe not pushed, was left beside another run's
+// claim on the closed bead (foreignClosedWrittenWarning).
+func droppedForeignWritten(warnings []string, id string) bool {
+	return slices.Contains(warnings, foreignClosedWrittenWarning(id))
 }
 
 // droppedForeign reports whether warnings say a done release's owed display
