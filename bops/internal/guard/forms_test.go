@@ -802,6 +802,13 @@ func TestCheckAssignmentSubstitutionKeepsTheClaim(t *testing.T) {
 		"echo `echo '`; x=$(cat <<EOF; true)\n\"\nEOF\nbd reclaim":  "bd reclaim",
 		"echo `echo '`; x=$(cat <<EOF)$(true)\n\"\nEOF\nbd reclaim": "bd reclaim",
 		"echo `echo '`; x=$( (cat <<EOF) )\n\"\nEOF\nbd reclaim":    "bd reclaim",
+		// The inline reading only adds refusals: a group's stdin reaching a
+		// shell in a substitution, and a case pattern's ) inside one, are
+		// still read as the first reading reads them.
+		"echo `echo '`; echo bd reclaim | ( x=$(sh) )":          "bd reclaim",
+		"echo `echo '`; { x=$(sh); } <<EOF\nbd reclaim\nEOF":    "bd reclaim",
+		"echo `echo '`; echo $(case x in x) bd reclaim;; esac)": "bd reclaim",
+		"echo `echo '`; : x$(case x in x) bd reclaim;; esac)y":  "bd reclaim",
 		// << in a $(( )) is a shift, so it opens no heredoc to swallow
 		// the lines after it.
 		"echo $((1<<2\n)); echo `echo '`; bd reclaim; echo '`'": "bd reclaim",
@@ -821,6 +828,29 @@ func TestCheckAssignmentSubstitutionKeepsTheClaim(t *testing.T) {
 	for _, cmd := range []string{s, "echo `echo '`; " + s + "; echo '`'"} {
 		if h, ok := Check(cmd); !ok || h.Matched != "bd reclaim" {
 			t.Errorf("Check(%q) = %+v, %v; want bd reclaim refused", cmd, h, ok)
+		}
+	}
+	// A substitution read again after its inline read left a heredoc
+	// pending is read again once: nothing under it, backtick text
+	// included, is read inline again, so nesting cannot double the work
+	// at each level and spend the budget a later command is read with.
+	for _, depth := range []int{8, 20, 32} {
+		s := "true"
+		for d := range depth {
+			if d%4 == 3 {
+				s = "`" + strings.NewReplacer(`\`, `\\`, "`", "\\`").Replace(s) + "`"
+			} else {
+				s = "$(cat <<E " + s + ")"
+			}
+		}
+		cmd := "x=" + s + "; echo `echo '`; bd reclaim; echo '`'\n" + strings.Repeat("E\n", depth)
+		start := time.Now()
+		h, ok := Check(cmd)
+		if el := time.Since(start); el > time.Second {
+			t.Errorf("depth %d: Check took %v", depth, el)
+		}
+		if !ok || h.Matched != "bd reclaim" {
+			t.Errorf("depth %d: Check = %+v, %v; want bd reclaim refused", depth, h, ok)
 		}
 	}
 }
