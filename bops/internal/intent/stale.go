@@ -115,6 +115,7 @@ type StaleOut struct {
 const (
 	SeenRef    = "ref"    // a claim ref
 	SeenLedger = "ledger" // an in-progress bead
+	SeenHold   = "hold"   // a hold in this clone's run state (sync's, skipped)
 )
 
 // InvalidID is a claim ref or in-progress bead whose id is not a valid bead
@@ -188,6 +189,11 @@ func newCappedInvalidSet() *invalidSet {
 // is still listed with the beads. Past InvalidIDsMax ids of a kind it only counts a new
 // one, and warns InvalidIDsCapped once.
 func (s *invalidSet) add(warnings *[]string, id, where string) {
+	s.addWarned(warnings, id, where, lock.ShowID(id)+": "+InvalidIDReason)
+}
+
+// addWarned is add with the warning it gives a newly listed id: warn.
+func (s *invalidSet) addWarned(warnings *[]string, id, where, warn string) {
 	if k, ok := s.at[id]; ok {
 		if !slices.Contains(s.ids[k].Seen, where) {
 			s.ids[k].Seen = append(s.ids[k].Seen, where)
@@ -210,7 +216,7 @@ func (s *invalidSet) add(warnings *[]string, id, where string) {
 	s.listed[where]++
 	s.at[id] = len(s.ids)
 	s.ids = append(s.ids, InvalidID{ID: lock.ShowID(id), Seen: seen})
-	*warnings = append(*warnings, lock.ShowID(id)+": "+InvalidIDReason)
+	*warnings = append(*warnings, warn)
 }
 
 // list is the ids, sorted, for output.
@@ -631,11 +637,56 @@ const InvalidIDReason = "not a valid bead id, so bops neither passes it to bd or
 // it, which would refuse that id: the hold is an entry of this clone's
 // state.json, named by its path when a store is open.
 func (e *Env) invalidHoldAdvice(id string) string {
+	return "its id " + lock.ShowID(id) + " is " + InvalidIDReason + "; the hold itself is an entry of " + e.stateFileWhere() + ", which a lead edits by hand while no bops command runs"
+}
+
+// stateFileWhere names this clone's state.json, by its path when a store is
+// open.
+func (e *Env) stateFileWhere() string {
 	where := "this clone's run state (state.json in its bops state directory, under $XDG_STATE_HOME or ~/.local/state)"
 	if d, ok := e.Store.(interface{ Dir() string }); ok && e.Store != nil {
 		where = shellPath(filepath.Join(d.Dir(), "state.json"))
 	}
-	return "its id " + lock.ShowID(id) + " is " + InvalidIDReason + "; the hold itself is an entry of " + where + ", which a lead edits by hand while no bops command runs"
+	return where
+}
+
+// invalidHoldSkipped is the one warning for a hold of this clone's run state
+// whose id fails lock.ValidateID, which sync and the ledger push skip: the
+// id in lock.ShowID's form once, why it is not acted on, and where the hold
+// stays for a lead to remove.
+func (e *Env) invalidHoldSkipped(id string) string {
+	return lock.ShowID(id) + ": " + InvalidIDReason + "; this hold of " + e.stateFileWhere() + " is skipped by bops sync and the ledger push, and stays there for a lead to remove by hand while no bops command runs"
+}
+
+// skipInvalidHolds returns holds without the ones whose id fails
+// lock.ValidateID (run state written by hand or corrupted): no bops command
+// takes such an id, so no sync or ledger push can settle the hold, and
+// keeping it would fail every push and warn on every sync. Each is skipped
+// with one warning, the hold itself left in state.json. With an invalid set
+// (sync) it is listed there, under invalid_ids, and warned about in warnings
+// once per sync; without one (the ledger push) it is warned about through
+// PushWarn, once per command, and not at all when a sync of this command
+// warned already.
+func (e *Env) skipInvalidHolds(holds []cloneHold, warnings *[]string, invalid *invalidSet) []cloneHold {
+	valid := make([]cloneHold, 0, len(holds))
+	for _, h := range holds {
+		if lock.ValidateID(h.id) == nil {
+			valid = append(valid, h)
+			continue
+		}
+		warn := e.invalidHoldSkipped(h.id)
+		switch {
+		case invalid != nil:
+			invalid.addWarned(warnings, h.id, SeenHold, warn)
+		case !e.invalidHoldWarned[h.id]:
+			e.warnTo(warnings, warn)
+		}
+		if e.invalidHoldWarned == nil {
+			e.invalidHoldWarned = map[string]bool{}
+		}
+		e.invalidHoldWarned[h.id] = true
+	}
+	return valid
 }
 
 // shellPath is a path as advice to paste shows it: in double quotes when

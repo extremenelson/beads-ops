@@ -2662,6 +2662,13 @@ type SyncOut struct {
 	// this machine was working on them, or they changed while it ran. The
 	// next sync checks them (bops-yph).
 	Deferred IDList `json:"deferred"`
+	// InvalidIDs lists the holds of this clone's run state whose id is not a
+	// valid bead id, up to InvalidIDsMax, seen as SeenHold: sync skipped them
+	// with a warning each and left them in state.json for a lead to remove.
+	// They never change the exit status.
+	InvalidIDs []InvalidID `json:"invalid_ids"`
+	// InvalidIDsTotal counts them all, listed or not.
+	InvalidIDsTotal int `json:"invalid_ids_total"`
 	// pushFailed is set once a pending release's ledger push failed in this
 	// sync, so the rest are not retried against a remote that just refused.
 	pushFailed bool
@@ -2761,7 +2768,12 @@ func syncAs(ctx context.Context, env *Env, o syncOpts) (*SyncOut, error) {
 	out := &SyncOut{StrandedHolds: []string{}, LostClaims: []string{}, Deferred: []string{}}
 	// The holds are read before the refs, so each hold's entry is no newer
 	// than the ref it is checked against (bops-yph).
-	holds := env.allHolds()
+	// A hold whose id fails lock.ValidateID is skipped, warned about once and
+	// listed under invalid_ids: no sync settles it, and it stays in state.json
+	// for a lead to remove.
+	invalid := newCappedInvalidSet()
+	defer func() { out.InvalidIDs, out.InvalidIDsTotal = invalid.list(), invalid.total() }()
+	holds := env.skipInvalidHolds(env.allHolds(), &out.Warnings, invalid)
 	var stranded []cloneHold // another run's, listed once the refs are read
 	settled := holds         // what a failed pull warns about: the holds whose owed display this sync, or for session-start a later bops sync, writes
 	if ownOnly {
@@ -2836,7 +2848,7 @@ func syncAs(ctx context.Context, env *Env, o syncOpts) (*SyncOut, error) {
 		// That push carried the releases an earlier one could not: their
 		// refs go now, not at the next sync.
 		out.pushFailed = false
-		for _, h := range env.allHolds() {
+		for _, h := range env.skipInvalidHolds(env.allHolds(), &out.Warnings, invalid) {
 			if h.entry.ReleasePending && !h.entry.DeletePending && (!ownOnly || h.run == env.Run.ID) {
 				env.syncHeld(ctx, name, h, refs, true, out)
 			}

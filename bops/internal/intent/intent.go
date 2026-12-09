@@ -77,6 +77,10 @@ type Env struct {
 	PushWarn func(string)
 	// autoCommitRead is set once warnAutoCommit has read the policy.
 	autoCommitRead bool
+	// invalidHoldWarned holds the ids of the holds with an invalid id that
+	// sync or the ledger push skipped (skipInvalidHolds), so a command warns
+	// about each once however many pushes it makes.
+	invalidHoldWarned map[string]bool
 	// ledgerConflict is set once a pull in this command stopped on a merge
 	// conflict that needs a person: later pulls and pushes return it.
 	ledgerConflict error

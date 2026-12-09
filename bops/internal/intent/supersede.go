@@ -65,7 +65,10 @@ func (e *Env) supersedeMootReleases(ctx context.Context) error {
 			return &lock.Error{Code: lock.CodeJournal, Err: err}
 		}
 	}
-	for _, h := range e.allHolds() {
+	// A hold whose id fails lock.ValidateID is skipped, with a warning: its
+	// ref and bead cannot be read, and nothing settles it but a lead's edit
+	// of state.json, so it must not fail every push.
+	for _, h := range e.skipInvalidHolds(e.allHolds(), nil, nil) {
 		if err := e.supersedeIfMoot(ctx, h); err != nil {
 			return err
 		}

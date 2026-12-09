@@ -37,10 +37,11 @@ func noRawID(t *testing.T, warnings []string, want ...string) {
 	}
 }
 
-// sync's warning for a given hold whose owed done display fails names the
-// hold with the id in lock.ShowID's form, and in place of a retry and
-// releaseAdvice's bops release, which would refuse the id, gives
-// InvalidIDReason's advice and names the state file the hold is in.
+// sync skips a given hold whose id fails lock.ValidateID, even where its owed
+// done display would fail (lock.mode none): it warns once with the id in
+// lock.ShowID's form, in place of a retry and releaseAdvice's bops release,
+// which would refuse the id, with InvalidIDReason and the state file the hold
+// stays in.
 func TestSyncWarningShowsAnInvalidHoldID(t *testing.T) {
 	shown := lock.ShowID(badID)
 	if shown == badID || !strings.HasPrefix(shown, "invalid-id:") {
@@ -66,7 +67,10 @@ func TestSyncWarningShowsAnInvalidHoldID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%+v, %v", out, err)
 	}
-	noRawID(t, out.Warnings, shown+": ", "no bops sync settles it, as its id "+shown+" is "+intent.InvalidIDReason, "/state.json\", which a lead edits by hand")
+	noRawID(t, out.Warnings, shown+": "+intent.InvalidIDReason, "/state.json\" is skipped by bops sync and the ledger push")
+	if n := named(t, out.Warnings); n != 1 {
+		t.Errorf("the id is named %d times in %q, want once", n, out.Warnings)
+	}
 	for _, w := range out.Warnings {
 		if strings.Contains(w, "bops release invalid-id") || strings.Contains(w, "retries it") {
 			t.Errorf("warning advises a release that refuses the id, or a retry that cannot settle it: %q", w)
@@ -92,39 +96,6 @@ func TestSyncWarningShowsAValidHoldIDUnchanged(t *testing.T) {
 	}) {
 		t.Errorf("warnings = %q", out.Warnings)
 	}
-}
-
-// land's ledger push checks this clone's pending releases; one whose id
-// fails lock.ValidateID cannot have its claim ref read, so the push fails.
-// A land replayed then publishes the ledger again and warns with that
-// failure, which names the id in lock.ShowID's form only and, as no bops
-// command takes such an id, gives InvalidIDReason's advice; the first land's
-// error does too.
-func TestLandWarningShowsAnInvalidHoldID(t *testing.T) {
-	remote, bd := bareRemote(t), newBD()
-	bd.add("x-1")
-	a := client(t, remote, "A", bd)
-	mustClaim(t, a, "x-1")
-	if err := a.store.Confirm(badID, "0123456789abcdef0123456789abcdef01234567"); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.store.SetReleasePending(badID, true); err != nil {
-		t.Fatal(err)
-	}
-	shown := lock.ShowID(badID)
-	want := []string{shown + ": a release on this machine's ledger is not on the remote yet", "so the ledger is not pushed; its id " + shown + " is " + intent.InvalidIDReason}
-	opts := intent.LandOpts{Ref: "https://github.com/o/r/pull/1", SHA: "abc1234"}
-	out, err := intent.Land(bg, a.env, "x-1", opts)
-	if err == nil || out.Outcome != intent.OutcomeLanded {
-		t.Fatalf("land: %+v, %v; want landed with the push failed", out, err)
-	}
-	noRawID(t, []string{err.Error()}, want...)
-
-	again, err := intent.Land(bg, a.env, "x-1", opts)
-	if err != nil || !again.Replayed {
-		t.Fatalf("land again: %+v, %v; want it replayed", again, err)
-	}
-	noRawID(t, again.Warnings, append(want, "ledger not published")...)
 }
 
 // The ledger-pull-failure warning names the bead its run state recorded in
