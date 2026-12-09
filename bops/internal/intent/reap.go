@@ -1006,35 +1006,45 @@ func (e *Env) claimedAt(ctx context.Context, c StaleClaim) func() time.Time {
 // resumed=<run>, each with the claim time of the comment naming it
 // (resumeRef, resumedClaimedAt).
 func runClaimedAt(comments []bdComment, run string) (time.Time, []resumeRef) {
-	return runClaim(comments, run, false, time.Time{})
+	return runClaim(comments, run, false, time.Time{}, time.Time{})
 }
 
 // resumeRef is a run a bops:claimed comment names as resumed=<run>, and
-// that comment's claim time (commentClaimTime, floored as runClaimedAt
-// floors it): the resume's own time, even when sync wrote the comment later.
+// that comment's two cutoffs for it (bops-lik6): at is its claim time
+// (commentClaimTime, floored as runClaimedAt floors it), the resume's own
+// time even when sync wrote the comment later, before which the named run's
+// releases count; created is its created_at, up to which the named run's
+// claims count.
 type resumeRef struct {
-	run string
-	at  time.Time
+	run     string
+	at      time.Time
+	created time.Time
 }
 
-// runClaim is runClaimedAt, or when bounded, run's claim as it stood at
-// before: only comments written by then count, and each claimed comment's own
-// time is its created_at alone, not its claimed_at= (resumedClaimedAt),
-// though its claimed_at= (floored) is still the cutoff for the run it names
-// in turn (resumeRef). bd stores created_at to the second, so before and
-// each created_at are read to their second (a claimed_at= may carry a
-// fraction), a claimed comment written in before's second counts, and a
-// release only if written before it: of the two, keeping the claim is the
-// safe way to err. bounded, not a zero before, says there is a cutoff: a
-// before that is, or cuts to, the zero time is still one (a claimed_at=
-// before year 1 on a run with no floor is floored to exactly zero).
-func runClaim(comments []bdComment, run string, bounded bool, before time.Time) (time.Time, []resumeRef) {
+// runClaim is runClaimedAt, or when bounded, run's claim as it stood at the
+// resume: only comments written by then count, with two windows. A claimed
+// comment counts up to claimBefore, the created_at of the comment naming run,
+// and a release only before releaseBefore, that comment's claim time (at most
+// its created_at). Each claimed comment's own time is its created_at alone,
+// not its claimed_at= (resumedClaimedAt), though its claimed_at= (floored) is
+// still the release cutoff, and its created_at the claim cutoff, for the run
+// it names in turn (resumeRef). The wider window for claims never loses a
+// claim a sync repair wrote late. bd stores created_at to the second, so the
+// cutoffs and each created_at are read to their second (a claimed_at= may
+// carry a fraction), a claimed comment written in claimBefore's second
+// counts, and a release only if written before releaseBefore: of the two,
+// keeping the claim is the safe way to err. bounded, not a zero cutoff, says
+// there is one: a cutoff that is, or cuts to, the zero time is still one (a
+// claimed_at= before year 1 on a run with no floor is floored to exactly
+// zero).
+func runClaim(comments []bdComment, run string, bounded bool, claimBefore, releaseBefore time.Time) (time.Time, []resumeRef) {
 	if noRun(run) {
 		return time.Time{}, nil
 	}
-	before = before.Truncate(time.Second)
-	releaseCounts := func(cm bdComment) bool { return !bounded || cm.CreatedAt.Truncate(time.Second).Before(before) }
-	claimCounts := func(cm bdComment) bool { return !bounded || !cm.CreatedAt.Truncate(time.Second).After(before) }
+	claimBefore = claimBefore.Truncate(time.Second)
+	releaseBefore = releaseBefore.Truncate(time.Second)
+	releaseCounts := func(cm bdComment) bool { return !bounded || cm.CreatedAt.Truncate(time.Second).Before(releaseBefore) }
+	claimCounts := func(cm bdComment) bool { return !bounded || !cm.CreatedAt.Truncate(time.Second).After(claimBefore) }
 	prefix := "bops:claimed run=" + run + " "
 	var released time.Time
 	for _, cm := range comments {
@@ -1062,7 +1072,7 @@ func runClaim(comments []bdComment, run string, bounded bool, before time.Time) 
 				at = t
 			}
 			if _, f := eventFields(cm.Text); !noRun(f["resumed"]) && f["resumed"] != run {
-				resumed = append(resumed, resumeRef{f["resumed"], claimed})
+				resumed = append(resumed, resumeRef{f["resumed"], claimed, cm.CreatedAt})
 			}
 		}
 	}
@@ -1081,10 +1091,11 @@ func runClaim(comments []bdComment, run string, bounded bool, before time.Time) 
 //
 // resumed= is ledger text anyone can write, and so is a claimed comment of
 // the run it names, claimed_at= included. So a resumed run is timed only by
-// runClaim as it stood at the resume: from the created_at of its claimed
-// and released comments written by the claim time of the comment that names
-// it (commentClaimTime, floored as runClaimedAt floors it, so a resume whose
-// comment sync repaired late is cut off at the resume, not the repair).
+// runClaim as it stood at the resume, in two windows (bops-lik6): from the
+// created_at of its claimed comments written by the created_at of the comment
+// that names it, and of its released comments written before that comment's
+// claim time (commentClaimTime, floored as runClaimedAt floors it, so a
+// release written after a resume that sync repaired late is not counted).
 // created_at is the writing machine's clock, not comment text, but whoever
 // can push the ledger can backdate it: a forged chain then reaches back as
 // far as a backdated comment, and no further than the forger's own
@@ -1093,7 +1104,8 @@ func runClaim(comments []bdComment, run string, bounded bool, before time.Time) 
 // resumed run with no such comment adds nothing, so the claim is timed as
 // if it named none. A claimed comment of the resumed run that sync repaired
 // late is timed by the repair, its claimed_at= unread for its own time,
-// though it is the cutoff for the run that comment names in turn.
+// though its claim time is the release cutoff for the run that comment names
+// in turn.
 //
 // A run named more than once is timed once for each cutoff: one reference
 // that finds nothing does not hide another with a wider window. Distinct
@@ -1122,14 +1134,14 @@ func resumedClaimedAtWithin(comments []bdComment, run string, budget int) time.T
 	// seconds, not UnixNano, which wraps every 2^64 ns: a claimed_at= can
 	// name any year.
 	type cut struct {
-		run string
-		sec int64
+		run          string
+		sec, created int64
 	}
 	seen := map[cut]bool{}
 	var todo []resumeRef
 	queue := func(refs []resumeRef) bool {
 		for _, ref := range refs {
-			key := cut{ref.run, ref.at.Truncate(time.Second).Unix()}
+			key := cut{ref.run, ref.at.Truncate(time.Second).Unix(), ref.created.Truncate(time.Second).Unix()}
 			if ref.run == run || seen[key] {
 				continue
 			}
@@ -1147,7 +1159,7 @@ func resumedClaimedAtWithin(comments []bdComment, run string, budget int) time.T
 	for len(todo) > 0 {
 		ref := todo[0]
 		todo = todo[1:]
-		t, resumed := runClaim(comments, ref.run, true, ref.at)
+		t, resumed := runClaim(comments, ref.run, true, ref.created, ref.at)
 		if t.IsZero() {
 			continue
 		}
