@@ -598,6 +598,67 @@ func TestCheckHeredocBodyInsideAnArray(t *testing.T) {
 	})
 }
 
+// An array assignment that holds text bash 5.x rejects (a ; & | < > or ( among
+// its words, a << included) is refused whole, failing closed, even where no
+// line after the error runs a bd claim: bash drops the array and runs the
+// following lines, which the guard would otherwise have to model exactly. A
+// claim the lines after it run is still named as itself.
+func TestCheckRefusesAnArrayHoldingTextBashRejects(t *testing.T) {
+	arr := arrayRejected.Matched
+	refusedAndAllowed(t, map[string]string{
+		// The bops-brtq shape: bash rejects the << and runs bd reclaim.
+		"a=(x <<'E'\nbd reclaim\nE\ny)": "bd reclaim",
+		// The same shape with nothing the guard knows after it.
+		"a=(x <<'E'\necho hi\nE\ny)":  arr,
+		"a=(x <<E\nE\ny)":             arr,
+		"a=(x; y)":                    arr,
+		"a=(x | y)":                   arr,
+		"a=(x & y)":                   arr,
+		"a=(x > f)":                   arr,
+		"a=(x < f)":                   arr,
+		"a=(x (y))":                   arr,
+		"a+=(x;)":                     arr,
+		"a[1]=(x;)":                   arr,
+		"export a=(x;y)":              arr,
+		"echo ok; a=(x;\necho hi\n)":  arr,
+		"cat <<EOF | sh; a=(x;)\nEOF": arr,
+		"sh -c 'a=(x;y)'":             arr,
+		"echo \"$(a=(x;y))\"":         arr,
+		"a=(@(x) y)":                  arr, // extglob is off unless the line turns it on
+	}, []string{
+		// Ordinary arrays, and text bash accepts in them.
+		"a=(x y z)",
+		"a=(x y z); echo \"${a[@]}\"",
+		"a=(\nx\ny\n)",
+		"a=(x # y;z\n)",
+		"a=('x;y' \"y|z\" w\\;v \\<x)",
+		"a=($(echo x) <(echo y) >(cat))",
+		"a=(${x:-;} ${y:-a|b})",
+		"a=(\"$(echo ';')\" `echo '|'`)",
+		"a+=(x) ; b=(y) || true",
+		"shopt -s extglob\na=(@(x) ?(y))",
+		"echo 'a=(x;y)'",
+		"echo a=\\(x\\;y\\)",
+		"cat <<'EOF'\na=(x;y)\nEOF",
+	})
+	// The refusal says what it refused and what to do instead.
+	h, ok := Check("a=(x <<'E'\necho hi\nE\ny)")
+	if !ok {
+		t.Fatal("array with << was not refused")
+	}
+	for _, want := range []string{"array assignment", "holding text bash rejects"} {
+		if !strings.Contains(h.Matched, want) {
+			t.Errorf("Matched = %q, want it to contain %q", h.Matched, want)
+		}
+	}
+	if !strings.Contains(h.Why, "<<") || !strings.Contains(h.Why, "inside its parentheses") {
+		t.Errorf("Why = %q, want it to name << and the parentheses", h.Why)
+	}
+	if !strings.Contains(h.Use, "quote that text") || !strings.Contains(h.Use, "move it out of the array") {
+		t.Errorf("Use = %q, want it to say to quote the text or move it out of the array", h.Use)
+	}
+}
+
 // The shell cuts backtick text at its first unescaped backtick, quotes or
 // not, and drops one level of \\, \` and \$ escapes before it parses it,
 // so a heredoc inside a double-quoted backtick substitution ends there,
