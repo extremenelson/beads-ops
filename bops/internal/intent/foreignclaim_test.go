@@ -213,6 +213,77 @@ func TestOwedDoneDisplayBesideAnUntimedClaimCommentIsLeftAlone(t *testing.T) {
 	}
 }
 
+// beside a newer claim of run B on x-1 closed, with a's landing ref standing
+// and the display owed.
+func ownedBesideNewerClaim(t *testing.T) (a *rig, bd *fakeBD, remote string) {
+	t.Helper()
+	remote, bd = bareRemote(t), newBD()
+	bd.add("x-1")
+	a = client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "")()
+	n := bd.beads["x-1"]
+	n.Status, n.Assignee, n.Labels = "closed", "someone", []string{"run:A", "run:B"}
+	runClaimCommentAt(n, "B", time.Now().Add(time.Hour))
+	return a, bd, remote
+}
+
+// A landing ref whose delete fails keeps the hold, the error says the ref is
+// not deleted yet, and the next sync deletes it and drops the hold.
+func TestOwedDoneDisplayBesideANewerClaimKeepsTheHoldWhenTheRefDeleteFails(t *testing.T) {
+	a, _, _ := ownedBesideNewerClaim(t)
+	a.git.beforePush = func() { a.git.offline = true }
+	out, err := intent.Sync(bg, a.env, false)
+	said := strings.Join(out.Warnings, "\n")
+	if err != nil {
+		said += "\n" + err.Error()
+	}
+	if !strings.Contains(said, "landing ref is not deleted yet") {
+		t.Errorf("sync said %q; want the ref not deleted yet", said)
+	}
+	a.git.offline = false
+	if _, ok := a.store.Entry("x-1"); !ok {
+		t.Fatal("hold dropped with the ref still standing")
+	}
+	if liveSHA(t, a, "x-1") == "" {
+		t.Fatal("landing ref gone")
+	}
+	if out, err := intent.Sync(bg, a.env, false); err != nil || len(out.LostClaims) != 0 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept after the retry")
+	}
+	if live := liveSHA(t, a, "x-1"); live != "" {
+		t.Errorf("landing ref at %s; want it deleted", live)
+	}
+}
+
+// A landing ref another run took before the delete is that run's: the lease
+// refuses the delete, the hold is dropped, the other run's ref stands, and no
+// warning says the ref was deleted.
+func TestOwedDoneDisplayBesideANewerClaimLeavesARefAnotherRunTook(t *testing.T) {
+	a, bd, remote := ownedBesideNewerClaim(t)
+	b := client(t, remote, "B", bd)
+	a.git.beforePush = func() { takeOver(t, b, "x-1") }
+	out, err := intent.Sync(bg, a.env, false)
+	if err != nil {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+	ref, rerr := b.env.Lock.Read(bg, "x-1")
+	if rerr != nil || ref == nil || ref.Run != "B" {
+		t.Errorf("ref = %+v, %v; want B's, not deleted", ref, rerr)
+	}
+	if slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.Contains(w, "landing ref is deleted") }) {
+		t.Errorf("warnings = %q; want none saying the ref was deleted", out.Warnings)
+	}
+	if n := bd.beads["x-1"]; !slices.Contains(n.Labels, "run:B") || n.Assignee != "someone" {
+		t.Errorf("assignee %q, labels %v; want B's claim kept", n.Assignee, n.Labels)
+	}
+}
+
 // A push that fails keeps the hold and its landing ref, still owed, so the
 // next command does it again, and nothing is lost.
 func TestOwedDoneDisplayBesideANewerClaimKeepsTheHoldWhenThePushFails(t *testing.T) {
