@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"net/url"
 	"os"
 	"regexp"
@@ -1299,26 +1300,39 @@ const (
 	whyScreenDown  = "screen: --avoid-conflicts could not read live claims (fails closed; see warnings)"
 )
 
-// fetchContentionWait is how long next waits before its one retry of a
-// claim-ref fetch that met ref_contention: another git process on this clone
-// (a worktree of it) held a ref's lock, the packed-refs lock or the reftable
-// stack's. It is not jittered, as SPEC.md §5 names the half second: with
-// three or more fetches colliding, the losers retry in step and can collide
-// again, and a stale lock file, left by a git that died, is met again. Either
-// way the screen then fails closed.
-const fetchContentionWait = 500 * time.Millisecond
+// A claim-ref fetch that met ref_contention (another git process on this
+// clone, a worktree of it, held a ref's lock, the packed-refs lock or the
+// reftable stack's) is retried up to fetchContentionRetries times, each after
+// a wait drawn at random from fetchContentionWaitMin to fetchContentionWaitMax
+// (SPEC.md §5). The jitter keeps fetches that collided from retrying in step
+// and colliding again; a stale lock file, left by a git that died, is met on
+// every try. Either way the screen then fails closed.
+const (
+	fetchContentionRetries = 2
+	fetchContentionWaitMin = 250 * time.Millisecond
+	fetchContentionWaitMax = 750 * time.Millisecond
+)
 
-// fetchClaims refreshes the local copy of the claim refs, retrying once a
-// fetch that met another git process's lock on this clone's ref store
-// (ref_contention), so parallel runs racing for beads do not fail the
-// --avoid-conflicts screen closed on each other.
+// fetchContentionWait is one retry's wait, in [fetchContentionWaitMin,
+// fetchContentionWaitMax].
+func fetchContentionWait() time.Duration {
+	return fetchContentionWaitMin + rand.N(fetchContentionWaitMax-fetchContentionWaitMin+1)
+}
+
+// fetchClaims refreshes the local copy of the claim refs, retrying a fetch
+// that met another git process's lock on this clone's ref store
+// (ref_contention) up to fetchContentionRetries times, so parallel runs
+// racing for beads do not fail the --avoid-conflicts screen closed on each
+// other. The waits go through Env.Sleep, so tests need not sleep.
 func (e *Env) fetchClaims(ctx context.Context) error {
 	err := e.Lock.Fetch(ctx)
-	if lock.CodeOf(err) == lock.CodeContention && ctx.Err() == nil {
-		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < 2*fetchContentionWait {
-			return err // no budget for the wait and a second fetch
+	for try := 0; try < fetchContentionRetries && lock.CodeOf(err) == lock.CodeContention && ctx.Err() == nil; try++ {
+		// The time left must cover every wait still to come, at its longest;
+		// it reserves nothing for the fetches themselves.
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < time.Duration(fetchContentionRetries-try)*fetchContentionWaitMax {
+			return err
 		}
-		e.sleepFor(fetchContentionWait)
+		e.sleepFor(fetchContentionWait())
 		err = e.Lock.Fetch(ctx)
 	}
 	return err
