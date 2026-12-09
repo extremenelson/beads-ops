@@ -1102,7 +1102,14 @@ func runClaim(comments []bdComment, run string, bounded bool, claimBefore, relea
 // comments. That can only keep claims, never release one. A later release
 // of the resumed run does not hide the claim it had when it was resumed. A
 // resumed run with no such comment adds nothing, so the claim is timed as
-// if it named none. A claimed comment of the resumed run that sync repaired
+// if it named none.
+//
+// The claim window allows claimSkew of slack (bops-hqxc): a resume moves a
+// hold to another machine, whose created_at clock may run behind the old
+// one's, so the resumed run's claimed comments count up to claimSkew after
+// the naming comment's created_at, at each hop of a chain. A forged chain so
+// reaches claimSkew further per hop, which still only keeps claims. The release window takes no slack.
+// A claimed comment of the resumed run that sync repaired
 // late is timed by the repair, its claimed_at= unread for its own time,
 // though its claim time is the release cutoff for the run that comment names
 // in turn.
@@ -1159,7 +1166,12 @@ func resumedClaimedAtWithin(comments []bdComment, run string, budget int) time.T
 	for len(todo) > 0 {
 		ref := todo[0]
 		todo = todo[1:]
-		t, resumed := runClaim(comments, ref.run, true, ref.created, ref.at)
+		t, resumed := runClaim(comments, ref.run, true, ref.created.Add(claimSkew), ref.at)
+		// The slack only adds claims: the strict window's time, when earlier
+		// (its last release, where it counted no claim), still counts.
+		if strict, _ := runClaim(comments, ref.run, true, ref.created, ref.at); !strict.IsZero() && (t.IsZero() || strict.Before(t)) {
+			t = strict
+		}
 		if t.IsZero() {
 			continue
 		}

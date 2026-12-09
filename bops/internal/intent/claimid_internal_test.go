@@ -107,6 +107,64 @@ func TestResumedClaimedAtCountsClaimsToTheNamingCommentsCreatedAt(t *testing.T) 
 	}
 }
 
+// A resume moves a hold to another machine, whose clock may run behind the old
+// one's (bops-hqxc). The resumed run's claimed comments count up to claimSkew
+// after the comment naming it, so a resuming clock 5 minutes behind does not
+// hide the claim the old run had: R0's own comment, naming R00, is stamped
+// after R1's resume, yet R00's claim is still reached. Past claimSkew it is
+// not, so a forged chain reaches 10 minutes further and no more. The release
+// window takes no slack.
+func TestResumedClaimedAtAllowsClockSkewOnTheClaimWindow(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	h := func(n int) time.Time { return at.Add(time.Duration(n) * time.Hour) }
+	chain := func(behind time.Duration) []bdComment {
+		return []bdComment{
+			{Text: "bops:claimed run=R00 actor=a machine=box", CreatedAt: h(1)},
+			{Text: "bops:claimed run=R0 actor=a machine=box resumed=R00", CreatedAt: h(4)},
+			// R1 resumed R0 right after, on a machine whose clock is behind.
+			{Text: "bops:claimed run=R1 actor=a machine=far resumed=R0", CreatedAt: h(4).Add(-behind)},
+		}
+	}
+	if got := resumedClaimedAt(chain(5*time.Minute), "R1"); !got.Equal(h(1)) {
+		t.Errorf("resumedClaimedAt with a resuming clock 5 minutes behind = %v, want %v", got, h(1))
+	}
+	if got := resumedClaimedAt(chain(claimSkew), "R1"); !got.Equal(h(1)) {
+		t.Errorf("resumedClaimedAt with a resuming clock claimSkew behind = %v, want %v", got, h(1))
+	}
+	own := h(4).Add(-claimSkew - time.Minute)
+	if got := resumedClaimedAt(chain(claimSkew+time.Minute), "R1"); !got.Equal(own) {
+		t.Errorf("resumedClaimedAt with a resuming clock past claimSkew behind = %v, want its own %v", got, own)
+	}
+	// A release of the resumed run written within the slack after the resume
+	// is not counted, as before: releases take no slack.
+	released := []bdComment{
+		{Text: "bops:claimed run=R0 actor=a machine=box", CreatedAt: h(1)},
+		{Text: "bops:claimed run=R1 actor=a machine=far resumed=R0", CreatedAt: h(4)},
+		{Text: "bops:released run=R0 reason=abandoned op=o1", CreatedAt: h(4).Add(5 * time.Minute)},
+	}
+	if got := resumedClaimedAt(released, "R1"); !got.Equal(h(1)) {
+		t.Errorf("resumedClaimedAt with a release within the slack = %v, want %v", got, h(1))
+	}
+}
+
+// The slack only adds claims: a resumed run with no claim in the strict window
+// is timed by its last release there, and a claim found only in the slack
+// (later than that release) never replaces it (bops-hqxc).
+func TestResumedClaimedAtSlackNeverMovesTheTimeLater(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	h := func(n int) time.Time { return at.Add(time.Duration(n) * time.Hour) }
+	comments := []bdComment{
+		{Text: "bops:claimed run=R0 actor=a machine=box", CreatedAt: h(1)},
+		{Text: "bops:released run=R0 reason=abandoned op=o1", CreatedAt: h(2)},
+		{Text: "bops:claimed run=R1 actor=a machine=far resumed=R0", CreatedAt: h(4)},
+		// R0 claimed again within the slack after the resume.
+		{Text: "bops:claimed run=R0 actor=a machine=box", CreatedAt: h(4).Add(5 * time.Minute)},
+	}
+	if got := resumedClaimedAt(comments, "R1"); !got.Equal(h(2)) {
+		t.Errorf("resumedClaimedAt = %v, want the strict window's release time %v", got, h(2))
+	}
+}
+
 // Two references to one run with the same claim time but different
 // created_at are two cutoffs (bops-lik6): the wider claim window can find a
 // claim the narrower one misses, so each is walked, and each spends a place
