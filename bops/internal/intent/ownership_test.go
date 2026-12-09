@@ -1481,6 +1481,44 @@ func TestRemoteCheck(t *testing.T) {
 	}
 }
 
+// A lock remote with several push URLs is refused by every claim before it
+// pushes: one push would go to each URL in turn and the claim would read only
+// the first's answer (bops-azhj). Removing the extra URL lets the claim run.
+func TestClaimRefusesSeveralPushURLs(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	n := bd.add("x-2")
+	n.Status, n.Labels = "in_progress", []string{"bops:landing"}
+	a := client(t, remote, "A", bd)
+	other := bareRemote(t)
+	git(t, a.dir, "config", "--add", "remote.origin.pushurl", remote)
+	git(t, a.dir, "config", "--add", "remote.origin.pushurl", other)
+
+	for name, claim := range map[string]func() (*intent.ClaimOut, error){
+		"claim":          func() (*intent.ClaimOut, error) { return intent.Claim(bg, a.env, "x-1", false) },
+		"claim --force":  func() (*intent.ClaimOut, error) { return intent.Claim(bg, a.env, "x-1", true) },
+		"claim --resume": func() (*intent.ClaimOut, error) { return intent.ClaimResume(bg, a.env, "x-2") },
+	} {
+		out, err := claim()
+		if lock.CodeOf(err) != lock.CodeLockUnsupported || out == nil || out.Outcome == intent.OutcomeClaimed {
+			t.Fatalf("%s: %+v, %v; want lock_unsupported", name, out, err)
+		}
+		for _, want := range []string{remote, other, "2 push URLs"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: %q does not say %q", name, err, want)
+			}
+		}
+	}
+	for _, u := range []string{remote, other} {
+		if left := git(t, u, "for-each-ref", "refs/bops/"); left != "" {
+			t.Errorf("a refused claim wrote to %s: %s", u, left)
+		}
+	}
+
+	git(t, a.dir, "config", "--unset", "remote.origin.pushurl", other)
+	mustClaim(t, a, "x-1")
+}
+
 // With lock.remote set, the lock and the ledger check both use that remote,
 // whatever origin points at.
 func TestRemoteCheckUsesTheLockRemote(t *testing.T) {

@@ -98,6 +98,9 @@ func (e *Env) checkRemote(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := e.Lock.CheckPushURLs(ctx); err != nil {
+		return err // several push URLs are several arbiters for one claim (bops-azhj)
+	}
 	return ledgerBeside(ctx, e.BD, e.Lock.RemoteName(), url).err()
 }
 
