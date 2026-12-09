@@ -62,6 +62,15 @@
 // inspect). A claim or real run spelled through any of these is not seen;
 // the guard is a reminder for an agent that forgot, not a sandbox.
 //
+// An array assignment that holds text bash 5.x rejects among its words (a
+// ; & | < > or ( , a << included) is refused, failing closed (arrayRejected):
+// bash drops the array and runs the lines after the error as commands, and
+// the guard reads those lines as bash does, but a refusal does not rest on
+// that reading being exact. A hit among those lines is named as itself. Like
+// every refusal here it is only as complete as the first reading: one whose
+// budget ends, or that panics, before the array allows the line (see
+// budget.left and Inspect).
+//
 // What the guard did not read before (env -S, bundled wrapper options,
 // ionice and caffeinate, function and coproc NAME bodies, the runners) is
 // read in a third and fourth reading of their own, as each of the first
@@ -111,6 +120,11 @@ var (
 	updateClaim = Hit{"bd update --claim", ignoresLock, "bops claim <id>; a claim someone else holds, even a stale one, is a person's to take over", "", ""}
 	readyClaim  = Hit{"bd ready --claim", ignoresLock, "bops next, then bops claim <id>", "", ""}
 	reclaim     = Hit{"bd reclaim", ignoresLock, "bops stale or bops reap (a preview) to list idle claims, and leave releasing them to a person", "", ""}
+
+	// arrayRejected is the refusal of an array assignment that holds text
+	// bash 5.x rejects (see arrayError). It is found only where no command
+	// of the line is a hit of its own, which is named instead.
+	arrayRejected = Hit{"an array assignment name=( ... ) holding text bash rejects", "holds an unquoted << or other ; & | < > ( inside its parentheses, which bash rejects before it runs the lines after it as commands the guard cannot read with certainty", "quote that text (for example 'x;y' or \\<\\<) or move it out of the array, and put each command on its own line outside the parentheses", "", ""}
 )
 
 // Check returns the first raw claim, real reap or gc, or person-only
@@ -243,6 +257,9 @@ func inspect(cmd string, cmds map[string]bopsCmd) Result {
 			}
 		}
 	}
+	if !ok && b.arrayErr { // fail closed: bash runs what follows the error, which is not read exactly
+		h, ok = arrayRejected, true
+	}
 	return Result{Hit: h, Found: ok, Bugs: b.bugs}
 }
 
@@ -317,6 +334,10 @@ type budget struct {
 	// glued is set when a reading without inline meets an unquoted $( ) or
 	// backtick that the inline reading would read inside its word.
 	glued bool
+	// arrayErr is set when the first reading drops an array for text bash
+	// 5.x rejects among its words (see arrayError): inspect then refuses the
+	// line if no command in it is a hit of its own.
+	arrayErr bool
 	// arith is set just before the inline reading's scan reads the text of
 	// an unquoted $(( )), and cleared by that scan, which starts inside the
 	// arithmetic.
@@ -2222,6 +2243,7 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			// array and the rest of the line, opening no heredoc, and runs
 			// the next line as a command. The earlier reading (see inspect)
 			// reads it as anywhere else.
+			b.arrayErr = true
 			pop()
 			cur.Reset()
 			inWord, quotedAt, opOnly, raw = false, -1, true, 0
