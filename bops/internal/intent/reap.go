@@ -1023,9 +1023,12 @@ type resumeRef struct {
 
 // runClaim is runClaimedAt, or when bounded, run's claim as it stood at the
 // resume: only comments written by then count, with two windows. A claimed
-// comment counts up to claimBefore, the created_at of the comment naming run,
-// and a release only before releaseBefore, that comment's claim time (at most
-// its created_at). Each claimed comment's own time is its created_at alone,
+// comment counts up to claimBefore, and a release only before releaseBefore,
+// that comment's claim time (at most its created_at). A caller timing a
+// resumed run passes the naming comment's created_at plus claimSkew for
+// claimBefore (the slack for the writing machines' clocks, bops-hqxc), and
+// the bare created_at for the strict window it also times
+// (resumedClaimedAtWithin). Each claimed comment's own time is its created_at alone,
 // not its claimed_at= (resumedClaimedAt), though its claimed_at= (floored) is
 // still the release cutoff, and its created_at the claim cutoff, for the run
 // it names in turn (resumeRef). The wider window for claims never loses a

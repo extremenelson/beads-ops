@@ -147,6 +147,49 @@ func TestResumedClaimedAtAllowsClockSkewOnTheClaimWindow(t *testing.T) {
 	}
 }
 
+// The slack ends exactly claimSkew after the naming comment (bops-hqxc): a
+// claimed comment of the resumed run written then counts, one a second later
+// does not.
+func TestResumedClaimedAtSlackBoundary(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	h := func(n int) time.Time { return at.Add(time.Duration(n) * time.Hour) }
+	chain := func(after time.Duration) []bdComment {
+		return []bdComment{
+			{Text: "bops:claimed run=R00 actor=a machine=box", CreatedAt: h(1)},
+			{Text: "bops:claimed run=R0 actor=a machine=box resumed=R00", CreatedAt: h(4).Add(after)},
+			{Text: "bops:claimed run=R1 actor=a machine=far resumed=R0", CreatedAt: h(4)},
+		}
+	}
+	if got := resumedClaimedAt(chain(claimSkew), "R1"); !got.Equal(h(1)) {
+		t.Errorf("a claim exactly claimSkew after the resume: resumedClaimedAt = %v, want %v (kept)", got, h(1))
+	}
+	if got := resumedClaimedAt(chain(claimSkew+time.Second), "R1"); !got.Equal(h(4)) {
+		t.Errorf("a claim a second past claimSkew: resumedClaimedAt = %v, want its own %v (not kept)", got, h(4))
+	}
+}
+
+// A two-hop chain: R0's claim naming R00 is written within the slack, so R00
+// is timed again from that later reference, whose release window is wider and
+// counts a release of R00 the strict reference does not. That later
+// reference's time must not replace the strict one (bops-hqxc).
+func TestResumedClaimedAtSlackReferenceDoesNotReleaseAKeptClaim(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	h := func(n int) time.Time { return at.Add(time.Duration(n) * time.Hour) }
+	comments := []bdComment{
+		{Text: "bops:claimed run=R00 actor=a machine=box", CreatedAt: h(0)},
+		// R0 resumed R00 at h(3), inside the strict window of R1's resume.
+		{Text: "bops:claimed run=R0 actor=a machine=box resumed=R00", CreatedAt: h(3)},
+		// R00 released after that resume, before the slack's second reference.
+		{Text: "bops:released run=R00 reason=abandoned op=o1", CreatedAt: h(4).Add(2 * time.Minute)},
+		// R0 names R00 again, within the slack after R1's resume.
+		{Text: "bops:claimed run=R0 actor=a machine=box resumed=R00", CreatedAt: h(4).Add(5 * time.Minute)},
+		{Text: "bops:claimed run=R1 actor=a machine=far resumed=R0", CreatedAt: h(4)},
+	}
+	if got := resumedClaimedAt(comments, "R1"); !got.Equal(h(0)) {
+		t.Errorf("resumedClaimedAt = %v, want R00's claim %v: a slack reference must not release it", got, h(0))
+	}
+}
+
 // The slack only adds claims: a resumed run with no claim in the strict window
 // is timed by its last release there, and a claim found only in the slack
 // (later than that release) never replaces it (bops-hqxc).
