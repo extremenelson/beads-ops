@@ -97,6 +97,10 @@ die() { echo "measure: $*" >&2; exit 1; }
 q() { "$@" >>"${W:-/dev/null}/setup.log" 2>&1 || die "setup failed: $* (see ${W:-.}/setup.log)"; }
 num() { case $2 in '' | *[!0-9]*) die "$1 must be a whole number, not '$2'" ;; esac; }
 now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
+# mono: seconds on the monotonic clock, for an interval inside one process
+# tree that a clock step must not skew (killpull's "Killed at"). Its value
+# means nothing across two reads taken on different hosts or after a reboot.
+mono() { perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.3f", clock_gettime(CLOCK_MONOTONIC)'; }
 for t in bd bops git jq perl; do command -v "$t" >/dev/null || die "$t not on PATH"; done
 REAL_BD=$(command -v bd)
 REAL_GIT=$(command -v git)
@@ -943,7 +947,7 @@ kp_query() {
 # (dolt_merge_status), the tables left uncommitted and its two newest commit
 # messages, as one row; and any LOCK file the live store holds.
 kp_state() {
-	local d=$1 t="$W/tmp/kill" out locks
+	local d=$1 t="$W/tmp/kill" out locks frc
 	rm -rf "$t"
 	if cp -R "$d/A/.beads/embeddeddolt/beads" "$t" 2>/dev/null; then
 		out="is_merging: $(kp_query "$t" 'select is_merging from dolt_merge_status')"
@@ -954,13 +958,19 @@ kp_state() {
 		out="err: cannot copy A's store"
 	fi
 	rm -rf "$t"
-	# find's own status, not a pipe's, so a failing find never reads as a
-	# short or empty list.
-	if locks=$(cd "$d/A/.beads" && find . -name LOCK -o -name '*.lock'); then
-		locks=$(printf '%s' "$locks" | tr '\n' ' ')
+	# find writes to a file, so what it listed before a non-zero exit (a lock
+	# file vanishing mid-walk) is kept and marked partial, and its stderr
+	# stays off the console. No file at all means find or cd never ran.
+	rm -f "$d/locks"
+	(cd "$d/A/.beads" 2>/dev/null && find . -name LOCK -o -name '*.lock' >"$d/locks" 2>/dev/null)
+	frc=$?
+	if [ -f "$d/locks" ]; then
+		locks=$(tr '\n' ' ' <"$d/locks")
+		[ "$frc" -eq 0 ] || locks="$locks(find exited $frc: list may be partial)"
 	else
 		locks="err: cannot list $d/A/.beads"
 	fi
+	rm -f "$d/locks"
 	printf '%s | locks: %s\n' "$out" "${locks:-none}" >"$d/out"
 	pc_row "$d" "$2" "" A "$d/out"
 }
@@ -972,8 +982,8 @@ kp_state() {
 # remote. The killed pull runs the real bd, not the shim, so the signal
 # reaches it.
 #
-# The step names the real time from bd's start to the kill, read with now()
-# on each side (each read pays a perl start-up, so MS is a floor, not the
+# The step names the real time from bd's start to the kill, read with mono()
+# (the monotonic clock, so a clock step cannot skew it) on each side (each read pays a perl start-up, so MS is a floor, not the
 # time), and the MS asked for. Where kill found no process, bd had exited
 # first and the step says "finished before the signal": the signal was sent,
 # not received. kill also finds a bd that has exited but is not yet reaped,
@@ -990,18 +1000,18 @@ kp_case() {
 	# One line out: "<exit> <sent|gone> <elapsed>ms", or "err: <why>".
 	res=$(
 		cd "$d/A" 2>/dev/null || { echo "err: cannot cd to $d/A"; exit 0; }
-		start=$(now)
+		start=$(mono)
 		BEADS_ACTOR=devA "$REAL_BD" dolt pull >"$d/killed.out" 2>&1 &
 		pid=$!
 		perl -MTime::HiRes=sleep -e 'sleep($ARGV[0] / 1000)' "$ms"
-		at=$(now)
+		at=$(mono)
 		if kill -"$sig" "$pid" 2>/dev/null; then found=sent; else found=gone; fi
 		wait "$pid"
 		rc=$?
 		if [ -n "$start" ] && [ -n "$at" ]; then
 			el=$(awk -v a="$at" -v s="$start" 'BEGIN { printf "%dms", (a - s) * 1000 + 0.5 }')
 		else
-			el="err: now() gave no time"
+			el="err: mono() gave no time"
 		fi
 		echo "$rc $found $el"
 	)
@@ -1067,7 +1077,7 @@ killpull() {
 			kp_case "$s" "$m"
 		done
 	done
-	awk -F'\t' '{printf "%-18s %-30s %-4s %-18s %s\n%71s%s\n", $1, $2, $3, $4, $5, "", $6}' "$ROWS"
+	awk -F'\t' '{printf "%-18s %-66s %-4s %-18s %s\n%107s%s\n", $1, $2, $3, $4, $5, "", $6}' "$ROWS"
 }
 
 cmd=${1:-}
