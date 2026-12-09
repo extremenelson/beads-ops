@@ -330,27 +330,100 @@ func TestNextAvoidConflictsFailsClosedWhenTheFetchFails(t *testing.T) {
 	}
 }
 
-// A fetch that meets another process's fetch on this clone is retried once
-// before the screen fails closed; a second contention fails it closed.
+// A fetch that meets another process's fetch on this clone is retried up to
+// twice, each after a jittered 250-750 ms wait, before the screen fails
+// closed; a third contention fails it closed.
 func TestNextAvoidConflictsRetriesAContendedFetch(t *testing.T) {
 	remote, bd := bareRemote(t), newBD()
 	b := client(t, remote, "B", bd)
 	bd.ready = touchRows([]string{"x-2", "bops/"})
+	var waits []time.Duration
+	b.env.Sleep = func(d time.Duration) { waits = append(waits, d) }
 	b.git.fetchLock = 1
 	out, err := intent.Next(bg, b.env, intent.NextOpts{N: 10, AvoidConflicts: true})
-	if err != nil || out.ScreenDown || !slices.Equal(workable(out), []string{"x-2"}) || len(out.Warnings) != 0 {
-		t.Fatalf("one contention: %+v, %v", out, err)
+	if err != nil || out.ScreenDown || !slices.Equal(workable(out), []string{"x-2"}) || len(out.Warnings) != 0 || len(waits) != 1 {
+		t.Fatalf("one contention: %+v, %v, waits %v", out, err, waits)
 	}
+	waits = nil
 	b.git.fetchLock = 2
 	out, err = intent.Next(bg, b.env, intent.NextOpts{N: 10, AvoidConflicts: true})
-	if err != nil || !out.ScreenDown || len(workable(out)) != 0 {
-		t.Fatalf("two contentions: %+v, %v", out, err)
+	if err != nil || out.ScreenDown || !slices.Equal(workable(out), []string{"x-2"}) || len(out.Warnings) != 0 || len(waits) != 2 {
+		t.Fatalf("two contentions: %+v, %v, waits %v", out, err, waits)
+	}
+	waits = nil
+	b.git.fetchLock = 3
+	out, err = intent.Next(bg, b.env, intent.NextOpts{N: 10, AvoidConflicts: true})
+	if err != nil || !out.ScreenDown || len(workable(out)) != 0 || len(waits) != 2 {
+		t.Fatalf("three contentions: %+v, %v, waits %v", out, err, waits)
+	}
+}
+
+// Each wait before a retried fetch is jittered within 250-750 ms, so colliding
+// fetches do not retry in step.
+func TestNextAvoidConflictsJittersTheFetchWait(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	b := client(t, remote, "B", bd)
+	bd.ready = touchRows([]string{"x-2", "bops/"})
+	var waits []time.Duration
+	b.env.Sleep = func(d time.Duration) { waits = append(waits, d) }
+	seen := map[time.Duration]bool{}
+	for range 20 {
+		waits = nil
+		b.git.fetchLock = 2
+		if _, err := intent.Next(bg, b.env, intent.NextOpts{N: 10, AvoidConflicts: true}); err != nil || len(waits) != 2 {
+			t.Fatalf("%v, waits %v", err, waits)
+		}
+		for _, w := range waits {
+			if w < 250*time.Millisecond || w > 750*time.Millisecond {
+				t.Fatalf("wait %v outside 250-750ms", w)
+			}
+			seen[w] = true
+		}
+	}
+	if len(seen) < 2 {
+		t.Errorf("40 waits were all alike: %v", seen)
+	}
+}
+
+// A command cancelled during the contention wait makes no further fetch, and
+// the screen does not pass.
+func TestNextAvoidConflictsCancelledDuringTheFetchWaitFetchesNoMore(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	b := client(t, remote, "B", bd)
+	bd.ready = touchRows([]string{"x-2", "bops/"})
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	b.env.Sleep = func(time.Duration) { cancel() }
+	b.git.fetchLock = 2
+	out, err := intent.Next(ctx, b.env, intent.NextOpts{N: 10, AvoidConflicts: true})
+	if b.git.fetchLock != 1 {
+		t.Errorf("fetchLock %d: want exactly one fetch before the cancelled wait", b.git.fetchLock)
+	}
+	if err == nil && (out == nil || !out.ScreenDown || len(workable(out)) != 0) {
+		t.Fatalf("a cancelled wait passed the screen: %+v, %v", out, err)
+	}
+}
+
+// With less of the command's time left than two waits at their longest, a
+// contended fetch is not retried.
+func TestNextAvoidConflictsContendedFetchWithoutBudgetIsNotRetried(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	b := client(t, remote, "B", bd)
+	bd.ready = touchRows([]string{"x-2", "bops/"})
+	var waits []time.Duration
+	b.env.Sleep = func(d time.Duration) { waits = append(waits, d) }
+	ctx, cancel := context.WithTimeout(bg, 1500*time.Millisecond)
+	defer cancel()
+	b.git.fetchLock = 1
+	out, err := intent.Next(ctx, b.env, intent.NextOpts{N: 10, AvoidConflicts: true})
+	if err != nil || !out.ScreenDown || len(waits) != 0 {
+		t.Fatalf("%+v, %v, waits %v", out, err, waits)
 	}
 }
 
 // A claim-ref fetch that met a concurrent fetch --prune's packed-refs lock, or
 // the reftable backend's lock, is retried too, not read as a remote failure
-// that fails the screen closed at once; a second collision fails it closed.
+// that fails the screen closed at once; a third collision fails it closed.
 func TestNextAvoidConflictsRetriesAFetchThatMetARefStoreLock(t *testing.T) {
 	for name, stderr := range map[string]string{
 		"packed-refs": "error: could not delete reference refs/bops/seen/x-9: Unable to create '/w/.git/packed-refs.lock': File exists.\n\n" +
@@ -368,8 +441,13 @@ func TestNextAvoidConflictsRetriesAFetchThatMetARefStoreLock(t *testing.T) {
 			}
 			b.git.fetchLock = 2
 			out, err = intent.Next(bg, b.env, intent.NextOpts{N: 10, AvoidConflicts: true})
-			if err != nil || !out.ScreenDown || len(workable(out)) != 0 {
+			if err != nil || out.ScreenDown || !slices.Equal(workable(out), []string{"x-2"}) || len(out.Warnings) != 0 {
 				t.Fatalf("two collisions: %+v, %v", out, err)
+			}
+			b.git.fetchLock = 3
+			out, err = intent.Next(bg, b.env, intent.NextOpts{N: 10, AvoidConflicts: true})
+			if err != nil || !out.ScreenDown || len(workable(out)) != 0 {
+				t.Fatalf("three collisions: %+v, %v", out, err)
 			}
 		})
 	}
