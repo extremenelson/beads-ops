@@ -74,9 +74,23 @@ func TestResumeRefusalUnderADashActorNamesTheManualRoute(t *testing.T) {
 			if lock.CodeOf(err) != lock.CodeBadConfig || err == nil {
 				t.Fatalf("err = %v, want bad_config", err)
 			}
-			for _, want := range []string{"claim --resume", "bd label remove", "bops:landing", "bd update", "--status open", "bops gc"} {
+			for _, want := range []string{"claim --resume", "bd label remove x-1 bops:landing", "bd update x-1 --status open", "bops gc --dry-run=false --only x-1"} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("err = %v, want it to name %q", err, want)
+				}
+			}
+			if strings.Contains(err.Error(), "<id>") {
+				t.Errorf("err = %v, want the real bead id, not a placeholder", err)
+			}
+			// The route belongs to claim --resume alone: the other takers keep the short refusal.
+			for name, do := range map[string]func() error{
+				"claim":        func() error { _, err := intent.Claim(bg, a.env, "x-1", false); return err },
+				"claim --next": func() error { _, err := intent.ClaimNext(bg, a.env); return err },
+				"reap":         func() error { _, err := intent.Reap(bg, a.env, intent.ReapOpts{}); return err },
+			} {
+				err := do()
+				if lock.CodeOf(err) != lock.CodeBadConfig || err == nil || strings.Contains(err.Error(), "bops:landing") || strings.Contains(err.Error(), "bops gc") {
+					t.Errorf("%s: err = %v, want bad_config with no manual-route hint", name, err)
 				}
 			}
 		})
