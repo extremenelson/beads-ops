@@ -1378,7 +1378,7 @@ func TestWorktreeRootWithRunSeparatorIsRefused(t *testing.T) {
 			}
 			// The root as git prints it, which may differ from wt by a
 			// symlinked temp dir, so match its last element.
-			if !strings.Contains(err.Error(), runSep) || !strings.Contains(err.Error(), "wt#run=x") {
+			if !strings.Contains(err.Error(), runSep) || !strings.Contains(err.Error(), "wt#run=x") || !strings.Contains(err.Error(), "bops doctor") {
 				t.Errorf("the refusal must name the problem and the root: %v", err)
 			}
 		}
