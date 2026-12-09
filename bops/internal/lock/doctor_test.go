@@ -246,6 +246,16 @@ func TestDoctorPushURLsSecondRefusing(t *testing.T) {
 			if !strings.Contains(c.Detail, second+": "+tc.summary) || strings.Contains(c.Detail, first) {
 				t.Errorf("push = %+v", c)
 			}
+			// The URL answered, so the step is that URL's reason and this run's
+			// probe ref, not the network or every earlier probe.
+			if c.Code != CodeUnreachable || !strings.Contains(c.Next, "refused "+d.ProbeRef+" at each push URL detail names") ||
+				!strings.Contains(c.Next, "`git ls-remote <url> "+d.ProbeRef+"`") || strings.Contains(c.Next, "refs/bops/doctor/*") ||
+				strings.Contains(c.Next, "check the network") || strings.Contains(c.Next, "already holds") {
+				t.Errorf("push code or next = %+v", c)
+			}
+			if tc.err == nil && (!strings.Contains(c.Detail, "git refused the ref at a push URL") || strings.HasSuffix(c.Detail, ":")) {
+				t.Errorf("push detail on exit 0: %q", c.Detail)
+			}
 		})
 	}
 }
@@ -269,22 +279,40 @@ func TestDoctorSeveralPushURLsAccepting(t *testing.T) {
 }
 
 // The code and next step are the most serious refusal's: a block git
-// rejected, then a URL that refused the credentials, reads git_auth, and the
-// detail still names the rejecting URL.
+// rejected, then a URL git stopped at, reads as that stop (git_auth for
+// refused credentials, unreachable for a URL it cannot reach) with that
+// stop's step, and the detail and next still cover the rejecting URL.
 func TestDoctorPushURLsReportTheWorstRefusal(t *testing.T) {
 	const first, second = "https://h/first.git", "https://h/second.git"
-	s, _ := doctorSide(t)
-	s.git.before = func(c Cmd) (Output, error, bool) {
-		if isDryRun(c) {
-			last := c.Args[len(c.Args)-1]
-			return Output{Stdout: "To " + first + "\n!\t" + last + "\t[rejected] (stale info)\nDone\n", Stderr: "fatal: Authentication failed for '" + second + "'"}, errors.New("exit status 128"), true
-		}
-		return Output{}, nil, false
-	}
-	c := checkOf(t, s.lock.Doctor(ctx), "push")
-	if c.Status != CheckFail || c.Code != CodeAuth || !strings.Contains(c.Next, "get-url --push --all") ||
-		!strings.Contains(c.Detail, first+": [rejected] (stale info)") || !strings.Contains(c.Detail, second) {
-		t.Errorf("push = %+v", c)
+	for _, tc := range []struct {
+		name, stderr, next string
+		code               string
+	}{
+		{"credentials", "fatal: Authentication failed for '" + second + "'", "get-url --push --all", CodeAuth},
+		{"unreachable", "fatal: unable to access '" + second + "': Could not resolve host: h", "check the network", CodeUnreachable},
+		{"forge refused", "remote: This repository was archived so it is read-only.\nfatal: unable to access '" + second + "': The requested URL returned error: 403", "do not retry", CodeForgeRefused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := doctorSide(t)
+			s.git.before = func(c Cmd) (Output, error, bool) {
+				if isDryRun(c) {
+					last := c.Args[len(c.Args)-1]
+					return Output{Stdout: "To " + first + "\n!\t" + last + "\t[rejected] (stale info)\nDone\n", Stderr: tc.stderr}, errors.New("exit status 128"), true
+				}
+				return Output{}, nil, false
+			}
+			d := s.lock.Doctor(ctx)
+			c := checkOf(t, d, "push")
+			if c.Status != CheckFail || c.Code != tc.code || !strings.Contains(c.Next, tc.next) || !strings.Contains(c.Next, "refused "+d.ProbeRef+" at each push URL detail names") ||
+				!strings.Contains(c.Detail, first+": [rejected] (stale info)") || !strings.Contains(c.Detail, second) {
+				t.Errorf("push = %+v", c)
+			}
+			// The refused-ref step never tells the user to rerun, which after
+			// "do not retry" would contradict it.
+			if _, step, _ := strings.Cut(c.Next, "refused "+d.ProbeRef); strings.Contains(step, "rerun") {
+				t.Errorf("push next reruns after its own step: %s", c.Next)
+			}
+		})
 	}
 }
 

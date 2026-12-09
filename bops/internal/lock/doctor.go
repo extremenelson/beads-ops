@@ -86,8 +86,8 @@ func nextFor(err error, remote string, write bool, auth, other string) string {
 // gitolite DENIED, GitLab's "could not be found or you don't have
 // permission", also its answer for an IP restriction) looks the same as bad
 // credentials. A fetch needs only read access; a push needs write access,
-// and its URLs can differ from the one fetch used (pushurl, which may be set
-// more than once; get-url --push without --all prints only the first). lock runs only
+// and its URLs can differ from the one fetch used (pushurl, or url, either
+// set more than once; get-url --push without --all prints only the first). lock runs only
 // once the push dry run passed, and a hook's per-ref refusal there reads as
 // lock_unsupported, so its git_auth is credentials that stopped working
 // during the probe, or a server that checks write access only on a real push.
@@ -161,14 +161,18 @@ func (l *Lock) Doctor(ctx context.Context) *Diagnosis {
 }
 
 // pushCheck dry-runs the probe's create-only push to the lock remote by its
-// name, as the lock pushes. git pushes to each of the remote's push URLs in
-// turn and prints a "To <url>" block for each it reaches: a refusal there
-// does not stop it, while a URL it cannot reach ends the push, in an error
-// that names that URL (git 2.56). The check passes only when git exits 0 and
-// every block says the ref would be pushed. A failure's detail names each
-// URL whose block refused the ref; its code is git's whole output's, read as
-// failure reads a lock push's, so the most serious refusal sets it: refused
-// credentials, then a reason the forge named, then an unreachable remote.
+// name, as the lock pushes. git pushes to each of the remote's push URLs (its
+// pushurl values, or with none its url values) in turn and prints a "To <url>"
+// block for each it reaches: a refusal of the ref there does not stop it,
+// while a URL it cannot reach or that refuses the credentials ends the push
+// (git 2.56), in an error that names that URL or, over ssh, only its host.
+// The check passes only when git exits 0 and every block says the ref would
+// be pushed. A failure's detail names each URL whose block refused the ref.
+// Its code is git's whole output's, read as failure reads a lock push's:
+// refused credentials, then a reason the forge named, else unreachable, which
+// a block's refusal alone also reads as. For a block's refusal, next names
+// this run's probe ref and points at the reason detail gives, after the step
+// for where git stopped, if it did.
 func (l *Lock) pushCheck(ctx context.Context, ref, sha string) Check {
 	r := l.remote()
 	out, err := l.Git.Run(ctx, Cmd{Args: []string{
@@ -189,13 +193,23 @@ func (l *Lock) pushCheck(ctx context.Context, ref, sha string) Check {
 		}
 		return Check{ID: "push", Status: CheckOK, Detail: detail}
 	}
-	if err == nil && len(refused) > 0 {
-		err = errors.New("git refused the ref at a push URL") // "=": the ref is already there
+	var fail error
+	if err == nil && len(refused) > 0 { // "=": git exits 0 for a ref already there
+		fail = &Error{Code: CodeUnreachable, Err: errors.New("git refused the ref at a push URL")}
+	} else {
+		fail = l.failure(out, err)
 	}
-	fail := l.failure(out, err)
-	c := failed("push", fail, nextFor(fail, r, true,
-		authNext(r, "push"),
-		"check the network and "+r+"'s push URLs: `git push --dry-run "+r+" HEAD`"))
+	next := nextFor(fail, r, true, authNext(r, "push"), "check the network and "+r+"'s push URLs: `git push --dry-run "+r+" HEAD`")
+	if len(refused) > 0 {
+		// No rerun here: after a forge's "do not retry" it would contradict it.
+		step := "git refused " + ref + " at each push URL detail names, for the reason given there (the URL is shown without its credentials): check it with `git ls-remote <url> " + ref + "`"
+		if strings.Contains(out.Stderr, "fatal:") {
+			next += "; and " + step // git also stopped at a push URL
+		} else {
+			next = step
+		}
+	}
+	c := failed("push", fail, next)
 	if len(refused) > 0 {
 		c.Detail = r + " refused the dry run at " + strings.Join(refused, "; ") + "; " + c.Detail
 	}
@@ -220,11 +234,10 @@ func porcelainBlocks(stdout, ref, remote string) []pushBlock {
 			url = u
 			continue
 		}
-		st := parsePorcelain(line, ref)
-		if st == noStatus {
-			continue
+		if st := parsePorcelain(line, ref); st != noStatus {
+			_, summary, _ := strings.Cut(line[strings.Index(line, "\t")+1:], "\t")
+			blocks = append(blocks, pushBlock{url: url, summary: summary, status: st})
 		}
-		blocks = append(blocks, pushBlock{url: url, summary: strings.Join(strings.Split(line, "\t")[2:], " "), status: st})
 	}
 	return blocks
 }
