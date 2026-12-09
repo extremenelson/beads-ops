@@ -95,9 +95,6 @@ func halfReleased(cur *ledger.Issue, run string) bool {
 
 // clearsPending names what clears a hold whose check failed the push.
 func (e *Env) clearsPending(h cloneHold) string {
-	if lock.ValidateID(h.id) != nil {
-		return e.invalidHoldAdvice(h.id)
-	}
 	if h.entry.Given() {
 		return fmt.Sprintf("bops sync from this checkout finishes the release of %s once that works", lock.ShowID(h.id))
 	}

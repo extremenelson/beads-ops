@@ -3051,13 +3051,9 @@ func (e *Env) releaseAdvice(h cloneHold) string {
 }
 
 // retryAdvice is what a warning about given hold h says comes next: retry
-// and releaseAdvice's command, or, for a hold whose id fails
-// lock.ValidateID, which no sync settles and no bops command takes,
-// invalidHoldAdvice alone.
+// and releaseAdvice's command. A hold whose id fails lock.ValidateID never
+// reaches it: sync skips such a hold (skipInvalidHolds).
 func (e *Env) retryAdvice(h cloneHold, retry string) string {
-	if lock.ValidateID(h.id) != nil {
-		return "no bops sync settles it, as " + e.invalidHoldAdvice(h.id)
-	}
 	return retry + ", " + e.releaseAdvice(h)
 }
 

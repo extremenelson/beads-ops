@@ -118,11 +118,12 @@ const (
 	SeenHold   = "hold"   // a hold in this clone's run state (sync's, skipped)
 )
 
-// InvalidID is a claim ref or in-progress bead whose id is not a valid bead
-// id, so stale, gc, reap and sweep left it out (see InvalidIDReason).
+// InvalidID is a claim ref, in-progress bead or run-state hold whose id is not
+// a valid bead id, so stale, gc, reap and sweep left it out, and sync skipped
+// the hold (see InvalidIDReason).
 type InvalidID struct {
 	ID   string   `json:"id"`   // as lock.ShowID shows it, never raw
-	Seen []string `json:"seen"` // SeenRef, SeenLedger or both
+	Seen []string `json:"seen"` // SeenRef, SeenLedger, SeenHold, or several
 	// SHA is the claim ref's object name when it was seen as a ref: what
 	// bops gc --ref-sha takes to delete it without naming it.
 	SHA string `json:"sha,omitempty"`
@@ -679,6 +680,11 @@ func (e *Env) skipInvalidHolds(holds []cloneHold, warnings *[]string, invalid *i
 		case invalid != nil:
 			invalid.addWarned(warnings, h.id, SeenHold, warn)
 		case !e.invalidHoldWarned[h.id]:
+			if e.PushWarn == nil {
+				// No one to tell on this path (the CLI always sets PushWarn):
+				// leave it unwarned, so a sync, which has warnings, still can.
+				continue
+			}
 			e.warnTo(warnings, warn)
 		}
 		if e.invalidHoldWarned == nil {

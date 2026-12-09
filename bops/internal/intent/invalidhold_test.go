@@ -128,3 +128,60 @@ func TestSyncSkipsAnInvalidHold(t *testing.T) {
 		})
 	}
 }
+
+// land's push, replayed, still succeeds beside the invalid hold; the first
+// names the id once in lock.ShowID's form, and the replay at most once.
+func TestLandWarningShowsAnInvalidHoldID(t *testing.T) {
+	a, pushed := invalidHoldRig(t, invalidHoldKinds[0].mark)
+	opts := intent.LandOpts{Ref: "https://github.com/o/r/pull/1", SHA: "abc1234"}
+	for i := 0; i < 2; i++ {
+		*pushed = nil
+		out, err := intent.Land(bg, a.env, "x-1", opts)
+		if err != nil || (i == 0 && out.Outcome != intent.OutcomeLanded) || (i == 1 && !out.Replayed) {
+			t.Fatalf("land %d: %+v, %v", i, out, err)
+		}
+		if n := named(t, append(slices.Clone(out.Warnings), *pushed...)); n > 1 {
+			t.Errorf("land %d names the id %d times, want at most once: %q %q", i, n, out.Warnings, *pushed)
+		}
+		if i == 0 && named(t, *pushed) != 1 {
+			t.Errorf("land 0: push warnings = %q, want the id once", *pushed)
+		}
+	}
+}
+
+// A valid hold beside an invalid one is still settled: sync pushes the valid
+// hold's pending release and drops it, skips the invalid hold, and warns once.
+func TestSyncSettlesAValidHoldBesideAnInvalidOne(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	bd.add("x-2")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	mustClaim(t, a, "x-2")
+	down := true
+	shownAtPush(bd, "x-2", &down, nil)
+	if out, err := intent.Release(bg, a.env, "x-2", "scope"); err != nil || !out.RefPending {
+		t.Fatalf("release: %+v, %v", out, err)
+	}
+	if err := a.store.Confirm(badID, "0123456789abcdef0123456789abcdef01234567"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.store.SetReleasePending(badID, true); err != nil {
+		t.Fatal(err)
+	}
+	down = false
+	out, err := intent.Sync(bg, a.env, false)
+	if err != nil || !out.Pushed {
+		t.Fatalf("sync: %+v, %v", out, err)
+	}
+	if n := named(t, out.Warnings); n != 1 {
+		t.Errorf("the id is named %d times in %q, want once", n, out.Warnings)
+	}
+	var ids []string
+	for _, h := range a.store.Holds() {
+		ids = append(ids, h.ID)
+	}
+	if slices.Contains(ids, "x-2") || !slices.Contains(ids, badID) {
+		t.Errorf("holds after sync = %q, want x-2 settled and dropped, the invalid hold kept", ids)
+	}
+}
