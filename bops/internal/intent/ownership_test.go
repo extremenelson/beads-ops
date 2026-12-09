@@ -5702,6 +5702,33 @@ func TestSyncWarnsOfAWrittenUnpushedDoneDisplayBesideAnotherRunsClaimOnAClosedBe
 	}
 }
 
+// The same hold met by a release of another reason: it is refused, as the
+// owed-display case is (droppedForeign), but its detail says the display was
+// written and may not have been pushed, never that it was not written
+// (bops-0had).
+func TestReleaseScopeOfAWrittenUnpushedDoneDisplayBesideAnotherRunsClaimIsRefused(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "shipped")()
+	if err := a.store.SetLedgerPending("x-1", false); err != nil {
+		t.Fatal(err)
+	}
+	git(t, a.dir, "push", "-q", "origin", "--delete", "refs/bops/claims/x-1")
+	n := bd.beads["x-1"]
+	n.Status, n.Assignee, n.Labels = "closed", "someone", []string{"run:B"}
+	out, err := intent.Release(bg, a.env, "x-1", "scope")
+	if err != nil || out.Outcome != intent.OutcomeRefused || out.Replayed {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if strings.Contains(out.Detail, "that is done now") || strings.Contains(out.Detail, "was not written") || !strings.Contains(out.Detail, "may not have been pushed") || !strings.Contains(out.Detail, "another run's claim") {
+		t.Errorf("detail = %q; want it to say the display was written and may not have been pushed, beside another run's claim", out.Detail)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Error("hold kept")
+	}
+}
+
 // foreignClaimDetail checks a release's refused detail for a hold dropped
 // beside another run's claim on a closed bead: it says the display was not
 // written, never that the earlier release is done now.

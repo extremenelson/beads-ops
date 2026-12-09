@@ -858,6 +858,13 @@ func foreignClosedWrittenWarning(id string) string {
 	return lock.ShowID(id) + " is closed and shows another run's claim (reopened and claimed since), and the release --reason done display written on this machine's ledger may not have been pushed (a hold with no display owed does not say whether it was): its hold is dropped, but a display left unpushed stays on this machine's ledger, where a later ledger push may publish it over that run's state"
 }
 
+// droppedForeignWritten reports whether warnings say a done release's
+// display, written here and maybe not pushed, was left beside another run's
+// claim on the closed bead (foreignClosedWrittenWarning).
+func droppedForeignWritten(warnings []string, id string) bool {
+	return slices.Contains(warnings, foreignClosedWrittenWarning(id))
+}
+
 // droppedForeign reports whether warnings say a done release's owed display
 // of id was dropped beside another run's claim on the closed bead
 // (foreignClosedWarning), with its landing ref standing or gone.
