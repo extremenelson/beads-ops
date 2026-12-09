@@ -273,7 +273,7 @@ func TestCheckKeywordRunsStayFast(t *testing.T) {
 	} {
 		start := time.Now()
 		Check(cmd)
-		if el := time.Since(start); el > 500*time.Millisecond {
+		if el := time.Since(start); el > speedLimit(500*time.Millisecond) {
 			t.Errorf("%s: Check took %v", name, el)
 		}
 	}
@@ -340,7 +340,7 @@ func TestCheckPassTwoInputsStayFast(t *testing.T) {
 	} {
 		start := time.Now()
 		Check(cmd)
-		if el := time.Since(start); el > time.Second {
+		if el := time.Since(start); el > speedLimit(time.Second) {
 			t.Errorf("%s: Check took %v", name, el)
 		}
 	}
@@ -357,7 +357,7 @@ func TestCheckNestedPrintfOutputStaysFast(t *testing.T) {
 	cmd := `echo "$(` + x + `)"; bd reclaim`
 	start := time.Now()
 	h, ok := Check(cmd)
-	if el := time.Since(start); el > time.Second {
+	if el := time.Since(start); el > speedLimit(time.Second) {
 		t.Errorf("Check took %v", el)
 	}
 	if !ok || h.Matched != "bd reclaim" {
@@ -427,7 +427,7 @@ func TestCheckPrintfShellChainKeepsTheTrailingScript(t *testing.T) {
 	for _, tail := range []string{`; sh -c 'bd reclaim'`, `; eval bd reclaim`, "\nbash <<EOF\nbd reclaim\nEOF"} {
 		start := time.Now()
 		h, ok := Check(chain + tail)
-		if el := time.Since(start); el > time.Second {
+		if el := time.Since(start); el > speedLimit(time.Second) {
 			t.Errorf("%q: Check took %v", tail, el)
 		}
 		if !ok || h.Matched != "bd reclaim" {
@@ -452,7 +452,7 @@ func TestCheckReviewPassFour(t *testing.T) {
 		for _, tail := range tails {
 			start := time.Now()
 			h, ok := Check(pad + tail)
-			if el := time.Since(start); el > time.Second {
+			if el := time.Since(start); el > speedLimit(time.Second) {
 				t.Errorf("%s%q: Check took %v", name, tail, el)
 			}
 			if !ok || h.Matched != "bd reclaim" {
@@ -491,7 +491,7 @@ func TestCheckReviewPassFive(t *testing.T) {
 	if _, ok := Check(cmd); !ok {
 		t.Error("the trailing bd reclaim was not read")
 	}
-	if el := time.Since(start); el > time.Second {
+	if el := time.Since(start); el > speedLimit(time.Second) {
 		t.Errorf("many alt splices in one word: Check took %v", el)
 	}
 }
@@ -678,7 +678,7 @@ func TestCheckDeepNestingStaysLinear(t *testing.T) {
 	} {
 		start := time.Now()
 		Check(cmd)
-		if el := time.Since(start); el > 200*time.Millisecond {
+		if el := time.Since(start); el > speedLimit(200*time.Millisecond) {
 			t.Errorf("%d runes: Check took %v", len(cmd), el)
 		}
 	}
@@ -846,7 +846,7 @@ func TestCheckAssignmentSubstitutionKeepsTheClaim(t *testing.T) {
 		cmd := "x=" + s + "; echo `echo '`; bd reclaim; echo '`'\n" + strings.Repeat("E\n", depth)
 		start := time.Now()
 		h, ok := Check(cmd)
-		if el := time.Since(start); el > time.Second {
+		if el := time.Since(start); el > speedLimit(time.Second) {
 			t.Errorf("depth %d: Check took %v", depth, el)
 		}
 		if !ok || h.Matched != "bd reclaim" {
@@ -867,7 +867,7 @@ func TestCheckSpliceChargesKeepLevelTwoReading(t *testing.T) {
 		cmd := "bash <<'A'\n" + strings.Repeat(line, n) + "A\nbash <<'B'\necho \"$(bd reclaim)\"\nB"
 		start := time.Now()
 		h, ok := Check(cmd)
-		if el := time.Since(start); el > time.Second {
+		if el := time.Since(start); el > speedLimit(time.Second) {
 			t.Errorf("%d lines: Check took %v", n, el)
 		}
 		if !ok || h.Matched != "bd reclaim" {
