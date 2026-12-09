@@ -383,10 +383,27 @@ func TestCheckNestedHeredocsStayFast(t *testing.T) {
 	} {
 		start := time.Now()
 		Check(cmd)
-		if el := time.Since(start); el > 2*time.Second {
+		if el := time.Since(start); el > speedLimit(2*time.Second) {
 			t.Errorf("%s: Check took %v", name, el)
 		}
 	}
+}
+
+// speedHeadroom is how many times over its nominal budget a speed test may
+// run before it fails. The nominal figures were set on an idle laptop; a
+// shared CI runner can run the same Check 1.5 to 2 times slower (one run
+// failed a 1s case at 1.01s). The blow-ups these tests guard against are
+// super-linear and cost many seconds to minutes, so a 4x allowance still
+// catches them. Measured (bops-91rm): the slowest of these cases runs in
+// about 0.2s here, so every budget is met with room. Forced probe, a
+// quadratic loop added to Check on a copy, cases failing under the old and
+// the new budgets: mild (len/64) 1 and 0, middle (len/32) 3 and 1, strong
+// (len/16) 4 and 3. So a mild slowdown now passes; a real blow-up does not.
+const speedHeadroom = 4
+
+// speedLimit returns the wall-clock a speed test allows for a nominal budget.
+func speedLimit(nominal time.Duration) time.Duration {
+	return speedHeadroom * nominal
 }
 
 func nestedBodies(levels int, s string) string {
