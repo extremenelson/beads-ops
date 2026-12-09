@@ -96,6 +96,27 @@ func TestStatusListsEveryClaim(t *testing.T) {
 	}
 }
 
+// A claimed_at before year 1 on a run id not shaped as bops writes them
+// floors to the zero time. status shows no age for it: not the started_at
+// the bead carries, and not a claim two thousand years old (bops-u6i6).
+func TestStatusShowsNoAgeForAClaimTimeBeforeYearOne(t *testing.T) {
+	for _, stamp := range []string{"0000-06-01T00:00:00Z", "0001-01-01T00:00:00+01:00"} {
+		a, bd, now := staleWorld(t)
+		raw := bd.beads["x-raw"]
+		started := now.Add(-3 * time.Hour)
+		raw.Started = &started
+		raw.Comments = []string{"bops:claimed run=RAW actor=bob machine=box claimed_at=" + stamp}
+		out, err := intent.Status(bg, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := statusByID(out)["x-raw"]
+		if c.AgeMinutes != nil || c.Machine != "box" {
+			t.Errorf("claimed_at=%s: %+v, want no age and the comment's machine", stamp, c)
+		}
+	}
+}
+
 // A ref row shows its claim's generation, which a takeover raises; a
 // ledger-only row has none.
 func TestStatusShowsTheClaimGeneration(t *testing.T) {

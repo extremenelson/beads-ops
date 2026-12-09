@@ -57,11 +57,11 @@ func TestResumedClaimedAtEndsALoop(t *testing.T) {
 	}
 }
 
-// A resumed run is timed from its comments written up to the claim time of
-// the comment naming it (commentClaimTime, floored), not that comment's
-// created_at: sync may write it late, repairing a resume whose ledger write
-// failed, and a release of the resumed run between the resume and the repair
-// does not hide the claim it had when it was resumed.
+// A resumed run's releases count only before the claim time of the comment
+// naming it (commentClaimTime, floored), not that comment's created_at: sync
+// may write it late, repairing a resume whose ledger write failed, and a
+// release of the resumed run between the resume and the repair does not hide
+// the claim it had when it was resumed.
 func TestResumedClaimedAtCutsOffAtTheResumesClaimTime(t *testing.T) {
 	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	resume := at.Add(3 * time.Hour)
@@ -72,6 +72,60 @@ func TestResumedClaimedAtCutsOffAtTheResumesClaimTime(t *testing.T) {
 	}
 	if got := resumedClaimedAt(repaired, "R1"); !got.Equal(at) {
 		t.Errorf("resumedClaimedAt after a late repair = %v, want %v", got, at)
+	}
+}
+
+// Two windows (bops-lik6): a resumed run's claimed comments count up to the
+// created_at of the comment naming it, as before bops-34eh, and its releases
+// only before that comment's claim time. At depth 2, a claimed comment that
+// sync repaired late, written between the naming comment's claim time (x) and
+// its created_at (y), is still kept.
+func TestResumedClaimedAtCountsClaimsToTheNamingCommentsCreatedAt(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	h := func(n int) time.Time { return at.Add(time.Duration(n) * time.Hour) }
+	comments := []bdComment{
+		// R0's claim, repaired late at h(5) with its real time h(1).
+		{Text: "bops:claimed run=R0 actor=a machine=box claimed_at=" + h(1).Format(time.RFC3339), CreatedAt: h(5)},
+		// R1 resumed R0 at x=h(4), and sync wrote that comment at y=h(6).
+		{Text: "bops:claimed run=R1 actor=a machine=box resumed=R0 claimed_at=" + h(4).Format(time.RFC3339), CreatedAt: h(6)},
+		{Text: "bops:claimed run=R2 actor=a machine=far resumed=R1", CreatedAt: h(8)},
+	}
+	// R0's comment is timed by its created_at in a walk, h(5): earlier than
+	// R1's own time h(6), so the claim is kept from h(5), not h(6).
+	if got := resumedClaimedAt(comments, "R2"); !got.Equal(h(5)) {
+		t.Errorf("resumedClaimedAt = %v, want the repaired claim %v (written after the claim time h(4), by the created_at h(6))", got, h(5))
+	}
+	// A release of R0 written between the claim time and the created_at does
+	// not count: it may have come after the resume.
+	released := []bdComment{
+		{Text: "bops:claimed run=R0 actor=a machine=box", CreatedAt: h(1)},
+		{Text: "bops:released run=R0 reason=abandoned op=o1", CreatedAt: h(5)},
+		{Text: "bops:claimed run=R1 actor=a machine=box resumed=R0 claimed_at=" + h(4).Format(time.RFC3339), CreatedAt: h(6)},
+	}
+	if got := resumedClaimedAt(released, "R1"); !got.Equal(h(1)) {
+		t.Errorf("resumedClaimedAt with a release between the claim time and created_at = %v, want %v", got, h(1))
+	}
+}
+
+// Two references to one run with the same claim time but different
+// created_at are two cutoffs (bops-lik6): the wider claim window can find a
+// claim the narrower one misses, so each is walked, and each spends a place
+// in the walk's budget. Dropping created_at from the walk's key would merge
+// them into one and fit both in a budget of one.
+func TestResumedClaimedAtKeysCutoffsByTheirCreatedAt(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	h := func(n int) time.Time { return at.Add(time.Duration(n) * time.Hour) }
+	stamp := h(4).Format(time.RFC3339)
+	comments := []bdComment{
+		{Text: "bops:claimed run=R0 actor=a machine=box", CreatedAt: h(1)},
+		{Text: "bops:claimed run=R2 actor=a machine=far resumed=R0 claimed_at=" + stamp, CreatedAt: h(8)},
+		{Text: "bops:claimed run=R2 actor=a machine=far resumed=R0 claimed_at=" + stamp, CreatedAt: h(9)},
+	}
+	if got := resumedClaimedAtWithin(comments, "R2", 1); !got.IsZero() {
+		t.Errorf("resumedClaimedAtWithin with a budget of 1 = %v, want zero: two cutoffs differing only by created_at are two walks", got)
+	}
+	if got := resumedClaimedAtWithin(comments, "R2", 2); !got.Equal(h(1)) {
+		t.Errorf("resumedClaimedAtWithin with a budget of 2 = %v, want R0's claim %v", got, h(1))
 	}
 }
 
@@ -282,7 +336,7 @@ func TestClaimedCommentReadersParseTheClaimID(t *testing.T) {
 		{Text: "bops:claimed run=R1 actor=a machine=box claim=0123456789ab", CreatedAt: at},
 		{Text: "bops:claimed run=R1 actor=a machine=far claim=ba9876543210 takeover=R0", CreatedAt: at.Add(time.Hour)},
 	}
-	if m, when := claimedBy(comments, "R1"); m != "far" || !when.Equal(at.Add(time.Hour)) {
+	if m, when, _ := claimedBy(comments, "R1"); m != "far" || !when.Equal(at.Add(time.Hour)) {
 		t.Errorf("claimedBy = %q, %v", m, when)
 	}
 	if !anyClaimedHere(comments, []string{"R1"}, "box") || !anyClaimedHere(comments, []string{"R1"}, "far") || anyClaimedHere(comments, []string{"R1"}, "elsewhere") {
@@ -338,7 +392,7 @@ func TestClaimedCommentReadersParseAClaimedAtField(t *testing.T) {
 	if id := claimID(text); id != "0123456789ab" {
 		t.Errorf("claimID = %q", id)
 	}
-	if m, when := claimedBy(comments, "R1"); m != "box" || !when.Equal(at.Add(-3*time.Hour)) {
+	if m, when, _ := claimedBy(comments, "R1"); m != "box" || !when.Equal(at.Add(-3*time.Hour)) {
 		t.Errorf("claimedBy = %q, %v; want the claimed_at", m, when)
 	}
 	if !anyClaimedHere(comments, []string{"R1"}, "box") {
@@ -412,11 +466,11 @@ func TestRunClaimedAtTrustsClaimedAtOnlyBeforeItsComment(t *testing.T) {
 		t.Errorf("a comment before the floor: runClaimedAt = %v, want its created_at", got)
 	}
 	// status's age takes the same run-start floor.
-	if _, when := claimedBy([]bdComment{c}, run); !when.Equal(born.Add(-time.Minute).Truncate(time.Second)) {
+	if _, when, _ := claimedBy([]bdComment{c}, run); !when.Equal(born.Add(-time.Minute).Truncate(time.Second)) {
 		t.Errorf("claimedBy within claimSkew = %v", when)
 	}
 	c.Text = "bops:claimed run=" + run + " actor=a machine=box claimed_at=1970-01-02T00:00:00Z"
-	if _, when := claimedBy([]bdComment{c}, run); !when.Equal(born.Add(-claimSkew)) {
+	if _, when, _ := claimedBy([]bdComment{c}, run); !when.Equal(born.Add(-claimSkew)) {
 		t.Errorf("claimedBy before the run = %v, want %v", when, born.Add(-claimSkew))
 	}
 }
@@ -430,7 +484,7 @@ func TestClaimedByPicksTheNewestCommentByCreatedAt(t *testing.T) {
 		{Text: "bops:claimed run=R1 actor=a machine=far claimed_at=2026-12-01T08:00:00Z", CreatedAt: at.Add(time.Hour)},
 		{Text: "bops:claimed run=R1 actor=a machine=box", CreatedAt: at},
 	}
-	if m, when := claimedBy(comments, "R1"); m != "far" || !when.Equal(at.Add(-2*time.Hour)) {
+	if m, when, _ := claimedBy(comments, "R1"); m != "far" || !when.Equal(at.Add(-2*time.Hour)) {
 		t.Errorf("claimedBy = %q, %v; want far at its claimed_at", m, when)
 	}
 }
@@ -479,7 +533,7 @@ func TestRunClaimedAtIgnoresAZeroClaimedAt(t *testing.T) {
 	if got := resumedClaimedAt(comments, "R1"); !got.Equal(t1) {
 		t.Errorf("runClaimedAt = %v, want %v", got, t1)
 	}
-	if _, when := claimedBy(comments[1:2], "R1"); !when.Equal(t1.Add(time.Hour)) {
+	if _, when, _ := claimedBy(comments[1:2], "R1"); !when.Equal(t1.Add(time.Hour)) {
 		t.Errorf("claimedBy = %v, want the comment's created_at", when)
 	}
 }
