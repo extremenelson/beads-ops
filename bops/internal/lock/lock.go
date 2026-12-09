@@ -1263,6 +1263,47 @@ func (l *Lock) RemoteURL(ctx context.Context) (string, error) {
 	return strings.TrimSpace(out.Stdout), nil
 }
 
+// PushURLs returns the URLs one `git push` to the lock remote sends to: its
+// pushurl values, or with none its url values, in git's order.
+func (l *Lock) PushURLs(ctx context.Context) ([]string, error) {
+	out, err := l.Git.Run(ctx, Cmd{Args: []string{"remote", "get-url", "--push", "--all", l.remote()}})
+	if err != nil {
+		return nil, &Error{Code: CodeGit, Err: fmt.Errorf("git remote get-url --push --all %s: %w: %s", l.remote(), err, Scrub(out.Stderr))}
+	}
+	var urls []string
+	for _, line := range strings.Split(out.Stdout, "\n") {
+		if u := strings.TrimSpace(line); u != "" {
+			urls = append(urls, u)
+		}
+	}
+	return urls, nil
+}
+
+// CheckPushURLs refuses a lock remote with more than one push URL, decided by
+// the owner (bops-azhj). One push goes to each URL in turn, so a claim would
+// be won on the first and lost, or never reach, a later one, and several URLs
+// are several arbiters for one claim. The error is lock_unsupported and names
+// every URL, without credentials. A remote whose URLs cannot be listed passes:
+// the push reports its own failure.
+func (l *Lock) CheckPushURLs(ctx context.Context) error {
+	urls, err := l.PushURLs(ctx)
+	if err != nil || len(urls) < 2 {
+		return nil
+	}
+	return &Error{Code: CodeLockUnsupported, Err: errors.New(severalPushURLs(l.remote(), urls))}
+}
+
+// severalPushURLs is the refusal's text: what is wrong, then the fix.
+func severalPushURLs(remote string, urls []string) string {
+	shown := make([]string, len(urls))
+	for i, u := range urls {
+		shown[i] = Scrub(u)
+	}
+	return fmt.Sprintf("the lock remote %s has %d push URLs (%s), and the claim lock supports one: a push goes to each in turn, so a claim could win at one and lose at another; "+
+		"leave a single push URL (`git remote get-url --push --all %s` lists them; `git config --unset-all remote.%s.pushurl` then `git remote set-url --push %s <url>`, or with no pushurl remove the extra url values)",
+		remote, len(urls), strings.Join(shown, ", "), remote, remote, remote)
+}
+
 var scpURL = regexp.MustCompile(`^(?:[^@/]+@)?([^/:]+):(.+)$`)
 var schemeURL = regexp.MustCompile(`^[a-z][a-z0-9+.-]*://(?:[^@/]+@)?([^/:]+)(?::\d+)?(/.*)$`)
 

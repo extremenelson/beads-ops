@@ -202,20 +202,61 @@ func addPushURLs(t *testing.T, dir string, urls ...string) {
 // isDryRun reports whether c is doctor's push dry run.
 func isDryRun(c Cmd) bool { return isPush(c) && c.Args[1] == "--dry-run" }
 
-// One dry run by the remote's name reaches each push URL in turn: a second
-// push URL git cannot reach fails the check, though the first accepted.
-func TestDoctorPushURLsSecondUnreachable(t *testing.T) {
+// A lock remote with more than one push URL is refused (bops-azhj, decided by
+// the owner): several URLs are several arbiters for one claim. The push check
+// fails with lock_unsupported, naming every URL, before anything is pushed.
+func TestDoctorRefusesSeveralPushURLs(t *testing.T) {
 	s, r := doctorSide(t)
-	missing := filepath.Join(t.TempDir(), "missing.git")
-	addPushURLs(t, s.dir, r, missing)
+	other := bare(t)
+	addPushURLs(t, s.dir, r, other)
 	d := s.lock.Doctor(ctx)
 	wantStatuses(t, d, map[string]string{"origin": CheckOK, "fetch": CheckOK, "push": CheckFail, "lock": CheckSkip})
 	c := checkOf(t, d, "push")
-	if c.Code != CodeUnreachable || !strings.Contains(c.Detail, missing) || !strings.Contains(c.Next, "push URLs") {
+	if c.Code != CodeLockUnsupported || !strings.Contains(c.Detail, r) || !strings.Contains(c.Detail, other) || !strings.Contains(c.Detail, "2 push URLs") ||
+		!strings.Contains(c.Next, "pushurl") {
 		t.Errorf("push = %+v", c)
 	}
-	if left := probeRefs(t, r); left != "" {
-		t.Errorf("probe left on the remote: %s", left)
+	for _, u := range []string{r, other} {
+		if left := probeRefs(t, u); left != "" {
+			t.Errorf("probe written to %s: %s", u, left)
+		}
+	}
+}
+
+// The same holds with no pushurl, where git pushes to every url value.
+func TestDoctorRefusesSeveralURLsWithNoPushURL(t *testing.T) {
+	s, r := doctorSide(t)
+	other := bare(t)
+	sh(t, s.dir, "config", "--add", "remote.origin.url", other)
+	c := checkOf(t, s.lock.Doctor(ctx), "push")
+	if c.Status != CheckFail || c.Code != CodeLockUnsupported || !strings.Contains(c.Detail, r) || !strings.Contains(c.Detail, other) {
+		t.Errorf("push = %+v", c)
+	}
+}
+
+// CheckPushURLs is the claim's refusal: one push URL passes, several fail
+// with lock_unsupported naming each, and the credentials in a URL stay out.
+func TestCheckPushURLs(t *testing.T) {
+	s, _ := doctorSide(t)
+	if err := s.lock.CheckPushURLs(ctx); err != nil {
+		t.Fatalf("one push URL: %v", err)
+	}
+	addPushURLs(t, s.dir, "https://user:hunter2@example.com/o/r.git")
+	if err := s.lock.CheckPushURLs(ctx); err != nil {
+		t.Fatalf("a pushurl alone: %v", err)
+	}
+	addPushURLs(t, s.dir, "https://example.com/o/second.git")
+	err := s.lock.CheckPushURLs(ctx)
+	if CodeOf(err) != CodeLockUnsupported {
+		t.Fatalf("err = %v, want lock_unsupported", err)
+	}
+	for _, want := range []string{"origin", "example.com/o/r.git", "example.com/o/second.git"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("%q does not say %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "hunter2") {
+		t.Errorf("credentials leaked: %v", err)
 	}
 }
 
@@ -260,21 +301,21 @@ func TestDoctorPushURLsSecondRefusing(t *testing.T) {
 	}
 }
 
-// Every push URL accepting passes the check, which counts them, and the
-// probe then writes and removes its ref at each.
-func TestDoctorSeveralPushURLsAccepting(t *testing.T) {
-	s, r := doctorSide(t)
-	other := bare(t)
-	addPushURLs(t, s.dir, r, other)
-	d := s.lock.Doctor(ctx)
-	wantStatuses(t, d, map[string]string{"origin": CheckOK, "fetch": CheckOK, "push": CheckOK, "lock": CheckOK})
-	if c := checkOf(t, d, "push"); !strings.Contains(c.Detail, "each of its 2 push URLs") {
-		t.Errorf("push = %+v", c)
-	}
-	for _, u := range []string{r, other} {
-		if left := probeRefs(t, u); left != "" {
-			t.Errorf("probe left on %s: %s", u, left)
+// pushCheck still reads every block git prints, so a dry run that reached
+// several URLs and all accepted passes it (doctor refuses such a remote
+// before this, but the check does not rely on that).
+func TestPushCheckCountsEveryBlock(t *testing.T) {
+	s, _ := doctorSide(t)
+	s.git.before = func(c Cmd) (Output, error, bool) {
+		if isDryRun(c) {
+			last := c.Args[len(c.Args)-1]
+			return Output{Stdout: "To https://h/a.git\n*\t" + last + "\t[new reference]\nDone\nTo https://h/b.git\n*\t" + last + "\t[new reference]\nDone\n"}, nil, true
 		}
+		return Output{}, nil, false
+	}
+	c := s.lock.pushCheck(ctx, "refs/bops/doctor/x", strings.Repeat("a", 40))
+	if c.Status != CheckOK || !strings.Contains(c.Detail, "each of its 2 push URLs") {
+		t.Errorf("push = %+v", c)
 	}
 }
 
