@@ -223,8 +223,9 @@ func runSelf(ctx context.Context, self string, argv []string, in *string) (strin
 	ctx, cancel := context.WithTimeout(ctx, mcpCallLimit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, self, argv...)
-	proc.Stop(cmd, mcpStopGrace) // SIGTERM, so it stops its own git calls cleanly
-	proc.OwnGroup(cmd)           // and only that SIGTERM, not also a signal to serve-mcp's group
+	// SIGTERM to its own group, so it stops its own git calls cleanly and
+	// serve-mcp's group is not signalled as well.
+	proc.Stop(cmd, mcpStopGrace)
 	if in != nil {
 		cmd.Stdin = strings.NewReader(*in)
 	}
