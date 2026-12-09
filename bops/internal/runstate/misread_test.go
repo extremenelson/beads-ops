@@ -159,6 +159,38 @@ func TestMisreadKeyEdgeCases(t *testing.T) {
 	}
 }
 
+// A live prefix is not assumed to be a worktree of this clone, and moving it
+// is said to strand its own holds; the beads named are capped.
+func TestMisreadWarningAdviceAndCap(t *testing.T) {
+	root, stateHome := repo(t)
+	live := worktree(t, root, "live")
+	open(t, root, Read).Close()
+	var ids []string
+	for i := 0; i < maxWarnedHolds+3; i++ {
+		ids = append(ids, "bead-"+strings.Repeat("x", i+1))
+	}
+	seedKey(t, stateHome, live+runSep+"x", "", ids...)
+	seedKey(t, stateHome, live+runSep+"bad name", "", "bead-1")
+
+	got, err := MisreadKeysAt(root)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("MisreadKeysAt = %+v, %v", got, err)
+	}
+	for _, k := range got {
+		w := k.Warning()
+		if !strings.Contains(w, "git worktree list") || !strings.Contains(w, "worktree of this clone") || !strings.Contains(w, "strands") {
+			t.Errorf("a live prefix is checked, and moving it is said to strand holds: %s", w)
+		}
+		if len(k.Holds) > maxWarnedHolds {
+			if !strings.Contains(w, " and 3 more") || strings.Contains(w, ids[maxWarnedHolds]) {
+				t.Errorf("only the first %d holds are named, then the rest counted: %s", maxWarnedHolds, w)
+			}
+		} else if strings.Contains(w, " more") {
+			t.Errorf("a short list is not capped: %s", w)
+		}
+	}
+}
+
 // A worktree that still sits under the "#run=" root is told to move, and
 // bops doctor can report it there even though Open refuses the root.
 func TestMisreadKeyOfAnExistingRootNamesTheMove(t *testing.T) {

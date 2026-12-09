@@ -87,40 +87,42 @@ func MisreadKeysAt(start string) ([]MisreadKey, error) {
 func (k MisreadKey) Warning() string {
 	// Every value comes from state.json, so each is quoted (%q), which also
 	// keeps control characters and newlines out of the one line.
-	var b strings.Builder
-	ids := make([]string, len(k.Holds))
-	for i, id := range k.Holds {
+	shown := k.Holds
+	more := ""
+	if len(shown) > maxWarnedHolds {
+		more = fmt.Sprintf(" and %d more", len(shown)-maxWarnedHolds)
+		shown = shown[:maxWarnedHolds]
+	}
+	ids := make([]string, len(shown))
+	for i, id := range shown {
 		ids[i] = fmt.Sprintf("%q", id)
 	}
-	fmt.Fprintf(&b, "run state key %q holds %s", k.Key, strings.Join(ids, ", "))
 	read := fmt.Sprintf("run %q of %q", k.ReadName, k.ReadAs)
-	env := "BOPS_RUN=" + k.ReadName + " "
 	if k.ReadName == "" { // the tail is no run name: bops reads the prefix's own run
 		read = fmt.Sprintf("the own run of %q", k.ReadAs)
-		env = ""
 	}
-	fmt.Fprintf(&b, ": a worktree's own run, written by a bops before it refused a root containing %q, that bops now reads as %s", runSep, read)
+	const release = "bops release <id> --reason <reason>"
+	// One case decides what the holds read as and what fixes them.
+	var cause, fix string
 	switch {
 	case k.PrefixLive && k.ReadName == "":
 		// No run's key equals this one (BOPS_RUN cannot name its tail) and the
 		// prefix exists, so the holds are neither any run's own nor stranded.
-		b.WriteString(", which exists, so no run owns the holds and none lists them as stranded")
+		cause = ", which exists, so no run owns the holds and none lists them as stranded"
+		fix = fmt.Sprintf("no bops command can release them while %q exists. Check with git worktree list that it is a worktree of this clone, and finish or release that worktree's own holds first, since moving or removing it strands them too. Then move or remove that path so these holds list as stranded, and release each from any worktree of the clone with %s", k.ReadAs, release)
 	case k.PrefixLive:
-		fmt.Fprintf(&b, ", which exists, so a session there with BOPS_RUN=%s would adopt and heartbeat the holds as its own", k.ReadName)
+		cause = fmt.Sprintf(", which exists, so a session there with BOPS_RUN=%s would adopt and heartbeat the holds as its own", k.ReadName)
+		fix = fmt.Sprintf("check with git worktree list that %q is a worktree of this clone (a plain directory or another clone's has its own run state, where this release cannot reach the holds, and they stay stuck until that path is moved or removed, which strands the holds of any worktree there). If it is one, release each hold from it with BOPS_RUN=%s %s, which leaves its own holds in place", k.ReadAs, k.ReadName, release)
 	default:
-		b.WriteString(", which does not exist, so the holds list as stranded and any worktree may release them")
+		cause = ", which does not exist, so the holds list as stranded and any worktree may release them"
+		fix = "release each hold from any worktree of the clone with " + release
 	}
-	b.WriteString(". Fix, which this check does not do: ")
 	if k.RootExists {
-		fmt.Fprintf(&b, "move the worktree at %q to a path without %q (git worktree move), then ", k.Key, runSep)
+		fix = fmt.Sprintf("move the worktree at %q to a path without %q (git worktree move), then ", k.Key, runSep) + fix
 	}
-	switch {
-	case k.PrefixLive && k.ReadName == "":
-		fmt.Fprintf(&b, "no bops command can release them while %q exists: move or remove that path so they list as stranded, then release each hold from any worktree of the clone with bops release <id> --reason <reason>", k.ReadAs)
-	case k.PrefixLive:
-		fmt.Fprintf(&b, "release each hold from %q with %sbops release <id> --reason <reason>", k.ReadAs, env)
-	default:
-		b.WriteString("release each hold from any worktree of the clone with bops release <id> --reason <reason>")
-	}
-	return b.String()
+	return fmt.Sprintf("run state key %q holds %s%s: a worktree's own run, written by a bops before it refused a root containing %q, that bops now reads as %s%s. Fix, which this check does not do: %s", k.Key, strings.Join(ids, ", "), more, runSep, read, cause, fix)
 }
+
+// maxWarnedHolds caps the beads a warning names, so a key holding hundreds
+// does not print a line of kilobytes on every command.
+const maxWarnedHolds = 10

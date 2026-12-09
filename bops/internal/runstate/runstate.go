@@ -414,7 +414,7 @@ func Open(start string, mode Mode) (*Store, error) {
 	// stranded, so it is refused rather than escaped: no key format change
 	// (bops-1tym).
 	if strings.Contains(worktree, runSep) {
-		return nil, fmt.Errorf("worktree root %s contains %q, which bops uses to key named runs in its run state; move or rename the worktree to a path without it (holds an older bops took here are misread by the clone's other worktrees, as stranded or as another run's)", worktree, runSep)
+		return nil, fmt.Errorf("worktree root %s contains %q, which bops uses to key named runs in its run state; move or rename the worktree to a path without it (holds an older bops took here are misread by the clone's other worktrees, as stranded or as another run's); bops doctor lists them with the fix", worktree, runSep)
 	}
 	dir, err := stateDir(commonDir)
 	if err != nil {

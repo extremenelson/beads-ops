@@ -90,6 +90,64 @@ func TestDoctorHasNoMisreadKeyWarningElsewhere(t *testing.T) {
 	}
 }
 
+// A state file doctor cannot read is a warning that the keys were not
+// checked, not a failed check.
+func TestDoctorWarnsWhenTheRunStateIsUnreadable(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	code, got := runDoctor(t, func(clone string) {
+		s, err := runstate.Open(clone, runstate.Write)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+		files, _ := filepath.Glob(filepath.Join(state, "bops", "*", "state.json"))
+		if len(files) != 1 {
+			t.Fatalf("state files %v", files)
+		}
+		if err := os.WriteFile(files[0], []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if code != exitVerdict {
+		t.Fatalf("exit %d: %v", code, got)
+	}
+	found := false
+	for _, w := range got["warnings"].([]any) {
+		found = found || strings.Contains(w.(string), "not checked: ")
+	}
+	if !found {
+		t.Errorf("warnings = %v", got["warnings"])
+	}
+}
+
+// A command that opens run state twice reports a misread key once.
+func TestOpeningRunStateTwiceReportsAMisreadKeyOnce(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	clone := t.TempDir()
+	git(t, clone, "init", "-q")
+	git(t, clone, "config", "user.email", "t@example.invalid")
+	git(t, clone, "config", "user.name", "tester")
+	git(t, clone, "commit", "-q", "--allow-empty", "-m", "init")
+	seedMisreadKey(t, state, clone)
+
+	saved := pushWarnings
+	pushWarnings = nil
+	t.Cleanup(func() { pushWarnings = saved })
+	t.Chdir(clone)
+	for i := 0; i < 2; i++ {
+		_, store, err := newEnv(runstate.Read)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.Close()
+	}
+	if len(pushWarnings) != 1 {
+		t.Errorf("warnings = %v, want the one report", pushWarnings)
+	}
+}
+
 // A command's run state open in a sibling worktree adds the same report to
 // the command's warnings, and changes nothing.
 func TestOpeningRunStateReportsAMisreadKey(t *testing.T) {
