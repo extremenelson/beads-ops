@@ -1,6 +1,9 @@
 package intent
 
 import (
+	"context"
+	"fmt"
+	"github.com/extremenelson/beads-ops/bops/internal/ledger"
 	"testing"
 	"time"
 
@@ -220,6 +223,54 @@ func TestResumedClaimedAtStopsPastItsBudget(t *testing.T) {
 	}
 	if got := resumedClaimedAtWithin(comments, "R2", 1); !got.IsZero() {
 		t.Errorf("past the budget: %v, want zero", got)
+	}
+}
+
+// A bead with a long run of resume comments does not stall the walk: a chain
+// longer than resumeWalkBudget keeps the claim (zero), one within it is timed.
+func TestResumedClaimedAtIsBoundedByAConstantBudget(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	chain := func(n int) []bdComment {
+		comments := []bdComment{{Text: "bops:claimed run=R0 actor=a machine=box", CreatedAt: at}}
+		for i := 1; i <= n; i++ {
+			comments = append(comments, bdComment{
+				Text:      fmt.Sprintf("bops:claimed run=R%d actor=a machine=box resumed=R%d", i, i-1),
+				CreatedAt: at.Add(time.Duration(i) * time.Hour),
+			})
+		}
+		return comments
+	}
+	if got := resumedClaimedAt(chain(resumeWalkBudget), fmt.Sprintf("R%d", resumeWalkBudget)); !got.Equal(at) {
+		t.Errorf("chain at the budget: %v, want %v", got, at)
+	}
+	long := resumeWalkBudget + 1
+	for _, n := range []int{long, 2 * long, 10 * long} {
+		if got := resumedClaimedAt(chain(n), fmt.Sprintf("R%d", n)); !got.IsZero() {
+			t.Errorf("chain of %d past the budget: %v, want zero", n, got)
+		}
+	}
+}
+
+// A ledger-source claim walks once per run: label, so the labels are bounded
+// by the same budget: past it the time is unknown (zero), which keeps the claim.
+func TestClaimedAtBoundsTheRunLabels(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	var comments []bdComment
+	var labels []string
+	for i := 0; i <= resumeWalkBudget; i++ {
+		run := fmt.Sprintf("L%d", i)
+		labels = append(labels, "run:"+run)
+		comments = append(comments, bdComment{Text: "bops:claimed run=" + run + " actor=a machine=box", CreatedAt: at})
+	}
+	claim := func(n int) time.Time {
+		c := StaleClaim{ID: "x-1", Run: "L0", Source: "ledger", comments: comments, issue: &ledger.Issue{ID: "x-1", Labels: labels[:n]}}
+		return (&Env{}).claimedAt(context.Background(), c)()
+	}
+	if got := claim(resumeWalkBudget); !got.Equal(at) {
+		t.Errorf("labels at the budget: %v, want %v", got, at)
+	}
+	if got := claim(resumeWalkBudget + 1); !got.IsZero() {
+		t.Errorf("labels past the budget: %v, want zero", got)
 	}
 }
 
