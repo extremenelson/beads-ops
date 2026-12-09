@@ -385,6 +385,25 @@ func TestNextAvoidConflictsJittersTheFetchWait(t *testing.T) {
 	}
 }
 
+// A command cancelled during the contention wait makes no further fetch, and
+// the screen does not pass.
+func TestNextAvoidConflictsCancelledDuringTheFetchWaitFetchesNoMore(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	b := client(t, remote, "B", bd)
+	bd.ready = touchRows([]string{"x-2", "bops/"})
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	b.env.Sleep = func(time.Duration) { cancel() }
+	b.git.fetchLock = 2
+	out, err := intent.Next(ctx, b.env, intent.NextOpts{N: 10, AvoidConflicts: true})
+	if b.git.fetchLock != 1 {
+		t.Errorf("fetchLock %d: want exactly one fetch before the cancelled wait", b.git.fetchLock)
+	}
+	if err == nil && (out == nil || !out.ScreenDown || len(workable(out)) != 0) {
+		t.Fatalf("a cancelled wait passed the screen: %+v, %v", out, err)
+	}
+}
+
 // With less of the command's time left than two waits at their longest, a
 // contended fetch is not retried.
 func TestNextAvoidConflictsContendedFetchWithoutBudgetIsNotRetried(t *testing.T) {

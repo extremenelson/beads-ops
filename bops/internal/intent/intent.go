@@ -1195,6 +1195,24 @@ func (e *Env) sleepFor(d time.Duration) {
 	time.Sleep(d)
 }
 
+// sleepCtx waits d like sleepFor but ends early when ctx is done, and reports
+// whether ctx was still live afterwards. An injected Sleep runs to its end;
+// the answer is read from ctx once it returns.
+func (e *Env) sleepCtx(ctx context.Context, d time.Duration) bool {
+	if e.Sleep != nil {
+		e.Sleep(d)
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return ctx.Err() == nil
+	}
+}
+
 // holds is every hold of this clone, as the state file read last has them.
 func (e *Env) holds() []runstate.Hold {
 	if e.Store == nil {
@@ -1323,7 +1341,8 @@ func fetchContentionWait() time.Duration {
 // that met another git process's lock on this clone's ref store
 // (ref_contention) up to fetchContentionRetries times, so parallel runs
 // racing for beads do not fail the --avoid-conflicts screen closed on each
-// other. The waits go through Env.Sleep, so tests need not sleep.
+// other. The waits go through Env.Sleep, so tests need not sleep, and end
+// early, with no further fetch, when ctx is done.
 func (e *Env) fetchClaims(ctx context.Context) error {
 	err := e.Lock.Fetch(ctx)
 	for try := 0; try < fetchContentionRetries && lock.CodeOf(err) == lock.CodeContention && ctx.Err() == nil; try++ {
@@ -1332,7 +1351,9 @@ func (e *Env) fetchClaims(ctx context.Context) error {
 		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < time.Duration(fetchContentionRetries-try)*fetchContentionWaitMax {
 			return err
 		}
-		e.sleepFor(fetchContentionWait())
+		if !e.sleepCtx(ctx, fetchContentionWait()) {
+			return err // cancelled mid-wait: no further fetch, the screen fails closed
+		}
 		err = e.Lock.Fetch(ctx)
 	}
 	return err
