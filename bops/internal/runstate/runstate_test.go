@@ -890,6 +890,39 @@ func TestSetResumeHeldIsClearedWithItsDisplay(t *testing.T) {
 	}
 }
 
+// Marking a hold's release owed (a hold that landed) drops the resumed run:
+// no display with resumed= is ever written for a landed hold. A refresh over
+// the sha a release intent was recorded at may not be a landing (the release
+// can fail before it), so it keeps the resumed run (bops-k347).
+func TestReleaseOwedClearsResumed(t *testing.T) {
+	root, _ := repo(t)
+	s := open(t, root, Read)
+	if err := s.Confirm("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetResumeHeld("x-1", "run-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetReleaseIntent("x-1", "run-b", "op"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Intend("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-1"); e.Resumed != "run-a" || e.SHA != "bbb" {
+		t.Fatalf("a write over the release intent's sha dropped the resumed run: %+v", e)
+	}
+	if err := s.SetReleaseOwed("x-1", "run-b", "op"); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry("x-1"); e.Resumed != "" || !e.Given() {
+		t.Fatalf("an owed release kept the resumed run: %+v", e)
+	}
+}
+
 // Every id the claim contract accepts names a lock file, the longest too.
 func TestLockBeadTakesTheLongestValidID(t *testing.T) {
 	root, _ := repo(t)

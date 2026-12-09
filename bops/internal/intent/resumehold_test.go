@@ -2,6 +2,7 @@ package intent_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"slices"
@@ -98,6 +99,33 @@ func TestResumeHoldReleasedDoneLeavesResumeHoldsAndIsDroppedOnceFinished(t *test
 	}
 	if holds, warned := resumeHoldsOf(t, c); len(holds) != 0 || warned {
 		t.Errorf("resume_holds after sync = %+v, warned %t", holds, warned)
+	}
+}
+
+// A resume_holds row names the worktree that holds the bead, which its next
+// step says to run from (bops-k347).
+func TestResumeHoldRowCarriesTheHoldingWorktree(t *testing.T) {
+	_, b, _, _ := resumeHeld(t)
+	holds, _ := resumeHoldsOf(t, b)
+	if len(holds) != 1 || holds[0].Worktree == "" || holds[0].Worktree != b.store.Worktree() {
+		t.Fatalf("resume_holds = %+v; want worktree %q", holds, b.store.Worktree())
+	}
+	raw, err := json.Marshal(holds[0])
+	if err != nil || !strings.Contains(string(raw), `"worktree":`) {
+		t.Errorf("row JSON = %s, %v; want a worktree member", raw, err)
+	}
+}
+
+// A done release lands the hold: its Resumed run is dropped with it, as no
+// display with resumed= is ever written for a landed hold (bops-k347).
+func TestResumeHoldLandedClearsResumed(t *testing.T) {
+	_, b, _, _ := resumeHeld(t)
+	if _, err := intent.Release(bg, b.env, "x-1", "done"); err != nil {
+		t.Fatal(err)
+	}
+	e, ok := b.store.Entry("x-1")
+	if !ok || !e.Given() || e.Resumed != "" {
+		t.Errorf("hold after the done release = %+v, %t; want it given with no resumed run", e, ok)
 	}
 }
 
