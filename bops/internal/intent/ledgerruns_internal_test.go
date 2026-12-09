@@ -96,8 +96,13 @@ func TestAnyRunMineSkipsNoRun(t *testing.T) {
 		t.Error("A not read as a run, or not as this clone's")
 	}
 	comments := []bdComment{{Text: "bops:claimed run=- actor=a machine=box"}}
-	if m, at := claimedBy(comments, "-"); m != "" || !at.IsZero() {
-		t.Errorf("claimedBy(-) = %q, %v: a run=- comment gave no run a machine", m, at)
+	if m, at, found := claimedBy(comments, "-"); m != "" || !at.IsZero() || found {
+		t.Errorf("claimedBy(-) = %q, %v, %v: a run=- comment gave no run a machine", m, at, found)
+	}
+	// A claimed_at= before year 1 floors to the zero time, yet the comment was found.
+	odd := []bdComment{{Text: "bops:claimed run=RAW actor=a machine=box claimed_at=0000-06-01T00:00:00Z"}}
+	if m, at, found := claimedBy(odd, "RAW"); m != "box" || !at.IsZero() || !found {
+		t.Errorf("claimedBy(RAW, year 0) = %q, %v, %v: want box, the zero time, found", m, at, found)
 	}
 }
 
