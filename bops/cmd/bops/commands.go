@@ -385,6 +385,11 @@ func newEnv(mode runstate.Mode) (*intent.Env, *runstate.Store, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("run state: %w", err)
 	}
+	for _, k := range store.MisreadKeys() { // an older bops's key under a "#run=" root: reported, never changed (bops-08bl)
+		if w := k.Warning(); !slices.Contains(pushWarnings, w) { // a command that opens run state twice reports once
+			addPushWarning(w)
+		}
+	}
 	cfg, err := configAt(store.Worktree()) // flags override it per command
 	if err != nil {
 		store.Close()
@@ -841,6 +846,13 @@ func cmdDoctor(ctx context.Context, m *manifest.Manifest, args []string, asJSON 
 	}
 	if w := intent.PullFailureWarning(root); w != "" {
 		out.Warnings = append(out.Warnings, w) // a claim's failed pull; the claim holds, so not a failed check
+	}
+	if keys, err := runstate.MisreadKeysAt(root); err != nil {
+		out.Warnings = append(out.Warnings, "run state keys under a worktree root containing \"#run=\" not checked: "+lock.Scrub(err.Error()))
+	} else {
+		for _, k := range keys {
+			out.Warnings = append(out.Warnings, k.Warning()) // read-only: doctor reports the fix and changes nothing (bops-08bl)
+		}
 	}
 	switch {
 	case cfg.LockOff(): // a claim still pushes, and doctor touches no remote
