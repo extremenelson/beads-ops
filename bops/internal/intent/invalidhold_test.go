@@ -1,6 +1,7 @@
 package intent_test
 
 import (
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -183,5 +184,87 @@ func TestSyncSettlesAValidHoldBesideAnInvalidOne(t *testing.T) {
 	}
 	if slices.Contains(ids, "x-2") || !slices.Contains(ids, badID) {
 		t.Errorf("holds after sync = %q, want x-2 settled and dropped, the invalid hold kept", ids)
+	}
+}
+
+// claim --next does not count an invalid hold of its own run as a bead the run
+// holds: it claims the next bead, and warns once, naming the id in
+// lock.ShowID's form.
+func TestClaimNextSkipsAnInvalidHold(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	bd.ready = readyRows("x-1")
+	a := client(t, remote, "A", bd)
+	var pushed []string
+	a.env.PushWarn = func(w string) { pushed = append(pushed, w) }
+	if err := a.store.Confirm(badID, "0123456789abcdef0123456789abcdef01234567"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := intent.ClaimNext(bg, a.env)
+	if err != nil || out.Outcome != intent.OutcomeClaimed || out.ID != "x-1" {
+		t.Fatalf("claim --next: %+v, %v; want x-1 claimed", out, err)
+	}
+	if n := named(t, append(slices.Clone(out.Warnings), pushed...)); n != 1 {
+		t.Errorf("the id is named %d times in %q and %q, want once", n, out.Warnings, pushed)
+	}
+}
+
+// A valid hold still refuses claim --next, naming only the valid one; the
+// invalid hold is warned about once and never named in the reason.
+func TestClaimNextRefusalIgnoresAnInvalidHold(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	bd.add("x-2")
+	bd.ready = readyRows("x-2")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	if err := a.store.Confirm(badID, "0123456789abcdef0123456789abcdef01234567"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := intent.ClaimNext(bg, a.env)
+	if err != nil || out.Outcome != intent.OutcomeRefused || !strings.Contains(out.Reason, "x-1") {
+		t.Fatalf("claim --next: %+v, %v; want refused for x-1", out, err)
+	}
+	if named(t, []string{out.Reason}) != 0 || named(t, out.Warnings) != 1 {
+		t.Errorf("reason %q, warnings %q; want the id once, in the warnings only", out.Reason, out.Warnings)
+	}
+}
+
+// session-start leaves an invalid hold out of mine and lists it under
+// invalid_ids, with one warning naming the id in lock.ShowID's form.
+func TestSessionStartListsAnInvalidHold(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	if err := a.store.Confirm(badID, "0123456789abcdef0123456789abcdef01234567"); err != nil {
+		t.Fatal(err)
+	}
+	failed := false
+	for pass := 0; pass < 2; pass++ {
+		if pass == 1 { // the same, with a sync that fails before it reads the holds
+			failed = true
+			if err := os.Rename(remote, remote+".away"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		checkSessionStartInvalidHold(t, a, failed)
+	}
+}
+
+func checkSessionStartInvalidHold(t *testing.T, a *rig, failed bool) {
+	t.Helper()
+	out, err := intent.SessionStart(bg, a.env)
+	if (err != nil) != failed {
+		t.Fatalf("err = %v, want failure %v", err, failed)
+	}
+	if !slices.Equal(out.Mine, []string{"x-1"}) {
+		t.Errorf("mine = %q, want only x-1", out.Mine)
+	}
+	if len(out.InvalidIDs) != 1 || out.InvalidIDs[0].ID != lock.ShowID(badID) || out.InvalidIDsTotal != 1 {
+		t.Errorf("invalid_ids = %+v (total %d)", out.InvalidIDs, out.InvalidIDsTotal)
+	}
+	if n := named(t, out.Warnings); n != 1 {
+		t.Errorf("the id is named %d times in %q, want once", n, out.Warnings)
 	}
 }

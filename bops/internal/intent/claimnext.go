@@ -66,14 +66,21 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 	// run shared with an orchestrator must not be handed a bead another agent
 	// works: a run that already holds any bead is refused, naming them.
 	held := make([]string, 0, len(env.Run.Held))
+	badHolds := []string{} // a hold whose id fails lock.ValidateID is skipped, as sync skips it
 	for id, h := range env.Run.Held {
-		if !h.Given() { // released, waiting on its push or ref delete
+		switch {
+		case h.Given(): // released, waiting on its push or ref delete
+		case lock.ValidateID(id) != nil:
+			badHolds = append(badHolds, env.invalidHoldSkipped(id))
+			env.markInvalidHoldWarned(id) // a push this command makes does not warn again
+		default:
 			held = append(held, id)
 		}
 	}
+	slices.Sort(badHolds)
 	if len(held) > 0 {
 		slices.Sort(held)
-		return &ClaimOut{Run: env.Run.ID, Outcome: OutcomeRefused, Warnings: []string{},
+		return &ClaimOut{Run: env.Run.ID, Outcome: OutcomeRefused, Warnings: badHolds,
 			Reason: "this run already holds " + strings.Join(held, ", ") + ": work or release it, or claim by id"}, nil
 	}
 	n, err := Next(ctx, env, env.claimNextOpts(allCandidates))
@@ -98,7 +105,7 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 		env.BeadWait = nextBeadWait
 		defer func() { env.BeadWait = saved }()
 	}
-	warnings := append([]string{}, n.Warnings...)
+	warnings := append(slices.Clone(badHolds), n.Warnings...)
 	addWarnings := func(ws []string) {
 		for _, w := range ws {
 			if !slices.Contains(warnings, w) {

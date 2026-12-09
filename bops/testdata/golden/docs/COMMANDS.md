@@ -704,6 +704,13 @@ Output:
   "lost_claims_detail": "object[]? (one per lost_claims id: id, generation? of the claim ref now holding it; sync's detail without the ref's free-text actor and run; display only; omitted when nothing was lost)",
   "stranded_holds": "string[]",
   "pending_releases": "string[]",
+  "invalid_ids": [
+    {
+      "id": "string (invalid-id: and the id, unsafe bytes as \\xNN; past 128 bytes cut, then ...sha256- and 32 hex digits; never changes the exit status; this run's holds, the first 20 seen, one warning each)",
+      "seen": "string[] (hold: a hold in this clone's run state, skipped and left in state.json for a lead to remove)"
+    }
+  ],
+  "invalid_ids_total": "int (every invalid id, listed or not; past 20, one more warning says the list is cut)",
   "deferred": "string[]",
   "stale": "int",
   "ready_count": "int",

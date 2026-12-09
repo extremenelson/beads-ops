@@ -3,6 +3,7 @@ package intent
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,13 +29,17 @@ type SessionStartOut struct {
 	// PendingReleases are removed worktrees' holds already given back, whose
 	// ledger push or ref delete is unfinished, or whose ref is a done
 	// release's landing it never marked: run bops sync to finish them.
-	PendingReleases IDList   `json:"pending_releases"`
-	Deferred        IDList   `json:"deferred"`    // holds the sync left for the next one
-	Stale           int      `json:"stale"`       // idle claims and orphans, all machines; a parked claim is not counted (an old ref whose bead was not read is, with a warning)
-	ReadyCount      int      `json:"ready_count"` // workable candidates for this run
-	Synced          bool     `json:"synced"`
-	Prime           string   `json:"prime"`
-	Warnings        []string `json:"warnings"`
+	PendingReleases IDList `json:"pending_releases"`
+	// InvalidIDs is sync's: this run's holds whose id is not a valid bead id,
+	// skipped with a warning each and left in state.json for a lead to remove.
+	InvalidIDs      []InvalidID `json:"invalid_ids"`
+	InvalidIDsTotal int         `json:"invalid_ids_total"`
+	Deferred        IDList      `json:"deferred"`    // holds the sync left for the next one
+	Stale           int         `json:"stale"`       // idle claims and orphans, all machines; a parked claim is not counted (an old ref whose bead was not read is, with a warning)
+	ReadyCount      int         `json:"ready_count"` // workable candidates for this run
+	Synced          bool        `json:"synced"`
+	Prime           string      `json:"prime"`
+	Warnings        []string    `json:"warnings"`
 }
 
 // LostGeneration is one of session-start's lost_claims_detail.
@@ -78,7 +83,7 @@ func (e *Env) pullReserve() time.Duration {
 // step is a warning and the rest still runs, so a hook always gets a
 // document; a failed sync makes the result ok:false.
 func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
-	out := &SessionStartOut{Mine: []string{}, LostClaims: []string{}, StrandedHolds: []string{}, PendingReleases: []string{}, Deferred: []string{}, Warnings: []string{}}
+	out := &SessionStartOut{Mine: []string{}, LostClaims: []string{}, StrandedHolds: []string{}, PendingReleases: []string{}, InvalidIDs: []InvalidID{}, Deferred: []string{}, Warnings: []string{}}
 	warn := func(what string, err error) {
 		out.Warnings = append(out.Warnings, what+": "+firstLine(lock.Scrub(err.Error())))
 	}
@@ -94,6 +99,7 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 		}
 		if s != nil { // what it still settled, such as a pending ref delete on a stuck ledger
 			out.Deferred, out.StrandedHolds = s.Deferred, s.StrandedHolds
+			out.InvalidIDs, out.InvalidIDsTotal = s.InvalidIDs, s.InvalidIDsTotal
 			out.PendingReleases = append(out.PendingReleases, s.pendingReleases...)
 			for _, w := range s.Warnings {
 				if w != lock.OffWarning {
@@ -104,6 +110,7 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 	} else {
 		out.Synced = true
 		out.LostClaims, out.StrandedHolds, out.Deferred = s.LostClaims, s.StrandedHolds, s.Deferred
+		out.InvalidIDs, out.InvalidIDsTotal = s.InvalidIDs, s.InvalidIDsTotal
 		for _, l := range s.LostClaimsDetail {
 			g := LostGeneration{ID: l.ID}
 			if l.Holder != nil {
@@ -119,11 +126,29 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 		}
 	}
 
+	syncListed := out.InvalidIDsTotal
 	for id, h := range env.Run.Held {
-		if !h.Given() { // a release waiting on its push or ref delete is not a claim
+		// A release waiting on its push or ref delete is not a claim, and a
+		// hold whose id fails lock.ValidateID is not one to work: sync skipped
+		// it, warned and listed it under invalid_ids.
+		if lock.ValidateID(id) != nil {
+			// A sync that failed before it read the holds listed none: do it
+			// here, once. One that listed any is trusted, cap and all.
+			shown := lock.ShowID(id)
+			if syncListed == 0 && !slices.ContainsFunc(out.InvalidIDs, func(x InvalidID) bool { return x.ID == shown }) {
+				out.InvalidIDsTotal++
+				if len(out.InvalidIDs) < InvalidIDsMax {
+					out.InvalidIDs = append(out.InvalidIDs, InvalidID{ID: shown, Seen: []string{SeenHold}})
+				}
+				out.Warnings = append(out.Warnings, env.invalidHoldSkipped(id))
+			}
+			continue
+		}
+		if !h.Given() {
 			out.Mine = append(out.Mine, id)
 		}
 	}
+	sort.Slice(out.InvalidIDs, func(a, b int) bool { return out.InvalidIDs[a].ID < out.InvalidIDs[b].ID })
 	sort.Strings(out.Mine)
 
 	// A count: the old refs' beads are read in a few batched calls, under

@@ -687,12 +687,18 @@ func (e *Env) skipInvalidHolds(holds []cloneHold, warnings *[]string, invalid *i
 			}
 			e.warnTo(warnings, warn)
 		}
-		if e.invalidHoldWarned == nil {
-			e.invalidHoldWarned = map[string]bool{}
-		}
-		e.invalidHoldWarned[h.id] = true
+		e.markInvalidHoldWarned(h.id)
 	}
 	return valid
+}
+
+// markInvalidHoldWarned records that this command warned about the skipped
+// hold id, so a ledger push it makes does not warn again.
+func (e *Env) markInvalidHoldWarned(id string) {
+	if e.invalidHoldWarned == nil {
+		e.invalidHoldWarned = map[string]bool{}
+	}
+	e.invalidHoldWarned[id] = true
 }
 
 // shellPath is a path as advice to paste shows it: in double quotes when
