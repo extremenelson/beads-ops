@@ -936,7 +936,8 @@ What does a killed pull leave, and does the next `bd dolt pull` go through?
   finds a bd that has exited but is not yet reaped, so only the 165 ms
   case shows a SIGTERM not stopping a pull bd had started: the SIGKILL at
   167 ms died with 137 and left A's own commit. At 267 ms the nearest
-  SIGKILL that left A's own commit is run 2's at 283 ms, another run; at
+  later SIGKILL that left A's own commit is run 2's at 283 ms, another
+  run (run 1's at 261 ms is nearer but earlier); at
   418 ms the SIGKILL found the merge already committed. At 619 ms and
   later bd had exited before the signal. These pulls finished well inside
   the 5 s grace before the SIGKILL; a slow pull, the kind a deadline cuts
@@ -955,9 +956,13 @@ What does a killed pull leave, and does the next `bd dolt pull` go through?
   even where bd went on to merge and exit 0, so the store already holds
   the remote's changes. `doltPull` clears a recorded claim-path pull
   failure (`ledger_pull_failed` in `bops status`) only on a pull that
-  returns no error, so an earlier record stays until a later pull
-  succeeds, such as the `bops sync` the message names. Read in the code,
-  not measured. Telling this case apart (bd exited 0 after the SIGTERM)
+  returns no error, and then not always: `clearPullFailure`
+  (`bops/internal/intent/publish.go`) keeps the record when the bead is
+  still held and was closed or claimed by another run, or `bd show` of it
+  fails, or when the record is of a later pull. So an earlier record stays until
+  a later pull succeeds, such as the `bops sync` the message names, and
+  a pull with no error is necessary to clear it, not sufficient. Read in
+  the code, not measured. Telling this case apart (bd exited 0 after the SIGTERM)
   would be a code change with its own test; none was made.
 - **The store's lock files are not a sign of a stuck store.**
   `.beads/embeddeddolt.gate.lock`, `.dolt/noms/LOCK` and the git remote
@@ -976,8 +981,11 @@ What does a killed pull leave, and does the next `bd dolt pull` go through?
 
 `kill.tsv`, per case: A's push before the pull was rejected
 (non-fast-forward) in all 24. "Killed at" is the real time from just
-before bd started to just before the kill, read with the script's `now()`
-on each side, with the delay asked for in brackets; it ran 11 to 23 ms
+before bd started to just before the kill, read on each side with the
+script's `now()` (the wall clock; the script now reads the monotonic
+`mono()`, tried on one case only, KILL asked at 150 ms, killed at 168 ms,
+and the table below was not re-run), with the delay asked for in
+brackets; it ran 11 to 23 ms
 past the delay asked, time the old "Killed at" left out (the sleeping
 perl's start-up among it). "Found" is whether `kill` found bd's process,
 which it does for a bd that has exited but is not yet reaped too.
@@ -1011,7 +1019,9 @@ MEASURE_KILL_SIGS=KILL MEASURE_KILL_MS="0270 290 310 330 350
 
 The second run's list spans two lines and starts with `0270`, which runs
 as 270, to check the script reads every line and compares delays as
-numbers. The killed pull runs the real bd, not the script's shim, so the
+numbers. `kill.tsv` shows only the normalised 270, so that the input was
+`0270` is not checkable from the results, only from the command above.
+The killed pull runs the real bd, not the script's shim, so the
 signal reaches bd itself. Each case starts from its own copy of the seeded
 remote. The script refuses a list set empty, a signal or a delay named
 twice (`50 050` included) and a value that is not TERM, KILL or a whole
