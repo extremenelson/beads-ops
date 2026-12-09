@@ -99,7 +99,10 @@ type ResumeHold struct {
 	// whose ref the resume replaced.
 	Run     string `json:"run"`
 	Resumed string `json:"resumed"`
-	Next    string `json:"next"`
+	// Worktree is the root of the worktree that holds the bead, which Next
+	// says to run from.
+	Worktree string `json:"worktree"`
+	Next     string `json:"next"`
 }
 
 // resumeHolds are this clone's holds a claim --resume kept after
@@ -126,7 +129,7 @@ func (e *Env) resumeHolds(refs map[string]lock.Ref, fetched bool, warnings *[]st
 		if lock.ValidateID(h.ID) == nil {
 			steps = resumeHoldSteps(lock.ShowID(h.ID))
 		}
-		out = append(out, ResumeHold{ID: h.ID, Run: h.Run, Resumed: h.Entry.Resumed, Next: steps})
+		out = append(out, ResumeHold{ID: h.ID, Run: h.Run, Resumed: h.Entry.Resumed, Worktree: h.Worktree, Next: steps})
 		*warnings = append(*warnings, lock.ShowID(h.ID)+": held by run "+ShowRun(h.Run)+" after a claim --resume that failed on ledger_conflict; "+steps)
 	}
 	return out
