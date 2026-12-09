@@ -1402,6 +1402,22 @@ func Actor() string {
 	return "unknown"
 }
 
+// BDActor is the actor bd resolves now for a write that names none, which is
+// the assignee of `bd update --claim`: BEADS_ACTOR, then git user.name, then
+// $USER. Empty when none answers, so a caller does not compare against a
+// guess.
+func BDActor() string {
+	if a := os.Getenv("BEADS_ACTOR"); a != "" {
+		return a
+	}
+	if out, err := exec.Command("git", "config", "user.name").Output(); err == nil {
+		if s := strings.TrimSpace(string(out)); s != "" {
+			return s
+		}
+	}
+	return os.Getenv("USER")
+}
+
 func hostname() string {
 	if m := os.Getenv("BOPS_MACHINE"); m != "" {
 		return m
