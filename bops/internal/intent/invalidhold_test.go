@@ -252,6 +252,36 @@ func TestSessionStartListsAnInvalidHold(t *testing.T) {
 	}
 }
 
+// With a sync that failed before it read the holds, session-start lists the
+// invalid holds itself, and warns in the order of their ids, not of the map.
+func TestSessionStartFallbackWarnsInIDOrder(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	ids := []string{"bad one", "bad two", "bad three", "bad four", "bad five"}
+	for _, id := range ids {
+		if err := a.store.Confirm(id, "0123456789abcdef0123456789abcdef01234567"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Rename(remote, remote+".away"); err != nil {
+		t.Fatal(err)
+	}
+	for run := 0; run < 10; run++ {
+		out, err := intent.SessionStart(bg, a.env)
+		if err == nil {
+			t.Fatal("want a failed sync")
+		}
+		if len(out.InvalidIDs) != len(ids) || out.InvalidIDsTotal != len(ids) {
+			t.Fatalf("invalid_ids = %+v (total %d), want %d", out.InvalidIDs, out.InvalidIDsTotal, len(ids))
+		}
+		if !slices.IsSortedFunc(out.Warnings, strings.Compare) {
+			t.Fatalf("warnings are not in order: %q", out.Warnings)
+		}
+	}
+}
+
 func checkSessionStartInvalidHold(t *testing.T, a *rig, failed bool) {
 	t.Helper()
 	out, err := intent.SessionStart(bg, a.env)

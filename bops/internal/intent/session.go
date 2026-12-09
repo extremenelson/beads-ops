@@ -127,6 +127,7 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 	}
 
 	syncListed := out.InvalidIDsTotal
+	var fallbackWarnings []string // in the order of the ids, not of the map
 	for id, h := range env.Run.Held {
 		// A release waiting on its push or ref delete is not a claim, and a
 		// hold whose id fails lock.ValidateID is not one to work: sync skipped
@@ -140,7 +141,8 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 				if len(out.InvalidIDs) < InvalidIDsMax {
 					out.InvalidIDs = append(out.InvalidIDs, InvalidID{ID: shown, Seen: []string{SeenHold}})
 				}
-				out.Warnings = append(out.Warnings, env.invalidHoldSkipped(id))
+				fallbackWarnings = append(fallbackWarnings, env.invalidHoldSkipped(id))
+				env.markInvalidHoldWarned(id)
 			}
 			continue
 		}
@@ -148,6 +150,8 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 			out.Mine = append(out.Mine, id)
 		}
 	}
+	sort.Strings(fallbackWarnings) // each starts with its id as lock.ShowID shows it
+	out.Warnings = append(out.Warnings, fallbackWarnings...)
 	sort.Slice(out.InvalidIDs, func(a, b int) bool { return out.InvalidIDs[a].ID < out.InvalidIDs[b].ID })
 	sort.Strings(out.Mine)
 

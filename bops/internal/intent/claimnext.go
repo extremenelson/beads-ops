@@ -67,18 +67,28 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 	// works: a run that already holds any bead is refused, naming them.
 	held := make([]string, 0, len(env.Run.Held))
 	badHolds := []string{} // a hold whose id fails lock.ValidateID is skipped, as sync skips it
+	var badIDs []string
 	for id, h := range env.Run.Held {
 		switch {
 		case h.Given(): // released, waiting on its push or ref delete
 		case lock.ValidateID(id) != nil:
 			badHolds = append(badHolds, env.invalidHoldSkipped(id))
-			env.markInvalidHoldWarned(id) // a push this command makes does not warn again
+			badIDs = append(badIDs, id)
 		default:
 			held = append(held, id)
 		}
 	}
 	slices.Sort(badHolds)
+	// The warning is marked as given, so a push this command makes does not
+	// repeat it, only once it is in a result that is returned: a failed next
+	// returns no warnings, and the push, if any, then still warns.
+	markWarned := func() {
+		for _, id := range badIDs {
+			env.markInvalidHoldWarned(id)
+		}
+	}
 	if len(held) > 0 {
+		markWarned()
 		slices.Sort(held)
 		return &ClaimOut{Run: env.Run.ID, Outcome: OutcomeRefused, Warnings: badHolds,
 			Reason: "this run already holds " + strings.Join(held, ", ") + ": work or release it, or claim by id"}, nil
@@ -87,6 +97,7 @@ func ClaimNext(ctx context.Context, env *Env) (*ClaimOut, error) {
 	if err != nil {
 		return nil, err
 	}
+	markWarned()
 	seed := env.claimSeed()
 	seen := map[string]bool{}  // every workable bead next has listed
 	tried := map[string]bool{} // every candidate tried
