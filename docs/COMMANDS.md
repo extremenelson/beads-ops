@@ -390,7 +390,7 @@ Output:
   "ledger_conflict": "object? (this clone's last ledger pull stopped on a merge conflict needing a person, and no pull has succeeded since: at, command, ref, beads (this clone has, the remote does not), remote_only (the remote has, this clone does not), modified (both have, rows differ: changed on either side or both), beads_read, detail, next)",
   "ledger_pull_failed": "object? (this clone's last claim-path ledger pull failed, and no pull has succeeded since: at, command, run, bead, detail, next)",
   "ledger_publish": "object? (lock.mode ref, after a claim-ref fetch that worked: uncommitted, remotes [{name, ahead, behind, fetched, fetch_error?}], only Dolt remotes on the lock remote's repository; ahead is local commits, such as claim displays, the remote lacks; -1 is unknown (no tracking branch); fetched false: counts as of the last pull or fetch)",
-  "resume_holds": "object[]? (this clone's claim --resume holds kept after ledger_conflict (held), display owed: id, run, resumed, next)",
+  "resume_holds": "object[]? (this clone's claim --resume holds kept after ledger_conflict (held), display owed: id, run, resumed, worktree, next)",
   "warnings": "string[]",
   "invalid_ids": [
     {
