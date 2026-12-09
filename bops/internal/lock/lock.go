@@ -920,9 +920,10 @@ type stderrLine struct {
 func messages(stderr string) []stderrLine {
 	var out []stderrLine
 	inPath, inURL := false, false // inside a quoted path, or an unquoted URL, a newline split
+	brief := briefOn(stderr)
 	for _, raw := range stderrLines(dropTrace2(stderr)) {
 		if !inPath { // a line inside git's quoted path is the path's, whatever it holds
-			cut, ok := untraced(raw)
+			cut, ok := untraced(raw, brief)
 			if !ok {
 				continue
 			}
@@ -1310,12 +1311,30 @@ var queryToken = regexp.MustCompile(`(?i)([?&](?:access_token|refresh_token|id_t
 // ls-remote origin", "cmd_name ls-remote (ls-remote)", "def_param
 // scope:command core.x=<value>", "child_start[1] ...", "exit elapsed:0.008109
 // code:128" and the rest of that target's events but its error, which
-// trace2Echo reads, and its printf, which has no shape. A line of the perf
+// trace2Echo reads, and its printf, which has no shape (those shapes are
+// traceBrief's, dropped only where briefOn finds the form on). A line of the perf
 // target in its brief form (GIT_TRACE2_PERF_BRIEF), "d0 | main  | version |
-// ...", is dropped whole too.
+// ...", is dropped whole too, as is a bare GIT_TRACE or GIT_TRACE_PACKET line.
+// The brief normal form's shapes are also a server's words, so they are
+// dropped only where the stderr opens that form (briefOn); a perf line has
+// eight columns, and "def_param name=value" carries the config values git
+// was given, a token among them, so those two are dropped whatever the
+// stderr opens with.
 var (
 	traceCut  = regexp.MustCompile(`\d\d:\d\d:\d\d\.\d{6} +[\w./-]+\.c:\d+ |== Info: |(?:=> Send|<= Recv) (?:header|data|SSL data)[:,]|\{"event":"\w+","sid":"`)
-	traceBare = regexp.MustCompile(`^\s*(?:(?:trace|packet): |version \d+\.\d+\S*$|start \S*git\b|cmd_(?:path|ancestry|name|mode) |alias \S+ -> |def_param (?:scope:\S+ )?\S+=|worktree (?:/|[A-Za-z]:)|(?:child_(?:start|exit|ready)|exec(?:_result)?)\[\d+\]|(?:at)?exit elapsed:\d|signal elapsed:\d|d\d+ \| [^|]*\| \w+ +\|)`)
+	traceBare = regexp.MustCompile(`^\s*(?:(?:trace|packet): |def_param (?:scope:\S+ )?\S+=|d\d+ \| [^|]*\| \w+ +\|(?:[^|]*\|){4})`)
+	// traceBrief is the normal target's brief form, whose shapes a server can
+	// write too ("start git maintenance before pushing"), so a line counts
+	// only where briefOn finds the form on in the same stderr.
+	traceBrief = regexp.MustCompile(`^\s*(?:version \d+\.\d+\S*(?: \(.*\))?$|start \S*git\b|cmd_(?:path|ancestry|name|mode) |alias \S+ -> |worktree (?:/|[A-Za-z]:)|(?:child_(?:start|exit|ready)|exec(?:_result)?)\[\d+\]|(?:at)?exit elapsed:\d|signal elapsed:\d)`)
+	// briefOpen is how the normal target's brief form opens: its version
+	// event, then its start event.
+	// A vendor's version string can carry text after the number ("2.39.5
+	// (Apple Git-154)"), the pair can be joined to another stream's text
+	// (doctor reads stdout, a space, then stderr), and up to three lines can
+	// sit between the two: blanks, or the same event from another target
+	// (the perf form's, or the event form's JSON).
+	briefOpen = regexp.MustCompile(`(?m)(?:^|\s)version \d+\.\d+[^\r\n]*[\r\n]+(?:[^\r\n]*[\r\n]+){0,3}[ \t]*start \S*git\b`)
 )
 
 // trace2Error is GIT_TRACE2's error event, as its normal target writes it
@@ -1441,6 +1460,7 @@ func opensPath(piece string) bool {
 // number of times, since a server's lines can open with "error " over ssh.
 func trace2Echo(lines []string) []int {
 	n := len(lines)
+	brief := briefOn(strings.Join(lines, "\n"))
 	clean := gitPrinted
 	drop := make([]int, n)
 	text := make([]string, n)   // as git prints it, to compare
@@ -1514,7 +1534,7 @@ func trace2Echo(lines []string) []int {
 				next, cut, inPath = 0, cutFirst, false // another target's event: its continuation lines follow
 				continue
 			}
-			if _, kept := untraced(text[x]); text[x] == "" || !kept {
+			if _, kept := untraced(text[x], brief); text[x] == "" || !kept {
 				continue // blank, or tracing
 			}
 			if !cut {
@@ -1571,15 +1591,22 @@ func trace2Echo(lines []string) []int {
 	return drop
 }
 
-// untraced returns line without git's tracing (traceCut, traceBare), and
-// whether any of it is left to keep.
-func untraced(line string) (string, bool) {
+// briefOn reports whether stderr shows GIT_TRACE2's brief normal form is on:
+// the version event it opens with, then its start event.
+func briefOn(stderr string) bool {
+	return briefOpen.MatchString(stderr)
+}
+
+// untraced returns line without git's tracing (traceCut, traceBare, and
+// traceBrief where brief, from briefOn), and whether any of it is left to
+// keep.
+func untraced(line string, brief bool) (string, bool) {
 	if loc := traceCut.FindStringIndex(line); loc != nil {
 		if line = line[:loc[0]]; strings.TrimSpace(line) == "" {
 			return "", false
 		}
 	}
-	return line, !traceBare.MatchString(line)
+	return line, !traceBare.MatchString(line) && !(brief && traceBrief.MatchString(line))
 }
 
 // secretHeader is a header that carries a credential, with its value: the
@@ -1608,6 +1635,7 @@ var secretHeader = regexp.MustCompile(func() string {
 // tracing from the lines it reads (messages), but waitNamed reads the raw
 // text for a traced Retry-After, before Scrub drops it.
 func Scrub(s string) string {
+	brief := briefOn(s)
 	s = dropTrace2(s)
 	s = urlCredentials.ReplaceAllString(s, "://***@")
 	s = controlSeq.ReplaceAllStringFunc(s, func(seq string) string {
@@ -1616,7 +1644,7 @@ func Scrub(s string) string {
 	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
 	var kept []string
 	for _, line := range strings.Split(s, "\n") {
-		if line, ok := untraced(line); ok {
+		if line, ok := untraced(line, brief); ok {
 			kept = append(kept, line)
 		}
 	}
