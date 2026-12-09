@@ -294,7 +294,7 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 		}
 		c.IdleMinutes = minutes(lastEvent)
 
-		claimedMachine, claimedAt := claimedBy(cs, c.Run)
+		claimedMachine, claimedAt, claimFound := claimedBy(cs, c.Run)
 		if c.Machine == "" {
 			c.Machine = claimedMachine
 		}
@@ -305,7 +305,10 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 			ledgerClaim = w.bead
 		}
 		switch {
-		case !claimedAt.IsZero():
+		case claimFound && claimedAt.IsZero():
+			// a claim time that floored to the zero time (a claimed_at= before
+			// year 1) has no age: neither started_at's nor two thousand years
+		case claimFound:
 			c.AgeMinutes = minutes(claimedAt)
 		case ledgerClaim != nil && ledgerClaim.StartedAt != nil && (!w.hasRef || ledgerClaim.HasLabel("run:"+r.Run)):
 			c.AgeMinutes = minutes(*ledgerClaim.StartedAt)
@@ -364,10 +367,12 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 // claimedBy is the machine and time of run's newest bops:claimed comment
 // (the claim's, from a claimed_at= a late repair wrote, never before the
 // run began: flooredClaimTime);
-// none for no run (see noRun).
-func claimedBy(comments []bdComment, run string) (machine string, at time.Time) {
+// none for no run (see noRun). found says a claimed comment was read, apart
+// from at: a claimed_at= before year 1 floors at to the zero time, which is
+// no age, not a missing claim.
+func claimedBy(comments []bdComment, run string) (machine string, at time.Time, found bool) {
 	if noRun(run) {
-		return "", time.Time{}
+		return "", time.Time{}, false
 	}
 	prefix := "bops:claimed run=" + run + " "
 	var newest time.Time
@@ -378,6 +383,7 @@ func claimedBy(comments []bdComment, run string) (machine string, at time.Time) 
 		if !newest.IsZero() && c.CreatedAt.Before(newest) {
 			continue
 		}
+		found = true
 		newest, at, machine = c.CreatedAt, flooredClaimTime(c, claimFloor(run, time.Time{})), ""
 		for _, f := range strings.Fields(strings.SplitN(c.Text, "\n", 2)[0]) {
 			if v, ok := strings.CutPrefix(f, "machine="); ok {
@@ -385,7 +391,7 @@ func claimedBy(comments []bdComment, run string) (machine string, at time.Time) 
 			}
 		}
 	}
-	return machine, at
+	return machine, at, found
 }
 
 // lastNoteAt is when the newest bops note by run was written, or by any run
