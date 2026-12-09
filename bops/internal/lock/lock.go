@@ -1283,11 +1283,14 @@ func (l *Lock) PushURLs(ctx context.Context) ([]string, error) {
 // the owner (bops-azhj). One push goes to each URL in turn, so a claim would
 // be won on the first and lost, or never reach, a later one, and several URLs
 // are several arbiters for one claim. The error is lock_unsupported and names
-// every URL, without credentials. A remote whose URLs cannot be listed passes:
-// the push reports its own failure.
+// every URL, without credentials. A remote whose URLs cannot be listed fails
+// closed with git_failed, so an unlistable remote is never claimed against.
 func (l *Lock) CheckPushURLs(ctx context.Context) error {
 	urls, err := l.PushURLs(ctx)
-	if err != nil || len(urls) < 2 {
+	if err != nil {
+		return err
+	}
+	if len(urls) < 2 {
 		return nil
 	}
 	return &Error{Code: CodeLockUnsupported, Err: errors.New(severalPushURLs(l.remote(), urls))}

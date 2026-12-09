@@ -234,6 +234,26 @@ func TestDoctorRefusesSeveralURLsWithNoPushURL(t *testing.T) {
 	}
 }
 
+// A remote whose push URLs git cannot list fails closed: git_failed with
+// git's error, scrubbed, from CheckPushURLs and from doctor's push check.
+func TestCheckPushURLsFailsClosedWhenGitErrors(t *testing.T) {
+	s, _ := doctorSide(t)
+	s.git.before = func(c Cmd) (Output, error, bool) {
+		if len(c.Args) > 2 && c.Args[0] == "remote" && c.Args[1] == "get-url" && c.Args[2] == "--push" {
+			return Output{Stderr: "fatal: cannot list https://user:hunter2@example.com/o/r.git"}, errors.New("exit status 128"), true
+		}
+		return Output{}, nil, false
+	}
+	err := s.lock.CheckPushURLs(ctx)
+	if CodeOf(err) != CodeGit || strings.Contains(err.Error(), "hunter2") || !strings.Contains(err.Error(), "cannot list") {
+		t.Fatalf("err = %v, want git_failed with scrubbed git error", err)
+	}
+	d := s.lock.Doctor(ctx)
+	if c := checkOf(t, d, "push"); c.Status != CheckFail || c.Code != CodeGit || strings.Contains(c.Detail, "hunter2") {
+		t.Errorf("push = %+v", c)
+	}
+}
+
 // CheckPushURLs is the claim's refusal: one push URL passes, several fail
 // with lock_unsupported naming each, and the credentials in a URL stay out.
 func TestCheckPushURLs(t *testing.T) {
