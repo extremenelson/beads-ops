@@ -425,13 +425,31 @@ func TestBriefOnReadsTheOpening(t *testing.T) {
 		"version 2.56.1\nstart git ls-remote x\n":                              true,
 		"version 2.39.5 (Apple Git-154)\nstart /usr/bin/git ls-remote x\n":     true,
 		"version 2.56.1\r\n  \r\n\r\nstart git fetch\r\n":                      true,
-		"out text version 2.56.1\nstart git ls-remote x\n":                     true,
+		"out text\n version 2.56.1\nstart git ls-remote x\n":                   true,
+		"out text version 2.56.1\nstart git ls-remote x\n":                     false,
 		"remote: hi\nversion 2.56.1\nstart git x\n":                            true,
 		"version 2.56.1\nd0 | main | version | | | | | 2.56.1\nstart git x\n":  true,
 		"version 2.56.1\n{\"event\":\"version\",\"sid\":\"s\"}\nstart git x\n": true,
-		"version 2.56.1\ncmd_name x\n":                                         false,
-		"start git maintenance\nversion 2.1\n":                                 false,
-		"start git maintenance before pushing\n":                               false,
+		// A start line of any shape (a wrapper's, scalar's), a tab after it, a
+		// CRLF line end, and any number of lines before it.
+		"version 2.56.1\nstart /opt/bin/mygit push\n":                       true,
+		"version 2.56.1\nstart scalar clone\n":                              true,
+		"version 2.56.1\nstart\tgit push\n":                                 true,
+		"version 2.56.1\r\nstart git x\r\n":                                 true,
+		"version 2.39.5-rc1 (x)  \nstart git x\n":                           true,
+		"version 2.56.1\n":                                                  false,
+		"version 2.56.1\nstart C:\\Program Files\\Git\\bin\\git.exe push\n": true,
+		"version 2.56.1\nstart /usr/bin/Git push\n":                         true,
+		"version 2.56.1\nstart ssh -o x host\n":                             true,
+		"version 2.56.1\na\nb\nc\nd\ne\nf\ng\nh\nstart git x\n":             true,
+		"version 2.56.1\ncmd_name x\n":                                      false,
+		"start git maintenance\nversion 2.1\n":                              false,
+		// Prose that happens to open as the two events is not the form.
+		"remote: version 1.2 is required\nlots of text\nstart building\n": false,
+		"version 2.0 of the policy\nstart git maintenance\n":              false,
+		"git version 2.39.5 (Apple Git-154)\nstart over\n":                false,
+		"fatal: unable to access: version 2.0\nstart the service first\n": false,
+		"start git maintenance before pushing\n":                          false,
 	} {
 		if got := briefOn(in); got != want {
 			t.Errorf("briefOn(%q) = %v, want %v", in, got, want)
@@ -441,6 +459,17 @@ func TestBriefOnReadsTheOpening(t *testing.T) {
 	in := "version 2.39.5 (Apple Git-154)\nstart git push\ndef_param scope:command http.x.password=SECRET\nfatal: boom\n"
 	if got := Scrub(in); strings.Contains(got, "SECRET") || got != "fatal: boom\n" && got != "fatal: boom" {
 		t.Errorf("Scrub(%q) = %q", in, got)
+	}
+	// A version line with any suffix goes with the rest once the form is on.
+	for _, v := range []string{"version 2.39.5 [build x]", "version 2.39.5 (Apple Git-154)", "version 2.43.0.windows.1"} {
+		if got := Scrub(v + "\nstart git push\nfatal: boom"); got != "fatal: boom" {
+			t.Errorf("Scrub kept the version line %q: %q", v, got)
+		}
+	}
+	for _, l := range messages("version 2.39.5 (Apple Git-154)\nstart /opt/mygit push\nfatal: boom\n") {
+		if strings.Contains(l.text, "version") || strings.Contains(l.text, "start") {
+			t.Errorf("messages kept a brief line: %q", l.text)
+		}
 	}
 	// A def_param line holds config values, so it goes with no opening too.
 	if got := Scrub("def_param scope:command http.x.token=SECRET\nfatal: boom"); got != "fatal: boom" {

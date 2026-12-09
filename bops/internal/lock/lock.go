@@ -921,7 +921,7 @@ func messages(stderr string) []stderrLine {
 	var out []stderrLine
 	inPath, inURL := false, false // inside a quoted path, or an unquoted URL, a newline split
 	brief := briefOn(stderr)
-	for _, raw := range stderrLines(dropTrace2(stderr)) {
+	for _, raw := range stderrLines(dropTrace2(stderr, brief)) {
 		if !inPath { // a line inside git's quoted path is the path's, whatever it holds
 			cut, ok := untraced(raw, brief)
 			if !ok {
@@ -1326,15 +1326,26 @@ var (
 	// traceBrief is the normal target's brief form, whose shapes a server can
 	// write too ("start git maintenance before pushing"), so a line counts
 	// only where briefOn finds the form on in the same stderr.
-	traceBrief = regexp.MustCompile(`^\s*(?:version \d+\.\d+\S*(?: \(.*\))?$|start \S*git\b|cmd_(?:path|ancestry|name|mode) |alias \S+ -> |worktree (?:/|[A-Za-z]:)|(?:child_(?:start|exit|ready)|exec(?:_result)?)\[\d+\]|(?:at)?exit elapsed:\d|signal elapsed:\d)`)
+	traceBrief = regexp.MustCompile(`^\s*(?:` + briefVersion + `$|` + briefStart + `|cmd_(?:path|ancestry|name|mode) |alias \S+ -> |worktree (?:/|[A-Za-z]:)|(?:child_(?:start|exit|ready)|exec(?:_result)?)\[\d+\]|(?:at)?exit elapsed:\d|signal elapsed:\d)`)
 	// briefOpen is how the normal target's brief form opens: its version
-	// event, then its start event.
-	// A vendor's version string can carry text after the number ("2.39.5
-	// (Apple Git-154)"), the pair can be joined to another stream's text
-	// (doctor reads stdout, a space, then stderr), and up to three lines can
-	// sit between the two: blanks, or the same event from another target
-	// (the perf form's, or the event form's JSON).
-	briefOpen = regexp.MustCompile(`(?m)(?:^|\s)version \d+\.\d+[^\r\n]*[\r\n]+(?:[^\r\n]*[\r\n]+){0,3}[ \t]*start \S*git\b`)
+	// event, then its start event, which sits after any number of lines (the
+	// same event from other targets, the perf form's or the event form's
+	// JSON, or text another process wrote). The version event is a line of
+	// its own (doctor's stdout, a space, then stderr leaves it opening its
+	// line, unless stdout ends in no newline). A server's own text shaped as
+	// both events, apart or together, turns the form on for that stderr,
+	// which then drops its own lines in those shapes and no line of git's.
+	briefOpen = regexp.MustCompile(`(?m)^[ \t]*` + briefVersion + `[ \t]*[\r\n](?s:.*?[\r\n])?[ \t]*` + briefStart)
+)
+
+// briefVersion is the version event: git's number, then at most a vendor's
+// suffix, glued ("2.43.0.windows.1") or bracketed ("(Apple Git-154)"); a line
+// of prose that opens with a version number is not one, which is what keeps
+// the pair from forming by chance. briefStart is the start event, whatever
+// its argv0 (a wrapper's, "scalar", "C:\Program Files\Git\bin\git.exe").
+const (
+	briefVersion = `version \d+\.\d+(?:\.\d+)*[\w.+~-]*(?: [(\[][^\r\n]*)?`
+	briefStart   = `start[ \t]+\S`
 )
 
 // trace2Error is GIT_TRACE2's error event, as its normal target writes it
@@ -1377,9 +1388,9 @@ func gitCut(printed, full string) bool {
 // (trace2Echo), found in the lines as git wrote them, so messages and Scrub
 // drop the same text before either changes any. A progress line before an
 // event stays.
-func dropTrace2(stderr string) string {
+func dropTrace2(stderr string, brief bool) string {
 	lines := strings.Split(stderr, "\n") // a return before a newline is a message's text, which git prints as ?
-	drop := trace2Echo(lines)
+	drop := trace2Echo(lines, brief)
 	kept := lines[:0]
 	for i, line := range lines {
 		if drop[i] == 0 {
@@ -1458,9 +1469,8 @@ func opensPath(piece string) bool {
 // the message's own. It returns, for each line, -1 to keep it, keepPieces, or
 // the byte at which its tracing starts (0 for all of it). It reads each line a bounded
 // number of times, since a server's lines can open with "error " over ssh.
-func trace2Echo(lines []string) []int {
+func trace2Echo(lines []string, brief bool) []int {
 	n := len(lines)
-	brief := briefOn(strings.Join(lines, "\n"))
 	clean := gitPrinted
 	drop := make([]int, n)
 	text := make([]string, n)   // as git prints it, to compare
@@ -1636,7 +1646,7 @@ var secretHeader = regexp.MustCompile(func() string {
 // text for a traced Retry-After, before Scrub drops it.
 func Scrub(s string) string {
 	brief := briefOn(s)
-	s = dropTrace2(s)
+	s = dropTrace2(s, brief)
 	s = urlCredentials.ReplaceAllString(s, "://***@")
 	s = controlSeq.ReplaceAllStringFunc(s, func(seq string) string {
 		return strings.Repeat("@", strings.Count(seq, "@")) // a URL's @ the sequence held, for the second pass
