@@ -103,7 +103,7 @@ func (e *Env) clearsPending(h cloneHold) string {
 	if h.entry.Given() {
 		return fmt.Sprintf("bops sync from this checkout finishes the release of %s once that works", lock.ShowID(h.id))
 	}
-	return fmt.Sprintf("bops sync from this checkout shows the claim again once that works, or bops release %s --reason abandoned gives it back (as run %s, or from any worktree of this clone once that run's worktree is gone)", lock.ShowID(h.id), ShowRun(h.run))
+	return fmt.Sprintf("bops sync from this checkout shows the claim again once that works, or bops release %s --reason abandoned gives it back (as run %s, or from any worktree of this clone once that run's worktree is gone); if the bead cannot be read at all, bops release %s --reason abandoned --drop-hold drops this machine's hold without reading it, leaving the claim ref and the ledger display as they are", lock.ShowID(h.id), ShowRun(h.run), lock.ShowID(h.id))
 }
 
 // mootAction is what supersedeIfMoot writes for a hold: ref's holder's

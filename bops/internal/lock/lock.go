@@ -33,6 +33,9 @@ import (
 // DefaultRemote is the lock remote when Lock.Remote is empty (lock.remote).
 const DefaultRemote = "origin"
 
+// ClaimsRoot is the lock remote's namespace of claim refs, one per bead id.
+const ClaimsRoot = claimsRoot
+
 const (
 	claimsRoot = "refs/bops/claims/"
 	seenRoot   = "refs/bops/seen/"

@@ -31,7 +31,7 @@
    "claim" {:id? :optional :text nil :opts {:avoid-conflicts :bool, :force :bool, :next :bool, :resume :bool} :required #{}}
    "note" {:id? true :text :required :opts {:op-id :value} :required #{}}
    "renew" {:id? :many :text nil :opts {} :required #{}}
-   "release" {:id? true :text :optional :opts {:op-id :value, :reason :value} :required #{:reason}}
+   "release" {:id? true :text :optional :opts {:drop-hold :bool, :op-id :value, :reason :value} :required #{:reason}}
    "land" {:id? true :text nil :opts {:forge :value, :op-id :value, :ref :value, :sha :value, :verify :bool} :required #{:ref}}
    "sweep" {:id? false :text nil :opts {:dry-run :bool, :forge :value, :only :value} :required #{}}
    "stale" {:id? false :text nil :opts {:all-machines :bool, :older-than :value} :required #{}}
@@ -165,7 +165,7 @@
   ([cfg ids opts] (call cfg "renew" ids opts)))
 
 (defn release
-  "Give the claim back. Runs `bops release`; returns {:exit :doc :err}.\n   opts: :op-id (string?); :reason (one of done, blocked, scope, abandoned, human, required); :text (string, sent on stdin)."
+  "Give the claim back. Runs `bops release`; returns {:exit :doc :err}.\n   opts: :drop-hold (bool); :op-id (string?); :reason (one of done, blocked, scope, abandoned, human, required); :text (string, sent on stdin)."
   ([cfg id] (release cfg id {}))
   ([cfg id opts] (call cfg "release" id opts)))
 

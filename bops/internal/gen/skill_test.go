@@ -56,7 +56,7 @@ func TestCCSkillReferencesTheSkillCommands(t *testing.T) {
 	for _, want := range []string{
 		"| `bops claim [<id>] [--avoid-conflicts] [--next] [--resume]` | write |",
 		"| `bops note <id> [--op-id] [--file <path>]` | write |",
-		"| `bops release <id> [--op-id] --reason <reason> [--file <path>\\|-]` | write |",
+		"| `bops release <id> [--drop-hold] [--op-id] --reason <reason> [--file <path>\\|-]` | write |",
 		"| `bops land <id> [--forge] [--op-id] --ref <ref> [--sha] [--verify]` | write |",
 		"**3** negative verdict on a write",
 	} {

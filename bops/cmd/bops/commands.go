@@ -685,10 +685,14 @@ func cmdRelease(ctx context.Context, m *manifest.Manifest, args []string, asJSON
 	reason := fs.String("reason", "", strings.Join(intent.ReleaseReasons, "|"))
 	file := fs.String("file", "", "optional text for the release comment from this file; - reads stdin")
 	opID := fs.String("op-id", "", opIDUsage)
+	dropHold := fs.Bool("drop-hold", false, "drop this machine's hold without reading the bead (reason abandoned only; leaves the claim ref and the ledger display)")
 	fs.Bool("json", false, "")
 	if err := parseAnyOrder(fs, args); err != nil || fs.NArg() != 1 || *reason == "" {
-		fmt.Fprintln(stderr, "usage: bops release <id> --reason "+strings.Join(intent.ReleaseReasons, "|")+" [--file <path> | --file -] [--op-id <id>]")
+		fmt.Fprintln(stderr, "usage: bops release <id> --reason "+strings.Join(intent.ReleaseReasons, "|")+" [--file <path> | --file -] [--op-id <id>] [--drop-hold]")
 		return exitUsage
+	}
+	if *dropHold && (*file != "" || *opID != "") {
+		return emit(m, "release", asJSON, nil, fmt.Errorf("%w: --drop-hold takes no --file or --op-id", intent.ErrPrecondition), stdout, stderr)
 	}
 	text, err := releaseText(*file, stdinUntilSignal())
 	if err != nil {
@@ -706,6 +710,13 @@ func cmdRelease(ctx context.Context, m *manifest.Manifest, args []string, asJSON
 		return emit(m, "release", asJSON, nil, err, stdout, stderr)
 	}
 	defer store.Close()
+	if *dropHold {
+		if *opID != "" {
+			return emit(m, "release", asJSON, nil, fmt.Errorf("%w: --drop-hold takes no --op-id", intent.ErrPrecondition), stdout, stderr)
+		}
+		out, err := intent.ReleaseDropHold(ctx, env, fs.Arg(0), *reason, text)
+		return emit(m, "release", asJSON, out, err, stdout, stderr)
+	}
 	out, err := intent.ReleaseOp(ctx, env, fs.Arg(0), *reason, text, *opID)
 	return emit(m, "release", asJSON, out, err, stdout, stderr)
 }
