@@ -160,7 +160,7 @@
   ([cfg id text opts] (call cfg "note" id (assoc opts :text text))))
 
 (defn renew
-  "Heartbeat my claims, no comment. Runs `bops renew`; returns {:exit :doc :err}. ids is a non-empty collection of bead ids, passed as one command line."
+  "Heartbeat my claims, no comment. Runs `bops renew`; returns {:exit :doc :err}. ids is one bead id (a string, the contract-1 form) or a non-empty collection of bead ids, passed as one command line."
   ([cfg ids] (renew cfg ids {}))
   ([cfg ids opts] (call cfg "renew" ids opts)))
 

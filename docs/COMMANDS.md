@@ -150,7 +150,8 @@ Heartbeat my claims, no comment
 
 | Arg | Type | Default | Doc |
 |---|---|---|---|
-| `<ids>` (positional) | string[] |  | The beads to renew, one or more, each with its own outcome; on the command line, positional and space-separated. Run as the run that claimed (the same checkout and BOPS_RUN). On any non-zero exit, read beads[].outcome: a run with a bead not refreshed exits 1 even when another is lost. |
+| `<id>` (positional) | string? |  | One bead to renew, the contract-1 form, kept for MCP and Clojure callers that send it. Give exactly one of id and ids, never both and never neither (a usage error for the MCP tool and the Clojure fn); the command line takes the ids as positional words either way. |
+| `<ids>` (positional) | string[]? |  | The beads to renew, one or more, each with its own outcome; on the command line, positional and space-separated. Exactly one of id and ids. Run as the run that claimed (the same checkout and BOPS_RUN). On any non-zero exit, read beads[].outcome: a run with a bead not refreshed exits 1 even when another is lost. |
 
 Preconditions: the claim lock is on (lock.mode is not none); this run holds the bead and its ref still matches (an invalid id is refused, code bad_id); the refs of all the beads are read in one ls-remote before the first push, and a bead whose ref is not as this run left it is read again; an id listed twice is renewed once; the hold has a claim ref: one taken before the claim lock is refused, code legacy_hold; the ledger does not show the bead closed (refused, next says what to do; one read for every bead, and a failed read is a warning); no other bops process on this machine is working on the bead (waits up to 10 seconds, then ref_contention).
 

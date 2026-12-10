@@ -120,6 +120,17 @@ func mcpArgv(c *manifest.Command, args map[string]any) ([]string, *string, error
 		}
 		args["dry-run"] = true // explicit, whatever the CLI's default
 	}
+	// A command that takes both id and ids (renew) takes exactly one of them: id
+	// is the contract-1 form, kept so an existing caller still works.
+	if _, ok := c.Args["ids"]; ok && c.Args["id"].Type != "" {
+		hasID, hasIDs := args["id"] != nil, args["ids"] != nil
+		switch {
+		case hasID && hasIDs:
+			return nil, nil, fmt.Errorf("bops %s takes either id or ids, not both", c.Name)
+		case !hasID && !hasIDs:
+			return nil, nil, fmt.Errorf("bops %s needs id or ids", c.Name)
+		}
+	}
 	argv := []string{c.Name}
 	var in *string
 	var file bool

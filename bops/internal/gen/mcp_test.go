@@ -102,7 +102,7 @@ func TestMCPRequired(t *testing.T) {
 		req[tool.Name] = tool.InputSchema["required"].([]string)
 	}
 	for name, want := range map[string][]string{
-		"note": {"id", "text"}, "release": {"id", "reason"}, "next": {}, "deps": {"id"}, "renew": {"ids"},
+		"note": {"id", "text"}, "release": {"id", "reason"}, "next": {}, "deps": {"id"}, "renew": {},
 	} {
 		if !slices.Equal(req[name], want) {
 			t.Errorf("%s required = %v, want %v", name, req[name], want)
@@ -111,7 +111,8 @@ func TestMCPRequired(t *testing.T) {
 }
 
 // renew takes its beads as one array of ids, at least one, so a caller renews
-// several in one call (bops-d07).
+// several in one call, and still takes the contract-1 single id; neither is
+// required by the schema, because exactly one of them is (bops-d07).
 func TestMCPRenewTakesAListOfIDs(t *testing.T) {
 	m, _ := manifest.Parse(bops.ManifestJSON)
 	for _, tool := range gen.MCPTools(m, true) {
@@ -119,8 +120,11 @@ func TestMCPRenewTakesAListOfIDs(t *testing.T) {
 			continue
 		}
 		props := tool.InputSchema["properties"].(map[string]any)
-		if _, ok := props["id"]; ok {
-			t.Error("renew still takes id")
+		if id, _ := props["id"].(map[string]any); id["type"] != "string" {
+			t.Errorf("renew's id = %v, want the contract-1 string", id)
+		}
+		if req := tool.InputSchema["required"].([]string); len(req) != 0 {
+			t.Errorf("required = %v, want none: exactly one of id and ids is", req)
 		}
 		ids, _ := props["ids"].(map[string]any)
 		if ids["type"] != "array" || ids["minItems"] != 1 || ids["items"].(map[string]any)["type"] != "string" {

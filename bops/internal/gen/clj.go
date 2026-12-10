@@ -169,11 +169,11 @@ func cljFn(c manifest.Command) string {
 		doc = "bops " + c.Name
 	}
 	doc += ". Runs `bops " + c.Name + "`; returns {:exit :doc :err}."
-	if idOptional {
+	if idOptional && !many {
 		doc += " id may be nil."
 	}
 	if many {
-		doc += " ids is a non-empty collection of bead ids, passed as one command line."
+		doc += " ids is one bead id (a string, the contract-1 form) or a non-empty collection of bead ids, passed as one command line."
 	}
 	if len(optDoc) > 0 {
 		doc += "\n   opts: " + strings.Join(optDoc, "; ") + "."

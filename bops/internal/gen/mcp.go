@@ -53,7 +53,7 @@ func MCPTools(m *manifest.Manifest, enableWrites bool) []MCPTool {
 			}
 			props[an] = p
 			switch k := cljArgKind(an, a); {
-			case k == "id" && !strings.HasSuffix(a.Type, "?"), k == "ids", k == "text", k == "value" && cljRequired(a):
+			case k == "id" && !strings.HasSuffix(a.Type, "?"), k == "ids" && !strings.HasSuffix(a.Type, "?"), k == "text", k == "value" && cljRequired(a):
 				required = append(required, an)
 			}
 		}
