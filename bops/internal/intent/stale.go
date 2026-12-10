@@ -318,7 +318,7 @@ func Stale(ctx context.Context, env *Env, o StaleOpts) (*StaleOut, error) {
 					return nil, err
 				}
 			}
-			c.SameMachine = anyClaimedHere(comments, judged, env.Run.Machine)
+			c.SameMachine = claimedOnThisMachine(comments, judged, env.Run.Machine)
 		}
 		if c.SameMachine || o.AllMachines {
 			c.comments = comments

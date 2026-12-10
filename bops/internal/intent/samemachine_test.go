@@ -7,6 +7,7 @@ import (
 
 	"github.com/extremenelson/beads-ops/bops/internal/intent"
 	"github.com/extremenelson/beads-ops/bops/internal/lock"
+	"github.com/extremenelson/beads-ops/bops/internal/runstate"
 )
 
 // renamedHost sets a clone up as bops-z6k5 found it: run A, made while the
@@ -29,6 +30,41 @@ func renamedHost(t *testing.T) (a, n *rig) {
 		t.Fatalf("both runs recorded machine %q; want the rename between them", a.env.Run.Machine)
 	}
 	return a, n
+}
+
+// A claim ref written under the hostname, before the machine id, is still this
+// machine's after the hostname changes, to a second clone on the host: its
+// state has no run recorded under the old name, so only the host's own names
+// (bops-3y72) tell claim --resume the ref is local.
+func TestResumeFromAnotherCloneAfterAHostnameChangeIsRefused(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	old := runstate.OSHostname
+	t.Cleanup(func() { runstate.OSHostname = old })
+	runstate.OSHostname = func() (string, error) { return "Alexs-MacBook-Pro.local", nil }
+	t.Setenv("BOPS_MACHINE", "")
+	runstate.MachineID() // the host's names are recorded, as the first bops command does
+
+	t.Setenv("BOPS_MACHINE", "Alexs-MacBook-Pro.local") // a bops before the id wrote the hostname
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+
+	t.Setenv("BOPS_MACHINE", "")
+	runstate.OSHostname = func() (string, error) { return "Alexs-MacBook-Pro-3.local", nil }
+	b := client(t, remote, "B", bd) // another clone: its state knows nothing of run A
+	b.env.Run.Machine = runstate.MachineID()
+	b.env.Lock.Machine = b.env.Run.Machine
+	if b.env.Run.Machine == "Alexs-MacBook-Pro-3.local" || b.env.Run.Machine == "Alexs-MacBook-Pro.local" {
+		t.Fatalf("machine = %q; want the id", b.env.Run.Machine)
+	}
+
+	out, err := intent.ClaimResume(bg, b.env, "x-1")
+	if err != nil || out.Outcome != intent.OutcomeRefused || out.Holder == nil || out.Holder.Run != "A" {
+		t.Fatalf("resume = %+v, %v; want refused, held by A on this machine", out, err)
+	}
+	if ref, _ := a.env.Lock.Read(bg, "x-1"); ref == nil || ref.Run != "A" {
+		t.Errorf("ref moved: %+v", ref)
+	}
 }
 
 // A hostname change does not make a worktree of the same clone another

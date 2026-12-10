@@ -2,6 +2,7 @@ package intent
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -142,6 +143,26 @@ func (e *Env) ledgerRunRead(ctx context.Context, cur *ledger.Issue) string {
 func anyRunMine(runs []string, mine map[string]bool) bool {
 	for _, r := range runs {
 		if !noRun(r) && mine[r] { // no run is anyone's
+			return true
+		}
+	}
+	return false
+}
+
+// claimedOnThisMachine is anyClaimedHere for every name this machine has
+// (runstate.MachineNames: its id and its hostnames, so a comment written
+// before the machine id or before a hostname change still counts), and for
+// the run's recorded machine, which may be none of them (bops-3y72).
+func claimedOnThisMachine(comments []bdComment, runs []string, recorded string) bool {
+	if !hasRun(runs) {
+		return false
+	}
+	names := runstate.MachineNames()
+	if recorded != "" && !slices.Contains(names, recorded) {
+		names = append(names, recorded)
+	}
+	for _, n := range names {
+		if anyClaimedHere(comments, runs, n) {
 			return true
 		}
 	}

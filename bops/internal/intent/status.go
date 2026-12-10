@@ -9,6 +9,7 @@ import (
 
 	"github.com/extremenelson/beads-ops/bops/internal/ledger"
 	"github.com/extremenelson/beads-ops/bops/internal/lock"
+	"github.com/extremenelson/beads-ops/bops/internal/runstate"
 )
 
 // Claim states of `status`.
@@ -323,7 +324,7 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 			judged = i.LabelsWithPrefix("run:")
 		}
 		c.SameMachine = anyRunMine(judged, mine) || (machine != "" && c.Machine == machine) ||
-			anyClaimedHere(cs, judged, machine)
+			runstate.IsThisMachine(c.Machine) || claimedOnThisMachine(cs, judged, machine)
 
 		if o.Mine && !c.SameMachine {
 			continue
