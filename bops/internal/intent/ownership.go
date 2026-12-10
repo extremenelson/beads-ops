@@ -1776,7 +1776,23 @@ func (e *Env) dropEntry(id string, entry runstate.Entry) error {
 	if sha == "" {
 		sha = entry.SHA
 	}
+	if sha == "" { // a legacy hold: the journal's hold of id only, not every run's
+		return e.dropJournalHold(id)
+	}
 	return e.Lock.Journal.DropAt(id, sha)
+}
+
+// dropJournalHold forgets the hold of id the journal answers for
+// (Journal.Entry: the pinned run's while a command acts on a hold it found,
+// Pin), and no other run's hold of it. With no store, every run's, as Drop.
+func (e *Env) dropJournalHold(id string) error {
+	if e.Store != nil {
+		if run := e.Store.HolderRun(id); run != "" {
+			return e.Store.DropOf(run, id)
+		}
+		return nil
+	}
+	return e.Lock.Journal.Drop(id)
 }
 
 // dropHold forgets h's hold, of its own run only: another run of this clone
@@ -1786,6 +1802,18 @@ func (e *Env) dropHold(h cloneHold) error {
 		return e.Store.DropOf(h.run, h.id)
 	}
 	return e.Lock.Journal.Drop(h.id)
+}
+
+// pin makes every journal call on id act on run's hold of it (runstate's
+// Pin) until the returned function is called: a command acting on a hold it
+// found (cloneHoldFor, a sync's hold) settles and writes that hold, not
+// whichever run's hold of the bead the journal would find first
+// (bops-1005). The caller holds the bead's lock.
+func (e *Env) pin(run, id string) func() {
+	if e.Store == nil {
+		return func() {}
+	}
+	return e.Store.Pin(run, id)
 }
 
 // dropGivenBeside forgets, once h's owed done display is written over the
@@ -1929,6 +1957,9 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string) 
 		out.Outcome, out.Detail = OutcomeRefused, "this run does not hold "+id+"; claim --force is how a bead changes hands"
 		return out, nil
 	}
+	// From here every journal call on id acts on the hold found, a stranded
+	// worktree's included, never a live sibling's hold of the same bead.
+	defer env.pin(hold.run, id)()
 	sha := entry.SHA
 	publish := true
 	var cur *ledger.Issue // the land check's read, which the closed check reuses
@@ -1968,7 +1999,7 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string) 
 		if !entry.Legacy() {
 			var done bool
 			var err error
-			if sha, done, err = env.verifyHold(ctx, id, reason, text, entry, out); done || err != nil {
+			if sha, done, err = env.verifyHold(ctx, id, reason, text, hold, out); done || err != nil {
 				return out, err
 			}
 		}
@@ -2025,18 +2056,15 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string) 
 	}
 	out.Outcome = OutcomeReleased
 	if entry.Legacy() || reason == "done" || env.LockOff {
-		drop := func() error { return env.Lock.Journal.Drop(id) }
-		if env.LockOff {
-			drop = func() error { return env.dropHold(hold) } // that hold, not a live sibling's of the bead
-			if reason == "done" && !out.LedgerPending {
-				// Its done display is written over the claim the hold
-				// made: another run's given hold of the bead owes nothing.
-				if _, err := env.dropGivenBeside(hold); err != nil {
-					return out.fail(&lock.Error{Code: lock.CodeJournal, Err: err})
-				}
+		if env.LockOff && reason == "done" && !out.LedgerPending {
+			// Its done display is written over the claim the hold made:
+			// another run's given hold of the bead owes nothing.
+			if _, err := env.dropGivenBeside(hold); err != nil {
+				return out.fail(&lock.Error{Code: lock.CodeJournal, Err: err})
 			}
 		}
-		if err := drop(); err != nil {
+		// That hold, not a live sibling's of the bead.
+		if err := env.dropHold(hold); err != nil {
 			return out.fail(err)
 		}
 		env.event("release", id, "done", OutcomeReleased, sha, nil)
@@ -2161,7 +2189,7 @@ func (e *Env) refuseUndisplayed(out *ReleaseOut, cur *ledger.Issue, sha string) 
 // with no sha the hold is dropped.
 func (e *Env) dropOrDelete(ctx context.Context, out *ReleaseOut, sha string) error {
 	if sha == "" {
-		if err := e.Lock.Journal.Drop(out.ID); err != nil {
+		if err := e.dropJournalHold(out.ID); err != nil {
 			_, err = out.fail(err)
 			return err
 		}
@@ -2501,8 +2529,11 @@ func (e *Env) finishFoundLanding(ctx context.Context, id, reason, text string, r
 // landing at the hold's sha (a done release that stopped before marking it,
 // unseen by markLandingHold) is finished as that release, whatever this
 // one's reason, and never given back under this one (finishFoundLanding).
-// It returns the ref's sha.
-func (e *Env) verifyHold(ctx context.Context, id, reason, text string, entry runstate.Entry, out *ReleaseOut) (string, bool, error) {
+// It returns the ref's sha. hold is the hold the release found
+// (cloneHoldFor), which the caller has pinned: the settle, and every write
+// after it, are that hold's, never a live sibling's hold of the bead.
+func (e *Env) verifyHold(ctx context.Context, id, reason, text string, hold cloneHold, out *ReleaseOut) (string, bool, error) {
+	entry := hold.entry
 	ref, err := e.Lock.Read(ctx, id)
 	if err != nil {
 		_, err = out.fail(err)
@@ -2522,7 +2553,7 @@ func (e *Env) verifyHold(ctx context.Context, id, reason, text string, entry run
 		// this machine's ledger, which only this hold finds: superseded by
 		// the new holder's display before the hold goes, or with the ref
 		// gone finished.
-		if err := e.supersedeBeforeDrop(ctx, "release", id, e.holdRun(id), entry, ref); err != nil {
+		if err := e.supersedeBeforeDrop(ctx, "release", id, hold.run, entry, ref); err != nil {
 			_, err = out.fail(err)
 			return "", true, err
 		}
@@ -3071,6 +3102,9 @@ func (e *Env) syncHeld(ctx context.Context, name string, h cloneHold, refs map[s
 			return
 		}
 	}
+	// Settled and written as h's hold, not whichever run's hold of the bead
+	// the journal would find first (a live sibling's beside a stranded one).
+	defer e.pin(h.run, h.id)()
 	if e.syncHold(ctx, name, h, refs, push, out) {
 		// Under the lock, so a bead released meanwhile is not heartbeat.
 		_, _ = e.BD.Run(ctx, "heartbeat", h.id) // best effort; the ref decides ownership
@@ -3198,6 +3232,15 @@ func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold, op, text string
 func unmatchedWarning(id, run string) string {
 	w := fmt.Sprintf("the release --reason done of %s by run %s that lock.mode ref left owing its ledger display was not written: the bead's newest bops:claimed comment does not carry the claim id this clone's hold recorded (another clone's claim under the same run, or a claim bops made before claim ids), so its hold is dropped and the claim shown is left alone", lock.ShowID(id), ShowRun(run))
 	return w + "; if no one is working on it, `bops claim --force " + lock.ShowID(id) + "` takes it once it is stale" // reached only after e.show, which refuses an invalid id
+}
+
+// unrecordedDeleteWarning is the warning for run's hold of id marked
+// delete_pending with no record of a release of that hold asking for the
+// delete (Entry.DeleteOwn): a state file an older bops wrote, which marked
+// whichever run's hold of the bead it found, a live claim perhaps. The ref
+// is left and the flag cleared, so the hold is a claim again (bops-1005).
+func unrecordedDeleteWarning(id, run string) string {
+	return fmt.Sprintf("%s: run %s's hold was marked delete_pending by an older bops, with no record of a release of that hold, so it may be another claim's: its claim ref is left and the hold kept as a claim; if no one is working on it, release it with bops release %s --reason abandoned from that run's worktree, or from any worktree of this clone if that one was removed", lock.ShowID(id), ShowRun(run), lock.ShowID(id))
 }
 
 // owed is what owesDoneOff finds a given hold owes.
@@ -3383,10 +3426,33 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 		return false
 	}
 	if h.entry.DeletePending {
-		if _, err := e.Lock.Delete(ctx, h.id, h.entry.SHA); err != nil {
-			out.Warnings = append(out.Warnings, lock.ShowID(h.id)+": ref still not removed: "+lock.Scrub(err.Error()))
+		if e.Store != nil && !h.entry.DeleteOwn(h.run) {
+			// No release of this hold recorded the delete: an older bops
+			// marked it, perhaps on another run's fresh claim. Not deleted:
+			// the hold is a claim again, and a person releases a dead one.
+			if err := e.Store.ClearDeletePendingOf(h.run, h.id); err != nil {
+				out.Warnings = append(out.Warnings, lock.ShowID(h.id)+": "+lock.Scrub(err.Error()))
+				return false
+			}
+			out.Warnings = append(out.Warnings, unrecordedDeleteWarning(h.id, h.run))
+			e.event(name, h.id, "ref_delete", "unrecorded", h.entry.SHA, nil)
+			if h.entry, _ = e.Lock.Journal.Entry(h.id); h.entry.Given() {
+				return false // its release pending, which the next sync settles
+			}
+		} else {
+			res, err := e.Lock.Delete(ctx, h.id, h.entry.SHA)
+			if err != nil {
+				out.Warnings = append(out.Warnings, lock.ShowID(h.id)+": ref still not removed: "+lock.Scrub(err.Error()))
+			} else if res.Outcome == lock.Gone {
+				// The ref is gone: the hold goes too, though a write it had in
+				// flight kept Delete's DropAt from dropping it (that write
+				// cannot land on a ref no longer there to lease on).
+				if err := e.dropHold(h); err != nil {
+					out.Warnings = append(out.Warnings, lock.ShowID(h.id)+": "+lock.Scrub(err.Error()))
+				}
+			}
+			return false
 		}
-		return false
 	}
 	if h.stranded {
 		out.StrandedHolds = append(out.StrandedHolds, h.id)
