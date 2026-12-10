@@ -124,6 +124,18 @@ type Hit struct {
 	Arg     string // claim --force: the person-only argument (agents "none")
 }
 
+// FailClosed reports whether h is a refusal of a line the guard cannot read
+// with certainty (one of the *Rejected hits), not a match of a command. Such
+// a line may hide a person-only argument, so it is refused whatever
+// lock.mode is.
+func (h Hit) FailClosed() bool {
+	switch h {
+	case arrayRejected, dollarRejected, hereRejected, funsubRejected, delimRejected, openRejected, contRejected:
+		return true
+	}
+	return false
+}
+
 const ignoresLock = "ignores the bops claim lock (it claims on this replica only)"
 
 // No Use hands an agent a takeover (claim --force, a real reap or gc): each
