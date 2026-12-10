@@ -374,3 +374,30 @@ func TestBranchPatternOnlyFromTheRepoFile(t *testing.T) {
 		}
 	}
 }
+
+// This repo's committed .bops.json raises min_bops past v0.5.1, so a clone on
+// a bops that records a landing without op= (and leaves a landing ref gc keeps
+// for good on a reopened bead) is refused on writes (bops-aqum). A build with
+// no version, such as the maintainers' own `go install` of a checkout, is not
+// compared at all, so the floor does not refuse it.
+func TestRepoMinBopsIsPastTheLegacyLandingRelease(t *testing.T) {
+	xdg := t.TempDir()
+	c, err := config.Load(filepath.Join("..", "..", ".."), func(k string) string {
+		if k == "XDG_CONFIG_HOME" {
+			return xdg
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if below, known := config.BelowMin("v0.5.1", c.MinBops); !known || !below {
+		t.Errorf("min_bops %q: v0.5.1 below = %v, known = %v; want it refused", c.MinBops, below, known)
+	}
+	if below, known := config.BelowMin("v"+c.MinBops, c.MinBops); !known || below {
+		t.Errorf("min_bops %q refuses the release it names", c.MinBops)
+	}
+	if below, known := config.BelowMin("dev", c.MinBops); known || below {
+		t.Errorf("min_bops %q: a dev build is compared (below = %v, known = %v)", c.MinBops, below, known)
+	}
+}
