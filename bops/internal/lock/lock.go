@@ -872,10 +872,15 @@ var forgePassing = regexp.MustCompile(`rate limit|temporarily read-only|maintena
 //     you were looking for could not be found or you don't have permission
 //     to view it.", whatever the reason: no access, an IP restriction, or no
 //     such project (lib/gitlab/git_access.rb, checks/branch_check.rb).
+//     GitLab before 13.12 ends it "could not be found." with no permission
+//     clause, and gitlab-shell 9.0.0 to 10.2.x (lib/console_helper.rb,
+//     LINE_PREFACE; GitLab about 11.9 to 12.5) opens each of its ssh lines
+//     "> GitLab: ". Both are long out of support; the "> " counts only before
+//     "GitLab:", and the shorter ending only with its full stop.
 //   - gitolite: "FATAL: W any o/r u DENIED by fallthru" before git starts,
 //     and from its update hook "remote: FATAL: W refs/x o/r u DENIED by
 //     <rule>"; the access is R, W, +, C, D or M.
-var forgeDenial = regexp.MustCompile(`^(?:remote:\s*)?(?:(?:error|gitlab|fatal):\s*)?(?:permission to \S+ denied to |invalid username or token|you are not allowed to (?:force )?push code|the project you were looking for could not be found or you don't have permission|[rwcdm+]+ \S+ \S+ \S+ denied by )`)
+var forgeDenial = regexp.MustCompile(`^(?:remote:\s*)?(?:(?:error|gitlab|fatal):\s*|>\s*gitlab:\s*)?(?:permission to \S+ denied to |invalid username or token|you are not allowed to (?:force )?push code|the project you were looking for could not be found(?:\.|\s+or you don't have permission)|[rwcdm+]+ \S+ \S+ \S+ denied by )`)
 
 // sshDenial is ssh refusing the key, which it writes as its own line: "u@h:
 // Permission denied (publickey)." (older OpenSSH wrote no "u@h: "), listing
