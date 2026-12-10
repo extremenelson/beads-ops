@@ -137,6 +137,12 @@ type HoldStore interface {
 	// of a claim-path pull that failed (status and doctor report it).
 	LedgerPullFailure() (*runstate.LedgerPullFailure, error)
 	SetLedgerPullFailure(f *runstate.LedgerPullFailure) error
+	// SupersededDisplays, SetSupersededDisplay and ClearSupersededDisplay
+	// keep the claim displays a failed push left local over a moot release
+	// (bops-m2w1).
+	SupersededDisplays() ([]runstate.SupersededDisplay, error)
+	SetSupersededDisplay(d runstate.SupersededDisplay) error
+	ClearSupersededDisplay(bead string) error
 	// OnThisMachine reports whether a ref naming run and machine was
 	// written on this machine, by this clone's state (bops-z6k5).
 	OnThisMachine(run, machine string) bool
