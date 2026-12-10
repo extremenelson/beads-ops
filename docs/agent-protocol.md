@@ -5,7 +5,9 @@ development-collaboration repo, format `v:2` of its `reference-protocol-file.md`
 them; this file adds only what is ours. The day-to-day loop for this repo is the `bops`
 skill (`.claude/skills/bops/SKILL.md`) and [PROCESS.md](PROCESS.md).
 
-- **Gate:** from `bops/`: `test -z "$(gofmt -l .)"`, `go vet ./...`, `go test ./...`,
+- **Gate:** from `bops/`: `test -z "$(gofmt -l .)"`, `go vet ./...`, `go test -count=1 -timeout 40m ./...`
+  (the timeout CI gives the intent job; Go's default 10 minutes is shorter than
+  `bops/internal/intent` takes),
   `go run ./cmd/bops gen docs | diff - ../docs/COMMANDS.md` and
   `sh ../scripts/check-bindings.sh`. The two-replica suite (`BOPS_INTEGRATION=1`, a pinned
   `bd`) runs in CI. A docs-only change needs only the last two.

@@ -350,6 +350,7 @@ type Store struct {
 	locked   bool
 	readOnly bool   // opened ReadOnly: the state file is never written
 	token    string // proves the lock file on disk is this Store's
+	machine  string // the machine name this process writes for a run recorded under an older one ("" if none)
 	// pruneStuck is set whenever a busy LockBead could not take the prune
 	// gate shared: its wait ran out (a stopped prune), or the gate cannot be
 	// used at all (no gate on Windows, one that cannot be opened). While it
@@ -390,16 +391,12 @@ func locate(dir string) (commonDir, worktree string, err error) {
 }
 
 func stateDir(commonDir string) (string, error) {
-	base := os.Getenv("XDG_STATE_HOME")
-	if base == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		base = filepath.Join(home, ".local", "state")
+	base, err := stateBase()
+	if err != nil {
+		return "", err
 	}
 	h := sha256.Sum256([]byte(commonDir))
-	return filepath.Join(base, "bops", hex.EncodeToString(h[:8])), nil
+	return filepath.Join(base, hex.EncodeToString(h[:8])), nil
 }
 
 // Open loads the state for the clone containing start, creating a run for
@@ -450,6 +447,14 @@ func Open(start string, mode Mode) (*Store, error) {
 		s.run.Actor = a // the environment names who is acting now, not who created the run
 	} else if s.run.Actor == "" {
 		s.run.Actor = Actor() // a run recorded without one; other runs' are left as stored
+	}
+	// A run made before the machine id, or under an earlier name of this host,
+	// writes the id from now on: the name it was recorded under is still this
+	// machine's (IsThisMachine). This process's alone, as the actor is.
+	if m := s.run.Machine; m != "" && IsThisMachine(m) {
+		if id := MachineID(); id != m {
+			s.run.Machine, s.machine = id, id
+		}
 	}
 	if mode == Read {
 		s.Close()
@@ -518,7 +523,7 @@ func (s *Store) ensureRun() error {
 
 // newRun is a new run for this Store's key.
 func (s *Store) newRun() *Run {
-	return &Run{ID: NewID(), Name: s.name, Machine: hostname(), Actor: Actor(), StartedAt: time.Now().UTC()}
+	return &Run{ID: NewID(), Name: s.name, Machine: MachineID(), Actor: Actor(), StartedAt: time.Now().UTC()}
 }
 
 func (s *Store) read() error {
@@ -678,6 +683,9 @@ func (s *Store) refresh() error {
 		pool, caps, actor := s.run.Pool, s.run.Caps, s.run.Actor
 		*s.run = *fresh
 		s.run.Pool, s.run.Caps, s.run.Actor = pool, caps, actor
+		if s.machine != "" {
+			s.run.Machine = s.machine
+		}
 	}
 	s.st.Runs[s.key] = s.run
 	return nil
@@ -777,14 +785,19 @@ func (s *Store) HolderRun(id string) string {
 
 // OnThisMachine reports whether a claim ref naming run and machine was
 // written on this machine, as this clone's state shows it: run is one of
-// this clone's runs, or machine is the name a run of this clone was
-// recorded under. A run's machine is fixed when the run is created
-// (BOPS_MACHINE, else the hostname), so after a hostname change (macOS
-// adds -2, -3 after a name clash on the network) two runs of one clone can
-// carry different names; the state file is on this host whatever they say
-// (bops-z6k5). A run of another clone on this machine is told apart only by
-// its machine name.
+// this clone's runs, machine is the name a run of this clone was recorded
+// under, or machine is one of this machine's own names (IsThisMachine: its
+// id, or a hostname it has had). A run's machine was fixed when the run was
+// created, and before the machine id (bops-3y72) it was BOPS_MACHINE or the
+// hostname, so after a hostname change (macOS adds -2, -3 after a name clash
+// on the network) two runs of one clone can carry different names; the state
+// file is on this host whatever they say (bops-z6k5). A run of another clone
+// on this machine is told apart by its machine name, which the machine id
+// makes the same for every clone.
 func (s *Store) OnThisMachine(run, machine string) bool {
+	if IsThisMachine(machine) {
+		return true
+	}
 	runs := []*Run{s.run}
 	for _, r := range s.st.Runs {
 		runs = append(runs, r)
@@ -1465,17 +1478,6 @@ func BDActor() string {
 		}
 	}
 	return os.Getenv("USER")
-}
-
-func hostname() string {
-	if m := os.Getenv("BOPS_MACHINE"); m != "" {
-		return m
-	}
-	h, err := os.Hostname()
-	if err != nil {
-		return "unknown"
-	}
-	return h
 }
 
 // IsID reports whether s is an identifier as NewID writes it: 26 characters
