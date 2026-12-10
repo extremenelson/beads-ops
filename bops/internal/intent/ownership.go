@@ -1938,6 +1938,51 @@ func ReleaseOp(ctx context.Context, env *Env, id, reason, text, op string) (*Rel
 	return out, err
 }
 
+// ReleaseDropHold is release --drop-hold: the way out of a hold whose bead
+// cannot be read, which a release cannot give back (it reads the bead).
+// It forgets this run's hold of id in this clone (or a stranded worktree's,
+// as release finds it) and nothing else: it reads neither the bead nor its
+// claim ref, deletes no ref and writes no display. It takes reason abandoned
+// and no text, the rest of release needing the bead, and says in a warning
+// what it left undone: the claim ref on the lock remote and the ledger
+// display, which a later claim --force once the claim is stale, or reap,
+// settles.
+func ReleaseDropHold(ctx context.Context, env *Env, id, reason, text string) (*ReleaseOut, error) {
+	if reason != "abandoned" {
+		return nil, fmt.Errorf("%w: --drop-hold takes --reason abandoned only; any other release needs the bead", ErrPrecondition)
+	}
+	if text != "" {
+		return nil, fmt.Errorf("%w: --drop-hold writes no release comment, so it takes no --file", ErrPrecondition)
+	}
+	out, err := newRelease(env, id, reason, text, "") // no op id: nothing here is replayed
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := env.holdBead(ctx, "release", id, &out.Warnings)
+	if err != nil {
+		return out.fail(err)
+	}
+	defer unlock()
+	hold, ok := env.cloneHoldFor(id)
+	if !ok {
+		out.Outcome, out.Detail = OutcomeRefused, "this run does not hold "+id+"; nothing to drop"
+		return out, nil
+	}
+	if hold.entry.Given() {
+		// A release that owes its ref delete or done display: dropping the
+		// hold would lose what it owes, and bops sync finishes it.
+		out.Outcome, out.Detail = OutcomeRefused, "this run's release of "+id+" is already given and owes its ledger display or ref delete; bops sync finishes it, and --drop-hold would lose what it owes"
+		return out, nil
+	}
+	if err := env.dropHold(hold); err != nil {
+		return out.fail(err)
+	}
+	out.Outcome = OutcomeReleased
+	out.Warnings = append(out.Warnings, fmt.Sprintf("%s: this machine's hold of run %s (worktree %s) was dropped without reading the bead (--drop-hold); not done: its claim ref (%s%s), if one was pushed, is not deleted on the lock remote and its ledger display (assignee, run label, any half-written release) is not corrected, so the bead still shows as claimed until `bops claim --force %s` takes it once it is stale (a ref in state landing is refused by claim --force: reap or a lead settles it); claim it again only after that, since a plain claim of the same run finds its own ref, if any, and records no hold", lock.ShowID(id), ShowRun(hold.run), orDash(hold.worktree), lock.ClaimsRoot, lock.ShowID(id), lock.ShowID(id)))
+	env.event("release", id, "drop_hold", OutcomeReleased, hold.entry.SHA, nil)
+	return out, nil
+}
+
 // keepText saves text from stdin, which must outlive a release that did not
 // run, or whose ledger write did not (sync settles the claim but never the
 // comment).

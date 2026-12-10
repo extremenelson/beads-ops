@@ -84,7 +84,7 @@ Exit codes: **0** done, or a read's verdict; **1** could not run: remote or ledg
 | `bops claim [<id>] [--avoid-conflicts] [--next] [--resume]` | write | Take this bead for this run |
 | `bops note <id> [--op-id] [--file <path>]` | write | Record where I am, keep the claim |
 | `bops renew <id>...` | write | Heartbeat my claims, no comment |
-| `bops release <id> [--op-id] --reason <reason> [--file <path>\|-]` | write | Give the claim back |
+| `bops release <id> [--drop-hold] [--op-id] --reason <reason> [--file <path>\|-]` | write | Give the claim back |
 | `bops land <id> [--forge] [--op-id] --ref <ref> [--sha] [--verify]` | write | Record that work reached its destination |
 | `bops sweep [--forge] [--only]` | preview | Close landed beads whose refs are merged |
 | `bops stale [--all-machines] [--older-than]` | read | Claims nobody is working |

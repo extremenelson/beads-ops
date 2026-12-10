@@ -65,7 +65,7 @@ func TestCljSpecs(t *testing.T) {
 	for _, want := range []string{
 		`"claim" {:id? :optional :text nil :opts {:avoid-conflicts :bool, :force :bool, :next :bool, :resume :bool} :required #{}}`,
 		`"note" {:id? true :text :required :opts {:op-id :value} :required #{}}`,
-		`"release" {:id? true :text :optional :opts {:op-id :value, :reason :value} :required #{:reason}}`,
+		`"release" {:id? true :text :optional :opts {:drop-hold :bool, :op-id :value, :reason :value} :required #{:reason}}`,
 		`"land" {:id? true :text nil :opts {:forge :value, :op-id :value, :ref :value, :sha :value, :verify :bool} :required #{:ref}}`,
 		`"next" {:id? false :text nil :opts {:avoid-conflicts :bool, :caps :list, :include-unworkable :bool, :n :value, :pending :list, :pool :value} :required #{}}`,
 		"(:refer-clojure :exclude [next sync])",
