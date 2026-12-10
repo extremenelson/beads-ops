@@ -2,6 +2,7 @@ package lock
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -170,6 +171,32 @@ func TestTrace2EchoIsLinear(t *testing.T) {
 	if got := Scrub(b.String()); strings.Count(got, "error A\njunk\nerror B\njunk\n") != 50000 {
 		t.Errorf("Scrub dropped a server's line: %d of 50000 kept", strings.Count(got, "error A\njunk\nerror B\njunk\n"))
 	}
+	// Events whose first own line has a later one for the same message, which
+	// each is tried against too, and lines that match git's continuation to
+	// the end of a long run before one that does not.
+	b.Reset()
+	for range 50000 {
+		b.WriteString("error A\njunk\nerror B\njunk\n")
+	}
+	for range 3 {
+		b.WriteString("fatal: A\nend A\nfatal: B\nend B\n")
+	}
+	if got := Scrub(b.String()); strings.Count(got, "error A\njunk\nerror B\njunk\n") != 50000 {
+		t.Errorf("Scrub dropped a server's line: %d of 50000 kept", strings.Count(got, "error A\njunk\nerror B\njunk\n"))
+	}
+	b.Reset()
+	for range 100000 {
+		b.WriteString("error A\n")
+	}
+	b.WriteString("junk\nfatal: A\n")
+	for range 3 {
+		b.WriteString("junk\nfatal: A\n")
+	}
+	for range 100000 {
+		b.WriteString("error A\n")
+	}
+	b.WriteString("fatal: A\n")
+	Scrub(b.String())
 	// Short events before one long line of git's that each would trim again,
 	// and before a continuation line long in replacement runes.
 	b.Reset()
@@ -390,6 +417,112 @@ func TestTrace2EchoDropsATracedCopyThatDiffers(t *testing.T) {
 				t.Errorf("%s, %s: sshReasons read the traced copy's refusal", name, form)
 			}
 		}
+	}
+}
+
+// trace2Events are the error event's openings in the normal target's brief and
+// timed forms and the perf target's.
+var trace2Events = map[string]string{
+	"brief":  "error ",
+	"normal": "07:35:09.809558 usage.c:73                        error ",
+	"perf":   "07:35:09.809558 usage.c:73                   | d0 | main                     | error        |     |           |           |              | ",
+}
+
+// clip is v printed, with the middle of a long one cut out, so a failure over
+// a 4 KB line stays readable.
+func clip(v any) string {
+	s := fmt.Sprintf("%+v", v)
+	if str, ok := v.(string); ok {
+		s = fmt.Sprintf("%q", str)
+	}
+	if len(s) > 400 {
+		s = s[:150] + " ... " + s[len(s)-150:]
+	}
+	return s
+}
+
+// Git's warn_builtin traces a warning as an error event, "error redirecting
+// to <url>", before it prints "warning: redirecting to <url>", so the event and
+// every continuation line of a multi-line warning are a traced copy, dropped
+// as one of an error is. A warning is still not git's own line (gitsOwn): the
+// messages read of the untraced stderr are unchanged.
+func TestTrace2EchoDropsATracedWarning(t *testing.T) {
+	for name, msg := range map[string]string{
+		"one line":           "redirecting to https://h/o/r.git/",
+		"continuation lines": "redirecting to https://h/o/r.git/\n\n  the server asked\ntwice",
+	} {
+		untraced := gitPrints("warning: ", msg)
+		for form, event := range trace2Events {
+			stderr := event + msg + "\n" + untraced
+			if got, want := Scrub(stderr), Scrub(untraced); got != want {
+				t.Errorf("%s, %s: Scrub kept the traced copy:\n got %s\nwant %s", name, form, clip(got), clip(want))
+			}
+			if got, want := messages(stderr), messages(untraced); !slices.Equal(got, want) {
+				t.Errorf("%s, %s: messages read the traced copy:\n got %s\nwant %s", name, form, clip(got), clip(want))
+			}
+		}
+	}
+	// A warning for another message does not confirm the event.
+	for _, s := range []string{"error a\nwarning: b", "error a\nb\nwarning: a\nc"} {
+		if got := Scrub(s); got != s {
+			t.Errorf("Scrub(%q) = %q, want it kept", s, got)
+		}
+	}
+}
+
+// Git cuts its copy of a message at 4095 bytes wherever that falls, which
+// trace2Echo reads as the cut when git's lines come to that many bytes: inside
+// the leading whitespace of a continuation line or on a whitespace-only line,
+// where git's last line is blank once cleaned, and inside the rune that opens
+// a continuation line, which cleaned is nothing but replacement runes.
+func TestTrace2EchoDropsACopyCutAtOddPositions(t *testing.T) {
+	// The first line with git's prefix is 4093 bytes, then its newline, so the
+	// cut takes one byte of the next line.
+	head := "remote error: " + strings.Repeat("a", gitReportMax-2-len("fatal: remote error: "))
+	for name, msg := range map[string]string{
+		"cut in a continuation line's whitespace": head + "\n    indented\nlast",
+		"cut on a whitespace-only line":           head + "\n      \nlast",
+		"cut in the rune opening a line":          head + "\né and more\nlast",
+		"cut in the rune opening a last line":     head + "\né",
+	} {
+		untraced := gitPrints("fatal: ", msg)
+		for form, event := range trace2Events {
+			stderr := event + msg + "\n" + untraced
+			if got, want := Scrub(stderr), Scrub(untraced); got != want {
+				t.Errorf("%s, %s: Scrub kept the traced copy:\n got %s\nwant %s", name, form, clip(got), clip(want))
+			}
+			if got, want := messages(stderr), messages(untraced); !slices.Equal(got, want) {
+				t.Errorf("%s, %s: messages read the traced copy:\n got %s\nwant %s", name, form, clip(got), clip(want))
+			}
+		}
+	}
+}
+
+// A continuation line can repeat the first line as git prints it (an ERR
+// packet's text is a server's), so the first own line for the event is inside
+// the traced copy. The copy is dropped whole, not its event line alone.
+func TestTrace2EchoDropsACopyThatRepeatsItsFirstLine(t *testing.T) {
+	for name, msg := range map[string]string{
+		"repeated at once":     "remote error: x\nfatal: remote error: x\nzz",
+		"repeated after one":   "remote error: x\nzz\nfatal: remote error: x\nyy",
+		"repeated as error:":   "remote error: x\nerror: remote error: x\nzz",
+		"repeated, no tail":    "remote error: x\nfatal: remote error: x",
+		"repeated and a blank": "remote error: x\n\nfatal: remote error: x\n\nzz",
+	} {
+		untraced := gitPrints("fatal: ", msg)
+		for form, event := range trace2Events {
+			stderr := event + msg + "\n" + untraced
+			if got, want := Scrub(stderr), Scrub(untraced); got != want {
+				t.Errorf("%s, %s: Scrub kept the traced copy:\n got %s\nwant %s", name, form, clip(got), clip(want))
+			}
+			if got, want := messages(stderr), messages(untraced); !slices.Equal(got, want) {
+				t.Errorf("%s, %s: messages read the traced copy:\n got %s\nwant %s", name, form, clip(got), clip(want))
+			}
+		}
+	}
+	// Git's line twice with its event once is not a copy repeating its line.
+	if s := "error M\nfatal: M\nfatal: M"; Scrub(s) != "fatal: M\nfatal: M" {
+		t.Errorf("Scrub(%q) = %q", s, Scrub(s))
 	}
 }
 
