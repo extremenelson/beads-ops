@@ -526,6 +526,69 @@ func TestTrace2EchoDropsACopyThatRepeatsItsFirstLine(t *testing.T) {
 	}
 }
 
+// A continuation line of a message can have the shape of the error event for
+// that same message (an ERR packet's text is a server's), which is no other
+// target's event: the copy is dropped whole, as the untraced stderr's lines
+// read, also over 4 KB and when two targets each trace the message.
+func TestTrace2EchoDropsACopyWhoseLineLooksLikeItsEvent(t *testing.T) {
+	const refusal = "ERROR: This repository was archived so it is read-only."
+	long := strings.Repeat("a", 5000)
+	for name, msg := range map[string]string{
+		"event-shaped line":         "remote error: A\nerror remote error: A\nremote: " + refusal,
+		"event-shaped line, a tail": "remote error: A\nerror remote error: A\nremote: " + refusal + "\nzz",
+		"over 4 KB":                 "remote error: A\n" + long + "\nerror remote error: A\nremote: " + refusal,
+		// The cut falls inside the first continuation line: another target's
+		// event still starts a copy, which git's cut piece of that line matches.
+		"cut in the first continuation": "remote error: A\n" + long + "\rfatal: forged",
+		"over 4 KB, a blank":"remote error: A\n" + long + "\nerror remote error: A\n\nremote: " + refusal,
+	} {
+		untraced := gitPrints("fatal: ", msg)
+		for form, event := range trace2Events {
+			for target, stderr := range map[string]string{
+				"one target":  event + msg + "\n" + untraced,
+				"two targets": event + msg + "\n" + trace2Events["brief"] + msg + "\n" + untraced,
+			} {
+				if got, want := Scrub(stderr), Scrub(untraced); got != want {
+					t.Errorf("%s, %s, %s: Scrub kept the traced copy:\n got %s\nwant %s", name, form, target, clip(got), clip(want))
+				}
+				if got, want := messages(stderr), messages(untraced); !slices.Equal(got, want) {
+					t.Errorf("%s, %s, %s: messages read the traced copy:\n got %s\nwant %s", name, form, target, clip(got), clip(want))
+				}
+				if forgeRefused(stderr) != forgeRefused(untraced) {
+					t.Errorf("%s, %s, %s: forgeRefused reads the traced copy's refusal", name, form, target)
+				}
+			}
+		}
+	}
+}
+
+// Past git's cut, a quoted path of git's that a newline splits keeps every
+// line up to its closing quote, however many lines that is; opensPath reads
+// only a piece of git's own text that opens a path it leaves open.
+func TestTrace2EchoKeepsAPathSplitMoreThanOnce(t *testing.T) {
+	p := "remote error: " + strings.Repeat("a", 4095-len("fatal: remote error: "))
+	split := "error " + p + "ZZZ\nerror: could not delete reference refs/x: Unable to create '/a\nb\nc/packed-refs.lock': File exists.\nfatal: " + p + "\n"
+	var exists bool
+	for _, l := range messages(split) {
+		exists = exists || l.own && strings.Contains(l.text, "file exists")
+	}
+	if got := Scrub(split); !exists || !strings.Contains(got, "'/a\nb\nc/packed-refs.lock': File exists.") {
+		t.Errorf("the rest of a path split twice was dropped: messages has it %v, Scrub %q", exists, got)
+	}
+	for piece, want := range map[string]bool{
+		"error: could not delete reference refs/x: Unable to create '/a": true,
+		"x\rfatal: Unable to create '/a":                                 true,
+		"fatal: remote error: Unable to create '/a":                      false, // a server's text
+		"error: Unable to create '/a/b.lock': File exists.":              false, // the quote closes
+		"error: Unable to create '/a it's":                               false, // a later quote that cannot close it
+		"error: Unable to create /a":                                     false, // no quote
+	} {
+		if got := opensPath(piece); got != want {
+			t.Errorf("opensPath(%q) = %v, want %v", piece, got, want)
+		}
+	}
+}
+
 // Under GIT_TRACE2's brief and event forms the lines between a forge's ssh
 // refusal and git's line are trace2's, so the refusal is read as untraced.
 func TestSSHReasonsSkipsTrace2(t *testing.T) {

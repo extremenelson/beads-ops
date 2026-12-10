@@ -1757,9 +1757,21 @@ func opensPath(piece string) bool {
 // too, but for the pieces of one that open as git's own or as ssh's refusal
 // of the key (pastCutPieces), which stay (keepPieces), with the rest of a
 // quoted path such a piece opens (opensPath), whole: a server can write a
-// traced line and make git's copy that long. The cut can fall in a line's
+// traced line and make git's copy that long. Only the copy's continuation
+// lines keep those pieces: the event line is dropped from its event on, past
+// the cut or not. A continuation line shaped as the event is git's next line
+// while the copy matches, and past a cut another target's event only where
+// another copy starts after it (startsCopy). The cut can fall in a line's
 // leading whitespace or on a whitespace-only line (blankCut), or split the
 // rune that opens a line, both of which clean to nothing.
+//
+// An accepted limit: past git's cut, a piece of a real traced message that
+// opens as fatal: or error:, or as ssh's refusal, and the quoted path such a
+// piece opens, stay though git's copy never printed them, as they cannot be
+// told from git's own lines (a message over 4 KB with such lines past the cut
+// can therefore change localFailure against the untraced stderr, for example
+// ref_contention or git_auth for unreachable). Narrowing it needs a line only
+// git writes, which stderr does not carry.
 //
 // A documented limit: a server that forges an event for a message, then
 // makes git's printed copy come to exactly gitReportMax bytes (a long ERR
@@ -1775,7 +1787,6 @@ func opensPath(piece string) bool {
 // number of times, since a server's lines can open with "error " over ssh.
 func trace2Echo(lines []string, brief bool) []int {
 	n := len(lines)
-	clean := gitPrinted
 	drop := make([]int, n)
 	text := make([]string, n)   // as git prints it, to compare
 	cutKey := make([]string, n) // text with a split rune dropped (cutRune)
@@ -1788,13 +1799,13 @@ func trace2Echo(lines []string, brief bool) []int {
 	body := map[int]string{}    // a long line's message, after its prefix
 	for i, line := range lines {
 		drop[i], event[i] = -1, -1
-		text[i] = clean(line)
+		text[i] = gitPrinted(line)
 		cutKey[i] = cutRune(text[i])
 		if m := trace2Error.FindStringSubmatch(text[i]); m != nil {
 			event[i], eventMsg[i] = 0, strings.TrimSpace(m[1])
 		} else if loc := trace2AfterReturn.FindStringIndex(line); loc != nil {
 			// The first return: a later one may be the message's own.
-			if m := trace2Error.FindStringSubmatch(clean(line[loc[0]+1:])); m != nil {
+			if m := trace2Error.FindStringSubmatch(gitPrinted(line[loc[0]+1:])); m != nil {
 				event[i], eventMsg[i] = loc[0]+1, strings.TrimSpace(m[1])
 			}
 		}
@@ -1847,21 +1858,52 @@ func trace2Echo(lines []string, brief bool) []int {
 		}
 		next, cut, inPath, x := 0, cutFirst, false, i+1
 		stay, whole = stay[:0], whole[:0]
+		// afterAt is the m-th line after git's line j, or n, read as far as m.
+		afterAt := func(m int) int {
+			for ; m >= len(after) && k < n; k++ {
+				if k = nextText[k]; k < n {
+					after = append(after, k)
+				}
+			}
+			if m < len(after) {
+				return after[m]
+			}
+			return n
+		}
+		// startsCopy reports whether the line after x that is not blank or
+		// tracing opens another copy of the message (the first of git's
+		// continuation lines, or another event), or none comes before j.
+		startsCopy := func(x int) bool {
+			y := x + 1
+			for ; y < j; y++ {
+				if _, kept := untraced(text[y], brief); text[y] != "" && kept {
+					break
+				}
+			}
+			a := afterAt(0)
+			return y >= j || event[y] >= 0 && eventMsg[y] == msg || a < n && (text[y] == text[a] || gitCut(cutKey[a], text[y]))
+		}
 		for ; x < j; x++ {
 			if event[x] >= 0 && eventMsg[x] == msg {
-				next, cut, inPath = 0, cutFirst, false // another target's event: its continuation lines follow
-				continue
+				// A continuation line shaped as the event is git's next line while
+				// the copy matches; past a cut it is another target's event only
+				// where another copy starts after it.
+				if !cut {
+					if a := afterAt(next); a < n && text[x] == text[a] {
+						next++
+						continue
+					}
+				}
+				if !cut || cutFirst || startsCopy(x) {
+					next, cut, inPath = 0, cutFirst, false // another target's event: its continuation lines follow
+					continue
+				}
 			}
 			if _, kept := untraced(text[x], brief); text[x] == "" || !kept {
 				continue // blank, or tracing
 			}
 			if !cut {
-				for ; next >= len(after) && k < n; k++ {
-					if k = nextText[k]; k < n {
-						after = append(after, k)
-					}
-				}
-				if next < len(after) && text[x] == text[after[next]] {
+				if a := afterAt(next); a < n && text[x] == text[a] {
 					next++
 					continue
 				}
