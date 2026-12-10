@@ -244,7 +244,7 @@ func (e *Env) mootCheck(ctx context.Context, h cloneHold, heldBefore bool) (*moo
 		if cur.Status == "closed" || !halfReleased(cur, h.run) {
 			return nil, nil
 		}
-		ref, err := e.Lock.Read(ctx, h.id)
+		ref, err := e.readRef(ctx, h.id)
 		if err != nil {
 			return nil, fmt.Errorf("%s: a release on this machine's ledger stopped part way, and its claim ref could not be read to check whether it is gone, so the ledger is not pushed; %s: %w", lock.ShowID(h.id), e.clearsPending(h), err)
 		}
@@ -268,7 +268,7 @@ func (e *Env) mootCheck(ctx context.Context, h cloneHold, heldBefore bool) (*moo
 			return nil, nil
 		}
 	}
-	ref, err := e.Lock.Read(ctx, h.id)
+	ref, err := e.readRef(ctx, h.id)
 	if err != nil {
 		return nil, fmt.Errorf("%s: a release on this machine's ledger is not on the remote yet, and its claim ref could not be read to check who holds the bead, so the ledger is not pushed; %s: %w", lock.ShowID(h.id), e.clearsPending(h), err)
 	}

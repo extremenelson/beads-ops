@@ -2832,6 +2832,10 @@ type syncOpts struct {
 func syncAs(ctx context.Context, env *Env, o syncOpts) (*SyncOut, error) {
 	noPush, name, ownOnly := o.noPush, o.name, o.ownOnly
 	out := &SyncOut{StrandedHolds: []string{}, LostClaims: []string{}, Deferred: []string{}}
+	// Each pending hold's ref is read at most once per sync, not again by every
+	// push of a settled release (refCache, bops-h20j).
+	env.refCache = map[string]*lock.Ref{}
+	defer func() { env.refCache = nil }()
 	// The holds are read before the refs, so each hold's entry is no newer
 	// than the ref it is checked against (bops-yph).
 	// A hold whose id fails lock.ValidateID is skipped, warned about once and
@@ -3061,6 +3065,9 @@ func (e *Env) pruneBeadLocks(cmd string) {
 // the refs fetched after may predate it), is left for the next sync
 // (bops-yph).
 func (e *Env) syncHeld(ctx context.Context, name string, h cloneHold, refs map[string]lock.Ref, push bool, out *SyncOut) {
+	// Settling h may change its ref, and a hold left deferred is one another
+	// process is working on: on every way out, a later check reads it fresh.
+	defer delete(e.refCache, h.id)
 	unlock, err := e.lockBead(ctx, name, h.id, &out.Warnings, 0)
 	if lock.CodeOf(err) == lock.CodeContention {
 		out.Deferred = append(out.Deferred, h.id)

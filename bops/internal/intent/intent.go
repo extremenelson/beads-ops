@@ -99,6 +99,13 @@ type Env struct {
 	// so a ledger push's check of pending releases (supersedeMootReleases)
 	// does not wait on a lock this process already holds.
 	lockedBeads map[string]bool
+	// refCache holds the claim refs one sync has read, by bead, nil when no
+	// sync is running: each settled release pushes the ledger, and that push's
+	// check of every other pending hold (mootCheck) would otherwise read each
+	// of their refs again (bops-h20j). A nil entry is a ref read as absent.
+	// readRef fills and reads it; syncHeld drops a hold's entry once it has
+	// settled it, since that is what may change the ref.
+	refCache map[string]*lock.Ref
 	// supersedeSkipped are the beads whose superseded display record this
 	// command's push check skipped, for another process's lock on the bead
 	// (recheckOne): their records are kept, not cleared by the push.
@@ -415,6 +422,22 @@ func (e *Env) finishRelease(ctx context.Context, cmd, id string, warnings *[]str
 	return finished, err
 }
 
+// readRef is Lock.Read of id's claim ref, answered from the sync's cache
+// (refCache) when this sync has read it already. Outside a sync it always
+// reads.
+func (e *Env) readRef(ctx context.Context, id string) (*lock.Ref, error) {
+	if e.refCache != nil {
+		if ref, ok := e.refCache[id]; ok {
+			return ref, nil
+		}
+	}
+	ref, err := e.Lock.Read(ctx, id)
+	if err == nil && e.refCache != nil {
+		e.refCache[id] = ref
+	}
+	return ref, err
+}
+
 // settleRelease is finishRelease that also returns, for a pending release
 // whose ref another run took meanwhile, that run as the holder: the hold is
 // dropped and nothing is pushed or deleted for it.
@@ -456,7 +479,7 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string, war
 	if h.ReleasePending && !h.DeletePending {
 		if !read {
 			var err error
-			if ref, err = e.Lock.Read(ctx, id); err != nil {
+			if ref, err = e.readRef(ctx, id); err != nil {
 				// Only an unreachable remote, which includes any forge refusal
 				// lock reads as passing (a rate limit, a repository read-only
 				// for a while), and only while this clone still has the hold's
@@ -627,7 +650,7 @@ func (e *Env) markLandingHold(ctx context.Context, cmd, id string, h runstate.En
 	if e.Lock.LocalState(ctx, h.SHA) == lock.StateHeld {
 		return nil, false, false, nil // the usual case: a plain claim, with no network
 	}
-	if ref, err = e.Lock.Read(ctx, id); err != nil {
+	if ref, err = e.readRef(ctx, id); err != nil {
 		return nil, false, false, err
 	}
 	return e.markLanding(ctx, cmd, id, ref)
