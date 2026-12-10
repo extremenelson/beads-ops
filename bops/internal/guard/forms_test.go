@@ -1176,3 +1176,143 @@ func TestCheckKeepsWhatItRefusedBeforeTheBash5Fixes(t *testing.T) {
 		}
 	}
 }
+
+// The gaps bops-tjbj lists, found by the adversarial review of bops-tr4y:
+// lines bash 5.3 runs bd for, which the guard allowed. Each refused row is
+// run by bash 5.3 (when one is on the PATH) to check that it is a gap.
+func TestCheckBash5GapsOfAssignmentRedirectCommentAndEval(t *testing.T) {
+	bash := bash53(t)
+	refused := []string{
+		// name+= is an assignment, as a prefix and after env.
+		"a+=1 bd reclaim",
+		"a+= bd reclaim",
+		"a=1 b+=2 bd reclaim",
+		"a+=1 env bd reclaim",
+		"a+=1 bd update x --claim",
+		// A name[...]= prefix is an assignment too.
+		"a[1]=3 bd reclaim",
+		"a[x y]=3 bd reclaim",
+		"a[1]+=3 bd reclaim",
+		"a[$(:)]=1 bd reclaim",
+		"a[1]=3 env bd reclaim",
+		// A {name}> redirect.
+		"{fd}>/dev/null bd reclaim",
+		"bd {fd}>/dev/null reclaim",
+		"{fd}</dev/null bd reclaim",
+		"bd reclaim {fd}>/dev/null",
+		// A # inside (( )), a subscript or an extglob pattern is no comment.
+		"((#)); bd reclaim",
+		"x[a #]; bd reclaim",
+		"shopt -s extglob\necho @(a #); bd reclaim",
+		// --notes takes -h, or --, as its value.
+		"bd update x --notes -h --claim",
+		"bd update x --notes -- --claim",
+		// eval's own --.
+		"eval -- 'bd reclaim'",
+		// A trap body is a script.
+		"trap 'bd reclaim' EXIT",
+		"trap -- 'bd reclaim' EXIT\n:",
+		// Lower: a shell reading its script from /dev/stdin or a file descriptor, and xargs feeding lines to sh -c.
+		"bash /dev/stdin <<< 'bd reclaim'",
+		". /dev/stdin <<< 'bd reclaim'",
+		"exec 3<<E\nbd reclaim\nE\nbash <&3",
+		"echo 'bd reclaim' | xargs -I{} sh -c {}",
+		"printf 'bd reclaim\\n' | xargs -I% sh -c %",
+		"echo reclaim | xargs -I% bd %",
+		"echo 'bd update x --claim' | xargs -I{} sh -c '{}'",
+		"source /dev/stdin <<< 'bd reclaim'",
+		". /dev/stdin <<E\nbd reclaim\nE",
+		"bash -s /dev/stdin <<< 'bd reclaim'",
+		"eval -- eval -- 'bd reclaim'",
+		"trap 'a; bd reclaim' EXIT",
+		"trap 'bd reclaim' 0",
+		"a+=(1) bd reclaim",
+		"a[1]=(2) bd reclaim",
+		"{fd}>/dev/null {fd2}</dev/null bd reclaim",
+		"{fd}> /dev/null bd reclaim",
+		"shopt -s extglob\necho @(a b #); bd reclaim",
+		"shopt -s extglob\necho !(a|b)@(c)#; bd reclaim",
+	}
+	// A trap on a signal runs when the signal comes, which no row here sends:
+	// the guard refuses it all the same.
+	for _, cmd := range []string{"trap -- 'bd reclaim' INT TERM", "trap 'bd reclaim' ERR\nfalse"} {
+		if _, ok := Check(cmd); !ok {
+			t.Errorf("Check(%q) allowed, want it refused", cmd)
+		}
+	}
+	// Past xargsMaxLines stdin lines the guard refuses rather than stops reading.
+	if cmd := "printf '%s\\n'" + strings.Repeat(" a", xargsMaxLines) + " 'bd reclaim' | xargs -I{} sh -c {}"; true {
+		if _, ok := Check(cmd); !ok {
+			t.Errorf("Check(xargs past the line cap) allowed, want it refused")
+		}
+		refused = append(refused, cmd)
+	}
+	for _, cmd := range refused {
+		if h, ok := Check(cmd); !ok {
+			t.Errorf("Check(%q) allowed, want it refused", cmd)
+		} else if h.Matched == "" {
+			t.Errorf("Check(%q): empty hit", cmd)
+		}
+		if bash != "" && !bashRunsBD(t, bash, cmd) {
+			t.Errorf("bash 5.3 does not run bd for %q: not a gap", cmd)
+		}
+	}
+	// A script on another descriptor is not followed: refused as such.
+	for _, cmd := range []string{
+		"exec 3<<E\nbd reclaim\nE\nbash <&3",
+		"exec 3<<E\nbd reclaim\nE\nbash 0<&3",
+		"exec 3<<E\nbd reclaim\nE\nbash -s <& 3",
+		"exec 3<<E\nbd reclaim\nE\nbash /dev/fd/3",
+		"exec 3<<E\nbd reclaim\nE\nsource /dev/fd/3",
+	} {
+		if h, ok := Check(cmd); !ok || h != fdRejected {
+			t.Errorf("Check(%q) = %q, %v; want the descriptor refusal", cmd, h.Matched, ok)
+		}
+		if bash != "" && !bashRunsBD(t, bash, cmd) {
+			t.Errorf("bash 5.3 does not run bd for %q: not a gap", cmd)
+		}
+	}
+	// The same shapes where bash does not run bd.
+	allowed := []string{
+		"a+=1 echo bd reclaim",
+		"a[1]=3 echo bd reclaim",
+		"echo a+=1 bd reclaim",
+		"echo {fd}>/dev/null bd reclaim",
+		"echo ok # bd reclaim",
+		"((1)) # bd reclaim",
+		"x[a b] # bd reclaim",
+		"a+=1 echo hi # bd reclaim",
+		"shopt -s extglob\necho @(a b) # bd reclaim",
+		"shopt -s extglob\necho @(a)\n# bd reclaim",
+		"bd update x --notes -h",
+		"bd update x --notes -- -h",
+		"bd update x -- --claim",
+		"bd update x --title t --claim=false",
+		"bd update x --notes -- --claim=false",
+		"eval -- 'echo bd reclaim'",
+		"eval -- echo bd reclaim",
+		"trap - EXIT",
+		"trap -p",
+		"trap 'echo bd reclaim' EXIT",
+		"trap -- 'echo hi' INT",
+		"trap 'bd reclaim'",
+		"bash /dev/stdin <<< 'echo bd reclaim'",
+		". /dev/stdin <<< 'echo bd reclaim'",
+		"bash script.sh <&3",
+		"bash -c 'echo hi' <&3",
+		"bash <&0",
+		"echo 'echo bd reclaim' | xargs -I{} sh -c {}",
+		"echo 'bd reclaim' | xargs -I{} echo {}",
+		"echo 'bd reclaim' | xargs -I{} sh -c 'echo hi'",
+		"echo hi | xargs -I{} sh -c 'echo {}'",
+		"echo reclaim | xargs -I% echo bd %",
+	}
+	for _, cmd := range allowed {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+		if bash != "" && !strings.HasPrefix(cmd, "bd update") && bashRunsBD(t, bash, cmd) {
+			t.Errorf("bash 5.3 runs bd for %q: it is a gap", cmd)
+		}
+	}
+}
