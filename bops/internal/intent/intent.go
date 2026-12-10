@@ -99,6 +99,10 @@ type Env struct {
 	// so a ledger push's check of pending releases (supersedeMootReleases)
 	// does not wait on a lock this process already holds.
 	lockedBeads map[string]bool
+	// supersedeSkipped are the beads whose superseded display record this
+	// command's push check skipped, for another process's lock on the bead
+	// (recheckOne): their records are kept, not cleared by the push.
+	supersedeSkipped map[string]bool
 }
 
 // HoldStore is the part of the clone's state that spans worktrees.
@@ -141,6 +145,7 @@ type HoldStore interface {
 	// keep the claim displays a failed push left local over a moot release
 	// (bops-m2w1).
 	SupersededDisplays() ([]runstate.SupersededDisplay, error)
+	SupersededDisplay(bead string) (runstate.SupersededDisplay, bool, error)
 	SetSupersededDisplay(d runstate.SupersededDisplay) error
 	ClearSupersededDisplay(bead string) error
 	// OnThisMachine reports whether a ref naming run and machine was

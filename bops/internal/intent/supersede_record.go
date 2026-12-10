@@ -3,6 +3,7 @@ package intent
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/ledger"
@@ -70,6 +71,7 @@ func (e *Env) recheckSuperseded(ctx context.Context) error {
 	if e.Store == nil {
 		return nil
 	}
+	e.supersedeSkipped = nil
 	recs, err := e.Store.SupersededDisplays()
 	if err != nil {
 		return &lock.Error{Code: lock.CodeJournal, Err: fmt.Errorf("a record of a claim display this machine wrote cannot be read, so no ledger push from this clone can check it; delete the file it names (it is only a record, and the display it kept is then not re-checked): %w", err)}
@@ -87,15 +89,25 @@ func supersededAdvice(id string) string {
 	return fmt.Sprintf("a later push or bops sync from this checkout checks it again once that works, or bops release %s --reason abandoned from the run that holds it gives the bead back", lock.ShowID(id))
 }
 
+// readRecordedRef reads id's claim ref for a recorded display's check, naming
+// the bead and what clears it when the read fails.
+func (e *Env) readRecordedRef(ctx context.Context, id string) (*lock.Ref, error) {
+	ref, err := e.Lock.Read(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("%s: a claim display this machine wrote over a release is not on the remote yet, and its claim ref could not be read to check who holds the bead, so the ledger is not pushed; %s: %w", lock.ShowID(id), supersededAdvice(id), err)
+	}
+	return ref, nil
+}
+
 func (e *Env) recheckOne(ctx context.Context, d runstate.SupersededDisplay) error {
 	if err := lock.ValidateID(d.Bead); err != nil {
 		// Nothing can read its ref or bead: dropped rather than fail every push.
 		e.warnTo(nil, fmt.Sprintf("a superseded display record names %s, which is not a bead id: dropped", lock.ShowID(d.Bead)))
 		return e.Store.ClearSupersededDisplay(d.Bead)
 	}
-	ref, err := e.Lock.Read(ctx, d.Bead)
+	ref, err := e.readRecordedRef(ctx, d.Bead)
 	if err != nil {
-		return fmt.Errorf("%s: a claim display this machine wrote over a release is not on the remote yet, and its claim ref could not be read to check who holds the bead, so the ledger is not pushed; %s: %w", lock.ShowID(d.Bead), supersededAdvice(d.Bead), err)
+		return err
 	}
 	if ref != nil && ref.Run != "" && ref.SHA == d.SHA {
 		return nil // still the holder it showed
@@ -111,7 +123,15 @@ func (e *Env) recheckOne(ctx context.Context, d runstate.SupersededDisplay) erro
 			e.warnTo(nil, w)
 		}
 		if lock.CodeOf(err) == lock.CodeContention {
-			return fmt.Errorf("%s: a claim display this machine wrote over a release must be checked again before the ledger is pushed, and another bops process on this machine is working on the bead, so the ledger is not pushed; retry once that process is done: %w", lock.ShowID(d.Bead), err)
+			// Another bops process is working on this bead, which is not what
+			// this push is for: its display is checked by the next push, and
+			// this one leaves the record, never clears it.
+			if e.supersedeSkipped == nil {
+				e.supersedeSkipped = map[string]bool{}
+			}
+			e.supersedeSkipped[d.Bead] = true
+			e.warnTo(nil, fmt.Sprintf("%s: a claim display this machine wrote over a release could not be checked, because another bops process on this machine is working on the bead; its record is kept and the next push checks it", lock.ShowID(d.Bead)))
+			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("%s: its bead lock could not be taken to check a claim display this machine wrote over a release, so the ledger is not pushed; %s: %w", lock.ShowID(d.Bead), supersededAdvice(d.Bead), err)
@@ -119,7 +139,7 @@ func (e *Env) recheckOne(ctx context.Context, d runstate.SupersededDisplay) erro
 		defer unlock()
 		// Under the lock the record and the ref are read again and judged as
 		// they now are.
-		fresh, ok, err := e.supersededRecordOf(d.Bead)
+		fresh, ok, err := e.Store.SupersededDisplay(d.Bead)
 		if err != nil {
 			return &lock.Error{Code: lock.CodeJournal, Err: err}
 		}
@@ -127,8 +147,20 @@ func (e *Env) recheckOne(ctx context.Context, d runstate.SupersededDisplay) erro
 			return nil // settled meanwhile
 		}
 		d = fresh
-		if ref, err = e.Lock.Read(ctx, d.Bead); err != nil {
-			return fmt.Errorf("%s: a claim display this machine wrote over a release is not on the remote yet, and its claim ref could not be read to check who holds the bead, so the ledger is not pushed; %s: %w", lock.ShowID(d.Bead), supersededAdvice(d.Bead), err)
+		if ref, err = e.readRecordedRef(ctx, d.Bead); err != nil {
+			return err
+		}
+		if ref != nil && ref.Run != "" && ref.SHA == d.SHA {
+			return nil
+		}
+	}
+	if ref == nil || ref.Run == "" {
+		// No ref on this read. One read that finds none is not the holder
+		// having released (a read racing a ref swap, a mirror behind): the
+		// display is taken down only when a read made now, after the first,
+		// finds none too; if it finds the ref again, that is judged below.
+		if ref, err = e.readRecordedRef(ctx, d.Bead); err != nil {
+			return err
 		}
 		if ref != nil && ref.Run != "" && ref.SHA == d.SHA {
 			return nil
@@ -194,20 +226,6 @@ func shownAsRecorded(cur *ledger.Issue, d runstate.SupersededDisplay) bool {
 	return d.Run != "" && cur.HasLabel("run:"+d.Run) && !cur.HasLabel("bops:landing")
 }
 
-// supersededRecordOf is the record of bead as the clone's state now has it.
-func (e *Env) supersededRecordOf(bead string) (runstate.SupersededDisplay, bool, error) {
-	recs, err := e.Store.SupersededDisplays()
-	if err != nil {
-		return runstate.SupersededDisplay{}, false, err
-	}
-	for _, r := range recs {
-		if r.Bead == bead {
-			return r, true, nil
-		}
-	}
-	return runstate.SupersededDisplay{}, false, nil
-}
-
 // supersededSnapshot is every record this clone holds now, taken before a
 // push, so clearSuperseded clears only what that push carried.
 func (e *Env) supersededSnapshot() []runstate.SupersededDisplay {
@@ -218,7 +236,8 @@ func (e *Env) supersededSnapshot() []runstate.SupersededDisplay {
 	if err != nil {
 		return nil // the check read it first and failed the push; nothing to clear
 	}
-	return recs
+	// A record the check skipped (its bead busy) was not checked: it stays.
+	return slices.DeleteFunc(recs, func(d runstate.SupersededDisplay) bool { return e.supersedeSkipped[d.Bead] })
 }
 
 // clearSuperseded clears the records in snap once a push has landed, each
@@ -228,7 +247,7 @@ func (e *Env) supersededSnapshot() []runstate.SupersededDisplay {
 // next push, and cleared by the one after.
 func (e *Env) clearSuperseded(snap []runstate.SupersededDisplay) {
 	for _, d := range snap {
-		cur, ok, err := e.supersededRecordOf(d.Bead)
+		cur, ok, err := e.Store.SupersededDisplay(d.Bead)
 		if err == nil && ok && cur.At.Equal(d.At) && cur.SHA == d.SHA {
 			err = e.Store.ClearSupersededDisplay(d.Bead)
 		}

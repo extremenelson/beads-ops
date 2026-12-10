@@ -76,6 +76,23 @@ func (s *Store) ClearSupersededDisplay(bead string) error {
 	return s.writeRecord(name, nil)
 }
 
+// SupersededDisplay reads the record of bead, reporting false when there is
+// none. A file that cannot be parsed, or that names another bead, is an error.
+func (s *Store) SupersededDisplay(bead string) (SupersededDisplay, bool, error) {
+	name, err := supersededName(bead)
+	if err != nil {
+		return SupersededDisplay{}, false, err
+	}
+	var d SupersededDisplay
+	if ok, err := readRecord(s.dir, name, &d); err != nil || !ok {
+		return SupersededDisplay{}, false, err
+	}
+	if d.Bead != bead {
+		return SupersededDisplay{}, false, fmt.Errorf("%s: names bead %q, not the bead its file name gives", name, d.Bead)
+	}
+	return d, true, nil
+}
+
 // SupersededDisplays lists every record in this clone, by bead. A file that
 // cannot be read or parsed is an error, so a push never goes on past a record
 // it could not check.

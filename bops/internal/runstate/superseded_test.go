@@ -42,6 +42,12 @@ func TestSupersededDisplayRecords(t *testing.T) {
 	if err != nil || len(got) != 1 || got[0].Bead != "x-2" {
 		t.Fatalf("after clear = %+v, %v", got, err)
 	}
+	if d, ok, err := s.SupersededDisplay("x-2"); err != nil || !ok || d.SHA != "bbb" {
+		t.Fatalf("SupersededDisplay(x-2) = %+v, %v, %v", d, ok, err)
+	}
+	if _, ok, err := s.SupersededDisplay("x-1"); err != nil || ok {
+		t.Fatalf("SupersededDisplay(x-1) = %v, %v; want none", ok, err)
+	}
 	for _, bad := range []string{"", "../x", "a/b", ".hidden", "a..b", "a b"} {
 		if err := s.SetSupersededDisplay(SupersededDisplay{Bead: bad}); err == nil {
 			t.Errorf("record for %q accepted", bad)
