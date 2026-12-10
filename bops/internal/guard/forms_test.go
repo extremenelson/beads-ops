@@ -953,3 +953,27 @@ func TestCheckSpliceChargesKeepLevelTwoReading(t *testing.T) {
 		}
 	}
 }
+
+// A # starts a comment only at the start of a word, so one directly after
+// a substitution ($(x)#, `x`#, ${x}#, $((1))#) is part of the word and the
+// rest of the line still runs.
+func TestCheckHashAfterSubstitutionIsNotAComment(t *testing.T) {
+	refusedAndAllowed(t, map[string]string{
+		"echo $(x)#; bd reclaim":     "bd reclaim",
+		"echo `x`#; bd reclaim":      "bd reclaim",
+		"echo ${x}#; bd reclaim":     "bd reclaim",
+		"echo $((1))#; bd reclaim":   "bd reclaim",
+		"echo \"$(x)\"#; bd reclaim": "bd reclaim",
+		"$(x)#; bd reclaim":          "bd reclaim",
+		"echo a$(x)#; bd reclaim":    "bd reclaim",
+		"echo $(x)# ; bd reclaim":    "bd reclaim",
+		"echo <(x)#; bd reclaim":     "bd reclaim",
+		"echo >(x)#; bd reclaim":     "bd reclaim",
+	}, []string{
+		"echo $(x) #; bd reclaim",
+		"echo $(x) # ; bd reclaim",
+		"echo #; bd reclaim",
+		"echo $(x);#; bd reclaim",
+		"(echo x)#; bd reclaim",
+	})
+}
