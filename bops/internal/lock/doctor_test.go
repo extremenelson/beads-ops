@@ -1,6 +1,7 @@
 package lock
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -541,6 +542,217 @@ func TestDoctorReportsAProbeItCouldNotDelete(t *testing.T) {
 	}
 	if len(d.Warnings) != 1 || !strings.Contains(d.Warnings[0], "git push") || !strings.Contains(d.Warnings[0], d.ProbeRef) {
 		t.Errorf("warnings = %v", d.Warnings)
+	}
+}
+
+// removeProbe deletes the probe at every push URL git wrote it to, by the
+// remote's name, not only where the fetch URL's ls-remote finds it (bops-2se6).
+// Neither push URL here is the fetch URL, so a cleanup that read the fetch URL
+// would see nothing and leave the probe on both.
+func TestRemoveProbeDeletesAtEveryPushURL(t *testing.T) {
+	s, r := doctorSide(t)
+	a, b := bare(t), bare(t)
+	addPushURLs(t, s.dir, a, b)
+	ref := probeRoot + "0123456789ab"
+	sha, err := s.lock.commit(ctx, "probe", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range []string{a, b} {
+		sh(t, s.dir, "push", u, sha+":"+ref)
+	}
+	if warning := s.lock.removeProbe(ctx, ref, sha); warning != "" {
+		t.Errorf("warning = %q", warning)
+	}
+	for _, u := range []string{r, a, b} {
+		if left := probeRefs(t, u); left != "" {
+			t.Errorf("probe left on %s: %s", u, left)
+		}
+	}
+}
+
+// A delete a later push URL refuses is not silent, whether or not the fetch URL
+// is among the push URLs: the warning names that URL.
+func TestRemoveProbeWarnsWhenALaterPushURLRefusesTheDelete(t *testing.T) {
+	for _, withFetchURL := range []bool{false, true} {
+		name := "fetch URL not a push URL"
+		if withFetchURL {
+			name = "fetch URL a push URL"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, r := doctorSide(t)
+			a, b := bare(t), bare(t)
+			first := a
+			if withFetchURL {
+				first = r
+			}
+			addPushURLs(t, s.dir, first, b)
+			// b refuses every push that deletes a ref.
+			hook := "#!/bin/sh\nwhile read old new ref; do\n  case $new in *[!0]*) ;; *) echo 'no deletes here' >&2; exit 1;; esac\ndone\n"
+			if err := os.WriteFile(filepath.Join(b, "hooks", "pre-receive"), []byte(hook), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			ref := probeRoot + "0123456789ab"
+			sha, err := s.lock.commit(ctx, "probe", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, u := range []string{first, b} {
+				sh(t, s.dir, "push", u, sha+":"+ref)
+			}
+			warning := s.lock.removeProbe(ctx, ref, sha)
+			if !strings.Contains(warning, "origin") || !strings.Contains(warning, ref) || !strings.Contains(warning, b) {
+				t.Errorf("warning = %q, want one naming origin, the probe ref and %s", warning, b)
+			}
+			if probeRefs(t, b) == "" {
+				t.Errorf("the hook should have kept the probe on %s", b)
+			}
+			if left := probeRefs(t, first); left != "" {
+				t.Errorf("probe left on %s: %s", first, left)
+			}
+		})
+	}
+}
+
+// What a push URL's block says about the delete is the remote's text: the
+// warning shows it on one line with control sequences, carriage returns and
+// tabs gone, so a server cannot overwrite or forge a line of the warning.
+func TestRemoveProbeWarningShowsRemoteTextOnOneLineWithNoControls(t *testing.T) {
+	s, _ := doctorSide(t)
+	ref := probeRoot + "0123456789ab"
+	s.git.before = func(c Cmd) (Output, error, bool) {
+		if isPush(c) && strings.HasPrefix(c.Args[len(c.Args)-1], ":") {
+			return Output{Stdout: "To https://u:hunter2@h/b.git\r\nrun-this\n!\t:" + ref + "\t[remote rejected] (bad\rFAKE LINE\x1b[2K\ttab‮txet)\nDone\n"}, errors.New("exit status 1"), true
+		}
+		return Output{}, nil, false
+	}
+	warning := s.lock.removeProbe(ctx, ref, "0123456789abcdef0123456789abcdef01234567")
+	for _, bad := range []string{"\n", "\r", "\t", "\x1b", "‮", "hunter2"} {
+		if strings.Contains(warning, bad) {
+			t.Errorf("warning holds %q: %q", bad, warning)
+		}
+	}
+	if !strings.Contains(warning, "[remote rejected]") || !strings.Contains(warning, "FAKE LINE") {
+		t.Errorf("warning lost the reason: %q", warning)
+	}
+}
+
+// A push URL that never held the probe at the sha (the first push gave no
+// status, or the probe was never written) has nothing to delete: git's stale
+// info refusal of the leased delete is not a probe left behind, so no warning.
+func TestRemoveProbeDoesNotWarnAboutAURLThatNeverTookTheProbe(t *testing.T) {
+	s, r := doctorSide(t)
+	ref := probeRoot + "0123456789ab"
+	sha, err := s.lock.commit(ctx, "probe", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if warning := s.lock.removeProbe(ctx, ref, sha); warning != "" {
+		t.Errorf("warning = %q for a probe that was never written", warning)
+	}
+	if left := probeRefs(t, r); left != "" {
+		t.Errorf("remote holds %s", left)
+	}
+}
+
+// Only git's own client-side lease failure counts as no probe there: a server
+// hook's refusal whose reason quotes the same words is a probe left behind.
+func TestRemoveProbeStillWarnsWhenAServerRefusalQuotesStaleInfo(t *testing.T) {
+	s, _ := doctorSide(t)
+	ref := probeRoot + "0123456789ab"
+	s.git.before = func(c Cmd) (Output, error, bool) {
+		if isPush(c) && strings.HasPrefix(c.Args[len(c.Args)-1], ":") {
+			return Output{Stdout: "To https://h/b.git\n!\t:" + ref + "\t[remote rejected] (stale info)\nDone\n", Stderr: "error: failed to push some refs"}, errors.New("exit status 1"), true
+		}
+		return Output{}, nil, false
+	}
+	if warning := s.lock.removeProbe(ctx, ref, "0123456789abcdef0123456789abcdef01234567"); !strings.Contains(warning, "may still be on origin") {
+		t.Errorf("warning = %q, want one for a server refusal", warning)
+	}
+}
+
+// A doctor cancelled after its lock probe still removes the probe: cleanup
+// runs on its own short context, not the cancelled one.
+func TestDoctorRemovesItsProbeAfterItsContextIsCancelled(t *testing.T) {
+	s, r := doctorSide(t)
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	creates := 0
+	s.git.before = func(c Cmd) (Output, error, bool) {
+		if !isPush(c) || strings.Contains(strings.Join(c.Args, " "), "--dry-run") || strings.HasPrefix(c.Args[len(c.Args)-1], ":") {
+			return Output{}, nil, false
+		}
+		if creates++; creates == 2 { // the lock probe's last push: cancel once it has run
+			out, err := s.git.Exec.Run(ctx, c)
+			cancel()
+			return out, err, true
+		}
+		return Output{}, nil, false
+	}
+	d := s.lock.Doctor(cctx)
+	if left := probeRefs(t, r); left != "" {
+		t.Errorf("probe left on the remote after a cancelled doctor: %s (warnings %v)", left, d.Warnings)
+	}
+	if len(d.Warnings) != 0 {
+		t.Errorf("warnings = %v", d.Warnings)
+	}
+}
+
+// With no sha nothing was written, so cleanup pushes nothing; with a sha and a
+// remote that cannot be reached it warns rather than reading the silence as a
+// clean delete.
+func TestRemoveProbeWithoutASHAPushesNothingAndAnUnreachableRemoteWarns(t *testing.T) {
+	s, _ := doctorSide(t)
+	pushes := 0
+	s.git.before = func(c Cmd) (Output, error, bool) {
+		if isPush(c) {
+			pushes++
+		}
+		return Output{}, nil, false
+	}
+	ref := probeRoot + "0123456789ab"
+	if warning := s.lock.removeProbe(ctx, ref, ""); warning != "" || pushes != 0 {
+		t.Errorf("empty sha: warning %q, %d pushes", warning, pushes)
+	}
+	sha, err := s.lock.commit(ctx, "probe", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh(t, s.dir, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "gone.git"))
+	if warning := s.lock.removeProbe(ctx, ref, sha); !strings.Contains(warning, "may still be on origin") || !strings.Contains(warning, ref) {
+		t.Errorf("unreachable remote: warning = %q", warning)
+	}
+}
+
+// The probe's first push can be accepted at one push URL and refused at
+// another: cleanup is still owed the sha, so the probe is not left silently.
+// A refusal no URL accepted wrote nothing, and owes none.
+func TestProbeLockReturnsTheSHAOnlyWhereAPushURLTookTheProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name, stdout string
+		wantSHA      bool
+	}{
+		{"refused then accepted", "To https://h/a.git\n!\t%[1]s\t[rejected] (stale info)\nDone\nTo https://h/b.git\n*\t%[1]s\t[new reference]\nDone\n", true},
+		{"refused at the only URL", "To https://h/a.git\n!\t%[1]s\t[rejected] (stale info)\nDone\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := doctorSide(t)
+			ref := probeRoot + "0123456789ab"
+			first, err := s.lock.commit(ctx, "probe", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.git.before = func(c Cmd) (Output, error, bool) {
+				if isPush(c) {
+					return Output{Stdout: strings.ReplaceAll(tc.stdout, "%[1]s", first+":"+ref)}, errors.New("exit status 1"), true
+				}
+				return Output{}, nil, false
+			}
+			_, got := s.lock.probeLock(ctx, ref, first)
+			if want := map[bool]string{true: first, false: ""}[tc.wantSHA]; got != want {
+				t.Errorf("sha = %q, want %q", got, want)
+			}
+		})
 	}
 }
 
