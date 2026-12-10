@@ -243,6 +243,168 @@ func TestCheckRefusesThroughRunners(t *testing.T) {
 	}
 }
 
+// The runner and wrapper spellings the readings of bops-csxs missed
+// (bops-55ni): each row of the first table must be refused, the second list
+// allowed, and the third list is a documented limit: allowed, and the
+// guard's package doc and the README say so.
+func TestCheckRunnerSpellings(t *testing.T) {
+	for cmd, want := range map[string]string{
+		// script: util-linux -t takes no separate value, BSD's does; -F may or may not
+		"script -t -c 'bd reclaim'":      "bd reclaim",
+		"script -t -qc 'bd reclaim'":     "bd reclaim",
+		"script -t 0 -c 'bd reclaim' f":  "bd reclaim",
+		"script -t0 -c 'bd reclaim'":     "bd reclaim",
+		"script -F pipe f bd reclaim":    "bd reclaim",
+		"script -F f bd reclaim":         "bd reclaim",
+		"script -qF pipe f bd reclaim":   "bd reclaim",
+		"script -F pipe -c 'bd reclaim'": "bd reclaim",
+		// env -a / --argv0 and BSD -P
+		"env -a x -S 'bd reclaim'":      "bd reclaim",
+		"env --argv0 x -S 'bd reclaim'": "bd reclaim",
+		"env --argv0=x -S 'bd reclaim'": "bd reclaim",
+		"env -ax -S 'bd reclaim'":       "bd reclaim",
+		"env -a x bd reclaim":           "bd reclaim",
+		"env -P /bin bd reclaim":        "bd reclaim",
+		"env -P /bin -S 'bd reclaim'":   "bd reclaim",
+		// over-refusals that fail closed, as env -S x bd reclaim is
+		"env -iS 'echo' bd reclaim":    "bd reclaim",
+		"env -S 'echo a; bd reclaim'":  "bd reclaim",
+		"env -iS 'echo a; bd reclaim'": "bd reclaim",
+		// valued options the tables did not list
+		"sudo --user bob bd reclaim":                "bd reclaim",
+		"sudo --chdir /tmp bd reclaim":              "bd reclaim",
+		"sudo --prompt p bd reclaim":                "bd reclaim",
+		"sudo -iu bob --chdir /x bd reclaim":        "bd reclaim",
+		"mise --log-level debug exec -- bd reclaim": "bd reclaim",
+		"nice -10 bd reclaim":                       "bd reclaim",
+		"nice --adjustment 5 bd reclaim":            "bd reclaim",
+		"nice --adjustment=5 bd reclaim":            "bd reclaim",
+		// mise exec without -- or -c, and the shell it starts with no command
+		"mise exec node@20 bd reclaim":                   "bd reclaim",
+		"mise exec bd update x --claim":                  "bd update --claim",
+		"mise x node@20 python@3 bd reclaim":             "bd reclaim",
+		"mise exec node@20 <<EOF\nbd reclaim\nEOF":       "bd reclaim",
+		"mise exec <<<'bd reclaim'":                      "bd reclaim",
+		"mise exec node@20 -- sh <<EOF\nbd reclaim\nEOF": "bd reclaim",
+		// watch -x: only a bundle's options before a valued one count
+		"watch -s/tmp/x 'echo a; bd reclaim'":         "bd reclaim",
+		"watch -s /tmp/x 'echo a; bd reclaim'":        "bd reclaim",
+		"watch -dx bd reclaim":                        "bd reclaim",
+		"watch -nx5 bd update x --notes '; ' --claim": "bd update --claim", // an x the words reading once took for -x
+		"mise exec node -- bd reclaim":                "bd reclaim",
+		"watch -xd bd reclaim":                        "bd reclaim",
+		// runners and wrappers in no table
+		"setsid bd reclaim":                         "bd reclaim",
+		"setsid -w bd reclaim":                      "bd reclaim",
+		"setsid --fork bd update x --claim":         "bd update --claim",
+		"chrt 10 bd reclaim":                        "bd reclaim",
+		"chrt -r 10 bd reclaim":                     "bd reclaim",
+		"chrt --rr 10 bd reclaim":                   "bd reclaim",
+		"chrt -T 1 -P 2 -D 3 -d 0 bd reclaim":       "bd reclaim",
+		"taskset 0x1 bd reclaim":                    "bd reclaim",
+		"taskset -c 0,1 bd reclaim":                 "bd reclaim",
+		"taskset --cpu-list 0 bd reclaim":           "bd reclaim",
+		"doas bd reclaim":                           "bd reclaim",
+		"doas -u bob bd reclaim":                    "bd reclaim",
+		"doas -C /etc/doas.conf bd reclaim":         "bd reclaim",
+		"doas -u bob env bd reclaim":                "bd reclaim",
+		"unbuffer bd reclaim":                       "bd reclaim",
+		"unbuffer -p bd update x --claim":           "bd update --claim",
+		"parallel bd reclaim ::: a":                 "bd reclaim",
+		"parallel -j 2 'bd reclaim' ::: a b":        "bd reclaim",
+		"parallel --jobs 2 bd reclaim ::: a":        "bd reclaim",
+		"parallel -k 'echo {}; bd reclaim' ::: a":   "bd reclaim",
+		"echo a | parallel bd update {} --claim":    "bd update --claim",
+		"parallel -a f bd reclaim":                  "bd reclaim",
+		"parallel -P 4 bd reclaim ::: a":            "bd reclaim",
+		"parallel --max-procs 4 bd reclaim":         "bd reclaim",
+		"parallel --halt now,fail=1 bd reclaim":     "bd reclaim",
+		"parallel --tagstring x bd reclaim":         "bd reclaim",
+		"parallel --header : bd reclaim":            "bd reclaim",
+		"taskset -- 0x1 bd reclaim":                 "bd reclaim",
+		"chrt -- 10 bd reclaim":                     "bd reclaim",
+		"chrt -f -- 10 bd reclaim":                  "bd reclaim",
+		"timeout -- 5 bd reclaim":                   "bd reclaim",
+		"busybox ash -c 'bd reclaim'":               "bd reclaim",
+		"env -P flock -n f bd update --claim":       "bd update --claim", // -a/-P may take no value: read both ways
+		"env -a -S 'bd reclaim'":                    "bd reclaim",
+		"sudo --user bash -c 'bd update x --claim'": "bd update --claim",
+		"nice --adjustment bash -c 'bd reclaim'":    "bd reclaim",
+		"busybox sh -c 'bd reclaim'":                "bd reclaim",
+		"busybox env bd reclaim":                    "bd reclaim",
+		"busybox env -S 'bd reclaim'":               "bd reclaim",
+		"busybox bash -c 'bd reclaim'":              "bd reclaim",
+		"setsid chrt 10 busybox sh -c 'bd reclaim'": "bd reclaim",
+		// what a runner, function or coproc body prints into a pipe or substitution
+		"flock f echo 'bd reclaim' | sh":                "bd reclaim",
+		"flock -n f echo 'bd reclaim' | bash":           "bd reclaim",
+		"flock -w 5 -- f echo 'bd reclaim' | sh":        "bd reclaim",
+		"mise exec -- echo 'bd reclaim' | sh":           "bd reclaim",
+		"mise exec node@20 -- printf 'bd reclaim' | sh": "bd reclaim",
+		"sh -c \"$(mise exec -- echo bd reclaim)\"":     "bd reclaim",
+		"sh -c \"$(flock f echo bd reclaim)\"":          "bd reclaim",
+		"coproc N { echo 'bd reclaim' | sh; }":          "bd reclaim",
+		"function f { echo 'bd reclaim' | sh; }":        "bd reclaim",
+		"function f { echo 'bd reclaim' | sh; }; f":     "bd reclaim",
+		"flock f nice echo 'bd reclaim' | sh":           "bd reclaim",
+		"flock f flock g echo 'bd reclaim' | sh":        "bd reclaim",
+	} {
+		h, ok := Check(cmd)
+		if !ok || h.Matched != want {
+			t.Errorf("Check(%q) = %+v, %v; want %q", cmd, h, ok, want)
+		}
+	}
+	for _, cmd := range []string{
+		"script -t -c 'bd list'",
+		"script -F pipe f bd list",
+		"env -a x echo bd reclaim",
+		"env -P /bin echo bd reclaim",
+		"sudo --user bob echo bd reclaim",
+		"mise --log-level debug exec -- echo bd reclaim",
+		"mise exec node@20 echo bd reclaim",
+		"mise exec node@20 bd list",
+		"mise exec node@20 <<EOF\nbd list\nEOF",
+		"mise exec node@20 true <<EOF\nbd reclaim\nEOF",
+		"watch -s/tmp/x -n 5 bd list",
+		"setsid bd list",
+		"chrt 10 bd list",
+		"taskset -c 0 bd list",
+		"doas -u bob bd list",
+		"doas -u bob echo bd reclaim",
+		"unbuffer bd list",
+		"parallel echo ::: bd reclaim",
+		"parallel -j 2 echo ::: 'bd reclaim'",
+		"parallel bd list ::: a",
+		"busybox sh -c 'bd list'",
+		"busybox echo bd reclaim",
+		"flock f echo 'bd list' | sh",
+		"flock f echo 'bd reclaim' | cat",
+		"mise exec -- echo hi | sh",
+		"sh -c \"$(mise exec -- echo bd list)\"",
+		"coproc N { echo 'bd list' | sh; }",
+		"function f { echo 'bd list' | sh; }",
+		"function f { echo 'bd reclaim' | cat; }",
+	} {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+	}
+	for _, cmd := range []string{ // documented limits
+		"flock f flock f flock f flock f flock f bd reclaim", // runners nested past maxDepth
+		"env -S 'bd\\x20reclaim'",                            // env -S's own escapes
+		"X=bd env -S '${X} reclaim'",                         // and ${VAR}
+		"sudo -a bsd bd reclaim",                             // a valued option no table lists
+		"mise --profile p exec -- bd reclaim",                // a global option no table lists
+		"parallel --pipe-unknown x bd reclaim ::: a",         // likewise
+		"mise exec node bd reclaim",                          // a tool with no @version before the command
+		"flock -c 'echo bd reclaim' f | sh",                  // a runner's -c script's output
+	} {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("documented limit Check(%q) refused (%+v); update the package doc and README", cmd, h)
+		}
+	}
+}
+
 func TestCheckAllowsEverythingElse(t *testing.T) {
 	for _, cmd := range []string{
 		"",

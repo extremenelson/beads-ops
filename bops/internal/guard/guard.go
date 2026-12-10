@@ -45,17 +45,29 @@
 // own. An array assignment's words (name=( ... )) are not a command. env
 // -S's string is read as a shell script, so a ; | $( ) or backtick in it
 // is read as shell syntax, though env only splits it into words (env -S
-// 'echo a; bd reclaim' is refused); its own escapes and ${VAR} are not
-// decoded, and a # inside its quotes is read as a comment. Wrapper and
-// runner options are read by tables, so one the table does not list that
-// takes a value (sudo --user bob, mise --log-level debug exec, BSD env's
-// -P dir) may hide the command after it. A script string (sh -c, eval,
-// env -S, a runner's -c) gets no stdin, so a shell it names does not read
-// the outer heredoc; nor does a shell mise exec starts with no command.
-// Runners nest at most maxDepth deep, as sh -c strings do. What a runner
-// prints (flock f echo 'bd reclaim' | sh), and what a function or coproc
-// body's first pipe stage prints, is not read as a pipe's or a
-// substitution's text.
+// 'echo a; bd reclaim' and env -iS 'echo' bd reclaim are refused, as env -S
+// x bd reclaim is); its own escapes and ${VAR} are not decoded, and a #
+// inside its quotes is read as a comment. Wrapper and runner options are
+// read by tables, so one the table does not list that takes a value (a BSD
+// sudo -a type, mise --profile p exec) may hide the command after it; the
+// tables hold sudo's long options, env's -a, --argv0 and BSD -P, nice
+// --adjustment, mise --log-level and the valued options of chrt, doas and
+// parallel. Besides the wrappers, setsid, chrt, taskset (after its mask or
+// -c list), doas, unbuffer and busybox (its applet is read as the command)
+// are read, and parallel (its command, as sh -c runs it, up to the first
+// :::). script's -t and -F take a value in some variants and not in
+// others, so script is read with each valued and not; watch's -x counts
+// only before a bundle's first valued option (watch -s/tmp/x is not -x).
+// mise exec with no -- reads as its command the first word with no @, so a
+// tool with no @version before the command (mise exec node bd reclaim) is
+// not read; with no command at all it starts a shell, which reads its
+// stdin. A script string (sh -c, eval, env -S, a runner's -c) gets no
+// stdin, so a shell it names does not read the outer heredoc. Runners nest
+// at most maxDepth deep, as sh -c strings do. What a flock or mise exec
+// runs and prints is read as a pipe's or a substitution's text (flock f
+// echo 'bd reclaim' | sh), as is a function or coproc body's first pipe
+// stage; what a runner's -c script prints, or any other runner (watch,
+// script, find) runs and prints, is not.
 // Inside arrays, $( ), ${ } and backticks the guard follows bash 5.x's
 // reading, not bash 3.2's or zsh's; it also reads each line as it read it
 // before it followed bash there, and refuses a hit in either reading (see
@@ -101,6 +113,7 @@ package guard
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"path"
 	"regexp"
 	"slices"
@@ -809,7 +822,19 @@ func output(c *simpleCmd, stdin, alt []rune, current bool, differ *bool) (out, o
 	w, op := c.words, c.redir
 	i := 0
 	skip := func() { // redirects, assignments and keywords (then echo, ! echo)
-		for i < len(w) && (op[i] || isAssignment(w[i]) || keywords[w[i]]) {
+		for i < len(w) {
+			// coproc NAME { echo ...; and function NAME { echo ...; as checkWords reads them
+			if (w[i] == "coproc" && i+2 < len(w) && compoundStarts[w[i+2]]) || (w[i] == "function" && i+2 < len(w)) {
+				if !current {
+					*differ = true
+				} else {
+					i += 2
+					continue
+				}
+			}
+			if !(op[i] || isAssignment(w[i]) || keywords[w[i]]) {
+				return
+			}
 			if op[i] && redirectNeedsTarget(w[i]) {
 				i++
 			}
@@ -817,10 +842,23 @@ func output(c *simpleCmd, stdin, alt []rune, current bool, differ *bool) (out, o
 		}
 	}
 	skip()
-	for i < len(w) { // wrappers run the rest as the command
+	for i < len(w) { // wrappers, and runners that name a command, run the rest as the command
 		prog := path.Base(w[i])
 		if !current && !*differ && prog != "xargs" && wrapperDiffers(w, i) {
 			*differ = true
+		}
+		if _, ok := runnerValued[prog]; ok && (prog == "flock" || prog == "mise") {
+			if !current {
+				*differ = true
+				break
+			}
+			j, ok := runnerCommand(w, op, i)
+			if !ok {
+				return nil, nil, false
+			}
+			i = j
+			skip()
+			continue
 		}
 		if _, ok := wrapperOpts(prog, current); !ok || prog == "xargs" {
 			break
@@ -869,6 +907,62 @@ func output(c *simpleCmd, stdin, alt []rune, current bool, differ *bool) (out, o
 	return nil, nil, false
 }
 
+// runnerCommand is the index in w of the command that the flock or mise
+// exec at w[i] runs, for output: flock's words after its lock file, mise
+// exec's after --. It is false when the runner runs a -c script, or mise
+// exec's command is not told by a --, which output does not read.
+func runnerCommand(w []string, op []bool, i int) (int, bool) {
+	prog := path.Base(w[i])
+	valued := runnerValued[prog]
+	j, sawFile := i+1, false
+	if prog == "mise" { // mise [global options] exec|x ...
+		for j < len(w) && (op[j] || strings.HasPrefix(w[j], "-")) {
+			if _, _, next := readOpt(w[j], valued); next && !op[j] || op[j] && redirectNeedsTarget(w[j]) {
+				j++
+			}
+			j++
+		}
+		if j >= len(w) || (w[j] != "exec" && w[j] != "x") {
+			return 0, false
+		}
+		j++
+		sawFile = true // no lock file
+	}
+	for ; j < len(w); j++ {
+		a := w[j]
+		switch {
+		case op[j]:
+			if redirectNeedsTarget(a) {
+				j++
+			}
+		case a == "--":
+			if !sawFile {
+				j++
+			}
+			return j + 1, j+1 < len(w)
+		case !strings.HasPrefix(a, "-") || a == "-":
+			if prog == "mise" { // a tool@version
+				continue
+			}
+			if sawFile {
+				return j, true
+			}
+			sawFile = true
+		default:
+			name, _, next := readOpt(a, valued)
+			if name == "-c" || name == "--command" {
+				return 0, false
+			}
+			if next {
+				if j = valueAt(w, op, j); j >= len(w) {
+					return 0, false
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
 // skipWrapper returns the index of the word after wrapper w[i]'s options,
 // their values, env's assignments and timeout's duration: the command it
 // runs. With bundled (the runners reading), a bundle of short options
@@ -876,11 +970,20 @@ func output(c *simpleCmd, stdin, alt []rune, current bool, differ *bool) (out, o
 // bob); without it, as the guard read it before, only a valued option
 // alone does.
 func skipWrapper(w []string, i int, bundled bool) int {
+	valued, _ := wrapperOpts(path.Base(w[i]), bundled)
+	return skipWrapperWith(w, i, bundled, valued)
+}
+
+// skipWrapperWith is skipWrapper with the valued options given.
+func skipWrapperWith(w []string, i int, bundled bool, valued map[string]bool) int {
 	prog := path.Base(w[i])
-	valued, _ := wrapperOpts(prog, bundled)
 	for i++; i < len(w) && (strings.HasPrefix(w[i], "-") || (prog == "env" && isAssignment(w[i]))); i++ {
 		if w[i] == "--" {
-			return i + 1
+			if !bundled { // the earlier readings take the word after -- as the command
+				return i + 1
+			}
+			i++ // the runners reading skips what comes between -- and the command too (taskset -- 0x1 cmd)
+			break
 		}
 		takes := valued[w[i]]
 		if bundled {
@@ -890,7 +993,7 @@ func skipWrapper(w []string, i int, bundled bool) int {
 			i++
 		}
 	}
-	if prog == "timeout" && i < len(w) { // its duration
+	if positional[prog] && i < len(w) { // its duration, priority or mask
 		i++
 	}
 	return i
@@ -1236,19 +1339,63 @@ var wrappers = map[string]map[string]bool{
 var runnerWrappers = map[string]map[string]bool{
 	"ionice":     {"-c": true, "-n": true, "-p": true, "-P": true, "-u": true, "--class": true, "--classdata": true, "--pid": true, "--pgid": true, "--uid": true},
 	"caffeinate": {"-t": true, "-w": true},
+	"setsid":     {},
+	"chrt":       {"-T": true, "-P": true, "-D": true, "--sched-runtime": true, "--sched-period": true, "--sched-deadline": true},
+	"taskset":    {},
+	"doas":       {"-u": true, "-C": true},
+	"unbuffer":   {},
+	"busybox":    {}, // busybox sh -c ..., busybox env ...: the applet is the next word
 }
 
-// wrapperOpts is prog's valued options when it is a wrapper: one of
-// wrappers, or with current (the runners reading) of runnerWrappers too.
-func wrapperOpts(prog string, current bool) (map[string]bool, bool) {
-	if v, ok := wrappers[prog]; ok {
-		return v, true
+// runnerExtra are valued options of wrappers (and a runner) that only the
+// runners reading knows, so that the readings before it read a line as they
+// did and it only adds refusals.
+var runnerExtra = map[string]map[string]bool{
+	"sudo": {"--user": true, "--group": true, "--host": true, "--prompt": true, "--chdir": true, "--close-from": true, "--role": true, "--type": true, "--other-user": true, "--command-timeout": true},
+	"env":  {"-a": true, "--argv0": true, "-P": true},
+	"nice": {"--adjustment": true},
+}
+
+// currentWrappers are the wrappers the runners reading reads, with the
+// valued options it reads.
+var currentWrappers = func() map[string]map[string]bool {
+	all := maps.Clone(plainWrappers)
+	for prog, valued := range all {
+		all[prog] = maps.Clone(valued)
 	}
+	for prog, valued := range runnerExtra {
+		maps.Copy(all[prog], valued)
+	}
+	return all
+}()
+
+// plainWrappers are currentWrappers without runnerExtra's options: the
+// runners reading also reads each wrapper with these alone, so that an
+// option of runnerExtra that takes no value in some variant (env -a) cannot
+// hide what the reading did read before.
+var plainWrappers = func() map[string]map[string]bool {
+	all := map[string]map[string]bool{}
+	for _, t := range []map[string]map[string]bool{wrappers, runnerWrappers} {
+		maps.Copy(all, t)
+	}
+	return all
+}()
+
+// positional are the wrappers whose command comes after one operand their
+// options leave: timeout's duration, chrt's priority, taskset's mask or
+// (with -c) CPU list.
+var positional = map[string]bool{"timeout": true, "chrt": true, "taskset": true}
+
+// wrapperOpts is prog's valued options when it is a wrapper: one of
+// wrappers, or with current (the runners reading) of runnerWrappers too, and
+// with runnerExtra's options added.
+func wrapperOpts(prog string, current bool) (map[string]bool, bool) {
 	if current {
-		v, ok := runnerWrappers[prog]
+		v, ok := currentWrappers[prog]
 		return v, ok
 	}
-	return nil, false
+	v, ok := wrappers[prog]
+	return v, ok
 }
 
 // wrapperDiffers reports whether the runners reading reads the wrapper at
@@ -1265,8 +1412,9 @@ func wrapperDiffers(w []string, i int) bool {
 
 // hasSplit reports an env -S at w[i] (see splitAt).
 func hasSplit(w []string, op []bool, i int) bool {
-	_, _, ok := splitAt(w, op, i)
-	return ok
+	_, _, ok := splitAt(w, op, i, false)
+	_, _, ok2 := splitAt(w, op, i, true)
+	return ok || ok2
 }
 
 // reads reports whether b is a runners reading, and notes (differ) that
@@ -1313,8 +1461,8 @@ func readOpt(a string, valued map[string]bool) (name, val string, next bool) {
 // env to read again: its string (see envString), then env's words after
 // it, quoted, redirects dropped. It is false when env has no -S before its
 // command.
-func envSplit(w []string, op []bool, i int) (string, bool) {
-	val, j, ok := splitAt(w, op, i)
+func envSplit(w []string, op []bool, i int, extras bool) (string, bool) {
+	val, j, ok := splitAt(w, op, i, extras)
 	if !ok {
 		return "", false
 	}
@@ -1327,8 +1475,11 @@ func envSplit(w []string, op []bool, i int) (string, bool) {
 
 // splitAt finds the -S (--split-string) of the env at w[i] before its
 // command: its string, and the index of the word that ends it.
-func splitAt(w []string, op []bool, i int) (val string, at int, ok bool) {
+func splitAt(w []string, op []bool, i int, extras bool) (val string, at int, ok bool) {
 	valued := map[string]bool{"-S": true, "--split-string": true, "-u": true, "--unset": true, "-C": true, "--chdir": true}
+	if extras { // GNU -a and --argv0, BSD -P take a value
+		maps.Copy(valued, runnerExtra["env"])
+	}
 	for j := i + 1; j < len(w); j++ {
 		a := w[j]
 		if op[j] {
@@ -1397,11 +1548,19 @@ func valueAt(w []string, op []bool, j int) int {
 // runnerValued are the options that take a value of the runners
 // checkRunner reads; -c and --command (and mise's) are a script.
 var runnerValued = map[string]map[string]bool{
-	"mise":   {"-c": true, "--command": true, "-j": true, "--jobs": true, "-C": true, "--cd": true, "-E": true, "--env": true},
+	"mise":   {"-c": true, "--command": true, "-j": true, "--jobs": true, "-C": true, "--cd": true, "-E": true, "--env": true, "--log-level": true},
 	"flock":  {"-c": true, "--command": true, "-w": true, "--wait": true, "--timeout": true, "-E": true, "--conflict-exit-code": true},
-	"script": {"-c": true, "--command": true, "-E": true, "--echo": true, "-I": true, "--log-in": true, "-O": true, "--log-out": true, "-B": true, "--log-io": true, "-T": true, "--log-timing": true, "-m": true, "--logging-format": true, "-t": true}, // not -F: BSD's takes no value
+	"script": {"-c": true, "--command": true, "-E": true, "--echo": true, "-I": true, "--log-in": true, "-O": true, "--log-out": true, "-B": true, "--log-io": true, "-T": true, "--log-timing": true, "-m": true, "--logging-format": true}, // not -t or -F: see scriptFlexible
 	"watch":  {"-n": true, "--interval": true, "-q": true, "--equexit": true, "-s": true, "--shotsdir": true},
+	// GNU parallel: the command, as sh -c runs it, ends at its first :::
+	"parallel": {"-j": true, "--jobs": true, "-n": true, "--max-args": true, "-N": true, "-L": true, "--max-lines": true, "-S": true, "--sshlogin": true, "--sshloginfile": true, "-a": true, "--arg-file": true, "-I": true, "--replace": true, "-d": true, "--delimiter": true, "-C": true, "--colsep": true, "-E": true, "--eof": true, "--joblog": true, "--results": true, "--timeout": true, "--delay": true, "--retries": true, "--block": true, "--tmpdir": true, "--workdir": true, "--wd": true, "--load": true, "--nice": true, "--memfree": true, "--env": true, "--shell": true, "-P": true, "--max-procs": true, "--procs": true, "--halt": true, "--halt-on-error": true, "--tagstring": true, "--header": true, "-l": true, "-s": true, "--recend": true, "--recstart": true, "--sshdelay": true, "--trim": true, "--rpl": true, "--basefile": true, "--return": true, "--plus-sep": true, "--hostgroups": true, "--max-replace-args": true},
 }
+
+// scriptFlexible are script options that one variant of script takes a
+// value for and another does not (util-linux's -t takes none, BSD's a
+// time; -F takes a pipe on FreeBSD and macOS), so checkRunner reads script
+// with each of them valued and not.
+var scriptFlexible = []string{"-t", "-F"}
 
 // checkRunner reads a runner outside the wrappers table, whose command is
 // not simply the words after its options: mise exec (after --, or -c's
@@ -1415,18 +1574,56 @@ var runnerValued = map[string]map[string]bool{
 // as an sh -c string is, and the text it builds or walks again is charged
 // to the budget, so a chain of runners stays linear.
 func checkRunner(prog string, args []string, op []bool, stdin, alt []rune, depth int, b *budget) (h Hit, found, handled bool) {
-	run := func(text string) (Hit, bool) {
-		if depth >= maxDepth || !b.spend(len(text)) {
-			return Hit{}, false
-		}
-		return script([]rune(text), depth+1, b)
-	}
 	valued, runner := runnerValued[prog]
 	if !runner && prog != "find" {
 		return Hit{}, false, false
 	}
 	if depth >= maxDepth { // a runner's command is read one depth down, as sh -c's is
 		return Hit{}, false, true
+	}
+	if prog != "script" {
+		h, found = readRunner(prog, valued, args, op, stdin, alt, depth, b)
+		return h, found, true
+	}
+	flexible := []string{} // the script options in args, each read valued and not
+	for j, a := range args {
+		if op[j] || !strings.HasPrefix(a, "-") || strings.HasPrefix(a, "--") {
+			continue
+		}
+		for _, f := range scriptFlexible {
+			if strings.Contains(a, f[1:]) && !slices.Contains(flexible, f) {
+				flexible = append(flexible, f)
+			}
+		}
+	}
+	for mask := 0; mask < 1<<len(flexible); mask++ { // the readings, the first with none valued
+		v := valued
+		if mask > 0 {
+			if !b.spend(len(args) + 1) { // each extra reading is charged
+				break
+			}
+			v = maps.Clone(valued)
+			for k, f := range flexible {
+				if mask&(1<<k) != 0 {
+					v[f] = true
+				}
+			}
+		}
+		if h, found := readRunner(prog, v, args, op, stdin, alt, depth, b); found {
+			return h, true, true
+		}
+	}
+	return Hit{}, false, true
+}
+
+// readRunner reads one runner's arguments, with valued as the options that
+// take a value (see checkRunner).
+func readRunner(prog string, valued map[string]bool, args []string, op []bool, stdin, alt []rune, depth int, b *budget) (Hit, bool) {
+	run := func(text string) (Hit, bool) {
+		if depth >= maxDepth || !b.spend(len(text)) {
+			return Hit{}, false
+		}
+		return script([]rune(text), depth+1, b)
 	}
 	if prog == "find" {
 		for j := 0; j < len(args); j++ {
@@ -1440,14 +1637,14 @@ func checkRunner(prog string, args []string, op []bool, stdin, alt []rune, depth
 				k++
 			}
 			if !b.spend(k - j) {
-				return Hit{}, false, true
+				return Hit{}, false
 			}
 			if h, ok := checkWords(args[j+1:k], op[j+1:k], stdin, alt, depth+1, b); ok {
-				return h, true, true
+				return h, true
 			}
 			j = k
 		}
-		return Hit{}, false, true
+		return Hit{}, false
 	}
 	j := 0
 	if prog == "mise" { // mise [global options] exec|x ...
@@ -1458,12 +1655,13 @@ func checkRunner(prog string, args []string, op []bool, stdin, alt []rune, depth
 			j++
 		}
 		if j >= len(args) || (args[j] != "exec" && args[j] != "x") {
-			return Hit{}, false, true
+			return Hit{}, false
 		}
 		j++
 	}
 	rest := -1 // where the command's words start: after --, a file or nothing
-	sawFile, cflag, xflag := false, false, false
+	sawFile, cflag, xflag, xloose := false, false, false, false
+	cmdAt := -1 // mise exec's first word with no @, the command when no -- tells it
 	for ; j < len(args); j++ {
 		a := args[j]
 		if op[j] {
@@ -1480,18 +1678,24 @@ func checkRunner(prog string, args []string, op []bool, stdin, alt []rune, depth
 			break
 		}
 		if !strings.HasPrefix(a, "-") || a == "-" {
-			if prog == "mise" { // a tool@version
+			if prog == "mise" { // a tool@version, or, with no --, the command: the first word without an @
+				if cmdAt < 0 && !strings.Contains(a, "@") {
+					cmdAt = j
+				}
 				continue
 			}
-			if prog == "watch" || sawFile {
+			if prog == "watch" || prog == "parallel" || sawFile {
 				rest = j
 				break
 			}
 			sawFile = true // flock's lock file, script's typescript file
 			continue
 		}
-		if prog == "watch" && (a == "--exec" || (a[1] != '-' && strings.ContainsRune(a, 'x'))) {
+		if prog == "watch" && (a == "--exec" || (a[1] != '-' && execBundle(a, valued))) {
 			xflag = true
+		}
+		if prog == "watch" && a[1] != '-' && strings.ContainsRune(a, 'x') {
+			xloose = true // an x the guard once read as -x anywhere in a bundle
 		}
 		name, val, next := readOpt(a, valued)
 		if next {
@@ -1503,31 +1707,60 @@ func checkRunner(prog string, args []string, op []bool, stdin, alt []rune, depth
 		if name == "-c" || name == "--command" {
 			cflag = true
 			if h, ok := run(val); ok {
-				return h, true, true
+				return h, true
 			}
 		}
+	}
+	if rest < 0 {
+		rest = cmdAt
 	}
 	if rest >= 0 && rest < len(args) {
-		if prog == "watch" && !xflag { // sh -c "$*"
+		if (prog == "watch" && !xflag) || prog == "parallel" { // sh -c "$*"
 			if b.left <= 0 {
-				return Hit{}, false, true
+				return Hit{}, false
 			}
-			h, ok := run(strings.Join(operands(args[rest:], op[rest:]), " "))
-			return h, ok, true
+			if prog == "watch" && xloose { // a bundle with an x that is not -x: the words too, as before
+				if h, ok := checkWords(args[rest:], op[rest:], stdin, alt, depth+1, b); ok {
+					return h, true
+				}
+			}
+			words := operands(args[rest:], op[rest:])
+			if prog == "parallel" { // its arguments follow the first :::
+				if k := slices.IndexFunc(words, func(w string) bool { return strings.HasPrefix(w, ":::") }); k >= 0 {
+					words = words[:k]
+				}
+			}
+			h, ok := run(strings.Join(words, " "))
+			return h, ok
 		}
 		h, ok := checkWords(args[rest:], op[rest:], stdin, alt, depth+1, b)
-		return h, ok, true
+		return h, ok
 	}
-	if prog == "script" && !cflag { // no command: script runs a shell, which reads its stdin
+	if (prog == "script" || prog == "mise") && !cflag { // no command: script runs a shell, which reads its stdin
 		h, ok := checkShell(nil, nil, stdin, alt, depth, b)
-		return h, ok, true
+		return h, ok
 	}
-	return Hit{}, false, true
+	return Hit{}, false
+}
+
+// execBundle reports whether the short options a (-dx, -s/tmp/x) of watch
+// include x: only those before the first that takes a value, whose value
+// is the rest of the word.
+func execBundle(a string, valued map[string]bool) bool {
+	for _, r := range a[1:] {
+		if r == 'x' {
+			return true
+		}
+		if valued["-"+string(r)] {
+			return false
+		}
+	}
+	return false
 }
 
 // shells take a command string after -c, or read a script on stdin when
 // they have no -c and no script file operand (or -s).
-var shells = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true}
+var shells = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "ash": true}
 
 // bdSubValued are the flags of the bd subcommands that take a separate value
 // word (takesValue applies them to every bd subcommand), which a flag parser
@@ -1597,15 +1830,25 @@ func checkWords(w []string, op []bool, stdin, alt []rune, depth int, b *budget) 
 				stdin, alt = nil, nil
 			}
 			if prog == "env" && b.runners && !split && depth < maxDepth && b.left > 0 { // env -S 'bd reclaim'; then as before, -S's value skipped
-				if text, ok := envSplit(w, op, i); ok && b.spend(len(text)) {
-					split = true
-					if h, ok := script([]rune(text), depth+1, b); ok {
-						return h, true
+				first := ""
+				for _, extras := range []bool{true, false} { // -a, --argv0 and -P valued, and not
+					if text, ok := envSplit(w, op, i, extras); ok && (!split || text != first) && b.spend(len(text)) {
+						first, split = text, true
+						if h, ok := script([]rune(text), depth+1, b); ok {
+							return h, true
+						}
 					}
 				}
 			}
 			at := i
 			i = skipWrapper(w, i, b.runners)
+			if _, extra := runnerExtra[prog]; extra && b.runners && depth < maxDepth { // also without runnerExtra's options
+				if j2 := skipWrapperWith(w, at, true, plainWrappers[prog]); j2 != i && j2 < len(w) && b.spend(len(w)-j2) {
+					if h, ok := checkWords(w[j2:], op[j2:], stdin, alt, depth+1, b); ok {
+						return h, true
+					}
+				}
+			}
 			shell := false // sudo -s or -i: a shell, given no command, reads stdin
 			for j := at + 1; prog == "sudo" && j < i; j++ {
 				a := w[j]
