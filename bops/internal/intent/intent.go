@@ -173,6 +173,9 @@ type HoldStore interface {
 	// ClearDeletePendingOf clears a delete_pending no release of the hold
 	// recorded (runstate.Entry.DeleteOwn), leaving the ref.
 	ClearDeletePendingOf(holder, id string) error
+	// ClearReleasePendingOf clears a release_pending no release of the hold
+	// recorded (runstate.Entry.ReleaseOwn), leaving the ref.
+	ClearReleasePendingOf(holder, id string) error
 }
 
 // holdBead takes this clone's lock on id for the rest of a command and
@@ -594,6 +597,20 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string, war
 		}
 		if ref.State == lock.StateLanding {
 			return e.finishDone(ctx, cmd, id, h, nil, op, text, warnings)
+		}
+		if e.Store != nil && unrecordedRelease(cloneHold{id: id, run: e.Store.HolderRun(id), entry: h}) {
+			run := e.Store.HolderRun(id) // the hold h is, as Journal.Entry found it
+			// A release pending on a held ref that no release of this hold
+			// recorded (an older bops's mark, perhaps on another run's fresh
+			// claim): not finished, the flag cleared and the ref left, as an
+			// unrecorded delete_pending is (bops-1005). A done release, which
+			// records its op, goes landing and is settled above.
+			if err := e.Store.ClearReleasePendingOf(run, id); err != nil {
+				return false, nil, &lock.Error{Code: lock.CodeJournal, Err: err}
+			}
+			e.addWarning(warnings, unrecordedReleaseWarning(id, run))
+			e.event(cmd, id, "ledger", "unrecorded", h.SHA, nil)
+			return false, nil, nil
 		}
 		if err := e.pushLedger(ctx); err != nil {
 			return false, nil, fmt.Errorf("a release of %s is on this machine's ledger but not on the remote yet, so its claim ref stays until a ledger push lands: %w: %w", lock.ShowID(id), errReleasePush, err)

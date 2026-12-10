@@ -84,6 +84,22 @@ type Entry struct {
 	// killed before it marked the hold is still finished as its own.
 	ReleaseRun string `json:"release_run,omitempty"`
 	ReleaseOp  string `json:"release_op,omitempty"`
+	// With release_pending on a release other than done, ReleaseRun and
+	// ReleaseSHA are that release's record instead: the hold's own run and
+	// its sha (SetReleasePendingOf, ReleaseOwn), and ReleaseOp is empty.
+	// Settle deletes such a release's ref only when the record is the
+	// hold's own; one an older bops marked without it is cleared with a
+	// warning, the ref left (bops-1005).
+	//
+	// ReleaseRun thus has two meanings, told apart by convention only, not
+	// by a field: with ReleaseOp set (a done release's record or
+	// write-ahead) it is the releasing run, which may be another run than
+	// the hold's; with ReleaseOp empty and release_pending set it is the
+	// hold's own run, valid only with ReleaseSHA equal to the hold's sha
+	// (ReleaseOwn). A reader checks ReleaseOp (its op-id form) before
+	// reading ReleaseRun either way, as settleReleaseAs does; a writer that
+	// sets one meaning clears the other's fields with it (bops-0xta).
+	//
 	// ReleaseSHA is, with a done release's write-ahead, the hold's sha it was
 	// written over: the record is that release's only on the landing that
 	// replaced this sha (Confirm drops it on any later write). A bops before
@@ -169,6 +185,16 @@ func (e Entry) Given() bool { return e.DeletePending || e.ReleasePending }
 // record, or a stale one, is an older bops's mark (DeleteRun).
 func (e Entry) DeleteOwn(run string) bool {
 	return e.DeletePending && run != "" && e.DeleteRun == run && e.SHA != "" && e.DeleteSHA == e.SHA
+}
+
+// ReleaseOwn reports whether the hold's release_pending was recorded for
+// the hold itself, as DeleteOwn for delete_pending: a release other than
+// done records the hold's own run and its sha (SetReleasePendingOf). Only
+// such a release's ref is deleted when settle finishes it; one with no
+// record, or a stale one, is an older bops's mark, perhaps on another
+// run's fresh claim (bops-1005).
+func (e Entry) ReleaseOwn(run string) bool {
+	return e.ReleasePending && run != "" && e.ReleaseRun == run && e.SHA != "" && e.ReleaseSHA == e.SHA
 }
 
 // PartRelease returns the event line of a release other than done that was
@@ -302,6 +328,7 @@ var lockWait = 30 * time.Second
 type Hold struct {
 	ID       string
 	Run      string
+	Actor    string // the holding run's actor, as its state records it
 	Worktree string
 	Name     string // the BOPS_RUN name of a named run; "" for a worktree's own
 	Stranded bool   // the worktree that took this hold no longer exists
@@ -1059,6 +1086,28 @@ func (s *Store) IntendDelete(id, sha string) error {
 	})
 }
 
+// ClearReleasePendingOf clears the release_pending of holder's hold of id
+// (holderOf; "" is any run's) with its record: a release pending no release
+// of the hold recorded (Entry.ReleaseOwn), which is not finished, leaves
+// the hold a claim and its ref in place (bops-1005). The release's display
+// may be on this machine's ledger, unpushed, so the hold is marked ledger
+// pending in the same write: the next ledger push shows its claim again
+// first (a release stopped part way, supersedeMootReleases) rather than
+// publish that release over a claim whose ref is kept (bops-0xta). A
+// part-way release's record goes too: that release is not to be finished.
+func (s *Store) ClearReleasePendingOf(holder, id string) error {
+	return s.update(func() {
+		r := s.holderOf(holder, id)
+		if e, ok := r.Held[id]; ok {
+			e.ReleasePending = false
+			e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = "", "", ""
+			e.LedgerPending = true
+			e.clearPart()
+			r.Held[id] = e
+		}
+	})
+}
+
 // ClearDeletePendingOf clears the delete_pending of holder's hold of id
 // (holderOf; "" is any run's) with its record: a delete no release of the
 // hold recorded (Entry.DeleteOwn), which is not finished, leaves the hold
@@ -1188,8 +1237,12 @@ func (s *Store) SetReleasePendingOf(holder, id string, pending bool) error {
 		r := s.holderOf(holder, id)
 		if e, ok := r.Held[id]; ok {
 			found = true
-			if pending && !e.Given() { // not a done release: drop a done release's write-ahead
-				e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = "", "", ""
+			if pending && !e.Given() {
+				// Not a done release: a done release's write-ahead goes, and
+				// the release records the hold's own run and sha in its place,
+				// so settle finishes it for this hold only (ReleaseOwn,
+				// bops-1005).
+				e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = r.ID, "", e.SHA
 				// Its display is written whole: the claim's display, and the
 				// release's write-ahead (ledger pending), are owed no more.
 				e.LedgerPending = false
@@ -1533,7 +1586,7 @@ func (s *Store) Holds() []Hold {
 		worktree := keyWorktree(key)
 		_, err := os.Stat(worktree)
 		for id, e := range r.Held {
-			out = append(out, Hold{ID: id, Run: r.ID, Worktree: worktree, Name: keyName(key), Stranded: errors.Is(err, os.ErrNotExist), Entry: e})
+			out = append(out, Hold{ID: id, Run: r.ID, Actor: r.Actor, Worktree: worktree, Name: keyName(key), Stranded: errors.Is(err, os.ErrNotExist), Entry: e})
 		}
 	}
 	sort.Slice(out, func(a, b int) bool {

@@ -272,7 +272,9 @@ func TestANonDoneReleaseDropsAnUnlandedDoneReleasesWriteAhead(t *testing.T) {
 	if err != nil || out.Outcome != intent.OutcomeReleased || !out.RefPending {
 		t.Fatalf("%+v, %v; want released, its ref delete pending", out, err)
 	}
-	if e, ok := a.store.Entry("x-1"); !ok || !e.Given() || e.ReleaseRun != "" || e.ReleaseOp != "" || e.ReleaseSHA != "" {
+	// The done release's record (its op) is gone; what is left is this
+	// release's own, the hold's run and sha (bops-1005).
+	if e, ok := a.store.Entry("x-1"); !ok || !e.Given() || e.ReleaseOp != "" || !e.ReleaseOwn(a.store.HolderRun("x-1")) {
 		t.Fatalf("hold = %+v, %v; want it given, the done release's record gone", e, ok)
 	}
 	a.git.offline = false
@@ -368,7 +370,9 @@ func TestAReapDropsAnUnlandedDoneReleasesWriteAhead(t *testing.T) {
 	if err != nil || reapIDs(out.Released) != "x-1" || !strings.Contains(out.Released[0].Detail, "pending") {
 		t.Fatalf("%+v, %v; want it reaped, its push pending", out, err)
 	}
-	if e, ok := main.store.Entry("x-1"); !ok || !e.ReleasePending || e.ReleaseRun != "" || e.ReleaseOp != "" || e.ReleaseSHA != "" {
+	// The done release's record (its op) is gone; what is left is the reap's
+	// release's own, the hold's run and sha (bops-1005).
+	if e, ok := main.store.Entry("x-1"); !ok || !e.ReleasePending || e.ReleaseOp != "" || !e.ReleaseOwn(main.store.HolderRun("x-1")) {
 		t.Fatalf("hold = %+v, %v; want it release pending, the done release's record gone", e, ok)
 	}
 	down = false

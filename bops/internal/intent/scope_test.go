@@ -187,16 +187,22 @@ func TestSessionStartListsAGivenStrandedHoldAsPendingRelease(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		give func(s *rig) error
+		// unrecorded: a release pending on a held ref with no record of a
+		// release of the hold (an owed done release goes landing first),
+		// which sync does not finish: it warns, clears the flag and leaves
+		// the hold a stranded claim (bops-1005).
+		unrecorded bool
 	}{
-		{"release pending", func(s *rig) error { return s.store.SetReleasePending("x-1", true) }},
-		{"release owed", func(s *rig) error { return s.store.SetReleaseOwed("x-1", "", "") }},
-		{"delete pending", func(s *rig) error { return s.store.IntendDelete("x-1", heldSHA(s.store, "x-1")) }},
+		{"release pending", func(s *rig) error { return s.store.SetReleasePending("x-1", true) }, false},
+		{"release owed", func(s *rig) error { return s.store.SetReleaseOwed("x-1", "", "") }, true},
+		{"delete pending", func(s *rig) error { return s.store.IntendDelete("x-1", heldSHA(s.store, "x-1")) }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			remote, bd := bareRemote(t), newBD()
 			bd.add("x-1")
 			a := client(t, remote, "A", bd)
 			s, wt := sibling(t, a, "x-1")
+			sha := heldSHA(s.store, "x-1")
 			if err := tc.give(s); err != nil {
 				t.Fatal(err)
 			}
@@ -205,6 +211,26 @@ func TestSessionStartListsAGivenStrandedHoldAsPendingRelease(t *testing.T) {
 			main := rigAt(t, a.dir, "A", bd)
 			bd.calls = nil
 			out, err := intent.SessionStart(bg, main.env)
+			if tc.unrecorded {
+				// Not a release sync finishes: listed as the stranded claim
+				// sync keeps it as, and warned of (bops-0xta).
+				if err != nil || len(out.PendingReleases) != 0 || strings.Join(out.StrandedHolds, ",") != "x-1" ||
+					!slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.Contains(w, "release_pending") }) {
+					t.Fatalf("want x-1 under stranded_holds only, the unrecorded release warned of: %+v, %v", out, err)
+				}
+				main = rigAt(t, a.dir, "A", bd)
+				out, err := intent.Sync(bg, main.env, false)
+				if err != nil || !slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.Contains(w, "release_pending") }) {
+					t.Fatalf("sync: %+v, %v; want the unrecorded release warned of", out, err)
+				}
+				if h := openStore(t, a.dir, "A").Holds(); len(h) != 1 || h[0].Entry.Given() || !h[0].Stranded {
+					t.Errorf("holds = %+v; want the hold kept as a stranded claim", h)
+				}
+				if got := liveSHA(t, main, "x-1"); got != sha {
+					t.Errorf("ref = %q; want it left at the hold's sha %s", got, sha)
+				}
+				return
+			}
 			if err != nil || len(out.StrandedHolds) != 0 || strings.Join(out.PendingReleases, ",") != "x-1" {
 				t.Fatalf("want x-1 under pending_releases only: %+v, %v", out, err)
 			}
