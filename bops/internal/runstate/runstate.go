@@ -709,9 +709,19 @@ func (s *Store) holderOf(run, id string) *Run {
 	if _, ok := s.run.Held[id]; ok {
 		return s.run
 	}
-	for _, r := range s.st.Runs {
-		if _, ok := r.Held[id]; ok {
-			return r
+	// In key order, not map order: with two other runs holding id, every
+	// call picks the same one, so Entry and HolderRun name one hold
+	// (bops-z6k5).
+	keys := make([]string, 0, len(s.st.Runs))
+	for k := range s.st.Runs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if r := s.st.Runs[k]; r != nil {
+			if _, ok := r.Held[id]; ok {
+				return r
+			}
 		}
 	}
 	return s.run
@@ -750,6 +760,44 @@ func (r *Run) put(id string, e Entry) {
 func (s *Store) Entry(id string) (Entry, bool) {
 	e, ok := s.holder(id).Held[id]
 	return e, ok
+}
+
+// HolderRun is the id of the run whose entry Entry returns for id, or ""
+// when no run of this clone holds id. A claim ref write by one run of the
+// clone is journalled on the hold another run has of the bead when the
+// writer has none (holder), so this is the hold's run, not always the
+// writer's.
+func (s *Store) HolderRun(id string) string {
+	r := s.holder(id)
+	if _, ok := r.Held[id]; !ok {
+		return ""
+	}
+	return r.ID
+}
+
+// OnThisMachine reports whether a claim ref naming run and machine was
+// written on this machine, as this clone's state shows it: run is one of
+// this clone's runs, or machine is the name a run of this clone was
+// recorded under. A run's machine is fixed when the run is created
+// (BOPS_MACHINE, else the hostname), so after a hostname change (macOS
+// adds -2, -3 after a name clash on the network) two runs of one clone can
+// carry different names; the state file is on this host whatever they say
+// (bops-z6k5). A run of another clone on this machine is told apart only by
+// its machine name.
+func (s *Store) OnThisMachine(run, machine string) bool {
+	runs := []*Run{s.run}
+	for _, r := range s.st.Runs {
+		runs = append(runs, r)
+	}
+	for _, r := range runs {
+		if r == nil {
+			continue
+		}
+		if run != "" && r.ID == run || machine != "" && r.Machine == machine {
+			return true
+		}
+	}
+	return false
 }
 
 // Intend records a ref write before it is pushed. A bead this run already

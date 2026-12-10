@@ -137,6 +137,9 @@ type HoldStore interface {
 	// of a claim-path pull that failed (status and doctor report it).
 	LedgerPullFailure() (*runstate.LedgerPullFailure, error)
 	SetLedgerPullFailure(f *runstate.LedgerPullFailure) error
+	// OnThisMachine reports whether a ref naming run and machine was
+	// written on this machine, by this clone's state (bops-z6k5).
+	OnThisMachine(run, machine string) bool
 }
 
 // holdBead takes this clone's lock on id for the rest of a command and

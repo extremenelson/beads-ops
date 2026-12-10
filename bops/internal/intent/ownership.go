@@ -1574,7 +1574,7 @@ func ClaimResume(ctx context.Context, env *Env, id string) (*ClaimOut, error) {
 	if ref == nil {
 		return refuse("no claim exists for this bead, so there is nothing to resume; a merged bead is closed by sweep")
 	}
-	if why := resumeRefusal(ref, env.Run.Actor, env.Run.Machine); why != "" {
+	if why := resumeRefusal(ref, env.Run.Actor, env.resumeMachine(ref)); why != "" {
 		out.Holder = env.holder(ref)
 		return refuse(why)
 	}
@@ -1615,6 +1615,18 @@ func ClaimResume(ctx context.Context, env *Env, id string) (*ClaimOut, error) {
 	}
 	env.finishTakeover(ctx, cur, res.SHA, " resumed="+ref.Run, out)
 	return out, nil
+}
+
+// resumeMachine is the machine name claim --resume compares ref's with: the
+// ref's own when this clone's state shows the ref written on this machine
+// (its run is one of this clone's, or its machine one a run of this clone
+// was recorded under), so a hostname change between two runs of one clone
+// does not read as two machines (bops-z6k5); else this run's.
+func (e *Env) resumeMachine(ref *lock.Ref) string {
+	if e.Store != nil && ref.Machine != "" && e.Store.OnThisMachine(ref.Run, ref.Machine) {
+		return ref.Machine
+	}
+	return e.Run.Machine
 }
 
 // resumeRefusal says why claim --resume may not take ref, or "" if it may.
@@ -3382,7 +3394,14 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 	if h.entry.Legacy() {
 		return mine
 	}
-	if live != h.entry.SHA {
+	// A held ref at the hold's sha that names another run is that run's claim,
+	// not the hold's: a write by a run of this clone that held no entry of the
+	// bead is journalled on the hold another run has (bops-z6k5). The hold is
+	// lost, as when the sha differs, and the ref is left to the run it names.
+	// One naming this sync's own run is its write over a stranded hold, which
+	// it finishes from here; a landing ref is a done release, settled above.
+	foreign := found && !h.entry.Given() && ref.State == lock.StateHeld && ref.Run != "" && ref.Run != h.run && ref.Run != e.Run.ID
+	if live != h.entry.SHA || foreign {
 		var now *Holder
 		var refp *lock.Ref
 		if found {
