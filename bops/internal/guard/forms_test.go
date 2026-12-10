@@ -969,6 +969,10 @@ func TestCheckHashAfterSubstitutionIsNotAComment(t *testing.T) {
 		"echo $(x)# ; bd reclaim":    "bd reclaim",
 		"echo <(x)#; bd reclaim":     "bd reclaim",
 		"echo >(x)#; bd reclaim":     "bd reclaim",
+		// a heredoc opened inside the substitution waits for its body
+		"echo $(cat <<E)#; bd reclaim\nbody\nE\n":       "bd reclaim",
+		"echo $(cat <<'E')#; bd reclaim\nbody\nE\n":     "bd reclaim",
+		"echo $(cat <<E # c\nbody\nE\n)#; bd reclaim\n": "bd reclaim",
 	}, []string{
 		"echo $(x) #; bd reclaim",
 		"echo $(x) # ; bd reclaim",

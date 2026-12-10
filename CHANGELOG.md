@@ -2,7 +2,7 @@
 
 ## Unreleased (contract 1)
 
-- Fix: the guard no longer reads a `#` directly after a `$( )`, `$(( ))`, `<( )` or `>( )` substitution as the start of a comment (bops-5vy3). In bash a `#` starts a comment only at the start of a word, so in `echo $(x)#; bd reclaim` the `#` is part of the word and the `bd reclaim` after it still runs; the guard skipped to the end of the line and allowed it. `` `x`# `` and `${x}#` were already read as part of the word. A forms test covers all of them.
+- Fix: the guard no longer reads a `#` directly after a `$( )`, `$(( ))`, `<( )` or `>( )` substitution as the start of a comment (bops-5vy3). In bash a `#` starts a comment only at the start of a word, so in `echo $(x)#; bd reclaim` the `#` is part of the word and the `bd reclaim` after it still runs; the guard skipped to the end of the line and allowed it. `` `x`# `` and `${x}#` were already read as part of the word. This also holds for a `$( )` that opens a heredoc (`echo $(cat <<E)#; bd reclaim`). A forms test covers all of them.
 
 - Docs: a comment beside `closingQuote` and `messages` in `bops/internal/lock/lock.go` now records a known limit: a quoted path git splits across lines, which also holds a quote inside a word (`o'neil`), is misread, and its failure may classify `git_auth` instead of `unreachable`. Decided by the owner (bops-f5zm): a documented limit, no behaviour change.
 

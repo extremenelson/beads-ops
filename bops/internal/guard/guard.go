@@ -2348,7 +2348,7 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 				if kind == 'p' {
 					cmd = closeGroup('(') // the redirects after it are the group's
 				}
-				if kind == 'q' {
+				if kind == 'q' || kind == 's' { // 's' is a $( ) read again after a pending heredoc
 					subEnd = i + 1 // <(x)# goes on with the word, as $(x)# does
 				}
 			}
