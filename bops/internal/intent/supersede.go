@@ -65,6 +65,11 @@ func (e *Env) supersedeMootReleases(ctx context.Context) error {
 			return &lock.Error{Code: lock.CodeJournal, Err: err}
 		}
 	}
+	// A superseding display a failed push left local is checked against its
+	// claim ref again first, before any hold below writes a new one.
+	if err := e.recheckSuperseded(ctx); err != nil {
+		return err
+	}
 	// A hold whose id fails lock.ValidateID is skipped, with a warning: its
 	// ref and bead cannot be read, and nothing settles it but a lead's edit
 	// of state.json, so it must not fail every push.
@@ -165,7 +170,17 @@ func (e *Env) supersedeIfMoot(ctx context.Context, h cloneHold) error {
 		e.event(cmd, h.id, "ref_check", OutcomeLost, "", nil)
 		return nil
 	}
-	wrote, err := e.showRefHolder(ctx, act.cur, act.ref)
+	// A display that is another run's claim stays local until a push lands:
+	// kept on record so every push until then checks it against the ref again
+	// (recheckSuperseded), whatever becomes of this hold. The hold's own
+	// claim shown again is not another run's.
+	show := e.showRefHolder
+	if !act.own {
+		show = func(ctx context.Context, cur *ledger.Issue, ref *lock.Ref) (bool, error) {
+			return e.writeSupersedingDisplay(ctx, cmd, cur, ref)
+		}
+	}
+	wrote, err := show(ctx, act.cur, act.ref)
 	if err != nil {
 		return fmt.Errorf("%s: the release on this machine's ledger could not be superseded with its claim ref's holder, so the ledger is not pushed; %s: %w", lock.ShowID(h.id), e.clearsPending(h), err)
 	}
@@ -333,7 +348,10 @@ func (e *Env) supersedeBeforeDrop(ctx context.Context, cmd, id, run string, h ru
 	if !pending && (cur.Status == "closed" || !halfReleased(cur, run)) {
 		return nil
 	}
-	wrote, err := e.showRefHolder(ctx, cur, ref)
+	// The hold is dropped once this returns, and the display written next
+	// stays local until a push lands: it is recorded, so a later push
+	// checks it against the ref again (recheckSuperseded).
+	wrote, err := e.writeSupersedingDisplay(ctx, cmd, cur, ref)
 	if err != nil {
 		return fmt.Errorf("another run took the claim ref of %s (generation %d), and the release of it on this machine's ledger could not be superseded, so the hold is kept: %w", lock.ShowID(id), ref.Gen, err)
 	}
