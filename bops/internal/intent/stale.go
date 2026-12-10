@@ -584,6 +584,79 @@ func (p *parkedReads) warn(warnings *[]string) {
 	}
 }
 
+// fetchClaimsSplit is Lock.Fetch with a fallback for claim ref names that differ
+// only in letter case, which a case-insensitive filesystem cannot hold side by
+// side (bops-tmon). The fetch then leaves the extra name of each such group
+// out and the remote's own list (ls-remote, which needs no local copy) names
+// them: members is every ref of those groups, with name and sha only. A
+// warning says so. Any other failure is returned as Fetch's.
+func (e *Env) fetchClaimsSplit(ctx context.Context, warnings *[]string) (members []lock.Ref, err error) {
+	err = e.Lock.Fetch(ctx)
+	if lock.CodeOf(err) != lock.CodeCollision {
+		return nil, err
+	}
+	members, perr := e.Lock.FetchPartial(ctx)
+	if perr != nil {
+		return nil, fmt.Errorf("%w; fetching the other claim refs failed too: %v", err, lock.Scrub(perr.Error()))
+	}
+	*warnings = append(*warnings, collisionWarning(members))
+	return members, nil
+}
+
+func collisionWarning(members []lock.Ref) string {
+	return lock.CollisionText(members...) + ": the extra name of each pair is read from the remote's list (name and sha only) and every other claim ref is fetched as usual; delete an invalid one with bops gc --ref-sha <its sha> (invalid_ids lists the sha)"
+}
+
+// withRemoteList is seen made to agree with listed, the remote's own list: a
+// local copy whose name and sha are listed keeps its message, one that is not
+// goes (on a filesystem that folds case, git leaves one of a colliding pair
+// under the other's name, at the other's sha, and exits 0 on every fetch after
+// the first), and a listed ref with no such copy is added with name and sha
+// only. unread is those added.
+func withRemoteList(seen, listed []lock.Ref) (merged []lock.Ref, unread map[string]bool) {
+	unread = map[string]bool{}
+	for _, r := range seen {
+		if slices.ContainsFunc(listed, func(m lock.Ref) bool { return m.ID == r.ID && m.SHA == r.SHA }) {
+			merged = append(merged, r)
+		}
+	}
+	for _, m := range listed {
+		if !slices.ContainsFunc(merged, func(r lock.Ref) bool { return r.ID == m.ID && r.SHA == m.SHA }) {
+			merged = append(merged, m)
+			unread[m.ID] = true
+		}
+	}
+	return merged, unread
+}
+
+// withMembers is seen with the members of the colliding groups fetchClaimsSplit
+// returned as the remote lists them: a local copy of a member whose name and
+// sha match keeps its message, one that matches no member (a copy under
+// another case, as a case-insensitive filesystem names it, or an older sha)
+// goes, and a member with no local copy is added with name and sha only.
+// unread is the members that have no message.
+func withMembers(seen, members []lock.Ref) (merged []lock.Ref, unread map[string]bool) {
+	if len(members) == 0 {
+		return seen, nil
+	}
+	folds, unread := map[string]bool{}, map[string]bool{}
+	for _, m := range members {
+		folds[strings.ToLower(m.ID)] = true
+	}
+	for _, r := range seen {
+		if !folds[strings.ToLower(r.ID)] || slices.ContainsFunc(members, func(m lock.Ref) bool { return m.ID == r.ID && m.SHA == r.SHA }) {
+			merged = append(merged, r)
+		}
+	}
+	for _, m := range members {
+		if !slices.ContainsFunc(merged, func(r lock.Ref) bool { return r.ID == m.ID && r.SHA == m.SHA }) {
+			merged = append(merged, m)
+			unread[m.ID] = true
+		}
+	}
+	return merged, unread
+}
+
 // claimSnapshot fetches the claim refs (keeping the last sync's copy, with a
 // warning, when the fetch fails) and reads every in-progress bead. refs is
 // empty under lock.mode none, which adds its warning. A ref or bead whose id
@@ -595,7 +668,8 @@ func (e *Env) claimSnapshot(ctx context.Context, warnings *[]string, invalid *in
 	if e.LockOff {
 		*warnings = append(*warnings, lock.OffWarning) // every claim ages from the ledger
 	} else if e.Lock != nil {
-		if err := e.Lock.Fetch(ctx); err != nil {
+		members, err := e.fetchClaimsSplit(ctx, warnings)
+		if err != nil {
 			*warnings = append(*warnings, "claim refs are as of the last sync: "+lock.Scrub(err.Error()))
 		} else {
 			fetched = true
@@ -604,7 +678,17 @@ func (e *Env) claimSnapshot(ctx context.Context, warnings *[]string, invalid *in
 		if err != nil {
 			return nil, nil, false, err
 		}
+		seen, unread := withMembers(seen, members)
 		for _, r := range validRefs(seen, warnings, invalid) {
+			if unread[r.ID] {
+				// A valid id with no message: its state cannot be read here. It
+				// stays in refs as a held claim stamped now, so no judgment
+				// falls back to the ledger alone and lists a live claim as
+				// stale or an orphan.
+				*warnings = append(*warnings, lock.ShowID(r.ID)+": its claim ref is one of a pair whose names differ only in letter case and could not be fetched, so its state is unknown here and it is treated as live")
+				r.Message = lock.Message{State: lock.StateHeld, At: e.now()}
+				fetched = false
+			}
 			refs[r.ID] = r
 		}
 	}
