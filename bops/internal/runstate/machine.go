@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 )
 
 // OSHostname is how the host names itself. A seam for tests, which cannot
@@ -75,10 +76,73 @@ func machineRecordOf() machineRecord {
 		return machineRecord{}
 	}
 	if h := hostname(); h != "unknown" && !slices.Contains(rec.Names, h) {
-		rec.Names = append(rec.Names, h)
-		_ = writeMachine(base, path, rec, false)
+		if got, ok := recordName(base, path, h); ok {
+			rec = got
+		}
 	}
 	return rec
+}
+
+// maxMachineNames bounds the hostnames the machine file keeps: the newest
+// ones, so a host whose name changes often (DHCP) does not grow it for ever.
+const maxMachineNames = 16
+
+// recordName adds name to the machine file's Names, under a lock on the file
+// beside it, so two processes that each see a new hostname both keep theirs,
+// and drops the oldest names past maxMachineNames. It re-reads the file under
+// the lock and returns what it holds; ok is false when the lock could not be
+// taken in a moment or the write failed, and the name is left for a later
+// call.
+func recordName(base, path, name string) (machineRecord, bool) {
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		return machineRecord{}, false
+	}
+	var release func()
+	for try := 0; ; try++ {
+		var err error
+		if release, err = lockFile(path + ".lock"); err == nil {
+			break
+		} else if !errors.Is(err, ErrBeadBusy) {
+			break // no file locks here: write without one, as before the lock
+		} else if try == 100 {
+			return machineRecord{}, false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if release != nil {
+		defer release()
+	}
+	rec, err := readMachine(path)
+	if err != nil {
+		return machineRecord{}, false
+	}
+	if !slices.Contains(rec.Names, name) {
+		rec.Names = append(rec.Names, name)
+		if n := len(rec.Names) - maxMachineNames; n > 0 {
+			rec.Names = rec.Names[n:]
+		}
+		if err := writeMachine(base, path, rec, false); err != nil {
+			return machineRecord{}, false
+		}
+	}
+	return rec, true
+}
+
+// MachineFileProblem names the machine file and says why it cannot be used,
+// or returns a nil error when it is fine or not made yet: unreadable, or no
+// id in it. Until it is fixed machine= is the hostname, and claims written
+// under the file's id read as another machine's. Commands report it as a
+// warning, with the error text scrubbed (the caller, which holds lock.Scrub).
+func MachineFileProblem() (path string, problem error) {
+	base, err := stateBase()
+	if err != nil {
+		return "", nil
+	}
+	path = filepath.Join(base, "machine.json")
+	if _, err = readMachine(path); err == nil || errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	return path, err
 }
 
 func readMachine(path string) (machineRecord, error) {
@@ -88,7 +152,7 @@ func readMachine(path string) (machineRecord, error) {
 		return rec, err
 	}
 	if err := json.Unmarshal(b, &rec); err != nil || rec.ID == "" {
-		return machineRecord{}, errors.New("machine file " + path + " has no id")
+		return machineRecord{}, errors.New("not JSON with an id")
 	}
 	return rec, nil
 }

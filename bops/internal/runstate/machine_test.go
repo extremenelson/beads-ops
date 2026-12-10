@@ -1,9 +1,11 @@
 package runstate
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -130,6 +132,69 @@ func TestAnUnreadableMachineFileIsLeftAloneAndTheHostnameStandsIn(t *testing.T) 
 	}
 	if !IsThisMachine("corrupt-host") || IsThisMachine("another-host") {
 		t.Error("only the hostname should name this machine")
+	}
+	if p, err := MachineFileProblem(); err == nil || p != path {
+		t.Errorf("MachineFileProblem = %q, %v; want %s and an error", p, err, path)
+	}
+	if err := os.WriteFile(path, []byte(`{"id":"m-aaaaaaaaaaaa"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := MachineFileProblem(); err != nil {
+		t.Errorf("a good file still reports %q, %v", p, err)
+	}
+}
+
+// Many processes that each see a new hostname all keep theirs: the names are
+// added under a lock on the file.
+func TestConcurrentHostnamesAreAllRecorded(t *testing.T) {
+	repo(t)
+	base, err := stateBase()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(base, "machine.json")
+	if got := createMachine(base, path, machineRecord{ID: "m-concurrent00"}); got.ID == "" {
+		t.Fatal("machine file not made")
+	}
+	const n = 12 // under maxMachineNames
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if _, ok := recordName(base, path, fmt.Sprintf("host-%d", i)); !ok {
+				t.Errorf("host-%d not recorded", i)
+			}
+		}(i)
+	}
+	wg.Wait()
+	rec, err := readMachine(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Names) != n || rec.ID != "m-concurrent00" {
+		t.Errorf("record = %+v; want %d names and the same id", rec, n)
+	}
+}
+
+// The names list keeps the newest maxMachineNames.
+func TestTheHostnameListKeepsTheNewest(t *testing.T) {
+	repo(t)
+	base, _ := stateBase()
+	path := filepath.Join(base, "machine.json")
+	createMachine(base, path, machineRecord{ID: "m-cap000000000"})
+	total := maxMachineNames + 9
+	for i := 0; i < total; i++ {
+		if _, ok := recordName(base, path, fmt.Sprintf("host-%d", i)); !ok {
+			t.Fatalf("host-%d not recorded", i)
+		}
+	}
+	rec, err := readMachine(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Names) != maxMachineNames || rec.Names[0] != fmt.Sprintf("host-%d", total-maxMachineNames) || rec.Names[len(rec.Names)-1] != fmt.Sprintf("host-%d", total-1) {
+		t.Errorf("names = %v; want the newest %d, oldest dropped", rec.Names, maxMachineNames)
 	}
 }
 

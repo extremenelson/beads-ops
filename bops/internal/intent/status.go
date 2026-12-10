@@ -175,6 +175,7 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 	out := &StatusOut{Claims: []StatusClaim{}, Warnings: []string{}, InvalidIDs: []InvalidID{}}
 	out.LedgerConflict = env.ledgerConflictReport(&out.Warnings) // read from the record: status pulls nothing
 	out.LedgerPullFailed = env.pullFailureReport(&out.Warnings)
+	machineFileWarning(&out.Warnings)
 	invalid := newCappedInvalidSet()
 	refs, issues, fetched, err := env.claimSnapshot(ctx, &out.Warnings, invalid)
 	if err != nil {

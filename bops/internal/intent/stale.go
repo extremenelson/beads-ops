@@ -255,6 +255,7 @@ func Stale(ctx context.Context, env *Env, o StaleOpts) (*StaleOut, error) {
 		o.OlderThan = env.staleAfter()
 	}
 	out := &StaleOut{Stale: []StaleClaim{}, Orphans: []Orphan{}, Parked: []Parked{}, Warnings: []string{}, invalid: newCappedInvalidSet()}
+	machineFileWarning(&out.Warnings)
 	refs, issues, _, err := env.claimSnapshot(ctx, &out.Warnings, out.invalid)
 	if err != nil {
 		return nil, err

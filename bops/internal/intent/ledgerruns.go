@@ -2,11 +2,13 @@ package intent
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/ledger"
+	"github.com/extremenelson/beads-ops/bops/internal/lock"
 	"github.com/extremenelson/beads-ops/bops/internal/runstate"
 )
 
@@ -147,6 +149,15 @@ func anyRunMine(runs []string, mine map[string]bool) bool {
 		}
 	}
 	return false
+}
+
+// machineFileWarning adds a warning when the machine file cannot be used
+// (runstate.MachineFileProblem). The message names the file, quoted, and the
+// fix; it holds no bead id, so none needs lock.ShowID.
+func machineFileWarning(warnings *[]string) {
+	if path, err := runstate.MachineFileProblem(); err != nil {
+		*warnings = append(*warnings, lock.Scrub(fmt.Sprintf("machine file %q cannot be used (%v), so machine= is the hostname and claims written under its id read as another machine's; fix: restore it from a copy, or remove it so bops makes a new id (claims written under the old one then read as another machine's)", path, err)))
+	}
 }
 
 // claimedOnThisMachine is anyClaimedHere for every name this machine has

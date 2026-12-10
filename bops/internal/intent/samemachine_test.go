@@ -1,9 +1,12 @@
 package intent_test
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/intent"
 	"github.com/extremenelson/beads-ops/bops/internal/lock"
@@ -64,6 +67,96 @@ func TestResumeFromAnotherCloneAfterAHostnameChangeIsRefused(t *testing.T) {
 	}
 	if ref, _ := a.env.Lock.Read(bg, "x-1"); ref == nil || ref.Run != "A" {
 		t.Errorf("ref moved: %+v", ref)
+	}
+}
+
+// A bead claimed under the hostname the machine had before a rename, by a run
+// this clone has no record of (another clone's), is still this machine's for
+// stale and status; one claimed under a hostname the machine never had is
+// not (bops-3y72).
+func TestStaleAndStatusReadAnOldHostnameAsThisMachine(t *testing.T) {
+	a, bd, now := staleWorld(t)
+	old := runstate.OSHostname
+	t.Cleanup(func() { runstate.OSHostname = old })
+	t.Setenv("BOPS_MACHINE", "")
+	runstate.OSHostname = func() (string, error) { return "old-host", nil }
+	runstate.MachineID() // records old-host, as the first bops command on the host does
+	runstate.OSHostname = func() (string, error) { return "new-host", nil }
+
+	when := now.Add(-3 * time.Hour)
+	for _, c := range []struct{ id, run, machine string }{
+		{"x-oldhost", "OLDRUN", "old-host"},
+		{"x-strange", "STRANGERUN", "never-here"},
+	} {
+		n := bd.add(c.id)
+		n.Status, n.Assignee, n.Labels, n.Updated = "in_progress", "bob", []string{"run:" + c.run}, when
+		n.Comments = []string{"bops:claimed run=" + c.run + " actor=bob machine=" + c.machine}
+		n.CommentTimes = []time.Time{when}
+	}
+
+	st, err := intent.Stale(bg, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids := staleIDs(st.Stale); !slices.Contains(ids, "x-oldhost") || slices.Contains(ids, "x-strange") {
+		t.Errorf("stale lists %v; want x-oldhost (this machine's under its old name) and not x-strange", ids)
+	}
+	out, err := intent.Status(bg, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := statusByID(out)
+	if !m["x-oldhost"].SameMachine || m["x-strange"].SameMachine {
+		t.Errorf("status same_machine: x-oldhost=%v x-strange=%v; want true, false", m["x-oldhost"].SameMachine, m["x-strange"].SameMachine)
+	}
+}
+
+// An unusable machine file is a warning on status, stale and claim --resume,
+// naming the file and the fix.
+func TestAnUnusableMachineFileIsWarnedOf(t *testing.T) {
+	a, _, _ := staleWorld(t)
+	t.Setenv("BOPS_MACHINE", "")
+	dir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "bops")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "machine.json")
+	if err := os.WriteFile(file, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	has := func(what string, ws []string) {
+		t.Helper()
+		for _, w := range ws {
+			if strings.Contains(w, "machine file") && strings.Contains(w, file) && strings.Contains(w, "fix:") {
+				return
+			}
+		}
+		t.Errorf("%s: warnings %q name no unusable machine file", what, ws)
+	}
+	st, err := intent.Stale(bg, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	has("stale", st.Warnings)
+	out, err := intent.Status(bg, a.env, intent.StatusOpts{OlderThan: 2 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	has("status", out.Warnings)
+	res, err := intent.ClaimResume(bg, a.env, "x-nope")
+	if err == nil && res != nil {
+		has("claim --resume", res.Warnings)
+	}
+	if err := os.WriteFile(file, []byte(`{"id":"m-abc123"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if st, err = intent.Stale(bg, a.env, intent.StaleOpts{OlderThan: 2 * time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range st.Warnings {
+		if strings.Contains(w, "machine file") {
+			t.Errorf("a good machine file still warned: %q", w)
+		}
 	}
 }
 
