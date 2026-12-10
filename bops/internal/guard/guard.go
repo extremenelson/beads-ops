@@ -1900,6 +1900,7 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 		redir    []bool
 		cur      bytes.Buffer
 		inWord   bool
+		subEnd   = -1      // the index just past the last inline substitution; a # there is in its word
 		quotedAt = -1      // where the word's first quoted or escaped text starts in cur; -1 for none
 		raw      rune      // the last rune written unquoted, 0 after quoted text
 		heredocs []heredoc // pending: their bodies start at the next newline
@@ -2313,6 +2314,7 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			}
 			cmds = append(cmds, sub...)
 			i = end
+			subEnd = end + 1 // $(x)# goes on with the word: bash starts a comment only at a word's start
 			raw = 0
 		case c == '(':
 			kind := byte('p')
@@ -2345,6 +2347,9 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 				pop()
 				if kind == 'p' {
 					cmd = closeGroup('(') // the redirects after it are the group's
+				}
+				if kind == 'q' || kind == 's' { // 's' is a $( ) read again after a pending heredoc
+					subEnd = i + 1 // <(x)# goes on with the word, as $(x)# does
 				}
 			}
 		case c == '`': // a backtick substitution outside expanded text
@@ -2508,7 +2513,7 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 		case (c == '<' || c == '>') && arith == 0 && inWord && !opOnly:
 			endWord() // x>f: a redirect glued to a word is a word of its own
 			write(c)
-		case c == '#' && !inWord && (b.earlier || ((i == start || r[i-1] != '`') && params == 0)): // `x`# goes on with the word, and # in a ${ } is in it: no comment
+		case c == '#' && !inWord && i != subEnd && (b.earlier || ((i == start || r[i-1] != '`') && params == 0)): // `x`# goes on with the word, and # in a ${ } is in it: no comment
 			for i < len(r) && r[i] != '\n' {
 				i++
 			}
