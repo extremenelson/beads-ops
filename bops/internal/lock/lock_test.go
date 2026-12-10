@@ -1129,6 +1129,22 @@ func TestFailureClassifiesOnlyGitsAuthWording(t *testing.T) {
 		{"remote: HTTP Basic: Access denied. If a password was provided for Git authentication, the password was incorrect or you're required to use a token instead of a password. If a token was provided, it was either incorrect, expired, or improperly scoped. See http://127.0.0.1:8929/help/topics/git/troubleshooting_git.md#error-on-git-fetch-http-basic-access-denied\nfatal: Authentication failed for 'http://127.0.0.1:8929/root/r.git/'", CodeAuth},
 		// gitlab.com's ssh opens its lines with "ERROR: ", as captured above:
 		{"remote: ERROR: The project you were looking for could not be found or you don't have permission to view it.\nfatal: Could not read from remote repository.", CodeAuth},
+		// Documented output of GitLab before 13.12 (lib/gitlab/git_access.rb
+		// project_not_found), which has no "or you don't have permission" clause, on
+		// any transport; and of gitlab-shell 9.0.0 to 10.2.x (lib/console_helper.rb,
+		// LINE_PREFACE), whose ssh lines open "> GitLab: ". Both are long out of
+		// support. A near-miss of either stays unreachable:
+		{"remote: The project you were looking for could not be found.\nfatal: Could not read from remote repository.", CodeAuth},
+		{"The project you were looking for could not be found.\nfatal: Could not read from remote repository.", CodeAuth},
+		{"> GitLab: You are not allowed to push code to this project.\nfatal: Could not read from remote repository.", CodeAuth},
+		{"> GitLab: You are not allowed to force push code to a protected branch on this project.\nfatal: Could not read from remote repository.", CodeAuth},
+		{"remote: > GitLab: You are not allowed to push code to this project.\nerror: failed to push some refs to 'git@h:o/r.git'", CodeAuth},
+		{"> GitLab: The project you were looking for could not be found.\nfatal: Could not read from remote repository.", CodeAuth},
+		{"> GitLab: Welcome back, u.\nfatal: Could not read from remote repository.", CodeUnreachable},
+		{"> You are not allowed to push code to this project.\nfatal: Could not read from remote repository.", CodeUnreachable},
+		{"> note: GitLab: You are not allowed to push code to this project.\nfatal: Could not read from remote repository.", CodeUnreachable},
+		{"The project you were looking for could not be found in the cache.\nfatal: Could not read from remote repository.", CodeUnreachable},
+		{"The project you were looking for could not be found, retrying\nfatal: Could not read from remote repository.", CodeUnreachable},
 		// Over ssh the server's banner reaches stderr with no remote: prefix; git's
 		// wording inside it is not git's. Captured from OpenSSH 10 against an sshd
 		// whose Banner holds that wording, before a forced command fails or ssh
