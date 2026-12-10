@@ -396,11 +396,18 @@ type flakyGit struct {
 	fetchLock  int    // the next this many fetches fail as a locked local ref
 	lockStderr string // fetchLock's stderr, if not a loose ref's lock
 	lsRemotes  int    // ls-remote calls made, failed ones included
+
+	// refReads, when non-nil, counts each single claim ref read (the ls-remote
+	// of lock.Read), by ref name.
+	refReads map[string]int
 }
 
 func (g *flakyGit) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
 	if c.Args[0] == "ls-remote" {
 		g.lsRemotes++
+		if g.refReads != nil && len(c.Args) > 2 {
+			g.refReads[c.Args[len(c.Args)-1]]++
+		}
 	}
 	if c.Args[0] == "push" && g.beforePush != nil {
 		hook := g.beforePush

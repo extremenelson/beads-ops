@@ -1766,3 +1766,44 @@ func TestNoteOnAPendingReleaseStillItsOwnFails(t *testing.T) {
 		t.Error("ref kept after sync")
 	}
 }
+
+// One sync that settles several pending releases reads each hold's claim ref
+// at most once: each settled release's push does not read every other
+// pending hold's ref again (bops-h20j).
+func TestSyncReadsEachPendingHoldsRefAtMostOnce(t *testing.T) {
+	remote := bareRemote(t)
+	bd := newBD()
+	ids := []string{"x-1", "x-2", "x-3", "x-4"}
+	for _, id := range ids {
+		bd.add(id)
+	}
+	a := client(t, remote, "A", bd)
+	for _, id := range ids {
+		mustClaim(t, a, id)
+	}
+	down := true
+	bd.fail = func(args []string) error {
+		if down && args[0] == "dolt" && args[1] == "push" {
+			return errors.New("remote down")
+		}
+		return nil
+	}
+	for _, id := range ids {
+		if out, err := intent.Release(bg, a.env, id, "scope"); err != nil || !out.RefPending {
+			t.Fatalf("release %s: %+v, %v", id, out, err)
+		}
+	}
+	down = false
+	a.git.refReads = map[string]int{}
+	if s, err := intent.Sync(bg, a.env, false); err != nil {
+		t.Fatalf("sync: %+v, %v", s, err)
+	}
+	for _, id := range ids {
+		if n := a.git.refReads["refs/bops/claims/"+id]; n != 1 {
+			t.Errorf("%s: claim ref read %d times in one sync, want 1", id, n)
+		}
+		if liveSHA(t, a, id) != "" {
+			t.Errorf("%s: ref kept after sync", id)
+		}
+	}
+}
