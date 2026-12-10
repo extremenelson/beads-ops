@@ -398,7 +398,7 @@ func TestRenewFinishesAPendingReleaseInsteadOfRenewing(t *testing.T) {
 	a := client(t, remote, "A", bd)
 	mustClaim(t, a, "x-1")
 	e, _ := openStore(t, a.dir, "A").Entry("x-1")
-	e.DeletePending = true
+	e.DeletePending, e.DeleteRun, e.DeleteSHA = true, "A", e.SHA // this hold's own release asked for it
 	writeEntry(t, a.dir, "A", "x-1", e)
 	r := rigAt(t, a.dir, "A", bd)
 	out, err := intent.Renew(bg, r.env, []string{"x-1"})

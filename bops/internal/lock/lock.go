@@ -123,6 +123,22 @@ type Journal interface {
 	Entry(id string) (runstate.Entry, bool)
 }
 
+// atAbandoner is a Journal that abandons a write by its sha
+// (runstate.Store's AbandonAt): only the hold whose write in flight is that
+// sha, so a write that lost never clears another write journalled on the
+// same hold since. One that does not is given Abandon.
+type atAbandoner interface {
+	AbandonAt(id, sha string) error
+}
+
+// abandon records that the write of sha to id's ref did not land.
+func (l *Lock) abandon(id, sha string) error {
+	if a, ok := l.Journal.(atAbandoner); ok && sha != "" {
+		return a.AbandonAt(id, sha)
+	}
+	return l.Journal.Abandon(id)
+}
+
 // Lock performs ref operations for one run.
 type Lock struct {
 	Git     Git
@@ -337,15 +353,15 @@ func (l *Lock) Replace(ctx context.Context, id, expected, state string) (*Result
 		case found && live == expected:
 			return nil, l.failure(out, pushErr) // nothing changed and nobody else wrote
 		case found:
-			return l.lost(ctx, id)
+			return l.lost(ctx, id, sha)
 		case expected != "":
-			return l.lost(ctx, id) // the ref this run leased on has been deleted
+			return l.lost(ctx, id, sha) // the ref this run leased on has been deleted
 		case st == noStatus && attempt > 0:
 			return nil, l.failure(out, pushErr)
 		case attempt == 0:
 			continue // a holder may have released between the push and the re-read
 		}
-		if err := l.Journal.Abandon(id); err != nil {
+		if err := l.abandon(id, sha); err != nil {
 			return nil, &Error{Code: CodeJournal, Err: err}
 		}
 		if hookRejected(out.Stdout) && forgeRefused(out.Stderr) {
@@ -379,8 +395,9 @@ func (l *Lock) won(ctx context.Context, id, sha, expected string, gen int, genOK
 	return res, nil
 }
 
-func (l *Lock) lost(ctx context.Context, id string) (*Result, error) {
-	if err := l.Journal.Abandon(id); err != nil {
+// lost is Lost for the write of sha, which it abandons (that write only).
+func (l *Lock) lost(ctx context.Context, id, sha string) (*Result, error) {
+	if err := l.abandon(id, sha); err != nil {
 		return nil, &Error{Code: CodeJournal, Err: err}
 	}
 	return l.lostTo(ctx, id)
@@ -561,11 +578,11 @@ func (l *Lock) Settle(id, live string) (Reconcile, error) {
 	case e.Intended != "" && live == e.Intended:
 		out, err = Adopted, l.Journal.Confirm(id, live)
 	case e.Phase == runstate.PhasePushing:
-		out, err = Discarded, l.Journal.Abandon(id)
+		out, err = Discarded, l.abandon(id, e.Intended)
 	case e.Legacy():
 		out = Unchanged
 	case e.Intended != "" && live == e.SHA:
-		out, err = Kept, l.Journal.Abandon(id)
+		out, err = Kept, l.abandon(id, e.Intended)
 	case live == e.SHA:
 		out = Unchanged
 	default:

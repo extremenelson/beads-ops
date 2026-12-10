@@ -3461,7 +3461,7 @@ func TestCommandsFinishAReleaseWhoseDeleteNeverFinished(t *testing.T) {
 		a := client(t, remote, "A", bd)
 		mustClaim(t, a, "x-1")
 		e, _ := openStore(t, a.dir, "A").Entry("x-1")
-		e.DeletePending = true
+		e.DeletePending, e.DeleteRun, e.DeleteSHA = true, "A", e.SHA // this hold's own release asked for it
 		writeEntry(t, a.dir, "A", "x-1", e)
 		// The release had already given the bead back on the ledger.
 		bd.beads["x-1"].Status, bd.beads["x-1"].Assignee, bd.beads["x-1"].Labels = "open", "", nil
