@@ -13,8 +13,11 @@
 # Idempotent: with no fragment (or no changelog.d/) it changes nothing. It
 # refuses, changing nothing, when CHANGELOG.md has no '## Unreleased' section.
 # changelog.d/README.md is not a fragment, and an empty file is skipped and kept
-# with a warning. A fragment with a line starting '#' (a heading would split the
-# section) is refused, changing nothing. [root] defaults to the repo root.
+# with a warning. Refused, changing nothing: a name that is not <bead-id>.md or
+# <bead-id>-<suffix>.md (a second entry from one bead), a fragment with CRLF line
+# endings, a fragment with a line starting '#' (a heading would split the
+# section), and a CHANGELOG.md with two '## Unreleased' sections.
+# [root] defaults to the repo root.
 set -eu
 LC_ALL=C
 export LC_ALL
@@ -28,6 +31,15 @@ set --
 for f in "$dir"/*.md; do
   [ -f "$f" ] || continue
   [ "${f##*/}" = README.md ] && continue
+  # <bead-id>.md, or <bead-id>-<suffix>.md for a second entry from one bead.
+  if ! printf '%s\n' "${f##*/}" | grep -Eq '^[a-z][a-z0-9]*-[a-z0-9]+(\.[a-z0-9]+)*(-[a-z0-9]+)*\.md$'; then
+    echo "changelog-assemble: $f is not named <bead-id>.md or <bead-id>-<suffix>.md; nothing changed" >&2
+    exit 1
+  fi
+  if grep -q "$(printf '\r')" "$f"; then
+    echo "changelog-assemble: $f has CRLF line endings; use LF; nothing changed" >&2
+    exit 1
+  fi
   if ! grep -q '[^[:space:]]' "$f"; then
     echo "changelog-assemble: $f is empty; skipped and kept" >&2
     continue
@@ -43,6 +55,10 @@ done
 
 if [ ! -f "$cl" ] || ! grep -Eq '^## Unreleased( |$)' "$cl"; then
   echo "changelog-assemble: $cl has no '## Unreleased' section; fragments kept" >&2
+  exit 1
+fi
+if [ "$(grep -Ec '^## Unreleased( |$)' "$cl")" -gt 1 ]; then
+  echo "changelog-assemble: $cl has more than one '## Unreleased' section; fragments kept" >&2
   exit 1
 fi
 

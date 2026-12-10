@@ -190,6 +190,58 @@ func TestChangelogAssembleSkipsReadmeAndEmptyFragments(t *testing.T) {
 	}
 }
 
+// TestChangelogAssembleRefusesWhatItWouldMisread: a fragment not named for a
+// bead, a CRLF fragment and a changelog with two '## Unreleased' sections are
+// each refused with a message, and nothing changes.
+func TestChangelogAssembleRefusesWhatItWouldMisread(t *testing.T) {
+	two := assembleBase + "\n## Unreleased (contract 2)\n\n- Fix: again.\n"
+	cases := []struct {
+		name, changelog, file, text, msg string
+	}{
+		{"name", assembleBase, "TEMPLATE.md", "- Fix: one.\n", "not named <bead-id>"},
+		{"lowercase readme", assembleBase, "readme.md", "- Fix: one.\n", "not named <bead-id>"},
+		{"no hyphen", assembleBase, "bops.md", "- Fix: one.\n", "not named <bead-id>"},
+		{"crlf", assembleBase, "bops-a1.md", "- Fix: one.\r\n", "CRLF"},
+		{"two sections", two, "bops-a1.md", "- Fix: one.\n", "more than one"},
+	}
+	script, _ := filepath.Abs("../../../scripts/changelog-assemble.sh")
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			root := assembleFixture(t, c.changelog, map[string]string{c.file: c.text})
+			out, err := exec.Command("sh", script, root).CombinedOutput()
+			if err == nil {
+				t.Fatalf("want a non-zero exit, got success:\n%s", out)
+			}
+			if !strings.Contains(string(out), c.msg) {
+				t.Errorf("message %q lacks %q", out, c.msg)
+			}
+			if got := readChangelog(t, root); got != c.changelog {
+				t.Errorf("CHANGELOG.md changed:\n%s", got)
+			}
+			if _, err := os.Stat(filepath.Join(root, "changelog.d", c.file)); err != nil {
+				t.Errorf("fragment was not kept: %v", err)
+			}
+		})
+	}
+}
+
+// TestChangelogAssembleTakesASuffixedBeadName: a second entry from one bead,
+// <bead-id>-2.md or <bead-id>-<word>.md, and a dotted id, sort by file name
+// byte by byte ('-' sorts before '.', so a suffixed name precedes <bead-id>.md).
+func TestChangelogAssembleTakesASuffixedBeadName(t *testing.T) {
+	root := assembleFixture(t, "# Changelog\n\n## Unreleased\n\n## bops 0.5.0\n", map[string]string{
+		"bops-8b9p-docs.md": "- Docs: c.\n",
+		"bops-8b9p.md":      "- Fix: a.\n",
+		"bops-8b9p-2.md":    "- Fix: b.\n",
+		"bops-ss6.14.md":    "- Fix: d.\n",
+	})
+	runAssemble(t, root)
+	want := "# Changelog\n\n## Unreleased\n\n- Fix: b.\n- Docs: c.\n- Fix: a.\n- Fix: d.\n\n## bops 0.5.0\n"
+	if got := readChangelog(t, root); got != want {
+		t.Errorf("CHANGELOG.md =\n%s\nwant\n%s", got, want)
+	}
+}
+
 // TestChangelogAssembleRefusesAFragmentWithAHeading: a '## ' line would split
 // the Unreleased section; nothing changes and every fragment is kept.
 func TestChangelogAssembleRefusesAFragmentWithAHeading(t *testing.T) {
