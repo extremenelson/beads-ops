@@ -30,7 +30,7 @@
   {"next" {:id? false :text nil :opts {:avoid-conflicts :bool, :caps :list, :include-unworkable :bool, :n :value, :pending :list, :pool :value} :required #{}}
    "claim" {:id? :optional :text nil :opts {:avoid-conflicts :bool, :force :bool, :next :bool, :resume :bool} :required #{}}
    "note" {:id? true :text :required :opts {:op-id :value} :required #{}}
-   "renew" {:id? true :text nil :opts {} :required #{}}
+   "renew" {:id? :many :text nil :opts {} :required #{}}
    "release" {:id? true :text :optional :opts {:op-id :value, :reason :value} :required #{:reason}}
    "land" {:id? true :text nil :opts {:forge :value, :op-id :value, :ref :value, :sha :value, :verify :bool} :required #{:ref}}
    "sweep" {:id? false :text nil :opts {:dry-run :bool, :forge :value, :only :value} :required #{}}
@@ -83,16 +83,23 @@
 
 (defn argv
   "Pure: the command line for command, the bead id (nil when it takes none)
-   and opts, by its spec. Options in name order, then --file - for optional
-   text. Throws ex-info on a missing id, text or required option, and on an
-   option the command does not take."
+   and opts, by its spec. A command that takes several beads (renew) takes a
+   collection of ids, one word each. Options in name order, then --file - for
+   optional text. Throws ex-info on a missing id, text or required option, and
+   on an option the command does not take."
   [command id opts]
   (let [{:keys [id? text required] :as spec} (or (specs command)
                                                  (throw (ex-info (str "bops has no command " command) {:command command})))
+        many? (= :many id?)
+        ids   (when many? (if (string? id) [id] (vec id)))
         kinds (:opts spec)
         extra (remove (conj (set (keys kinds)) :text) (keys opts))]
     (when (seq extra)
       (throw (ex-info (str "bops " command " takes no option " (str/join ", " extra)) {:command command :options extra})))
+    (when (and many? (or (empty? ids) (some #(or (not (string? %)) (str/blank? %)) ids)))
+      (throw (ex-info (str "bops " command " needs bead ids") {:command command})))
+    (when (and many? (some #(str/starts-with? % "-") ids))
+      (throw (ex-info (str "bops " command ": a bead id must not start with -") {:command command :ids ids})))
     (when (and (true? id?) (str/blank? id))
       (throw (ex-info (str "bops " command " needs a bead id") {:command command})))
     (when (and id? (string? id) (str/starts-with? id "-"))
@@ -103,7 +110,8 @@
       (when (nil? (get opts k))
         (throw (ex-info (str "bops " command " needs " k) {:command command :option k}))))
     (-> [command]
-        (cond-> (and id? (not (str/blank? id))) (conj id))
+        (cond-> many? (into ids))
+        (cond-> (and (not many?) id? (not (str/blank? id))) (conj id))
         (into (mapcat (fn [[k kind]]
                         (let [v (get opts k) flag (str "--" (name k))]
                           (cond
@@ -152,9 +160,9 @@
   ([cfg id text opts] (call cfg "note" id (assoc opts :text text))))
 
 (defn renew
-  "Heartbeat my claims, no comment. Runs `bops renew`; returns {:exit :doc :err}."
-  ([cfg id] (renew cfg id {}))
-  ([cfg id opts] (call cfg "renew" id opts)))
+  "Heartbeat my claims, no comment. Runs `bops renew`; returns {:exit :doc :err}. ids is a non-empty collection of bead ids, passed as one command line."
+  ([cfg ids] (renew cfg ids {}))
+  ([cfg ids opts] (call cfg "renew" ids opts)))
 
 (defn release
   "Give the claim back. Runs `bops release`; returns {:exit :doc :err}.\n   opts: :op-id (string?); :reason (one of done, blocked, scope, abandoned, human, required); :text (string, sent on stdin)."

@@ -78,6 +78,8 @@ func Clj(m *manifest.Manifest) ([]File, error) {
 // cljArgKind classifies one argument for the generated argv builder.
 func cljArgKind(name string, a manifest.Arg) string {
 	switch {
+	case name == "ids" && a.Flag(name) == "":
+		return "ids"
 	case a.Flag(name) == "":
 		return "id"
 	case strings.HasPrefix(a.Type, "stdin|file"):
@@ -109,6 +111,8 @@ func cljSpec(c manifest.Command) string {
 			if strings.HasSuffix(a.Type, "?") {
 				id = ":optional"
 			}
+		case "ids":
+			id = ":many"
 		case "text":
 			text = ":required"
 		case "text?":
@@ -124,13 +128,15 @@ func cljSpec(c manifest.Command) string {
 }
 
 func cljFn(c manifest.Command) string {
-	var id, idOptional, text bool
+	var id, idOptional, many, text bool
 	var optDoc []string
 	for _, an := range c.ArgNames() {
 		a := c.Args[an]
 		switch k := cljArgKind(an, a); k {
 		case "id":
 			id, idOptional = true, strings.HasSuffix(a.Type, "?")
+		case "ids":
+			id, many = true, true
 		case "text":
 			text = true
 		case "text?":
@@ -148,7 +154,10 @@ func cljFn(c manifest.Command) string {
 	}
 	params := "cfg"
 	callID := "nil"
-	if id {
+	if id && many {
+		params += " ids"
+		callID = "ids"
+	} else if id {
 		params += " id"
 		callID = "id"
 	}
@@ -162,6 +171,9 @@ func cljFn(c manifest.Command) string {
 	doc += ". Runs `bops " + c.Name + "`; returns {:exit :doc :err}."
 	if idOptional {
 		doc += " id may be nil."
+	}
+	if many {
+		doc += " ids is a non-empty collection of bead ids, passed as one command line."
 	}
 	if len(optDoc) > 0 {
 		doc += "\n   opts: " + strings.Join(optDoc, "; ") + "."
@@ -301,16 +313,23 @@ const cljCall = `
 
 (defn argv
   "Pure: the command line for command, the bead id (nil when it takes none)
-   and opts, by its spec. Options in name order, then --file - for optional
-   text. Throws ex-info on a missing id, text or required option, and on an
-   option the command does not take."
+   and opts, by its spec. A command that takes several beads (renew) takes a
+   collection of ids, one word each. Options in name order, then --file - for
+   optional text. Throws ex-info on a missing id, text or required option, and
+   on an option the command does not take."
   [command id opts]
   (let [{:keys [id? text required] :as spec} (or (specs command)
                                                  (throw (ex-info (str "bops has no command " command) {:command command})))
+        many? (= :many id?)
+        ids   (when many? (if (string? id) [id] (vec id)))
         kinds (:opts spec)
         extra (remove (conj (set (keys kinds)) :text) (keys opts))]
     (when (seq extra)
       (throw (ex-info (str "bops " command " takes no option " (str/join ", " extra)) {:command command :options extra})))
+    (when (and many? (or (empty? ids) (some #(or (not (string? %)) (str/blank? %)) ids)))
+      (throw (ex-info (str "bops " command " needs bead ids") {:command command})))
+    (when (and many? (some #(str/starts-with? % "-") ids))
+      (throw (ex-info (str "bops " command ": a bead id must not start with -") {:command command :ids ids})))
     (when (and (true? id?) (str/blank? id))
       (throw (ex-info (str "bops " command " needs a bead id") {:command command})))
     (when (and id? (string? id) (str/starts-with? id "-"))
@@ -321,7 +340,8 @@ const cljCall = `
       (when (nil? (get opts k))
         (throw (ex-info (str "bops " command " needs " k) {:command command :option k}))))
     (-> [command]
-        (cond-> (and id? (not (str/blank? id))) (conj id))
+        (cond-> many? (into ids))
+        (cond-> (and (not many?) id? (not (str/blank? id))) (conj id))
         (into (mapcat (fn [[k kind]]
                         (let [v (get opts k) flag (str "--" (name k))]
                           (cond

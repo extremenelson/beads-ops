@@ -260,6 +260,9 @@ func signature(c manifest.Command) string {
 			parts = append(parts, "<id>")
 		}
 	}
+	if _, ok := c.Args["ids"]; ok {
+		parts = append(parts, "<id>...") // several beads, one word each
+	}
 	for _, an := range c.ArgNames() {
 		a := c.Args[an]
 		f := a.Flag(an)

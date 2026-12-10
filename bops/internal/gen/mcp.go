@@ -53,7 +53,7 @@ func MCPTools(m *manifest.Manifest, enableWrites bool) []MCPTool {
 			}
 			props[an] = p
 			switch k := cljArgKind(an, a); {
-			case k == "id" && !strings.HasSuffix(a.Type, "?"), k == "text", k == "value" && cljRequired(a):
+			case k == "id" && !strings.HasSuffix(a.Type, "?"), k == "ids", k == "text", k == "value" && cljRequired(a):
 				required = append(required, an)
 			}
 		}
@@ -132,6 +132,9 @@ func mcpProperty(name string, a manifest.Arg) map[string]any {
 		p["type"], p["description"] = "string", "A Go duration, such as 90m or 2h."
 	default:
 		p["type"] = "string"
+	}
+	if name == "ids" {
+		p["minItems"] = 1 // the beads to act on: an empty list is no call
 	}
 	if a.Doc != "" {
 		p["description"] = a.Doc

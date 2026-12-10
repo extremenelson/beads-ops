@@ -99,6 +99,13 @@ type Env struct {
 	// so a ledger push's check of pending releases (supersedeMootReleases)
 	// does not wait on a lock this process already holds.
 	lockedBeads map[string]bool
+	// claimRefRead is renew's one read of its beads' claim refs, taken before
+	// any push (bops-d07): checkHold uses a bead's value once, and only where
+	// it matches the hold's confirmed sha; any other, and a bead not read, is
+	// read again. claimRefErr is that read's failure when the remote is down,
+	// which every bead's check then reports in place of its own read.
+	claimRefRead map[string]string
+	claimRefErr  error
 }
 
 // HoldStore is the part of the clone's state that spans worktrees.

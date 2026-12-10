@@ -81,8 +81,8 @@ func cmdServeMCP(ctx context.Context, m *manifest.Manifest, rest []string, stdin
 	return exitVerdict
 }
 
-// mcpArgv is the command line for a tool call: the bead id first and
-// positional, every other argument as --name=value in name order, text on stdin (with
+// mcpArgv is the command line for a tool call: the bead id (or, for renew,
+// the list of ids, one word each) first and positional, every other argument as --name=value in name order, text on stdin (with
 // --file - when the text is optional), then --json. An argument the command
 // does not take, or a missing id, text or required value, is an error, as is
 // a person-only argument (claim's force) other than its default or null, and
@@ -125,8 +125,10 @@ func mcpArgv(c *manifest.Command, args map[string]any) ([]string, *string, error
 	var file bool
 	// The id first, as people type it; then the rest in name order.
 	names := c.ArgNames()
-	if i := slices.Index(names, "id"); i > 0 {
-		names = append([]string{"id"}, slices.Delete(names, i, i+1)...)
+	for _, pos := range []string{"ids", "id"} {
+		if i := slices.Index(names, pos); i > 0 {
+			names = append([]string{pos}, slices.Delete(names, i, i+1)...)
+		}
 	}
 	for _, an := range names {
 		a := c.Args[an]
@@ -158,6 +160,21 @@ func mcpArgv(c *manifest.Command, args map[string]any) ([]string, *string, error
 				return nil, nil, fmt.Errorf("bops %s: id must not start with -", c.Name)
 			}
 			argv = append(argv, s)
+		case an == "ids":
+			list, ok := v.([]any)
+			if !ok || len(list) == 0 {
+				return nil, nil, fmt.Errorf("bops %s: ids must be a non-empty list of strings", c.Name)
+			}
+			for _, e := range list {
+				s, ok := e.(string)
+				if !ok || s == "" {
+					return nil, nil, fmt.Errorf("bops %s: ids must be a non-empty list of non-empty strings", c.Name)
+				}
+				if strings.HasPrefix(s, "-") { // the command line would read it as a flag
+					return nil, nil, fmt.Errorf("bops %s: an id must not start with -", c.Name)
+				}
+				argv = append(argv, s)
+			}
 		case text:
 			s, ok := v.(string)
 			if !ok {

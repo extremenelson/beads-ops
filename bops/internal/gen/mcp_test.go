@@ -102,10 +102,31 @@ func TestMCPRequired(t *testing.T) {
 		req[tool.Name] = tool.InputSchema["required"].([]string)
 	}
 	for name, want := range map[string][]string{
-		"note": {"id", "text"}, "release": {"id", "reason"}, "next": {}, "deps": {"id"},
+		"note": {"id", "text"}, "release": {"id", "reason"}, "next": {}, "deps": {"id"}, "renew": {"ids"},
 	} {
 		if !slices.Equal(req[name], want) {
 			t.Errorf("%s required = %v, want %v", name, req[name], want)
 		}
 	}
+}
+
+// renew takes its beads as one array of ids, at least one, so a caller renews
+// several in one call (bops-d07).
+func TestMCPRenewTakesAListOfIDs(t *testing.T) {
+	m, _ := manifest.Parse(bops.ManifestJSON)
+	for _, tool := range gen.MCPTools(m, true) {
+		if tool.Name != "renew" {
+			continue
+		}
+		props := tool.InputSchema["properties"].(map[string]any)
+		if _, ok := props["id"]; ok {
+			t.Error("renew still takes id")
+		}
+		ids, _ := props["ids"].(map[string]any)
+		if ids["type"] != "array" || ids["minItems"] != 1 || ids["items"].(map[string]any)["type"] != "string" {
+			t.Errorf("ids = %v, want an array of strings, one at least", ids)
+		}
+		return
+	}
+	t.Fatal("no renew tool")
 }
