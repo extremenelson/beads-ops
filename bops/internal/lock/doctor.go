@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // probeRoot holds the refs doctor writes. They sit under refs/bops/, which is
@@ -167,7 +168,11 @@ func (l *Lock) Doctor(ctx context.Context) *Diagnosis {
 
 	check, probeSHA := l.probeLock(ctx, d.ProbeRef, first)
 	d.Add(check)
-	if warning := l.removeProbe(ctx, d.ProbeRef, probeSHA); warning != "" {
+	// The delete outlives a cancelled ctx (Ctrl-C, a deadline): the probe is
+	// ours to remove, and it gets its own short bound.
+	cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), probeCleanupTimeout)
+	defer stop()
+	if warning := l.removeProbe(cleanup, d.ProbeRef, probeSHA); warning != "" {
 		d.Warnings = append(d.Warnings, warning)
 	}
 	return d
@@ -296,6 +301,17 @@ func (l *Lock) probeLock(ctx context.Context, ref, first string) (Check, string)
 	return Check{ID: "lock", Status: CheckOK, Detail: write + "a create-only push succeeded and a second one was refused"}, first
 }
 
+// probeCleanupTimeout bounds the probe's delete, which runs on a context that
+// a cancelled doctor does not cancel, so the probe does not outlive it.
+const probeCleanupTimeout = 30 * time.Second
+
+// oneLine is remote text as a warning shows it: scrubbed of credentials,
+// control sequences and text-hiding runes, with every run of whitespace a
+// single space, so a server cannot start a line of its own or overwrite one.
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(Scrub(s)), " ")
+}
+
 // writtenAt is sha when any push URL's block in out says the push created ref,
 // and empty when none does. A push to several URLs can be refused at one and
 // accepted at another, so a refusal alone does not say nothing was written.
@@ -321,12 +337,19 @@ func (l *Lock) removeProbe(ctx context.Context, ref, sha string) string {
 	_, out, err := l.push(ctx, ref, "", sha)
 	blocks := porcelainBlocks(out.Stdout, ref, l.remote())
 	var kept []string
+	absent := 0
 	for _, b := range blocks {
-		if b.status != pushed {
-			kept = append(kept, Scrub(b.url)+": "+Scrub(b.summary))
+		switch {
+		case b.status == pushed:
+		case b.summary == "[rejected] (stale info)":
+			absent++ // git's own lease failure: the ref is not at sha there, so not our probe. A server's "[remote rejected]" is another matter
+		default:
+			kept = append(kept, oneLine(b.url)+": "+oneLine(b.summary))
 		}
 	}
-	if err == nil && len(blocks) > 0 && len(kept) == 0 {
+	// git exits non-zero for a stale lease; a fatal: is a URL it could not reach.
+	explained := err == nil || absent > 0 && !strings.Contains(out.Stderr, "fatal:")
+	if len(blocks) > 0 && len(kept) == 0 && explained {
 		return ""
 	}
 	where := l.remote()
