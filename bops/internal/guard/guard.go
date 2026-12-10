@@ -210,6 +210,26 @@ func InspectManifest(m *manifest.Manifest, cmd string) Result {
 	return inspect(cmd, commandsOf(m))
 }
 
+// onlyPersonKey marks, in the commands InspectPersonOnly reads, that only a
+// person-only argument is a hit. It is no command's name, so no real
+// command can collide with it.
+const onlyPersonKey = ""
+
+// InspectPersonOnly is InspectManifest, except that a raw bd claim and a
+// real reap or gc are no hit: only an argument the manifest marks agents
+// "none" is. A line's first hit is the one Inspect returns, so where the
+// claim lock is off (and those are allowed) a person-only argument after
+// one would go unseen; this reads past them.
+func InspectPersonOnly(m *manifest.Manifest, cmd string) Result {
+	cmds := make(map[string]bopsCmd)
+	for name, c := range commandsOf(m) {
+		c.realRun = nil
+		cmds[name] = c
+	}
+	cmds[onlyPersonKey] = bopsCmd{}
+	return inspect(cmd, cmds)
+}
+
 // A command line is read up to five times, each reading with its own
 // budget, at most five times hardFactor*total in all, and a hit in any is
 // refused. The
@@ -1577,6 +1597,9 @@ func checkWords(w []string, op []bool, stdin, alt []rune, depth int, b *budget) 
 		}
 		switch prog {
 		case "bd":
+			if _, only := b.cmds[onlyPersonKey]; only { // a raw claim is no hit here
+				return Hit{}, false
+			}
 			return checkBD(args)
 		case "bops":
 			return checkBops(args, b.cmds)

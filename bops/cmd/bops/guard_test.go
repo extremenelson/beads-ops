@@ -382,17 +382,52 @@ func TestGuardHookDeniesClaimForce(t *testing.T) {
 	}
 }
 
-// Under lock.mode none the guard refuses nothing, claim --force included,
-// with a warning that says why rather than the claims one.
-func TestGuardLockOffPersonOnlyWarning(t *testing.T) {
+// A person-only argument is refused under lock.mode none wherever it sits
+// on the line, after an allowed raw claim, reap or gc too, and through the
+// hook; the allowed one alone is still allowed.
+func TestGuardLockOffRefusesPersonOnlyAfterAllowedHit(t *testing.T) {
+	off := otherLedger(t, `{"lock":{"mode":"none"}}`)
+	for _, cmd := range []string{
+		"bops claim b-1 --force",
+		"bd update b-1 --claim; bops claim b-1 --force",
+		"bops reap --dry-run=false; bops claim b-1 --force",
+		"bops claim b-1 --force; bd update b-1 --claim",
+	} {
+		code, out, _ := runGuard(t, payload(t, "Bash", cmd, off), "--hook-json")
+		var d denial
+		if err := json.Unmarshal([]byte(out), &d); err != nil {
+			t.Fatalf("%q: %v: %q", cmd, err, out)
+		}
+		if code != exitVerdict || d.H.Decision != "deny" || !strings.Contains(d.H.Reason, "`bops claim --force` is a person's") {
+			t.Errorf("%q: exit %d, %+v; want a claim --force denial", cmd, code, d.H)
+		}
+	}
+	for _, cmd := range []string{"bd update b-1 --claim", "bops reap --dry-run=false", "bd update b-1 --claim; bops claim b-1 --force=false"} {
+		if code, out, _ := runGuard(t, payload(t, "Bash", cmd, off), "--hook-json"); code != exitVerdict || out != "" {
+			t.Errorf("%q: exit %d, stdout %q; want allowed, printing nothing", cmd, code, out)
+		}
+	}
+}
+
+// Under lock.mode none the guard still refuses a person-only argument
+// (claim --force), as PROCESS §12 makes a takeover a person's in any mode.
+func TestGuardLockOffRefusesPersonOnly(t *testing.T) {
 	ledgerDir(t, `{"lock":{"mode":"none"}}`)
 	_, out, _ := runGuard(t, "bops claim b-1 --force")
 	var got GuardOut
 	if err := json.Unmarshal([]byte(out), &got); err != nil {
 		t.Fatalf("%v: %q", err, out)
 	}
-	if got.Refused || got.Matched != "bops claim --force" || len(got.Warnings) != 1 || !strings.Contains(got.Warnings[0], "--force is still a person's") {
+	if !got.Refused || got.Matched != "bops claim --force" || got.Reason == "" || len(got.Warnings) != 0 {
 		t.Fatalf("%+v", got)
+	}
+	_, out, _ = runGuard(t, "bops claim b-1 --force=false")
+	got = GuardOut{}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("%v: %q", err, out)
+	}
+	if got.Refused {
+		t.Fatalf("--force=false refused: %+v", got)
 	}
 }
 

@@ -752,6 +752,50 @@ func TestCheckRefusesPersonOnlyArgs(t *testing.T) {
 	}
 }
 
+// InspectPersonOnly finds a person-only argument wherever it is on the line,
+// past a raw claim or a real reap or gc, through the shell forms the guard
+// reads, and finds nothing else.
+func TestInspectPersonOnly(t *testing.T) {
+	m, err := manifest.Parse(bops.ManifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{
+		"bops claim b-1 --force",
+		"bd update b-1 --claim; bops claim b-1 --force",
+		"bd reclaim && bops claim b-1 --force",
+		"bops reap --dry-run=false; bops gc --dry-run=false | bops claim b-1 --force",
+		"bd ready --claim; sh -c 'bops claim b-1 --force'",
+		"bd update b-1 --claim; eval 'bops claim b-1 --force'",
+		"bd update b-1 --claim; go run ./cmd/bops claim b-1 --force",
+		"bd update b-1 --claim; env bops claim b-1 --force",
+		"bd update b-1 --claim; echo x | xargs bops claim b-1 --force",
+		"bd update b-1 --claim; flock l bops claim b-1 --force",
+		"bd update b-1 --claim; sh <<EOF\nbops claim b-1 --force\nEOF",
+	} {
+		if r := InspectPersonOnly(m, cmd); !r.Found || r.Hit.Arg != "force" {
+			t.Errorf("InspectPersonOnly(%q) = %+v, want the claim --force hit", cmd, r)
+		}
+	}
+	for _, cmd := range []string{
+		"bd update b-1 --claim",
+		"bd reclaim",
+		"bops reap --dry-run=false",
+		"bops gc --dry-run=false; bd ready --claim",
+		"bops claim b-1 --force=false",
+		"bops claim b-1 --resume",
+		"bops claim b-1",
+	} {
+		if r := InspectPersonOnly(m, cmd); r.Found && r.Hit.Arg != "" {
+			t.Errorf("InspectPersonOnly(%q) = %+v, want no person-only hit", cmd, r)
+		}
+	}
+	// The marker for its commands never reaches the normal path: bd stays a hit.
+	if h, ok := Check("bd update b-1 --claim"); !ok || h.Matched != "bd update --claim" {
+		t.Errorf("Check after InspectPersonOnly = %+v, %v", h, ok)
+	}
+}
+
 // The person-only arguments and the preview-only commands are read from
 // the manifest, so one marked later is refused with no change to the guard.
 func TestCheckReadsTheManifest(t *testing.T) {
