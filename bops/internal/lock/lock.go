@@ -1744,15 +1744,30 @@ func opensPath(piece string) bool {
 // git prints as ?, so lines are compared with every control rune but tab as
 // ?, as git prints them. Git traces an error just before it prints it, once
 // for each target, so a line counts only where git's own line for the same
-// message ("fatal: <msg>" or "error: <msg>") comes later, and every line
+// message ("fatal: <msg>", "error: <msg>" or, for a warning, which git traces
+// as an error too, "warning: <msg>", a line that is not git's own, gitsOwn)
+// comes later, and every line
 // between is blank, tracing (untraced), another target's error event for it,
 // or the next of the continuation lines git repeats after its own line, even
-// one that opens as git's own lines do. Where git's copy is cut at its buffer
+// one that opens as git's own lines do. A continuation line can repeat git's
+// first line, which then also comes inside the traced copy: where the next
+// such line of git's is the one the copy's lines match, that is git's.
+// Where git's copy is cut at its buffer
 // (gitReportMax, gitCut), the traced lines past the cut have no copy and count
 // too, but for the pieces of one that open as git's own or as ssh's refusal
 // of the key (pastCutPieces), which stay (keepPieces), with the rest of a
 // quoted path such a piece opens (opensPath), whole: a server can write a
-// traced line and make git's copy that long. An event can follow
+// traced line and make git's copy that long. The cut can fall in a line's
+// leading whitespace or on a whitespace-only line (blankCut), or split the
+// rune that opens a line, both of which clean to nothing.
+//
+// A documented limit: a server that forges an event for a message, then
+// makes git's printed copy come to exactly gitReportMax bytes (a long ERR
+// packet's text), hides its own lines between the two, as it would a traced
+// copy cut at git's buffer, which they cannot be told from. They are neither
+// git's own lines nor ssh's, which stay (pastCutPieces), and the server can
+// already write any text it likes into a line that reads as its own. Closing
+// it takes a trace2 event git alone writes, which stderr does not carry. An event can follow
 // git's progress line, which a carriage return ends, on its line: it is read
 // from the first return it follows (trace2AfterReturn), as a later one can be
 // the message's own. It returns, for each line, -1 to keep it, keepPieces, or
@@ -1766,10 +1781,11 @@ func trace2Echo(lines []string, brief bool) []int {
 	cutKey := make([]string, n) // text with a split rune dropped (cutRune)
 	event := make([]int, n)     // the byte at which an error event starts, or -1
 	eventMsg := make([]string, n)
-	size := make([]int, n+1)  // the bytes before line i, a newline after each
-	own := map[string][]int{} // git's own lines by text, in order
-	var long []int            // git's own lines as long as a cut copy
-	body := map[int]string{}  // a long line's message, after its prefix
+	size := make([]int, n+1)    // the bytes before line i, a newline after each
+	own := map[string][]int{}   // git's own lines by text, in order
+	warns := map[string][]int{} // git's warnings by text, in order: not own (gitsOwn), but traced as an error
+	var long []int              // git's own lines as long as a cut copy
+	body := map[int]string{}    // a long line's message, after its prefix
 	for i, line := range lines {
 		drop[i], event[i] = -1, -1
 		text[i] = clean(line)
@@ -1790,6 +1806,8 @@ func trace2Echo(lines []string, brief bool) []int {
 				// "fatal:" and "error:", which gitsOwn reads, are both 6 bytes.
 				body[i] = cutRune(strings.TrimSpace(text[i][len("fatal:"):]))
 			}
+		} else if strings.HasPrefix(text[i], "warning:") {
+			warns[text[i]] = append(warns[text[i]], i)
 		}
 	}
 	nextText := make([]int, n+1) // the index of the next line from i on that is not blank, or n
@@ -1810,19 +1828,20 @@ func trace2Echo(lines []string, brief bool) []int {
 	afterOf, k := -1, 0   // the git line after lists the lines after, read up to k
 	var after []int       // the lines after git's line afterOf, not blank
 	var stay, whole []int // lines past a cut of which git's or ssh's pieces stay, or all, a path's
-	for i := 0; i < n; i++ {
-		if event[i] < 0 {
-			continue
-		}
+	// blankCut reports whether git's copy, from its line j, ends at its cut in
+	// the blank lines (once cleaned) after its line last, which is the last it
+	// matched: the cut fell inside a continuation line's leading whitespace, or
+	// on a whitespace-only line, which never enters after. The line the cut
+	// ends is not empty: a run of empty lines is no part of a message git cut.
+	blankCut := func(j, last int) bool {
+		at, ok := slices.BinarySearch(size, size[j]+gitReportMax+1) // the end of the line whose bytes come to the cut
+		return ok && at-1 > last && at-1 < nextText[last+1] && lines[at-1] != ""
+	}
+	// attempt reads the traced lines from the event at i to git's line j, as the
+	// copy of git's: the line it stopped at, which is j where they all are, and
+	// the lines past a cut, in stay and whole.
+	attempt := func(i, j int, cutFirst bool) int {
 		msg := eventMsg[i]
-		j := min(firstAfter(own["fatal: "+msg], i), firstAfter(own["error: "+msg], i))
-		cutFirst := false // git's own line is cut, so it printed no continuation line
-		if l := firstAfter(long, i); l < j && gitCut(body[l], msg) {
-			j, cutFirst = l, true
-		}
-		if j == n {
-			continue
-		}
 		if afterOf != j {
 			afterOf, k, after = j, j+1, after[:0]
 		}
@@ -1850,9 +1869,15 @@ func trace2Echo(lines []string, brief bool) []int {
 				if next > 0 {
 					last = after[next-1]
 				}
-				// x is the line git's copy cut short, which is the traced copy's.
-				inCut := next < len(after) && printed(j, after[next]) == gitReportMax && gitCut(cutKey[after[next]], text[x])
-				if p := printed(j, last); p != gitReportMax-1 && p != gitReportMax && !inCut {
+				// x is the line git's copy cut short, which is the traced copy's. Where
+				// the cut split the rune that opens the line, git's piece is nothing
+				// once cleaned (cutKey), and the raw bytes tell: x opens with them.
+				inCut := false
+				if next < len(after) && printed(j, after[next]) == gitReportMax {
+					a := after[next]
+					inCut = gitCut(cutKey[a], text[x]) || cutKey[a] == "" && strings.HasPrefix(lines[x], lines[a])
+				}
+				if p := printed(j, last); p != gitReportMax-1 && p != gitReportMax && !inCut && !blankCut(j, last) {
 					break
 				}
 				if cut = true; inCut {
@@ -1866,6 +1891,44 @@ func trace2Echo(lines []string, brief bool) []int {
 			} else if pieces := pastCutPieces(lines[x]); pieces != nil {
 				stay = append(stay, x)
 				inPath = opensPath(pieces[len(pieces)-1])
+			}
+		}
+		return x
+	}
+	type attempted struct {
+		msg string
+		j   int
+	}
+	failedAt := map[attempted]int{} // where an attempt at git's line j for msg failed, for events before it
+	for i := 0; i < n; i++ {
+		if event[i] < 0 {
+			continue
+		}
+		msg := eventMsg[i]
+		j := min(firstAfter(own["fatal: "+msg], i), firstAfter(own["error: "+msg], i), firstAfter(warns["warning: "+msg], i))
+		cutFirst := false // git's own line is cut, so it printed no continuation line
+		if l := firstAfter(long, i); l < j && gitCut(body[l], msg) {
+			j, cutFirst = l, true
+		}
+		if j == n {
+			continue
+		}
+		x := attempt(i, j, cutFirst)
+		if !cutFirst {
+			// A continuation line that repeats git's first line as it prints it
+			// makes j the traced copy's, not git's: when the lines after the next
+			// line of git's for msg are the copy's, that is git's.
+			j2 := min(firstAfter(own["fatal: "+msg], j), firstAfter(own["error: "+msg], j), firstAfter(warns["warning: "+msg], j))
+			if at, dead := failedAt[attempted{msg, j2}]; j2 < n && !(dead && i < at) {
+				if x2 := attempt(i, j2, false); x2 == j2 {
+					j, x = j2, x2
+				} else {
+					// Every event for msg before x2 reaches it as this one did, and fails there too.
+					failedAt[attempted{msg, j2}] = x2
+					if x == j {
+						attempt(i, j, false) // the lines it left past a cut
+					}
+				}
 			}
 		}
 		if x < j {

@@ -1,0 +1,1 @@
+- Fix: lock: git's traced copy of a warning, of a message cut inside leading whitespace, a whitespace-only line or a rune, and of one whose continuation repeats its first line, is dropped from stderr (bops-u3wv)
