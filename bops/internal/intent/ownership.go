@@ -315,6 +315,7 @@ func (e *Env) ledgerHolder(cur *ledger.Issue) *Holder {
 // holder's claim display first, and a check that cannot be made fails the
 // push.
 func (e *Env) pushLedger(ctx context.Context) error {
+	var carried []runstate.SupersededDisplay
 	if e.ledgerConflict == nil {
 		e.warnAutoCommit(ctx)
 		// A release written here that is moot or stopped part way is
@@ -323,10 +324,20 @@ func (e *Env) pushLedger(ctx context.Context) error {
 			e.pushEvent(0, err)
 			return err
 		}
+		// The superseding displays this push carries, checked above: cleared
+		// once it lands, and only those.
+		// Only when the check ran: under lock.mode none, or with no lock, the
+		// records were not checked, so this push does not clear them.
+		if !e.LockOff && e.Lock != nil {
+			carried = e.supersededSnapshot()
+		}
 	}
 	tries := 0
 	err := e.pushLedgerTries(ctx, &tries)
 	e.pushEvent(tries, err)
+	if err == nil {
+		e.clearSuperseded(carried)
+	}
 	return err
 }
 

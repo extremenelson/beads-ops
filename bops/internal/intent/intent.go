@@ -106,6 +106,10 @@ type Env struct {
 	// which every bead's check then reports in place of its own read.
 	claimRefRead map[string]string
 	claimRefErr  error
+	// supersedeSkipped are the beads whose superseded display record this
+	// command's push check skipped, for another process's lock on the bead
+	// (recheckOne): their records are kept, not cleared by the push.
+	supersedeSkipped map[string]bool
 }
 
 // HoldStore is the part of the clone's state that spans worktrees.
@@ -144,6 +148,13 @@ type HoldStore interface {
 	// of a claim-path pull that failed (status and doctor report it).
 	LedgerPullFailure() (*runstate.LedgerPullFailure, error)
 	SetLedgerPullFailure(f *runstate.LedgerPullFailure) error
+	// SupersededDisplays, SetSupersededDisplay and ClearSupersededDisplay
+	// keep the claim displays a failed push left local over a moot release
+	// (bops-m2w1).
+	SupersededDisplays() ([]runstate.SupersededDisplay, error)
+	SupersededDisplay(bead string) (runstate.SupersededDisplay, bool, error)
+	SetSupersededDisplay(d runstate.SupersededDisplay) error
+	ClearSupersededDisplay(bead string) error
 	// OnThisMachine reports whether a ref naming run and machine was
 	// written on this machine, by this clone's state (bops-z6k5).
 	OnThisMachine(run, machine string) bool
