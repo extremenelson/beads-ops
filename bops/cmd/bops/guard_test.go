@@ -431,6 +431,35 @@ func TestGuardLockOffRefusesPersonOnly(t *testing.T) {
 	}
 }
 
+// Under lock.mode none a line the guard cannot read (a fail-closed hit) is
+// refused as with the lock on, since it may hide a claim --force; a readable
+// raw claim is still allowed.
+func TestGuardLockOffRefusesUnreadableLine(t *testing.T) {
+	ledgerDir(t, `{"lock":{"mode":"none"}}`)
+	for _, cmd := range []string{
+		"cat <<$(x)\nbops claim x --force",
+		"bd update b-1 --claim; cat <<$(x)\nbops claim x --force",
+		"a=(x <<y)\nbops claim x --force",
+	} {
+		_, out, _ := runGuard(t, cmd)
+		var got GuardOut
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatalf("%q: %v: %q", cmd, err, out)
+		}
+		if !got.Refused || got.Reason == "" {
+			t.Errorf("%q: %+v; want refused", cmd, got)
+		}
+	}
+	_, out, _ := runGuard(t, "bd update b-1 --claim")
+	var got GuardOut
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("%v: %q", err, out)
+	}
+	if got.Refused {
+		t.Fatalf("readable raw claim refused: %+v", got)
+	}
+}
+
 // guard reads its bops rules from the manifest it is given, the one runIn
 // parsed, so an argument marked agents "none" there is refused.
 func TestGuardReadsTheGivenManifest(t *testing.T) {

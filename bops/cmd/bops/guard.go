@@ -230,21 +230,21 @@ func guardCheck(m *manifest.Manifest, cmd, dir string) (out *GuardOut) {
 	}
 	// A person-only argument is refused whatever lock.mode is: a takeover is
 	// a person's under every mode (PROCESS §12).
-	if cfg.LockOff() && hit.Arg == "" {
+	if cfg.LockOff() && hit.Arg == "" && !hit.FailClosed() {
 		// The line's first hit is a lock-gated one, allowed here; a person-only
-		// argument later on it is still refused.
+		// argument or a part the guard cannot read, later on it, is still refused.
 		p := guard.InspectPersonOnly(m, cmd)
 		for i := range p.Bugs { // the commands after the first hit are read only here
 			if w := guardBug(&p.Bugs[i], nil); !slices.Contains(out.Warnings, w) {
 				out.Warnings = append(out.Warnings, w)
 			}
 		}
-		if p.Found && p.Hit.Arg != "" {
+		if p.Found && (p.Hit.Arg != "" || p.Hit.FailClosed()) {
 			hit = p.Hit
 			out.Matched = hit.Matched
 		}
 	}
-	if cfg.LockOff() && hit.Arg == "" {
+	if cfg.LockOff() && hit.Arg == "" && !hit.FailClosed() {
 		if hit.Preview != "" {
 			out.Warnings = append(out.Warnings, "lock.mode is none, so the command is allowed: bops "+hit.Preview+" refuses to run without the claim lock")
 		} else {
