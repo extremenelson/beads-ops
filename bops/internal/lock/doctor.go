@@ -165,8 +165,9 @@ func (l *Lock) Doctor(ctx context.Context) *Diagnosis {
 		return d
 	}
 
-	d.Add(l.probeLock(ctx, d.ProbeRef, first))
-	if warning := l.removeProbe(ctx, d.ProbeRef); warning != "" {
+	check, probeSHA := l.probeLock(ctx, d.ProbeRef, first)
+	d.Add(check)
+	if warning := l.removeProbe(ctx, d.ProbeRef, probeSHA); warning != "" {
 		d.Warnings = append(d.Warnings, warning)
 	}
 	return d
@@ -256,7 +257,10 @@ func porcelainBlocks(stdout, ref, remote string) []pushBlock {
 
 // probeLock makes the pushes the lock makes: a create-only push, which must
 // succeed, then a second create-only push of another commit, which must not.
-func (l *Lock) probeLock(ctx context.Context, ref, first string) Check {
+// It also returns the sha the probe may hold on the remote now, for removeProbe's
+// lease: first, or second where the remote let it overwrite first, and empty
+// where the first push was refused and nothing was written.
+func (l *Lock) probeLock(ctx context.Context, ref, first string) (Check, string) {
 	const unsupported = "the claim lock cannot run against this remote: allow pushes to refs/bops/* with --force-with-lease in the forge's ref rules or protections (SPEC §11)"
 	r := l.remote()
 	write := "wrote and deleted the probe ref " + ref + " on " + r + ": "
@@ -265,40 +269,71 @@ func (l *Lock) probeLock(ctx context.Context, ref, first string) Check {
 	named := st == rejected && hookRejected(out.Stdout) && forgeRefused(out.Stderr)
 	switch {
 	case st == rejected && !named:
-		return Check{ID: "lock", Status: CheckFail, Code: CodeLockUnsupported, Detail: r + " refused a create-only push to " + ref + ": " + Scrub(out.Stdout+" "+out.Stderr), Next: unsupported}
+		return Check{ID: "lock", Status: CheckFail, Code: CodeLockUnsupported, Detail: r + " refused a create-only push to " + ref + ": " + Scrub(out.Stdout+" "+out.Stderr), Next: unsupported}, l.writtenAt(out, ref, first)
 	case st != pushed:
+		// With no status git may have written it; a refusal wrote nothing, unless
+		// another push URL's block says it took the ref.
+		written := first
+		if st == rejected {
+			written = l.writtenAt(out, ref, first)
+		}
 		err = l.failure(out, err)
-		return failed("lock", err, nextFor(err, r, true, authNext(r, "lock"), "rerun bops doctor; if it keeps failing, check "+r+" with `git push --dry-run "+r+" HEAD`"))
+		return failed("lock", err, nextFor(err, r, true, authNext(r, "lock"), "rerun bops doctor; if it keeps failing, check "+r+" with `git push --dry-run "+r+" HEAD`")), written
 	}
 	second, cerr := l.commit(ctx, "probe", 0)
 	if cerr != nil {
-		return failed("lock", cerr, "check that this is a writable git repository: `git status`")
+		return failed("lock", cerr, "check that this is a writable git repository: `git status`"), first
 	}
 	st, out, err = l.push(ctx, ref, second, "")
 	switch {
 	case st == pushed:
-		return Check{ID: "lock", Status: CheckFail, Code: CodeLockUnsupported, Detail: write + "a second create-only push overwrote it, so two runs could both claim one bead", Next: unsupported}
+		return Check{ID: "lock", Status: CheckFail, Code: CodeLockUnsupported, Detail: write + "a second create-only push overwrote it, so two runs could both claim one bead", Next: unsupported}, second
 	case st == noStatus || st == rejected && hookRejected(out.Stdout) && forgeRefused(out.Stderr):
 		// A hook naming a forge reason refused it, not the lease.
 		err = l.failure(out, err)
-		return failed("lock", err, nextFor(err, r, true, authNext(r, "lock"), "rerun bops doctor"))
+		return failed("lock", err, nextFor(err, r, true, authNext(r, "lock"), "rerun bops doctor")), first
 	}
-	return Check{ID: "lock", Status: CheckOK, Detail: write + "a create-only push succeeded and a second one was refused"}
+	return Check{ID: "lock", Status: CheckOK, Detail: write + "a create-only push succeeded and a second one was refused"}, first
 }
 
-// removeProbe deletes the probe with a lease on its current value, and returns
-// a warning with the command to run if it is still there.
-func (l *Lock) removeProbe(ctx context.Context, ref string) string {
-	sha, found, err := l.lsRemote(ctx, ref)
-	if err == nil && !found {
-		return ""
-	}
-	if err == nil {
-		if st, _, _ := l.push(ctx, ref, "", sha); st == pushed {
-			return ""
+// writtenAt is sha when any push URL's block in out says the push created ref,
+// and empty when none does. A push to several URLs can be refused at one and
+// accepted at another, so a refusal alone does not say nothing was written.
+func (l *Lock) writtenAt(out Output, ref, sha string) string {
+	for _, b := range porcelainBlocks(out.Stdout, ref, l.remote()) {
+		if b.status == pushed {
+			return sha
 		}
 	}
-	return fmt.Sprintf("the probe ref may still be on %[1]s; remove it with `git push --no-verify %[1]s :%[2]s`", l.remote(), ref)
+	return ""
+}
+
+// removeProbe deletes the probe by the remote's name, with a lease on sha, the
+// value the probe pushed (known here, not read back), and returns a warning
+// with the command to run unless every push URL's block says it deleted the
+// ref. The probe was pushed by the remote's name, so git wrote it to each push
+// URL; the delete reaches the same URLs, which the fetch URL's ls-remote could
+// not tell (bops-2se6). An empty sha means nothing was written.
+func (l *Lock) removeProbe(ctx context.Context, ref, sha string) string {
+	if sha == "" {
+		return ""
+	}
+	_, out, err := l.push(ctx, ref, "", sha)
+	blocks := porcelainBlocks(out.Stdout, ref, l.remote())
+	var kept []string
+	for _, b := range blocks {
+		if b.status != pushed {
+			kept = append(kept, Scrub(b.url)+": "+Scrub(b.summary))
+		}
+	}
+	if err == nil && len(blocks) > 0 && len(kept) == 0 {
+		return ""
+	}
+	where := l.remote()
+	if len(kept) > 0 {
+		where += " (kept at " + strings.Join(kept, "; ") + ")"
+	}
+	return fmt.Sprintf("the probe ref may still be on %s; remove it with `git push --no-verify %s :%s`", where, l.remote(), ref)
 }
 
 // lsRemote reads refs matching pattern on the lock remote and returns the first match.
