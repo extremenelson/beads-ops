@@ -268,6 +268,12 @@ func GC(ctx context.Context, env *Env, o GCOpts) (*GCOut, error) {
 			return out, fmt.Errorf("gc: ledger pull failed, so nothing was deleted: %w", err)
 		}
 		if err := env.Lock.Fetch(ctx); err != nil {
+			if lock.CodeOf(err) == lock.CodeCollision {
+				// A full run judges every claim from its message, which the
+				// extra name of a pair cannot give: nothing is deleted, but
+				// --ref-sha, which reads no ledger, still works.
+				return out, fmt.Errorf("gc: claim refs could not be fetched, so nothing was deleted (gc --ref-sha <sha>, with the shas gc --dry-run lists under invalid_ids, still deletes an invalid-name ref): %w", err)
+			}
 			return out, fmt.Errorf("gc: claim refs could not be fetched, so nothing was deleted: %w", err)
 		}
 	}
@@ -427,14 +433,35 @@ func gcInvalidRefs(ctx context.Context, env *Env, o GCOpts, out *GCOut) (*GCOut,
 			shas = append(shas, sha)
 		}
 	}
+	var members []lock.Ref
 	if !o.DryRun {
-		if err := env.Lock.Fetch(ctx); err != nil {
+		var err error
+		// Claim ref names that differ only in case, which this clone's refs
+		// cannot all hold, are listed from the remote instead (bops-tmon):
+		// the delete is a leased push and needs no local copy.
+		if members, err = env.fetchClaimsSplit(ctx, &out.Warnings); err != nil {
 			return out, fmt.Errorf("gc: claim refs could not be fetched, so nothing was deleted: %w", err)
 		}
 	}
 	seen, err := env.Lock.Seen(ctx)
 	if err != nil {
 		return out, err
+	}
+	if !o.DryRun {
+		// The remote's own list decides which refs exist and at which sha:
+		// after a case collision the local copy may hold one of a pair under
+		// the other's name (see withRemoteList). A list that fails leaves the
+		// fetched copy, with a warning, and the delete's lease settles the rest.
+		if listed, lerr := env.Lock.Listed(ctx); lerr != nil {
+			out.Warnings = append(out.Warnings, "the remote's list of claim refs could not be read, so the fetched local copy is used as it is: "+lock.Scrub(lerr.Error()))
+		} else {
+			seen, _ = withRemoteList(seen, listed)
+			if len(members) == 0 {
+				if c := lock.Colliding(listed); len(c) > 0 {
+					out.Warnings = append(out.Warnings, collisionWarning(c))
+				}
+			}
+		}
 	}
 	gone := map[string]bool{} // ref names, unique on the remote
 	var failures []error
