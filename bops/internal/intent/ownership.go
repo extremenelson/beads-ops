@@ -2882,7 +2882,8 @@ func syncAs(ctx context.Context, env *Env, o syncOpts) (*SyncOut, error) {
 	// for a lead to remove.
 	invalid := newCappedInvalidSet()
 	defer func() { out.InvalidIDs, out.InvalidIDsTotal = invalid.list(), invalid.total() }()
-	holds := env.skipInvalidHolds(env.allHolds(), &out.Warnings, invalid)
+	all := env.allHolds()
+	holds := env.skipInvalidHolds(all, &out.Warnings, invalid)
 	var stranded []cloneHold // another run's, listed once the refs are read
 	settled := holds         // what a failed pull warns about: the holds whose owed display this sync, or for session-start a later bops sync, writes
 	if ownOnly {
@@ -2945,6 +2946,16 @@ func syncAs(ctx context.Context, env *Env, o syncOpts) (*SyncOut, error) {
 	for _, h := range holds {
 		env.syncHeld(ctx, name, h, refs, !noPush && publish, out)
 	}
+	if !ownOnly && publish {
+		// The holds this sync began with, and the file as it is now: a sibling
+		// worktree may have claimed since this Store read it, and a hold this
+		// sync dropped as lost is reported as lost, not again as an orphan.
+		seen := all
+		if env.Store != nil && env.Store.Refresh() == nil {
+			seen = append(slices.Clone(all), env.allHolds()...)
+		}
+		env.warnOrphanHolds(ctx, seen, refs, out)
+	}
 	env.pruneBeadLocks(name)
 	if noPush || !publish {
 		return out, nil
@@ -2981,6 +2992,70 @@ func listStranded(holds []cloneHold, refs map[string]lock.Ref, out *SyncOut) {
 			out.StrandedHolds = append(out.StrandedHolds, h.id)
 		}
 	}
+}
+
+// orphanHoldsMax bounds how many claim refs warnOrphanHolds reads the ledger
+// for in one sync, so a clone beside many others on one machine does not spend
+// its budget on them.
+const orphanHoldsMax = 20
+
+// warnOrphanHolds warns of each bead that a claim ref naming this machine, in
+// state held, and the ledger both show held by a run, and that none of this
+// clone's run state holds (holds is every hold it had when the sync began):
+// the state a lost write to state.json leaves, in which land, release and
+// claim --resume refuse the hold and no stranded_holds entry names it
+// (bops-3x8l). It writes nothing. The ref carries no clone, so another clone
+// of this machine's live hold reads the same; the warning says so. A hold the
+// clone has, a landing ref (sweep's), a claim of another machine and a bead
+// whose ledger display is not that run's are left out, and so is one whose
+// ledger cannot be read. A takeover once the claim has been idle for
+// stale_minutes is claim --force's, which needs no new route.
+func (e *Env) warnOrphanHolds(ctx context.Context, holds []cloneHold, refs map[string]lock.Ref, out *SyncOut) {
+	have := map[string]bool{}
+	for _, h := range holds {
+		have[h.id] = true
+	}
+	ids := make([]string, 0, len(refs))
+	for id, r := range refs {
+		if have[id] || r.State != lock.StateHeld || r.Run == "" || lock.ValidateID(id) != nil || !e.refOnThisMachine(r) {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	read, failed := 0, 0
+	defer func() {
+		if failed > 0 {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("%d ledger reads failed, so the check for holds this clone's run state has no record of is incomplete", failed))
+		}
+	}()
+	for _, id := range ids {
+		if read == orphanHoldsMax {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("%d more claim refs of this machine have no hold in this clone's run state and were not read against the ledger (the first %d, in id order, were); bops status lists every claim", len(ids)-read, orphanHoldsMax))
+			return
+		}
+		read++
+		r := refs[id]
+		cur, err := e.show(ctx, id)
+		if err != nil {
+			failed++
+			continue
+		}
+		if cur.Status != "in_progress" || !cur.HasLabel("run:"+r.Run) || cur.HasLabel("bops:landing") {
+			continue
+		}
+		out.Warnings = append(out.Warnings, fmt.Sprintf("%s: held by run %s on this machine, and this clone's run state has no record of it (the claim ref and the ledger both show the hold); if it is another clone's it is live there, and if it is this clone's its record was lost, so land and release refuse it here: bops claim --force %s takes it over once it has been idle for stale_minutes", lock.ShowID(id), orDash(ShowRun(r.Run)), lock.ShowID(id)))
+	}
+}
+
+// refOnThisMachine reports whether a claim ref was written on this machine, as
+// this clone's run state shows it (Store.OnThisMachine), or by the machine's
+// own names when it has no state to ask.
+func (e *Env) refOnThisMachine(r lock.Ref) bool {
+	if e.Store != nil {
+		return e.Store.OnThisMachine(r.Run, r.Machine)
+	}
+	return runstate.IsThisMachine(r.Machine)
 }
 
 // settleDeletes finishes the ref delete of each hold given back with its
