@@ -145,6 +145,44 @@ func TestGCRefSHAFindsARefAFetchLeftOutSilently(t *testing.T) {
 	}
 }
 
+// The remote's list is what settles which claim refs exist, so a list that
+// cannot be read is said, not skipped; the delete is still a leased push on
+// the fetched copy's sha (red team: a swallowed Listed error).
+func TestGCRefSHAWarnsWhenTheRemoteListCannotBeRead(t *testing.T) {
+	a, c, g, _ := gcWorld(t)
+	shared, _, _ := gcBadRefs(t, a, c)
+	g.git.failReads = 1 // the one ls-remote of the list fails; the delete's own lease does not need it
+	out, err := intent.GC(bg, g.env, intent.GCOpts{RefSHAs: []string{shared}})
+	if err != nil || out.Negative() || len(out.Deleted) == 0 {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.Contains(w, "remote's list of claim refs could not be read") }) {
+		t.Errorf("no warning says the remote's list was not read: %v", out.Warnings)
+	}
+}
+
+// Any fetch failure that is not a case collision still stops gc --ref-sha with
+// nothing deleted, as the contract says of a failed ref fetch, and the error
+// keeps the fetch's own code (here a locked local ref, ref_contention).
+func TestGCRefSHAStopsOnAFetchFailureThatIsNotACollision(t *testing.T) {
+	a, c, g, _ := gcWorld(t)
+	shared, _, names := gcBadRefs(t, a, c)
+	g.git.fetchLock = 1
+	out, err := intent.GC(bg, g.env, intent.GCOpts{RefSHAs: []string{shared}})
+	if err == nil || lock.CodeOf(err) != lock.CodeContention || !strings.Contains(err.Error(), "nothing was deleted") {
+		t.Fatalf("error %v (code %q), out %+v", err, lock.CodeOf(err), out)
+	}
+	if len(out.Deleted) != 0 {
+		t.Errorf("deleted %+v", out.Deleted)
+	}
+	left := git(t, a.dir, "ls-remote", "origin", "refs/bops/claims/*")
+	for _, n := range names {
+		if !strings.Contains(left, n) {
+			t.Errorf("%q deleted though the fetch failed", n)
+		}
+	}
+}
+
 // A real gc run, which judges every claim from the ledger, still deletes
 // nothing when the claim refs cannot all be read, and its error names the
 // collision and the way out.

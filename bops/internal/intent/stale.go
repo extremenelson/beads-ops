@@ -615,13 +615,19 @@ func collisionWarning(members []lock.Ref) string {
 // only. unread is those added.
 func withRemoteList(seen, listed []lock.Ref) (merged []lock.Ref, unread map[string]bool) {
 	unread = map[string]bool{}
+	key := func(r lock.Ref) string { return r.ID + "\x00" + r.SHA } // an id holds no NUL
+	listedKeys, kept := map[string]bool{}, map[string]bool{}
+	for _, m := range listed {
+		listedKeys[key(m)] = true
+	}
 	for _, r := range seen {
-		if slices.ContainsFunc(listed, func(m lock.Ref) bool { return m.ID == r.ID && m.SHA == r.SHA }) {
+		if listedKeys[key(r)] {
 			merged = append(merged, r)
+			kept[key(r)] = true
 		}
 	}
 	for _, m := range listed {
-		if !slices.ContainsFunc(merged, func(r lock.Ref) bool { return r.ID == m.ID && r.SHA == m.SHA }) {
+		if !kept[key(m)] {
 			merged = append(merged, m)
 			unread[m.ID] = true
 		}
@@ -639,22 +645,20 @@ func withMembers(seen, members []lock.Ref) (merged []lock.Ref, unread map[string
 	if len(members) == 0 {
 		return seen, nil
 	}
-	folds, unread := map[string]bool{}, map[string]bool{}
+	folds := map[string]bool{}
 	for _, m := range members {
 		folds[strings.ToLower(m.ID)] = true
 	}
+	var inGroups, others []lock.Ref
 	for _, r := range seen {
-		if !folds[strings.ToLower(r.ID)] || slices.ContainsFunc(members, func(m lock.Ref) bool { return m.ID == r.ID && m.SHA == r.SHA }) {
-			merged = append(merged, r)
+		if folds[strings.ToLower(r.ID)] {
+			inGroups = append(inGroups, r)
+		} else {
+			others = append(others, r)
 		}
 	}
-	for _, m := range members {
-		if !slices.ContainsFunc(merged, func(r lock.Ref) bool { return r.ID == m.ID && r.SHA == m.SHA }) {
-			merged = append(merged, m)
-			unread[m.ID] = true
-		}
-	}
-	return merged, unread
+	merged, unread = withRemoteList(inGroups, members)
+	return append(others, merged...), unread
 }
 
 // claimSnapshot fetches the claim refs (keeping the last sync's copy, with a

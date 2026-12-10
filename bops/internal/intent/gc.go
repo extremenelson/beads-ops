@@ -451,8 +451,10 @@ func gcInvalidRefs(ctx context.Context, env *Env, o GCOpts, out *GCOut) (*GCOut,
 		// The remote's own list decides which refs exist and at which sha:
 		// after a case collision the local copy may hold one of a pair under
 		// the other's name (see withRemoteList). A list that fails leaves the
-		// fetched copy, and the delete's lease settles the rest.
-		if listed, lerr := env.Lock.Listed(ctx); lerr == nil {
+		// fetched copy, with a warning, and the delete's lease settles the rest.
+		if listed, lerr := env.Lock.Listed(ctx); lerr != nil {
+			out.Warnings = append(out.Warnings, "the remote's list of claim refs could not be read, so the fetched local copy is used as it is: "+lock.Scrub(lerr.Error()))
+		} else {
 			seen, _ = withRemoteList(seen, listed)
 			if len(members) == 0 {
 				if c := lock.Colliding(listed); len(c) > 0 {

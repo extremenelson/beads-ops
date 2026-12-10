@@ -750,14 +750,17 @@ func Colliding(refs []Ref) []Ref {
 	return out
 }
 
+// maxCollisionNames is how many colliding names CollisionText shows.
+const maxCollisionNames = 3
+
 // CollisionText says that refs, claim refs on the lock remote, hold names that
 // differ only in letter case, which this clone's refs cannot all hold (a
 // case-insensitive filesystem), naming the first few as ShowID shows them.
 func CollisionText(refs ...Ref) string {
 	var names []string
 	for i, r := range refs {
-		if i == 3 {
-			names = append(names, "and "+strconv.Itoa(len(refs)-3)+" more")
+		if i == maxCollisionNames {
+			names = append(names, "and "+strconv.Itoa(len(refs)-maxCollisionNames)+" more")
 			break
 		}
 		names = append(names, ShowID(r.ID))
