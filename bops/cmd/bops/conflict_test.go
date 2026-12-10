@@ -72,11 +72,11 @@ func TestDoctorWarnsOnAnUnreadableLedgerConflict(t *testing.T) {
 			t.Fatal(err)
 		}
 		s.Close()
-		dirs, _ := filepath.Glob(filepath.Join(state, "bops", "*"))
-		if len(dirs) != 1 {
-			t.Fatalf("state dirs %v", dirs)
+		files, _ := filepath.Glob(filepath.Join(state, "bops", "*", "state.json")) // not machine.json, beside the clones' directories
+		if len(files) != 1 {
+			t.Fatalf("state files %v", files)
 		}
-		if err := os.WriteFile(filepath.Join(dirs[0], "ledger-conflict.json"), []byte("{"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(filepath.Dir(files[0]), "ledger-conflict.json"), []byte("{"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	})
