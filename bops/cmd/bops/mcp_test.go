@@ -54,6 +54,12 @@ func TestMCPArgv(t *testing.T) {
 		// sweep previews only over MCP too.
 		{"sweep", map[string]any{"forge": "none"}, []string{"sweep", "--dry-run=true", "--forge=none", "--json"}, ""},
 		{"sweep", map[string]any{"dry-run": true}, []string{"sweep", "--dry-run=true", "--json"}, ""},
+		// renew takes several ids, each a word of the command line (bops-d07).
+		// The contract-1 form, one id, still works.
+		{"renew", map[string]any{"id": "x-1"}, []string{"renew", "x-1", "--json"}, ""},
+		{"renew", map[string]any{"id": "x-1", "ids": nil}, []string{"renew", "x-1", "--json"}, ""},
+		{"renew", map[string]any{"ids": []any{"x-1"}}, []string{"renew", "x-1", "--json"}, ""},
+		{"renew", map[string]any{"ids": []any{"x-1", "x-2", "x-3"}}, []string{"renew", "x-1", "x-2", "x-3", "--json"}, ""},
 		// claim's force is not on the tool: its default or null is dropped.
 		{"claim", map[string]any{"id": "x-1", "force": false}, []string{"claim", "x-1", "--json"}, ""},
 		{"claim", map[string]any{"id": "x-1", "force": nil}, []string{"claim", "x-1", "--json"}, ""},
@@ -80,6 +86,17 @@ func TestMCPArgv(t *testing.T) {
 		{"next", map[string]any{"n": 2.5}, "must be an integer"},
 		{"next", map[string]any{"caps": []any{"a,b"}}, "without commas"},
 		{"deps", map[string]any{"id": 7}, "non-empty string"},
+		{"renew", map[string]any{}, "needs id or ids"},
+		{"renew", map[string]any{"ids": nil}, "needs id or ids"},
+		{"renew", map[string]any{"id": nil, "ids": nil}, "needs id or ids"},
+		{"renew", map[string]any{"id": "x-1", "ids": []any{"x-2"}}, "either id or ids, not both"},
+		{"renew", map[string]any{"id": 7}, "non-empty string"},
+		{"renew", map[string]any{"id": "--json"}, "must not start with -"},
+		{"renew", map[string]any{"ids": []any{}}, "non-empty list"},
+		{"renew", map[string]any{"ids": "x-1"}, "non-empty list"},
+		{"renew", map[string]any{"ids": []any{"x-1", 7}}, "non-empty strings"},
+		{"renew", map[string]any{"ids": []any{"x-1", ""}}, "non-empty strings"},
+		{"renew", map[string]any{"ids": []any{"x-1", "--json"}}, "must not start with -"},
 		{"claim", map[string]any{"id": "--next"}, "must not start with -"},
 		// A real reap or gc is a person's, at the CLI (PROCESS §12).
 		{"reap", map[string]any{"dry-run": false, "only": "x-1@01ABC"}, "bops reap --dry-run=false --only <only>,... (each would_release entry's only: <id>@<run>, or the bare id when no run of it can be pinned; skip an entry without one)"},

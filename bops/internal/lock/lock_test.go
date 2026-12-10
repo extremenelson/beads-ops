@@ -190,6 +190,46 @@ func TestAcquireWritesTheMessage(t *testing.T) {
 	}
 }
 
+// LiveMany reads several refs in one ls-remote, leaves out one that is absent,
+// reads none when an id is invalid, and reports a failed read (bops-d07).
+func TestLiveManyReadsSeveralRefsInOneCall(t *testing.T) {
+	r := bare(t)
+	a := client(t, r, "A")
+	sha1, sha2 := acquire(t, a, "x-1"), acquire(t, a, "x-2")
+	reads := 0
+	a.git.before = func(c Cmd) (Output, error, bool) {
+		if c.Args[0] == "ls-remote" {
+			reads++
+		}
+		return Output{}, nil, false
+	}
+	got, err := a.lock.LiveMany(ctx, []string{"x-1", "x-2", "x-3"})
+	if err != nil || len(got) != 2 || got["x-1"] != sha1 || got["x-2"] != sha2 {
+		t.Fatalf("got %v, %v; want x-1 and x-2 only", got, err)
+	}
+	if _, ok := got["x-3"]; ok {
+		t.Error("an absent ref must be left out")
+	}
+	if reads != 1 {
+		t.Errorf("ls-remote calls = %d, want 1", reads)
+	}
+
+	reads = 0
+	if got, err := a.lock.LiveMany(ctx, []string{"x-1", "../bad"}); err == nil || got != nil || CodeOf(err) != CodeBadID || reads != 0 {
+		t.Errorf("an invalid id: %v, %v, %d reads; want bad_id and no read", got, err, reads)
+	}
+	if got, err := a.lock.LiveMany(ctx, nil); err != nil || len(got) != 0 || reads != 0 {
+		t.Errorf("no ids: %v, %v, %d reads; want none", got, err, reads)
+	}
+
+	a.git.before = func(c Cmd) (Output, error, bool) {
+		return Output{Stderr: "fatal: unable to access remote"}, errors.New("exit status 128"), c.Args[0] == "ls-remote"
+	}
+	if got, err := a.lock.LiveMany(ctx, []string{"x-1"}); err == nil || got != nil {
+		t.Errorf("a failed read: %v, %v; want an error", got, err)
+	}
+}
+
 func TestSecondAcquireLosesAndNamesTheHolder(t *testing.T) {
 	r := bare(t)
 	a, b := client(t, r, "A"), client(t, r, "B")

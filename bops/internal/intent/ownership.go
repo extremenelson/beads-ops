@@ -1347,9 +1347,21 @@ func (e *Env) checkHold(ctx context.Context, id string) (runstate.Entry, bool, e
 	if entry.Legacy() {
 		return entry, true, nil
 	}
-	live, _, err := e.Lock.Live(ctx, id)
-	if err != nil {
-		return entry, false, err
+	var live string
+	if hint, ok := e.claimRefRead[id]; ok && hint == entry.SHA && entry.Intended == "" && entry.Phase == runstate.PhaseHeld {
+		// A steady hold whose ref still stood where this run left it when the
+		// batch read it: nothing to settle, and a push since by someone else is
+		// caught by the leased write. Used once.
+		delete(e.claimRefRead, id)
+		live = hint
+	} else {
+		if e.claimRefErr != nil {
+			return entry, false, e.claimRefErr
+		}
+		var err error
+		if live, _, err = e.Lock.Live(ctx, id); err != nil {
+			return entry, false, err
+		}
 	}
 	state, err := e.Lock.Settle(id, live)
 	if err != nil {

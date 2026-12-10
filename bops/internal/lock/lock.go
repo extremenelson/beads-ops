@@ -594,6 +594,38 @@ func (l *Lock) Live(ctx context.Context, id string) (sha string, found bool, err
 	return "", false, nil
 }
 
+// LiveMany returns the value of each of ids' refs on the remote in one
+// ls-remote, keyed by id; an id whose ref is absent is left out. It is Live for
+// a list, for a caller that checks many claims before it pushes any. Every id
+// must be valid (ValidateID), or none is read.
+func (l *Lock) LiveMany(ctx context.Context, ids []string) (map[string]string, error) {
+	args := []string{"ls-remote", l.remote()}
+	want := map[string]string{}
+	for _, id := range ids {
+		if err := ValidateID(id); err != nil {
+			return nil, err
+		}
+		args = append(args, claimsRoot+id)
+		want[claimsRoot+id] = id
+	}
+	if len(ids) == 0 {
+		return map[string]string{}, nil
+	}
+	out, runErr := l.Git.Run(ctx, Cmd{Args: args})
+	if runErr != nil {
+		return nil, l.failure(out, runErr)
+	}
+	live := map[string]string{}
+	for _, line := range strings.Split(out.Stdout, "\n") {
+		if f := strings.Fields(line); len(f) == 2 {
+			if id, ok := want[f[1]]; ok {
+				live[id] = f[0]
+			}
+		}
+	}
+	return live, nil
+}
+
 // LocalState is the state a claim commit this clone has records, read from
 // the local object store with no network; "" when sha is empty, not here, or
 // not a readable claim. It is a hint for which refs are worth reading, never

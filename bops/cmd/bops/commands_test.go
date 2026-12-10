@@ -270,7 +270,8 @@ func TestStrayArgumentsAreUsageErrors(t *testing.T) {
 	}
 	names := []string{"manifest"}
 	for _, c := range m.Commands {
-		if _, takesID := c.Args["id"]; !takesID {
+		_, takesID := c.Args["id"]
+		if _, takesIDs := c.Args["ids"]; !takesID && !takesIDs {
 			names = append(names, c.Name)
 		}
 	}

@@ -60,12 +60,13 @@ type Arg struct {
 func (a Arg) PersonOnly() bool { return a.Agents == "none" }
 
 // Flag names the command-line flag that carries the argument called name, or
-// "" when it is positional. The bead id is positional; text typed stdin|file
-// (stdin|file? when optional) is read through --file, never an argument;
-// every other argument is a flag of its own name.
+// "" when it is positional. The bead id is positional, and so is ids, a
+// string[] of bead ids, each one a word of the command line; text typed
+// stdin|file (stdin|file? when optional) is read through --file, never an
+// argument; every other argument is a flag of its own name.
 func (a Arg) Flag(name string) string {
 	switch {
-	case name == "id":
+	case name == "id", name == "ids":
 		return ""
 	case strings.HasPrefix(a.Type, "stdin|file"):
 		return "file"
