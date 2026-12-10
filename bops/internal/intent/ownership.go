@@ -1536,6 +1536,7 @@ func ClaimResume(ctx context.Context, env *Env, id string) (*ClaimOut, error) {
 		return nil, err
 	}
 	out := &ClaimOut{ID: id, Run: env.Run.ID, Warnings: []string{}}
+	machineFileWarning(&out.Warnings)
 	if err := env.claimIdentityFor(id); err != nil {
 		return out.fail(err)
 	}
