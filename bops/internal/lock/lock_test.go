@@ -190,6 +190,46 @@ func TestAcquireWritesTheMessage(t *testing.T) {
 	}
 }
 
+// LiveMany reads several refs in one ls-remote, leaves out one that is absent,
+// reads none when an id is invalid, and reports a failed read (bops-d07).
+func TestLiveManyReadsSeveralRefsInOneCall(t *testing.T) {
+	r := bare(t)
+	a := client(t, r, "A")
+	sha1, sha2 := acquire(t, a, "x-1"), acquire(t, a, "x-2")
+	reads := 0
+	a.git.before = func(c Cmd) (Output, error, bool) {
+		if c.Args[0] == "ls-remote" {
+			reads++
+		}
+		return Output{}, nil, false
+	}
+	got, err := a.lock.LiveMany(ctx, []string{"x-1", "x-2", "x-3"})
+	if err != nil || len(got) != 2 || got["x-1"] != sha1 || got["x-2"] != sha2 {
+		t.Fatalf("got %v, %v; want x-1 and x-2 only", got, err)
+	}
+	if _, ok := got["x-3"]; ok {
+		t.Error("an absent ref must be left out")
+	}
+	if reads != 1 {
+		t.Errorf("ls-remote calls = %d, want 1", reads)
+	}
+
+	reads = 0
+	if got, err := a.lock.LiveMany(ctx, []string{"x-1", "../bad"}); err == nil || got != nil || CodeOf(err) != CodeBadID || reads != 0 {
+		t.Errorf("an invalid id: %v, %v, %d reads; want bad_id and no read", got, err, reads)
+	}
+	if got, err := a.lock.LiveMany(ctx, nil); err != nil || len(got) != 0 || reads != 0 {
+		t.Errorf("no ids: %v, %v, %d reads; want none", got, err, reads)
+	}
+
+	a.git.before = func(c Cmd) (Output, error, bool) {
+		return Output{Stderr: "fatal: unable to access remote"}, errors.New("exit status 128"), c.Args[0] == "ls-remote"
+	}
+	if got, err := a.lock.LiveMany(ctx, []string{"x-1"}); err == nil || got != nil {
+		t.Errorf("a failed read: %v, %v; want an error", got, err)
+	}
+}
+
 func TestSecondAcquireLosesAndNamesTheHolder(t *testing.T) {
 	r := bare(t)
 	a, b := client(t, r, "A"), client(t, r, "B")
@@ -1129,6 +1169,22 @@ func TestFailureClassifiesOnlyGitsAuthWording(t *testing.T) {
 		{"remote: HTTP Basic: Access denied. If a password was provided for Git authentication, the password was incorrect or you're required to use a token instead of a password. If a token was provided, it was either incorrect, expired, or improperly scoped. See http://127.0.0.1:8929/help/topics/git/troubleshooting_git.md#error-on-git-fetch-http-basic-access-denied\nfatal: Authentication failed for 'http://127.0.0.1:8929/root/r.git/'", CodeAuth},
 		// gitlab.com's ssh opens its lines with "ERROR: ", as captured above:
 		{"remote: ERROR: The project you were looking for could not be found or you don't have permission to view it.\nfatal: Could not read from remote repository.", CodeAuth},
+		// Documented output of GitLab before 13.12 (lib/gitlab/git_access.rb
+		// project_not_found), which has no "or you don't have permission" clause, on
+		// any transport; and of gitlab-shell 9.0.0 to 10.2.x (lib/console_helper.rb,
+		// LINE_PREFACE), whose ssh lines open "> GitLab: ". Both are long out of
+		// support. A near-miss of either stays unreachable:
+		{"remote: The project you were looking for could not be found.\nfatal: Could not read from remote repository.", CodeAuth},
+		{"The project you were looking for could not be found.\nfatal: Could not read from remote repository.", CodeAuth},
+		{"> GitLab: You are not allowed to push code to this project.\nfatal: Could not read from remote repository.", CodeAuth},
+		{"> GitLab: You are not allowed to force push code to a protected branch on this project.\nfatal: Could not read from remote repository.", CodeAuth},
+		{"remote: > GitLab: You are not allowed to push code to this project.\nerror: failed to push some refs to 'git@h:o/r.git'", CodeAuth},
+		{"> GitLab: The project you were looking for could not be found.\nfatal: Could not read from remote repository.", CodeAuth},
+		{"> GitLab: Welcome back, u.\nfatal: Could not read from remote repository.", CodeUnreachable},
+		{"> You are not allowed to push code to this project.\nfatal: Could not read from remote repository.", CodeUnreachable},
+		{"> note: GitLab: You are not allowed to push code to this project.\nfatal: Could not read from remote repository.", CodeUnreachable},
+		{"The project you were looking for could not be found in the cache.\nfatal: Could not read from remote repository.", CodeUnreachable},
+		{"The project you were looking for could not be found, retrying\nfatal: Could not read from remote repository.", CodeUnreachable},
 		// Over ssh the server's banner reaches stderr with no remote: prefix; git's
 		// wording inside it is not git's. Captured from OpenSSH 10 against an sshd
 		// whose Banner holds that wording, before a forced command fails or ssh

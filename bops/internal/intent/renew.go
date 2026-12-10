@@ -83,6 +83,8 @@ func Renew(ctx context.Context, env *Env, ids []string) (*RenewOut, error) {
 		}
 	}
 	closed := env.closedBeads(ctx, uniq, &out.Warnings)
+	env.readClaimRefs(ctx, uniq)
+	defer func() { env.claimRefRead, env.claimRefErr = nil, nil }()
 	var failed []error
 	code := ""
 	var down *RenewBead // the first bead the remote failed: unreachable, or credentials refused
@@ -117,6 +119,35 @@ func Renew(ctx context.Context, env *Env, ids []string) (*RenewOut, error) {
 		return out, err
 	}
 	return out, nil
+}
+
+// readClaimRefs reads the claim refs of the beads this run holds with a ref,
+// in one ls-remote, so each bead's check before its push (checkHold) does not
+// make its own. A read that fails because the remote is down is kept as
+// claimRefErr: every bead would meet the same failure, and renew stops at the
+// first. Any other failure leaves each bead to read its own.
+func (e *Env) readClaimRefs(ctx context.Context, ids []string) {
+	e.claimRefRead, e.claimRefErr = nil, nil
+	var read []string
+	for _, id := range ids {
+		if lock.ValidateID(id) != nil {
+			continue
+		}
+		if entry, ok := e.Lock.Journal.Entry(id); ok && !entry.Legacy() {
+			read = append(read, id)
+		}
+	}
+	if len(read) == 0 {
+		return
+	}
+	live, err := e.Lock.LiveMany(ctx, read)
+	if err != nil {
+		if lock.RemoteDown(lock.CodeOf(err)) {
+			e.claimRefErr = err
+		}
+		return
+	}
+	e.claimRefRead = live
 }
 
 // worseCode picks the code a caller should act on first: a forge refusal no

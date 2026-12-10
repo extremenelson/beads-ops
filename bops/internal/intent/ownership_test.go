@@ -395,6 +395,7 @@ type flakyGit struct {
 	failReads  int    // the next this many ls-remote reads fail as offline
 	fetchLock  int    // the next this many fetches fail as a locked local ref
 	lockStderr string // fetchLock's stderr, if not a loose ref's lock
+	lsRemotes  int    // ls-remote calls made, failed ones included
 
 	// refReads, when non-nil, counts each single claim ref read (the ls-remote
 	// of lock.Read), by ref name.
@@ -402,8 +403,11 @@ type flakyGit struct {
 }
 
 func (g *flakyGit) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
-	if g.refReads != nil && c.Args[0] == "ls-remote" && len(c.Args) > 2 {
-		g.refReads[c.Args[len(c.Args)-1]]++
+	if c.Args[0] == "ls-remote" {
+		g.lsRemotes++
+		if g.refReads != nil && len(c.Args) > 2 {
+			g.refReads[c.Args[len(c.Args)-1]]++
+		}
 	}
 	if c.Args[0] == "push" && g.beforePush != nil {
 		hook := g.beforePush
@@ -3464,7 +3468,7 @@ func TestCommandsFinishAReleaseWhoseDeleteNeverFinished(t *testing.T) {
 		a := client(t, remote, "A", bd)
 		mustClaim(t, a, "x-1")
 		e, _ := openStore(t, a.dir, "A").Entry("x-1")
-		e.DeletePending = true
+		e.DeletePending, e.DeleteRun, e.DeleteSHA = true, "A", e.SHA // this hold's own release asked for it
 		writeEntry(t, a.dir, "A", "x-1", e)
 		// The release had already given the bead back on the ledger.
 		bd.beads["x-1"].Status, bd.beads["x-1"].Assignee, bd.beads["x-1"].Labels = "open", "", nil

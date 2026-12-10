@@ -51,6 +51,20 @@ type Entry struct {
 	Phase         string `json:"phase"`
 	LedgerPending bool   `json:"ledger_pending,omitempty"`
 	DeletePending bool   `json:"delete_pending,omitempty"`
+	// DeleteRun and DeleteSHA are, with delete_pending, the run whose hold
+	// the ref delete was asked for and the sha it is leased on (IntendDelete):
+	// sync, and a command finishing a release first, deletes the ref only for
+	// a hold whose delete names its own run at its own sha (DeleteOwn). A
+	// delete_pending without them is one an older bops marked, which may
+	// have marked another run's fresh claim (bops-1005): it is cleared, with
+	// a warning, and the ref left. Additive: a bops that does not know them
+	// keeps them unchanged, and a later write of that bops moves the hold's
+	// sha, so a record it leaves behind is stale (DeleteSHA is not the
+	// hold's sha) and the delete it marks is not finished; a bops from before
+	// unknown-field retention drops them, with the same result. Confirm
+	// clears them with delete_pending.
+	DeleteRun string `json:"delete_run,omitempty"`
+	DeleteSHA string `json:"delete_sha,omitempty"`
 	// ReleasePending is a release written to the local ledger whose push has
 	// not landed: the ref stays until it has, so no other machine sees the
 	// ref gone while the remote ledger still shows a claim. On a hold whose
@@ -148,6 +162,14 @@ type Entry struct {
 // Given reports whether the hold was released and waits only on its ledger
 // push or ref delete: it is no claim of this run's any more.
 func (e Entry) Given() bool { return e.DeletePending || e.ReleasePending }
+
+// DeleteOwn reports whether the hold's delete_pending was recorded for the
+// hold itself: by a release of run's hold (run is the hold's own run), at
+// the hold's confirmed sha. Only such a delete is finished; one with no
+// record, or a stale one, is an older bops's mark (DeleteRun).
+func (e Entry) DeleteOwn(run string) bool {
+	return e.DeletePending && run != "" && e.DeleteRun == run && e.SHA != "" && e.DeleteSHA == e.SHA
+}
 
 // PartRelease returns the event line of a release other than done that was
 // recorded before its display (SetPartReleaseOf) and may have stopped part
@@ -357,6 +379,10 @@ type Store struct {
 	// is set, later ones in this process try the gate without waiting; it is
 	// cleared once one takes the gate.
 	pruneStuck atomic.Bool
+	// pins names, by bead id, the run (a run id) whose hold of the bead a
+	// command acts on (Pin): every journal call on that bead acts on that
+	// run's hold, not on whichever run's hold holder finds first.
+	pins map[string]string
 	// Now is the clock a hold's claim time is stamped with (Entry.ClaimedAt);
 	// nil is the system clock.
 	Now func() time.Time
@@ -692,17 +718,61 @@ func (s *Store) refresh() error {
 }
 
 // holder returns the run whose journal has id, preferring this worktree's,
-// so a stranded hold can be finished from any worktree of the clone.
+// so a stranded hold can be finished from any worktree of the clone. While
+// id is pinned (Pin) it is the pinned run's journal.
 func (s *Store) holder(id string) *Run {
 	return s.holderOf("", id)
+}
+
+// Pin makes every journal call on id (Entry, HolderRun, Intend, Confirm,
+// Abandon, IntendDelete and the Set calls given no run) act on run's hold
+// of it, a run id, until the returned function is called: a command that
+// found the hold it acts on (a stranded worktree's, beside a live sibling's
+// hold of the same bead) settles and writes that hold, never whichever run's
+// hold of the bead holder would find first (bops-1005). A pinned run that
+// holds no id is still its journal, so a write lands there, as holder lands
+// one on this run's. "" pins nothing. The caller holds the bead's lock.
+func (s *Store) Pin(run, id string) (unpin func()) {
+	if run == "" {
+		return func() {}
+	}
+	if s.pins == nil {
+		s.pins = map[string]string{}
+	}
+	prev, had := s.pins[id]
+	s.pins[id] = run
+	return func() {
+		if had {
+			s.pins[id] = prev
+		} else {
+			delete(s.pins, id)
+		}
+	}
+}
+
+// runByID is the run of this clone with id, or an empty journal when none
+// is, so a write finds nothing to change.
+func (s *Store) runByID(id string) *Run {
+	if s.run != nil && s.run.ID == id {
+		return s.run
+	}
+	for _, r := range s.st.Runs {
+		if r != nil && r.ID == id {
+			return r
+		}
+	}
+	return &Run{}
 }
 
 // holderOf is holder for the hold of id that run (a run id) has: with two
 // runs of this clone holding id, a stranded hold and a live sibling's, the
 // one a command found and acts on, not whichever holder picks. "" is any
-// run's, as holder. When run holds no id it is an empty journal, so a write
-// finds nothing to change.
+// run's, as holder, or the pinned run's while id is pinned. When run holds
+// no id it is an empty journal, so a write finds nothing to change.
 func (s *Store) holderOf(run, id string) *Run {
+	if run == "" && s.pins[id] != "" {
+		return s.runByID(s.pins[id])
+	}
 	if run != "" {
 		if _, ok := s.run.Held[id]; ok && s.run.ID == run {
 			return s.run
@@ -735,22 +805,36 @@ func (s *Store) holderOf(run, id string) *Run {
 	return s.run
 }
 
-// holderAt is holder for the hold of id at sha (Entry.At): this run's if
-// it is at sha, else another run's that is. Two runs' holds both at sha
-// (one confirmed there, one intending it) are not told apart; each write
-// to a ref is a new commit, so that takes one run's write landing on
-// another's. When no run's is it is an
-// empty journal, so a write finds nothing to change. "" is any run's, as
-// holder.
-func (s *Store) holderAt(id, sha string) *Run {
+// confirmedAt is holder for the hold of id confirmed at sha with no other
+// write in flight (Entry.At and its sha): while id is pinned, the pinned
+// run's only; otherwise this run's if it is, else another run's that is, in
+// key order. A hold that only intends sha is passed over for one confirmed
+// there (bops-1005). When no run's is it is an empty journal, so a write
+// finds nothing to change. "" is any run's, as holder.
+func (s *Store) confirmedAt(id, sha string) *Run {
 	if sha == "" {
 		return s.holder(id)
 	}
-	if e, ok := s.run.Held[id]; ok && e.At(sha) {
+	at := func(r *Run) bool {
+		e, ok := r.Held[id]
+		return ok && e.SHA == sha && e.At(sha)
+	}
+	if s.pins[id] != "" {
+		if r := s.holder(id); at(r) {
+			return r
+		}
+		return &Run{}
+	}
+	if at(s.run) {
 		return s.run
 	}
-	for _, r := range s.st.Runs {
-		if e, ok := r.Held[id]; ok && e.At(sha) {
+	keys := make([]string, 0, len(s.st.Runs))
+	for k := range s.st.Runs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if r := s.st.Runs[k]; r != nil && at(r) {
 			return r
 		}
 	}
@@ -884,6 +968,7 @@ func (s *Store) Confirm(id, sha string) error {
 			e.clearPart()
 		}
 		e.SHA, e.Intended, e.Phase, e.DeletePending, e.ReleasePending = sha, "", PhaseHeld, false, false
+		e.DeleteRun, e.DeleteSHA = "", ""
 		if r != s.run {
 			// Another run of this clone took the bead over (claim --force,
 			// reap): the hold's resume is not this claim's.
@@ -896,39 +981,93 @@ func (s *Store) Confirm(id, sha string) error {
 // Abandon records that an intended write did not land. An entry that was
 // never confirmed goes with it.
 func (s *Store) Abandon(id string) error {
+	return s.update(func() { abandonIn(s.holder(id), id) })
+}
+
+// AbandonAt is Abandon for the write of sha only: the hold of id whose write
+// in flight is sha (holder's first, then any run's in key order), as DropAt
+// compares, so a write that lost does not clear another write journalled
+// on the same hold since, such as a sibling run's claim --force (bops-1005).
+// While id is pinned (Pin) it is the pinned run's hold only. No hold
+// intending sha changes nothing. "" is holder's, as Abandon.
+func (s *Store) AbandonAt(id, sha string) error {
+	if sha == "" {
+		return s.Abandon(id)
+	}
 	return s.update(func() {
-		r := s.holder(id)
-		e, ok := r.Held[id]
-		if !ok {
+		intends := func(r *Run) bool {
+			e, ok := r.Held[id]
+			return ok && e.Intended == sha
+		}
+		if r := s.holder(id); intends(r) {
+			abandonIn(r, id)
 			return
 		}
-		if e.Phase == PhasePushing {
-			delete(r.Held, id)
+		if s.pins[id] != "" {
 			return
 		}
-		// The write did not land: a time it stamped is no claim's, and the
-		// standing claim keeps its own.
-		e.Intended, e.PendingClaimAt, e.PendingClaimSHA = "", "", ""
-		r.Held[id] = e
+		keys := make([]string, 0, len(s.st.Runs))
+		for k := range s.st.Runs {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if r := s.st.Runs[k]; r != nil && intends(r) {
+				abandonIn(r, id)
+				return
+			}
+		}
 	})
 }
 
+// abandonIn is Abandon on r's hold of id.
+func abandonIn(r *Run, id string) {
+	e, ok := r.Held[id]
+	if !ok {
+		return
+	}
+	if e.Phase == PhasePushing {
+		delete(r.Held, id)
+		return
+	}
+	// The write did not land: a time it stamped is no claim's, and the
+	// standing claim keeps its own.
+	e.Intended, e.PendingClaimAt, e.PendingClaimSHA = "", "", ""
+	r.Held[id] = e
+}
+
 // IntendDelete records that this run is deleting the ref of id at sha, on
-// the hold of id confirmed at sha with no other write in flight (holderAt;
-// "" is any run's, as holder). Deleting a ref this clone holds no such entry
-// for, as sweep does, records nothing: a hold at another sha, or one that
-// only intends sha, is not the claim the delete leases on, and sync, which
-// finishes a delete pending leased on the hold's confirmed sha, must not go
-// on to delete it.
+// the hold of id confirmed at sha with no other write in flight
+// (confirmedAt; "" is any run's, as holder), naming that hold's run and sha
+// (DeleteRun, DeleteSHA) so sync finishes the delete for that hold only.
+// Deleting a ref this clone holds no such entry for, as sweep does, records
+// nothing: a hold at another sha, or one that only intends sha, is not the
+// claim the delete leases on, and sync, which finishes a delete pending
+// leased on the hold's confirmed sha, must not go on to delete it.
 func (s *Store) IntendDelete(id, sha string) error {
 	return s.update(func() {
-		r := s.holderAt(id, sha)
+		r := s.confirmedAt(id, sha)
 		if e, ok := r.Held[id]; ok && (sha == "" || e.SHA == sha) {
 			if !e.Given() { // not a done release: drop a done release's write-ahead
 				e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = "", "", ""
 			}
 			e.clearPart()
 			e.DeletePending = true
+			e.DeleteRun, e.DeleteSHA = r.ID, e.SHA
+			r.Held[id] = e
+		}
+	})
+}
+
+// ClearDeletePendingOf clears the delete_pending of holder's hold of id
+// (holderOf; "" is any run's) with its record: a delete no release of the
+// hold recorded (Entry.DeleteOwn), which is not finished, leaves the hold
+// a claim again.
+func (s *Store) ClearDeletePendingOf(holder, id string) error {
+	return s.update(func() {
+		r := s.holderOf(holder, id)
+		if e, ok := r.Held[id]; ok {
+			e.DeletePending, e.DeleteRun, e.DeleteSHA = false, "", ""
 			r.Held[id] = e
 		}
 	})

@@ -253,12 +253,16 @@ func surfaces(c manifest.Command, key string) []string {
 // escaped because the signature sits in a table cell.
 func signature(c manifest.Command) string {
 	parts := []string{"bops " + c.Name}
-	if a, ok := c.Args["id"]; ok {
+	_, many := c.Args["ids"]
+	if a, ok := c.Args["id"]; ok && !many { // with ids, the id is the one-bead form of it
 		if strings.HasSuffix(a.Type, "?") {
 			parts = append(parts, "[<id>]")
 		} else {
 			parts = append(parts, "<id>")
 		}
+	}
+	if many {
+		parts = append(parts, "<id>...") // several beads, one word each
 	}
 	for _, an := range c.ArgNames() {
 		a := c.Args[an]

@@ -14,13 +14,20 @@
   (is (= ["land" "x-1" "--ref" "u" "--sha" "s" "--verify"] (bops/argv "land" "x-1" {:ref "u" :sha "s" :verify true})))
   (is (= ["release" "x-1" "--reason" "blocked" "--file" "-"] (bops/argv "release" "x-1" {:reason "blocked" :text "t"}))
       "optional text is asked for with --file -")
-  (is (= ["note" "x-1"] (bops/argv "note" "x-1" {:text "t"})) "required text is read from stdin unasked"))
+  (is (= ["note" "x-1"] (bops/argv "note" "x-1" {:text "t"})) "required text is read from stdin unasked")
+  (is (= ["renew" "x-1" "x-2"] (bops/argv "renew" ["x-1" "x-2"] {})) "renew takes several ids, one word each")
+  (is (= ["renew" "x-1"] (bops/argv "renew" "x-1" {})) "a lone id is one"))
 
 (deftest argv-refuses-a-bad-call
-  (is (= "bops land needs :sha" (thrown #(bops/argv "land" "x-1" {:ref "u"}))))
+  (is (= "bops land needs :ref" (thrown #(bops/argv "land" "x-1" {:sha "s"}))))
   (is (= "bops claim takes no option :forse" (thrown #(bops/argv "claim" "x-1" {:forse true}))))
-  (is (= "bops claim needs a bead id" (thrown #(bops/argv "claim" nil {}))))
+  (is (= "bops land needs a bead id" (thrown #(bops/argv "land" nil {:ref "u"}))))
+  (is (= ["claim" "--next"] (bops/argv "claim" nil {:next true})) "claim's id is optional")
   (is (= "bops note needs text" (thrown #(bops/argv "note" "x-1" {}))))
+  (is (= "bops renew needs bead ids" (thrown #(bops/argv "renew" [] {}))))
+  (is (= "bops renew needs bead ids" (thrown #(bops/argv "renew" nil {}))))
+  (is (= "bops renew needs bead ids" (thrown #(bops/argv "renew" ["x-1" ""] {}))))
+  (is (= "bops renew: a bead id must not start with -" (thrown #(bops/argv "renew" ["x-1" "--json"] {}))))
   (is (= "bops has no command nope" (thrown #(bops/argv "nope" nil {})))))
 
 (deftest fns-shell-out-with-text-on-stdin

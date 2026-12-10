@@ -67,6 +67,117 @@ func TestRenewRefreshesTheRefAndWritesNoLedger(t *testing.T) {
 	}
 }
 
+// A renew of N beads reads their claim refs in one ls-remote before its
+// pushes, not one per bead (bops-d07).
+func TestRenewReadsTheClaimRefsOnce(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	ids := []string{"x-1", "x-2", "x-3"}
+	for _, id := range ids {
+		bd.add(id)
+	}
+	a := client(t, remote, "A", bd)
+	for _, id := range ids {
+		mustClaim(t, a, id)
+	}
+	before := map[string]string{}
+	for _, id := range ids {
+		before[id] = liveSHA(t, a, id)
+	}
+	a.git.lsRemotes = 0
+	out, err := intent.Renew(bg, a.env, []string{"x-1", "x-2", "x-3", "x-2"})
+	if err != nil || out.Negative() {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	renewed(t, out, map[string]string{"x-1": intent.OutcomeRenewed, "x-2": intent.OutcomeRenewed, "x-3": intent.OutcomeRenewed})
+	if a.git.lsRemotes != 1 {
+		t.Errorf("ls-remote calls = %d, want 1 for 3 beads", a.git.lsRemotes)
+	}
+	for _, id := range ids {
+		if liveSHA(t, a, id) == before[id] {
+			t.Errorf("%s: the ref should change", id)
+		}
+	}
+}
+
+// The one read can be out of date by the time a later bead's turn comes:
+// another run takes x-2 while x-1 is pushed. The leased push still decides, so
+// x-2 is lost and x-1 renewed.
+func TestRenewOfABeadTakenAfterTheBatchReadIsLost(t *testing.T) {
+	remote := bareRemote(t)
+	bdA, bdB := newBD(), newBD()
+	for _, id := range []string{"x-1", "x-2"} {
+		bdA.add(id)
+		bdB.add(id)
+	}
+	a, b := client(t, remote, "A", bdA), client(t, remote, "B", bdB)
+	mustClaim(t, a, "x-1")
+	mustClaim(t, a, "x-2")
+	a.git.beforePush = func() { takeOver(t, b, "x-2") }
+	out, err := intent.Renew(bg, a.env, []string{"x-1", "x-2"})
+	if err != nil || !out.Negative() {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	renewed(t, out, map[string]string{"x-1": intent.OutcomeRenewed, "x-2": intent.OutcomeLost})
+	if h := out.Beads[1].Holder; h == nil || h.Run != "B" {
+		t.Errorf("holder = %+v", h)
+	}
+	if _, ok := a.store.Entry("x-2"); ok {
+		t.Error("the hold should be dropped")
+	}
+}
+
+// A batch read that fails because the remote is down is the failure of the
+// first bead, and the rest are not tried, with no further read of the remote.
+func TestRenewReportsAFailedBatchReadOnceAndReadsNoMore(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	bd.add("x-2")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	mustClaim(t, a, "x-2")
+	a.git.failReads = 1 // the batch read
+	a.git.lsRemotes = 0
+	out, err := intent.Renew(bg, a.env, []string{"x-1", "x-2"})
+	if lock.CodeOf(err) != lock.CodeUnreachable {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	renewed(t, out, map[string]string{"x-1": intent.OutcomeUnreachable, "x-2": intent.OutcomeUnreachable})
+	if b := out.Beads[1]; !strings.Contains(b.Reason, "not tried") {
+		t.Errorf("x-2 = %+v", b)
+	}
+	if a.git.lsRemotes != 1 {
+		t.Errorf("ls-remote calls = %d, want only the failed batch read", a.git.lsRemotes)
+	}
+	for _, id := range []string{"x-1", "x-2"} {
+		if _, ok := a.store.Entry(id); !ok {
+			t.Errorf("%s: the hold must be kept", id)
+		}
+	}
+}
+
+// A hold whose ref another run took before the renew is found lost by the
+// batch read, with one read for the beads that are not.
+func TestRenewOfADisplacedHoldAmongOthersIsLost(t *testing.T) {
+	remote := bareRemote(t)
+	bdA, bdB := newBD(), newBD()
+	for _, id := range []string{"x-1", "x-2"} {
+		bdA.add(id)
+		bdB.add(id)
+	}
+	a, b := client(t, remote, "A", bdA), client(t, remote, "B", bdB)
+	mustClaim(t, a, "x-1")
+	mustClaim(t, a, "x-2")
+	takeOver(t, b, "x-1")
+	out, err := intent.Renew(bg, a.env, []string{"x-1", "x-2"})
+	if err != nil || !out.Negative() {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	renewed(t, out, map[string]string{"x-1": intent.OutcomeLost, "x-2": intent.OutcomeRenewed})
+	if h := out.Beads[0].Holder; h == nil || h.Run != "B" {
+		t.Errorf("holder = %+v", h)
+	}
+}
+
 func TestRenewResetsTheStaleAge(t *testing.T) {
 	remote, bd := bareRemote(t), newBD()
 	bd.add("x-1")
@@ -287,7 +398,7 @@ func TestRenewFinishesAPendingReleaseInsteadOfRenewing(t *testing.T) {
 	a := client(t, remote, "A", bd)
 	mustClaim(t, a, "x-1")
 	e, _ := openStore(t, a.dir, "A").Entry("x-1")
-	e.DeletePending = true
+	e.DeletePending, e.DeleteRun, e.DeleteSHA = true, "A", e.SHA // this hold's own release asked for it
 	writeEntry(t, a.dir, "A", "x-1", e)
 	r := rigAt(t, a.dir, "A", bd)
 	out, err := intent.Renew(bg, r.env, []string{"x-1"})

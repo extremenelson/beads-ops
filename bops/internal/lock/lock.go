@@ -123,6 +123,22 @@ type Journal interface {
 	Entry(id string) (runstate.Entry, bool)
 }
 
+// atAbandoner is a Journal that abandons a write by its sha
+// (runstate.Store's AbandonAt): only the hold whose write in flight is that
+// sha, so a write that lost never clears another write journalled on the
+// same hold since. One that does not is given Abandon.
+type atAbandoner interface {
+	AbandonAt(id, sha string) error
+}
+
+// abandon records that the write of sha to id's ref did not land.
+func (l *Lock) abandon(id, sha string) error {
+	if a, ok := l.Journal.(atAbandoner); ok && sha != "" {
+		return a.AbandonAt(id, sha)
+	}
+	return l.Journal.Abandon(id)
+}
+
 // Lock performs ref operations for one run.
 type Lock struct {
 	Git     Git
@@ -337,15 +353,15 @@ func (l *Lock) Replace(ctx context.Context, id, expected, state string) (*Result
 		case found && live == expected:
 			return nil, l.failure(out, pushErr) // nothing changed and nobody else wrote
 		case found:
-			return l.lost(ctx, id)
+			return l.lost(ctx, id, sha)
 		case expected != "":
-			return l.lost(ctx, id) // the ref this run leased on has been deleted
+			return l.lost(ctx, id, sha) // the ref this run leased on has been deleted
 		case st == noStatus && attempt > 0:
 			return nil, l.failure(out, pushErr)
 		case attempt == 0:
 			continue // a holder may have released between the push and the re-read
 		}
-		if err := l.Journal.Abandon(id); err != nil {
+		if err := l.abandon(id, sha); err != nil {
 			return nil, &Error{Code: CodeJournal, Err: err}
 		}
 		if hookRejected(out.Stdout) && forgeRefused(out.Stderr) {
@@ -379,8 +395,9 @@ func (l *Lock) won(ctx context.Context, id, sha, expected string, gen int, genOK
 	return res, nil
 }
 
-func (l *Lock) lost(ctx context.Context, id string) (*Result, error) {
-	if err := l.Journal.Abandon(id); err != nil {
+// lost is Lost for the write of sha, which it abandons (that write only).
+func (l *Lock) lost(ctx context.Context, id, sha string) (*Result, error) {
+	if err := l.abandon(id, sha); err != nil {
 		return nil, &Error{Code: CodeJournal, Err: err}
 	}
 	return l.lostTo(ctx, id)
@@ -561,11 +578,11 @@ func (l *Lock) Settle(id, live string) (Reconcile, error) {
 	case e.Intended != "" && live == e.Intended:
 		out, err = Adopted, l.Journal.Confirm(id, live)
 	case e.Phase == runstate.PhasePushing:
-		out, err = Discarded, l.Journal.Abandon(id)
+		out, err = Discarded, l.abandon(id, e.Intended)
 	case e.Legacy():
 		out = Unchanged
 	case e.Intended != "" && live == e.SHA:
-		out, err = Kept, l.Journal.Abandon(id)
+		out, err = Kept, l.abandon(id, e.Intended)
 	case live == e.SHA:
 		out = Unchanged
 	default:
@@ -592,6 +609,38 @@ func (l *Lock) Live(ctx context.Context, id string) (sha string, found bool, err
 		}
 	}
 	return "", false, nil
+}
+
+// LiveMany returns the value of each of ids' refs on the remote in one
+// ls-remote, keyed by id; an id whose ref is absent is left out. It is Live for
+// a list, for a caller that checks many claims before it pushes any. Every id
+// must be valid (ValidateID), or none is read.
+func (l *Lock) LiveMany(ctx context.Context, ids []string) (map[string]string, error) {
+	args := []string{"ls-remote", l.remote()}
+	want := map[string]string{}
+	for _, id := range ids {
+		if err := ValidateID(id); err != nil {
+			return nil, err
+		}
+		args = append(args, claimsRoot+id)
+		want[claimsRoot+id] = id
+	}
+	if len(ids) == 0 {
+		return map[string]string{}, nil
+	}
+	out, runErr := l.Git.Run(ctx, Cmd{Args: args})
+	if runErr != nil {
+		return nil, l.failure(out, runErr)
+	}
+	live := map[string]string{}
+	for _, line := range strings.Split(out.Stdout, "\n") {
+		if f := strings.Fields(line); len(f) == 2 {
+			if id, ok := want[f[1]]; ok {
+				live[id] = f[0]
+			}
+		}
+	}
+	return live, nil
 }
 
 // LocalState is the state a claim commit this clone has records, read from
@@ -1006,10 +1055,15 @@ var forgePassing = regexp.MustCompile(`rate limit|temporarily read-only|maintena
 //     you were looking for could not be found or you don't have permission
 //     to view it.", whatever the reason: no access, an IP restriction, or no
 //     such project (lib/gitlab/git_access.rb, checks/branch_check.rb).
+//     GitLab before 13.12 ends it "could not be found." with no permission
+//     clause, and gitlab-shell 9.0.0 to 10.2.x (lib/console_helper.rb,
+//     LINE_PREFACE; GitLab about 11.9 to 12.5) opens each of its ssh lines
+//     "> GitLab: ". Both are long out of support; the "> " counts only before
+//     "GitLab:", and the shorter ending only with its full stop.
 //   - gitolite: "FATAL: W any o/r u DENIED by fallthru" before git starts,
 //     and from its update hook "remote: FATAL: W refs/x o/r u DENIED by
 //     <rule>"; the access is R, W, +, C, D or M.
-var forgeDenial = regexp.MustCompile(`^(?:remote:\s*)?(?:(?:error|gitlab|fatal):\s*)?(?:permission to \S+ denied to |invalid username or token|you are not allowed to (?:force )?push code|the project you were looking for could not be found or you don't have permission|[rwcdm+]+ \S+ \S+ \S+ denied by )`)
+var forgeDenial = regexp.MustCompile(`^(?:remote:\s*)?(?:(?:error|gitlab|fatal):\s*|>\s*gitlab:\s*)?(?:permission to \S+ denied to |invalid username or token|you are not allowed to (?:force )?push code|the project you were looking for could not be found(?:\.|\s+or you don't have permission)|[rwcdm+]+ \S+ \S+ \S+ denied by )`)
 
 // sshDenial is ssh refusing the key, which it writes as its own line: "u@h:
 // Permission denied (publickey)." (older OpenSSH wrote no "u@h: "), listing

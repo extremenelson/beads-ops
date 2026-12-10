@@ -106,6 +106,13 @@ type Env struct {
 	// readRef fills and reads it; syncHeld drops a hold's entry once it has
 	// settled it, since that is what may change the ref.
 	refCache map[string]*lock.Ref
+	// claimRefRead is renew's one read of its beads' claim refs, taken before
+	// any push (bops-d07): checkHold uses a bead's value once, and only where
+	// it matches the hold's confirmed sha; any other, and a bead not read, is
+	// read again. claimRefErr is that read's failure when the remote is down,
+	// which every bead's check then reports in place of its own read.
+	claimRefRead map[string]string
+	claimRefErr  error
 	// supersedeSkipped are the beads whose superseded display record this
 	// command's push check skipped, for another process's lock on the bead
 	// (recheckOne): their records are kept, not cleared by the push.
@@ -158,6 +165,14 @@ type HoldStore interface {
 	// OnThisMachine reports whether a ref naming run and machine was
 	// written on this machine, by this clone's state (bops-z6k5).
 	OnThisMachine(run, machine string) bool
+	// Pin makes the journal calls on a bead act on one run's hold of it
+	// until the returned function runs, and HolderRun names the run whose
+	// hold the journal answers for (bops-1005).
+	Pin(run, id string) func()
+	HolderRun(id string) string
+	// ClearDeletePendingOf clears a delete_pending no release of the hold
+	// recorded (runstate.Entry.DeleteOwn), leaving the ref.
+	ClearDeletePendingOf(holder, id string) error
 }
 
 // holdBead takes this clone's lock on id for the rest of a command and
@@ -584,6 +599,19 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string, war
 			return false, nil, fmt.Errorf("a release of %s is on this machine's ledger but not on the remote yet, so its claim ref stays until a ledger push lands: %w: %w", lock.ShowID(id), errReleasePush, err)
 		}
 		e.event("release", id, "ledger", "pushed", h.SHA, nil)
+	}
+	if h.DeletePending && e.Store != nil && !h.DeleteOwn(e.Store.HolderRun(id)) {
+		// No release of this hold recorded the delete (an older bops's
+		// mark, perhaps on another run's fresh claim): not finished, the
+		// flag cleared and the ref left, as sync does (bops-1005). The
+		// command goes on with the hold a claim again.
+		run := e.Store.HolderRun(id)
+		if err := e.Store.ClearDeletePendingOf(run, id); err != nil {
+			return false, nil, &lock.Error{Code: lock.CodeJournal, Err: err}
+		}
+		e.addWarning(warnings, unrecordedDeleteWarning(id, run))
+		e.event(cmd, id, "ref_delete", "unrecorded", h.SHA, nil)
+		return false, nil, nil
 	}
 	if _, err := e.Lock.Delete(ctx, id, h.SHA); err != nil {
 		return false, nil, err
