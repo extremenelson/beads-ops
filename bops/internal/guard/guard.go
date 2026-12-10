@@ -130,7 +130,7 @@ type Hit struct {
 // lock.mode is.
 func (h Hit) FailClosed() bool {
 	switch h {
-	case arrayRejected, dollarRejected, hereRejected, funsubRejected, delimRejected, openRejected, contRejected:
+	case arrayRejected, dollarRejected, hereRejected, funsubRejected, delimRejected, openRejected, contRejected, fdRejected:
 		return true
 	}
 	return false
@@ -159,6 +159,8 @@ var (
 	funsubRejected = Hit{"a bash 5.3 ${ command; } or ${| command; } substitution", "bash 5.3 runs the commands in it, and after a syntax error in them the lines after it, which the guard does not read with certainty; bash 5.2, bash 3.2 and zsh reject it", "use $(command) instead", "", ""}
 
 	hereRejected = Hit{"more than 16 here-documents pending at once", "bash stops with an error at a 17th here-document before the first one's body, so the guard cannot say what the line does", "split the command across lines, with each here-document's body right after the line that opens it", "", ""}
+
+	fdRejected = Hit{"a shell or . reading its script from a file descriptor other than stdin", "a script on a descriptor opened earlier (exec 3<<E, <&3, /dev/fd/3) is text the guard does not follow, so it cannot say what the shell runs", "pipe or redirect the script to the shell's stdin (a here-document or here-string), or run it from a file", "", ""}
 
 	dollarRejected = Hit{"an even run of $ before ( inside ${ } or $[ ]", "bash reads a $( ) from it there and fails on text it cannot parse as one, and then runs the lines after the error as commands the guard cannot read with certainty", "write a single $ before the ( or quote the text, and put each command on its own line outside the expansion", "", ""}
 
@@ -1527,6 +1529,28 @@ func checkRunner(prog string, args []string, op []bool, stdin, alt []rune, depth
 // they have no -c and no script file operand (or -s).
 var shells = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true}
 
+// bdSubValued are the flags of the bd subcommands that take a separate value
+// word (takesValue applies them to every bd subcommand), which a flag parser
+// reads whatever the word is (-h, --).
+var bdSubValued = map[string]bool{
+	"--acceptance": true, "--add-label": true, "--append-notes": true, "-a": true, "--assignee": true, "--await-id": true,
+	"--body-file": true, "--defer": true, "-d": true, "--description": true, "--design": true, "--design-file": true,
+	"--due": true, "-e": true, "--estimate": true, "--external-ref": true, "--if-assignee": true, "--if-status": true,
+	"--metadata": true, "--notes": true, "--parent": true, "-p": true, "--priority": true, "--remove-label": true,
+	"--session": true, "--set-labels": true, "--set-metadata": true, "--spec-id": true, "-s": true, "--status": true,
+	"--title": true, "-t": true, "--type": true, "--unset-metadata": true,
+	"--exclude-label": true, "--exclude-type": true, "--has-metadata-key": true, "-l": true, "--label": true,
+	"--label-any": true, "--label-pattern": true, "--label-regex": true, "-n": true, "--limit": true, "--max-rows": true,
+	"--metadata-field": true, "--mol": true, "--mol-type": true, "--offset": true, "--sort": true,
+}
+
+// xargsMaxLines caps the stdin lines xargsReplace substitutes. It is an
+// limit: a line past it is refused fail-closed, not read.
+const xargsMaxLines = 64
+
+// takesValue reports a bd flag that takes the next word as its value.
+func takesValue(a string) bool { return bdValued[a] || bdSubValued[a] }
+
 // bdValued are bd's global flags that take a separate value word.
 var bdValued = map[string]bool{"--actor": true, "--database": true, "--db": true, "-C": true, "--directory": true, "--dolt-auto-commit": true, "--mem-profile": true}
 
@@ -1565,6 +1589,11 @@ func checkWords(w []string, op []bool, stdin, alt []rune, depth int, b *budget) 
 				return Hit{}, false // looks the program up, runs nothing
 			}
 			if prog == "xargs" { // xargs reads stdin itself
+				if (stdin != nil || alt != nil) && depth < maxDepth && !b.legacy {
+					if h, ok := xargsReplace(w, op, i, stdin, alt, depth, b); ok {
+						return h, true
+					}
+				}
 				stdin, alt = nil, nil
 			}
 			if prog == "env" && b.runners && !split && depth < maxDepth && b.left > 0 { // env -S 'bd reclaim'; then as before, -S's value skipped
@@ -1595,7 +1624,29 @@ func checkWords(w []string, op []bool, stdin, alt []rune, depth int, b *budget) 
 			}
 		}
 		if prog == "eval" && depth < maxDepth {
-			return script([]rune(strings.Join(w[i+1:], " ")), depth+1, b)
+			words := w[i+1:]
+			if rest := operands(words, op[i+1:]); len(rest) > 0 && rest[0] == "--" { // eval -- 'bd reclaim': the -- is not part of the text
+				words = rest[1:]
+			}
+			return script([]rune(strings.Join(words, " ")), depth+1, b)
+		}
+		if (prog == "." || prog == "source") && depth < maxDepth && !b.legacy {
+			return dotScript(w[i+1:], op[i+1:], stdin, alt, depth, b)
+		}
+		if prog == "trap" && depth < maxDepth && !b.legacy { // trap 'bd reclaim' EXIT: the action is a script, read when the signal comes
+			rest := operands(w[i+1:], op[i+1:])
+			for len(rest) > 0 && rest[0] != "-" && strings.HasPrefix(rest[0], "-") {
+				opt := rest[0]
+				rest = rest[1:]
+				if opt == "--" {
+					break
+				}
+			}
+			if len(rest) > 1 { // with no signal, trap prints or resets
+				b.fired = true
+				return script([]rune(rest[0]), depth+1, b)
+			}
+			return Hit{}, false
 		}
 		if shells[prog] && depth < maxDepth {
 			return checkShell(w[i+1:], op[i+1:], stdin, alt, depth, b)
@@ -1626,10 +1677,16 @@ func checkWords(w []string, op []bool, stdin, alt []rune, depth int, b *budget) 
 // script file operand comes first (without -s), it checks the script on its
 // stdin. -n, --help and --version run nothing.
 func checkShell(args []string, op []bool, stdin, alt []rune, depth int, b *budget) (Hit, bool) {
-	opts, cflag, sflag := true, false, false
+	opts, cflag, sflag, dup := true, false, false, false
 	for j := 0; j < len(args); j++ {
 		a := args[j]
 		if op[j] { // a here-string is already in stdin
+			if t, ok := strings.CutPrefix(redirectOp(a), "<&"); ok { // <&3: stdin is a descriptor opened earlier
+				if t == "" && j+1 < len(args) {
+					t = args[j+1]
+				}
+				dup = dup || (t != "" && t != "0" && t != "-")
+			}
 			if redirectNeedsTarget(a) {
 				j++
 			}
@@ -1665,11 +1722,23 @@ func checkShell(args []string, op []bool, stdin, alt []rune, depth int, b *budge
 		if cflag && depth < maxDepth {
 			return script([]rune(a), depth+1, b)
 		}
+		if !cflag && !b.legacy && stdinPath(a) { // bash /dev/stdin: the script is stdin
+			b.fired = true
+			sflag = true
+		} else if !cflag && !b.legacy && fdPath(a) {
+			return fdRejected, true
+		}
 		if !sflag { // a script file (or -c's string past maxDepth)
 			return Hit{}, false
 		}
 	}
-	if cflag || stdin == nil {
+	if cflag {
+		return Hit{}, false
+	}
+	if dup && !b.legacy { // bash <&3: the script is on a descriptor the guard does not follow
+		return fdRejected, true
+	}
+	if stdin == nil {
 		return Hit{}, false
 	}
 	if h, ok := stdinScript(stdin, depth, b); ok {
@@ -1677,6 +1746,105 @@ func checkShell(args []string, op []bool, stdin, alt []rune, depth int, b *budge
 	}
 	if alt != nil { // the other shell's echo or printf output
 		return stdinScript(alt, depth, b)
+	}
+	return Hit{}, false
+}
+
+// stdinPath reports a file name that is the shell's own stdin.
+func stdinPath(a string) bool {
+	return a == "/dev/stdin" || a == "/dev/fd/0" || a == "/proc/self/fd/0"
+}
+
+// fdPath reports a file name that is a file descriptor other than stdin.
+func fdPath(a string) bool {
+	for _, p := range []string{"/dev/fd/", "/proc/self/fd/"} {
+		if n, ok := strings.CutPrefix(a, p); ok {
+			return n != "" && n != "0" && strings.Trim(n, "0123456789") == ""
+		}
+	}
+	return false
+}
+
+// dotScript reads . and source: a script named /dev/stdin is the text on
+// stdin, and one on another descriptor is refused, not followed.
+func dotScript(args []string, op []bool, stdin, alt []rune, depth int, b *budget) (Hit, bool) {
+	rest := operands(args, op)
+	if len(rest) == 0 {
+		return Hit{}, false
+	}
+	switch {
+	case stdinPath(rest[0]) && stdin != nil:
+		b.fired = true
+		if h, ok := stdinScript(stdin, depth, b); ok {
+			return h, true
+		}
+		if alt != nil {
+			return stdinScript(alt, depth, b)
+		}
+	case fdPath(rest[0]):
+		return fdRejected, true
+	}
+	return Hit{}, false
+}
+
+// xargsReplace reads xargs -I R (or -i, --replace) with its stdin known:
+// each line of it replaces R in the command's words, and the command is read
+// as it then is. The first hit of any line is the hit.
+func xargsReplace(w []string, op []bool, i int, stdin, alt []rune, depth int, b *budget) (Hit, bool) {
+	end := skipWrapper(w, i, b.runners)
+	valued, _ := wrapperOpts("xargs", b.runners)
+	repl := ""
+	for j := i + 1; j < end; j++ {
+		a := w[j]
+		switch {
+		case op[j]:
+			if redirectNeedsTarget(a) {
+				j++
+			}
+		case a == "-I" || a == "-J":
+			if j+1 < end {
+				repl = w[j+1]
+			}
+			j++
+		case strings.HasPrefix(a, "-I") || strings.HasPrefix(a, "-J"):
+			repl = a[2:]
+		case a == "-i" || a == "--replace":
+			repl = "{}"
+		case strings.HasPrefix(a, "-i") && !strings.HasPrefix(a, "--"):
+			repl = a[2:]
+		case strings.HasPrefix(a, "--replace="):
+			repl = strings.TrimPrefix(a, "--replace=")
+		case valued[a]:
+			j++
+		}
+	}
+	if repl == "" || end >= len(w) {
+		return Hit{}, false
+	}
+	b.fired = true
+	for _, text := range [][]rune{stdin, alt} {
+		lines := strings.Split(string(text), "\n")
+		for n, line := range lines {
+			if line = strings.TrimLeft(line, " \t"); line == "" {
+				continue
+			}
+			if n >= xargsMaxLines {
+				return fdRejected, true
+			}
+			if !b.spend(len(line) + len(w)) {
+				return Hit{}, false
+			}
+			nw := make([]string, len(w)-end)
+			for k, x := range w[end:] {
+				nw[k] = x
+				if !op[end+k] {
+					nw[k] = strings.ReplaceAll(x, repl, line)
+				}
+			}
+			if h, ok := checkWords(nw, op[end:], nil, nil, depth+1, b); ok {
+				return h, true
+			}
+		}
 	}
 	return Hit{}, false
 }
@@ -1708,12 +1876,16 @@ type stdinKey struct {
 // checkBD reads bd's arguments: global flags, then the subcommand. A call
 // asking for help runs nothing and is never a hit.
 func checkBD(args []string) (Hit, bool) {
-	for _, a := range args {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if a == "--" {
 			break
 		}
 		if a == "--help" || a == "-h" {
 			return Hit{}, false
+		}
+		if takesValue(a) && i+1 < len(args) { // --notes -h: the word is its value, not help (bd update x --notes -h --claim claims)
+			i++
 		}
 	}
 	for i := 0; i < len(args); i++ {
@@ -1743,9 +1915,14 @@ func checkBD(args []string) (Hit, bool) {
 
 // hasClaim reports a --claim flag that is not explicitly false.
 func hasClaim(args []string) bool {
-	for _, a := range args {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if a == "--" {
 			return false
+		}
+		if takesValue(a) && i+1 < len(args) && args[i+1] == "--" {
+			i++ // --notes -- --claim: the -- is the flag's value, not the end of the flags
+			continue
 		}
 		if a == "--claim" {
 			return true
@@ -1964,29 +2141,74 @@ func checkBops(args []string, cmds map[string]bopsCmd) (Hit, bool) {
 	return Hit{}, false
 }
 
+// isAssignment reports that w is name=..., name+=..., name[sub]=... or
+// name[sub]+=...: a word bash takes as an assignment before a command.
 func isAssignment(w string) bool {
-	name, _, ok := strings.Cut(w, "=")
-	if !ok || name == "" {
+	r := []rune(w)
+	n := 0
+	for n < len(r) && isNameRune(r[n], n) {
+		n++
+	}
+	if n == 0 {
 		return false
 	}
-	for i, r := range name {
-		if r != '_' && !(r >= 'a' && r <= 'z') && !(r >= 'A' && r <= 'Z') && (i == 0 || !(r >= '0' && r <= '9')) {
+	if n < len(r) && r[n] == '[' {
+		if n = bracketEnd(r, n); n >= len(r) {
+			return false
+		}
+		n++
+	}
+	if n < len(r) && r[n] == '+' {
+		n++
+	}
+	return n < len(r) && r[n] == '='
+}
+
+// isName reports that s is a shell variable name.
+func isName(s string) bool {
+	for i, r := range s {
+		if !isNameRune(r, i) {
 			return false
 		}
 	}
-	return true
+	return s != ""
+}
+
+func isNameRune(r rune, i int) bool {
+	return r == '_' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (i > 0 && r >= '0' && r <= '9')
 }
 
 func isRedirect(w string) bool {
-	t := strings.TrimLeft(w, "0123456789")
+	t := redirectOp(w)
 	return strings.HasPrefix(t, "<") || strings.HasPrefix(t, ">") || strings.HasPrefix(t, "&>")
+}
+
+// redirectOp is w without the file descriptor that may come before a
+// redirect's operator: its digits (2>), or a {name} (bash's {fd}>f, which
+// opens a descriptor and names it fd).
+func redirectOp(w string) string {
+	if rest, ok := strings.CutPrefix(w, "{"); ok {
+		if name, after, ok := strings.Cut(rest, "}"); ok && isName(name) {
+			return after
+		}
+	}
+	return strings.TrimLeft(w, "0123456789")
+}
+
+// fdName reports that w is a {name}, the descriptor of a redirect written
+// before its operator.
+func fdName(w string) bool {
+	name, ok := strings.CutPrefix(w, "{")
+	if ok {
+		name, ok = strings.CutSuffix(name, "}")
+	}
+	return ok && isName(name)
 }
 
 // redirectNeedsTarget reports a redirect operator with its target in the
 // next word: `>`, `2>>` or `>|`, but not `>out`, `2>&1` or `>&-`.
 func redirectNeedsTarget(w string) bool {
-	t := strings.TrimLeft(w, "0123456789")
-	t = strings.TrimLeft(t, "&<>|")
+	t := strings.TrimLeft(redirectOp(w), "&<>|")
 	return t == ""
 }
 
@@ -2120,6 +2342,7 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 		cdepth    int         // if, while, until, for, select and case open at the script's top level
 		subParens int         // len(parens) where the sub-counted [ opened
 		sub       int         // open [ of a command-position name[ ... ] word: bash reads it as one word, so a << in it is no heredoc
+		eg        int         // open ( of an extglob pattern (@( ) with extglob on): bash reads it to its ) as part of one word
 	)
 	b.scans++
 	defer func() { b.scans-- }()
@@ -2204,7 +2427,7 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 				}
 				words = append(words, w)
 				// A redirect's operator is unquoted; its target may be quoted.
-				redir = append(redir, isRedirect(w) && (bare || quotedAt > len(w)-len(strings.TrimLeft(w, "0123456789"))))
+				redir = append(redir, isRedirect(w) && (bare || quotedAt > len(w)-len(redirectOp(w))))
 				lead = lead && (keywords[w] || compoundEnds[w])
 			}
 			cur.Reset()
@@ -2225,6 +2448,7 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 		if sub > 0 && !b.earlier && !b.legacy {
 			sub = 0 // a subscript left open does not reach the next command
 		}
+		eg = 0 // nor does a pattern
 		switch {
 		case cmd != nil && cmd.group:
 			cmd.words = append(cmd.words, words...)
@@ -2602,10 +2826,23 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			i = end
 			subEnd = end + 1 // $(x)# goes on with the word: bash starts a comment only at a word's start
 			raw = 0
-		case sub > 0 && params == 0 && arith == 0 && quotedAt < 0 && !b.earlier && !b.legacy && len(parens) == subParens && raw != '$' && strings.ContainsRune(";|&()<>", c):
+		case sub > 0 && params == 0 && arith == 0 && quotedAt < 0 && !b.earlier && !b.legacy && len(parens) == subParens && raw != '$' && strings.ContainsRune(";|&()<> \t", c):
 			// E[)a=(] is one word: bash reads a name[ ... ] subscript to its
-			// ], whatever runes lie between (x[a;b] is one command name).
+			// ], whatever runes lie between (x[a;b] is one command name, and
+			// x[a #] has no comment in it).
 			b.fired = true
+			write(c)
+		case eg > 0 && params == 0 && arith == 0 && quotedAt < 0 && !b.earlier && !b.legacy && raw != '$' && strings.ContainsRune(";|&()<> \t", c),
+			c == '(' && inWord && strings.ContainsRune("?*+@!", raw) && params == 0 && arith == 0 && quotedAt < 0 && !b.earlier && !b.legacy && !inArray() && b.extglobOn() && (cur.Len() < 2 || cur.String()[cur.Len()-2] != '$'):
+			// With extglob on, @( ... ) is a pattern in the word, read to its
+			// matching ) whatever lies between: echo @(a #) has no comment.
+			b.fired = true
+			switch c {
+			case '(':
+				eg++
+			case ')':
+				eg--
+			}
 			write(c)
 		case c == '(':
 			kind := byte('p')
@@ -2848,10 +3085,13 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			endCmd()
 		case c == ' ' || c == '\t':
 			endWord()
+		case (c == '<' || c == '>') && arith == 0 && inWord && !opOnly && !b.legacy && quotedAt < 0 && fdName(cur.String()):
+			b.fired = true // {fd}>f: the {fd} is the redirect's, not a word of its own
+			write(c)
 		case (c == '<' || c == '>') && arith == 0 && inWord && !opOnly:
 			endWord() // x>f: a redirect glued to a word is a word of its own
 			write(c)
-		case c == '#' && !inWord && i != subEnd && (b.earlier || ((i == start || r[i-1] != '`') && params == 0)): // `x`# goes on with the word, and # in a ${ } is in it: no comment
+		case c == '#' && !inWord && i != subEnd && (arith == 0 || b.earlier || b.legacy || params > 0) && (b.earlier || ((i == start || r[i-1] != '`') && params == 0)): // `x`# goes on with the word, and # in a ${ } is in it: no comment
 			for i < len(r) && r[i] != '\n' {
 				i++
 			}
@@ -3008,7 +3248,7 @@ func plainSubscript(r []rune, i int, b *budget) bool {
 // takes name[ to start an array subscript: a command or assignment starts the
 // word, after nothing but assignments and keywords.
 func commandName(cur string, words []string) bool {
-	if !isAssignment(cur + "=") {
+	if !isName(cur) {
 		return false
 	}
 	for _, w := range words {
@@ -3027,7 +3267,7 @@ func arrayTarget(w string) bool {
 	if k := strings.IndexByte(name, '['); k > 0 && strings.HasSuffix(name, "]") {
 		name = name[:k]
 	}
-	return ok && !strings.Contains(name, "=") && isAssignment(name+"=")
+	return ok && isName(name)
 }
 
 // ansiC reads the body of $'...' from r[i], writing its text to cur with

@@ -7,7 +7,7 @@ import "testing"
 func TestHitFailClosed(t *testing.T) {
 	for name, h := range map[string]Hit{
 		"array": arrayRejected, "dollar": dollarRejected, "here": hereRejected,
-		"funsub": funsubRejected, "delim": delimRejected, "open": openRejected, "cont": contRejected,
+		"funsub": funsubRejected, "delim": delimRejected, "open": openRejected, "cont": contRejected, "fd": fdRejected,
 	} {
 		if !h.FailClosed() {
 			t.Errorf("%s: FailClosed false", name)
