@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -45,7 +46,8 @@ type hookPayload struct {
 // bd reclaim, bops reap or gc --dry-run=false and an argument the manifest
 // leaves to a person (claim --force). It reads the command as
 // text, or with --hook-json Claude Code's PreToolUse payload, and refuses
-// them while the repo's claim lock is on (reap and gc need it on anyway).
+// the first three while the repo's claim lock is on (reap and gc need it on
+// anyway), and the person-only argument in any lock mode.
 // It fails open: whatever stops it from deciding (unreadable input or
 // config) allows the command. A bug in the guard (a panic) fails open for
 // the least it can: one simple command it panics on counts as no hit and
@@ -187,12 +189,12 @@ func guardBug(b *guard.Bug, v any) string {
 	return guardBugPrefix + "reading `" + textLine(b.Command) + "` panicked (" + textLine(b.Panic) + "), so that command, and any script it runs, was not checked (the rest of the line was)"
 }
 
-// guardCheck refuses a raw claim, a real reap or gc, or a person-only
-// argument in cmd when the worktree holding dir is a beads ledger (it, or
-// its main checkout, has .beads) whose claim lock is on. Anything else
-// allows: no .beads (not a ledger, so bd would not claim here and reap and
-// gc fail anyway), lock.mode none (where reap and gc refuse to run, and
-// the guard refuses nothing), or a config it cannot load, the last two
+// guardCheck refuses a person-only argument in cmd in any beads ledger (the
+// worktree holding dir, or its main checkout, has .beads), whatever
+// lock.mode is, and a raw claim or a real reap or gc when the claim lock is
+// on. Anything else allows: no .beads (not a ledger, so bd would not claim
+// here and reap and gc fail anyway), lock.mode none for a raw claim, reap or
+// gc (reap and gc refuse to run there), or a config it cannot load, each
 // with a warning. A guard bug it recovered from is a warning too;
 // a panic outside the per-command recovery allows the command.
 func guardCheck(m *manifest.Manifest, cmd, dir string) (out *GuardOut) {
@@ -226,13 +228,26 @@ func guardCheck(m *manifest.Manifest, cmd, dir string) (out *GuardOut) {
 		out.Warnings = append(out.Warnings, "config not loaded, so the command is allowed: "+strings.SplitN(lock.Scrub(err.Error()), "\n", 2)[0])
 		return out
 	}
-	if cfg.LockOff() {
-		switch {
-		case hit.Preview != "":
+	// A person-only argument is refused whatever lock.mode is: a takeover is
+	// a person's under every mode (PROCESS §12).
+	if cfg.LockOff() && hit.Arg == "" {
+		// The line's first hit is a lock-gated one, allowed here; a person-only
+		// argument later on it is still refused.
+		p := guard.InspectPersonOnly(m, cmd)
+		for i := range p.Bugs { // the commands after the first hit are read only here
+			if w := guardBug(&p.Bugs[i], nil); !slices.Contains(out.Warnings, w) {
+				out.Warnings = append(out.Warnings, w)
+			}
+		}
+		if p.Found && p.Hit.Arg != "" {
+			hit = p.Hit
+			out.Matched = hit.Matched
+		}
+	}
+	if cfg.LockOff() && hit.Arg == "" {
+		if hit.Preview != "" {
 			out.Warnings = append(out.Warnings, "lock.mode is none, so the command is allowed: bops "+hit.Preview+" refuses to run without the claim lock")
-		case hit.Arg != "":
-			out.Warnings = append(out.Warnings, "lock.mode is none, so the command is allowed: the guard refuses only while the claim lock is on, and --"+hit.Arg+" is still a person's (PROCESS §12)")
-		default:
+		} else {
 			out.Warnings = append(out.Warnings, lock.OffWarning)
 		}
 		return out
