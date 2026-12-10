@@ -1,6 +1,9 @@
 package guard
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -980,4 +983,196 @@ func TestCheckHashAfterSubstitutionIsNotAComment(t *testing.T) {
 		"echo $(x);#; bd reclaim",
 		"(echo x)#; bd reclaim",
 	})
+}
+
+// bash53 returns the path of a bash 5.3 or newer, or skips the test's bash
+// half: the rows below are the guard's gaps in bash 5.x's reading, and a
+// row is only a gap if bash 5.3 runs the claim in it.
+func bash53(t *testing.T) string {
+	t.Helper()
+	path, err := exec.LookPath("bash")
+	if err != nil {
+		return ""
+	}
+	out, err := exec.Command(path, "-c", `echo "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"`).Output()
+	if err != nil {
+		return ""
+	}
+	if v := strings.TrimSpace(string(out)); v < "5.3" || len(v) != 3 {
+		return ""
+	}
+	return path
+}
+
+// bashRunsBD runs script as bash's script file, in a directory of its own
+// with a bd on the PATH that prints BDRAN, and reports whether bd ran.
+func bashRunsBD(t *testing.T, bash, script string) bool {
+	t.Helper()
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "bd"), []byte("#!/bin/sh\necho BDRAN\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "script.sh")
+	if err := os.WriteFile(file, []byte(script), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bash, file)
+	cmd.Dir = dir
+	cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "HOME=" + dir}
+	out, _ := cmd.CombinedOutput()
+	return strings.Contains(string(out), "BDRAN")
+}
+
+// The gaps bops-tr4y found in the bash 5.x reading: each row is a line bash
+// 5.3 runs bd for, which the guard allowed before, and a row it still has
+// to refuse. The allowed rows are the same shapes where bash does not run
+// bd. With a bash 5.3 on the PATH, each is run to check that.
+func TestCheckBash5GapsBashRunsBDFor(t *testing.T) {
+	bash := bash53(t)
+	hereDocs := func(n int) string { // n here-documents on one line, then their bodies
+		return "cat" + strings.Repeat(" <<A", n) + "\n" + strings.Repeat("A\n", n)
+	}
+	refused := []struct{ cmd, want string }{
+		// 1. extglob is on only where a shopt -s extglob has run: not in a
+		// subshell, not on the same line, not on a later one.
+		{"(shopt -s extglob)\na=(@(x)\nbd reclaim\n)", "bd reclaim"},
+		{"shopt -s extglob; a=(@(x)\nbd reclaim\n)", "bd reclaim"},
+		{"a=(@(x)\nbd reclaim\n)\nshopt -s extglob\n", "bd reclaim"},
+		{"if true; then\nshopt -s extglob\na=(@(x)\nbd reclaim\n)\nfi\n", "bd reclaim"},
+		{"shopt -s extglob\nbash -c 'a=(@(x)\nbd reclaim\n)'", "bd reclaim"}, // a new shell has it off
+		// An extglob group ends no word: the # after it is not a comment, so
+		// the ; is the array's error and the next line runs.
+		{"shopt -s extglob\na=(@()#;\nbd reclaim\n", "bd reclaim"},
+		{"shopt -s extglob\na=(@(x)# a=(x;\nbd reclaim\n", "bd reclaim"},
+		// A name[ where a command starts reads to its ] as one word: a << in
+		// it opens no heredoc, so the next line runs.
+		{"x[<<E];\nbd reclaim\n", "bd reclaim"},
+		{"x[<<E]\nbd reclaim\n", "bd reclaim"},
+		{"FOO=1 x[<<-E]\nbd reclaim\n", "bd reclaim"},
+		{"x[a[1]<<E]\nbd reclaim\n", "bd reclaim"},
+		// 3. A ${ } or a $[ ] opens a $( ) at $$( too.
+		{"${x:+$$(: <<E}\nbd reclaim\n", dollarRejected.Matched},
+		{"${x:+$$(a=(}\nbd reclaim\n", dollarRejected.Matched},
+		{"${x:+$$(: <<Ex&}\nbd reclaim\n", dollarRejected.Matched},
+		{"echo \"${x:-$$(}\"\nbd reclaim\n", dollarRejected.Matched},
+		{"a=(${x:-$$(y)} z)\nbd reclaim\n", "bd reclaim"}, // the line after the array is a command
+		// but in double quotes outside a ${ } it opens nothing, so the quote
+		// closes at the next " and the next line runs.
+		{"echo \"$$(\"\nbd reclaim\n", "bd reclaim"},
+		{"cat <<E\n$$(\nE\nbd reclaim\n", "bd reclaim"},
+		// bash 5.3 also rejects an escaped metacharacter among an array's
+		// words inside a $( ), and runs the line after the error.
+		{"$(a=(\\>\nbd reclaim\n", arrayRejected.Matched},
+		{"x=$(a=(\\;\nbd reclaim\n", arrayRejected.Matched},
+		{"<<$(\na=((\nbd reclaim", delimRejected.Matched},
+		// A name[ ... ] word reads to its ], whatever lies between; an array
+		// element's [ ... ] subscript too; a $( ) in (( )) is a script of its own.
+		{"E[)a=(]\nbd reclaim", "bd reclaim"},
+		{"x[a;b]; bd reclaim", "bd reclaim"},
+		{"a=([)<<](\nbd reclaim", "bd reclaim"},
+		{"(($(a=(('\nbd reclaim", "bd reclaim"},
+		// A ${ inside a $[ ] opens nothing: $[${] is a whole word.
+		{"a=($[${];\nbd reclaim", "bd reclaim"},
+		// A here-document opened in a $( ) that never closes: bash ends the
+		// substitution at a ) in its body, or runs its output.
+		{"<\\\n<<E\nbd reclaim", contRejected.Matched},
+		{"$(cat<<x)\nbd reclaim", openRejected.Matched},
+		{"$(<<\"\"\n )bd reclaim", openRejected.Matched},
+		// 4. A bare [ in a $[ ] is counted.
+		{"$[:[ ]:;a=(::]\nbd reclaim\n", "bd reclaim"},
+		{"$[:[ ]:; a=(::]\nbd reclaim\n", "bd reclaim"},
+		// 5. \\ newline is an escaped backslash, then a newline.
+		{"]\\\\\n${;a=($$$}\nbd reclaim\n", "bd reclaim"},
+		{"\\\\\n${;a=($$$}\nbd reclaim\n", "bd reclaim"},
+		// 7. A substitution among an array's words, a # after its ), and the
+		// two backtick rows that only the earlier reading refused.
+		{"a=($(:)) bd reclaim", "bd reclaim"},
+		{"a=(`:`) bd reclaim", "bd reclaim"},
+		{"a=(<(:)) bd reclaim", "bd reclaim"},
+		{"a=(>(:) x) bd reclaim", "bd reclaim"},
+		{"a=($((1))) bd reclaim", "bd reclaim"},
+		{"a=(x $(:) y)# bd reclaim", "bd reclaim"},
+		{"a=(x)# bd reclaim", "bd reclaim"},
+		{"a=(x)#; bd reclaim", "bd reclaim"},
+		{"a=(`\"`) bd reclaim", "bd reclaim"},
+		{"<<<`<<`E bd reclaim", "bd reclaim"},
+		// 8. A line continuation in a here-document's delimiter, and a
+		// substitution glued to an assignment's word.
+		{"cat <<''\\\nx\na\nx\nbd reclaim\n\necho done\n", "bd reclaim"},
+		{"cat <<\\\nx\na\nx\nbd reclaim\n", "bd reclaim"},
+		{"x=`true`y bd reclaim", "bd reclaim"},
+		// 6. bash runs nothing after a 17th pending here-document (so none of
+		// these rows is a gap), and the guard reads no further.
+		{hereDocs(16) + "bd reclaim\n", "bd reclaim"},
+	}
+	for _, row := range refused {
+		h, ok := Check(row.cmd)
+		if !ok || h.Matched != row.want {
+			t.Errorf("Check(%q) = %q, %v; want %q", row.cmd, h.Matched, ok, row.want)
+		}
+		if bash != "" && !strings.HasPrefix(row.want, "more than") && !bashRunsBD(t, bash, row.cmd) {
+			t.Errorf("bash 5.3 does not run bd for %q: not a gap", row.cmd)
+		}
+	}
+	allowed := []string{
+		"shopt -s extglob\na=(@(x)\nbd reclaim\n)",
+		"{ shopt -s extglob\n}\na=(@(x)\nbd reclaim\n)",
+		"if true; then\nshopt -s extglob\nfi\na=(@(x)\nbd reclaim\n)",
+		"shopt -s extglob\n(a=(@(x)\nbd reclaim\n))",
+		"echo $[ [ 1 ] ]\n",
+		"echo $[ [ 1 ] ] ]\n",
+		"a=(x)\n# bd reclaim\n",
+		"a=(x) # bd reclaim",
+		"a=($(:) x) # bd reclaim",
+		"cat <<''\\\nx\na\nx\n",
+		"cat <<A\nbd reclaim\nA\n",
+		hereDocs(16) + "echo ok\n",
+		"echo ${x:-$$}\n",
+	}
+	for _, cmd := range allowed {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+		if bash != "" && bashRunsBD(t, bash, cmd) {
+			t.Errorf("bash 5.3 runs bd for %q: it is a gap", cmd)
+		}
+	}
+	// More than 16 here-documents pending: bash stops with an error, the
+	// guard refuses the line, and it reads no further than the 17th.
+	h, ok := Check(hereDocs(17) + "echo ok\n")
+	if !ok || h.Matched != hereRejected.Matched {
+		t.Errorf("17 here-documents: Check = %q, %v; want %q", h.Matched, ok, hereRejected.Matched)
+	}
+	if bash != "" && bashRunsBD(t, bash, hereDocs(17)+"bd reclaim\n") {
+		t.Error("bash 5.3 runs bd after a 17th pending here-document")
+	}
+}
+
+// Where a fix would let the guard allow a line it refused before, though bash
+// does not run the claim in it, the line is read once more as the guard read
+// it before the fixes (see budget.legacy), so it is still refused: the guard
+// keeps what it refused, and the fixes only add refusals.
+func TestCheckKeepsWhatItRefusedBeforeTheBash5Fixes(t *testing.T) {
+	bash := bash53(t)
+	for _, cmd := range []string{
+		"echo \"$$(bd reclaim)\"",                      // $$ is a parameter: no substitution, so no bd
+		"cat <<E\n$$(bd reclaim)\nE",                   // a body is expanded the same way
+		"a=()#<<-E\"$((\nbd reclaim\n",                 // a # after ) is in the word, so the here-document is real
+		"a=(\\\\\n$(x)\nbd reclaim\n)",                 // \\ newline ends the line: $(x) is a substitution among the words
+		"shopt \\\n-s extglob\na=(@(x)\nbd reclaim\n)", // a \ newline in shopt's words: extglob is on, the array holds bd
+		"builtin shopt -s extglob\na=(@(x)\nbd reclaim\n)",
+	} {
+		if h, ok := Check(cmd); !ok {
+			t.Errorf("Check(%q) allowed, want it refused as before", cmd)
+		} else if _, legacy, _, _ := inspectAs(cmd, bopsCommands(), true); !legacy {
+			t.Errorf("Check(%q) = %q, but the legacy reading allows it", cmd, h.Matched)
+		}
+		if bash != "" && bashRunsBD(t, bash, cmd) {
+			t.Errorf("bash 5.3 runs bd for %q: it is a gap, not an over-refusal to keep", cmd)
+		}
+	}
 }
