@@ -540,7 +540,7 @@ func TestTrace2EchoDropsACopyWhoseLineLooksLikeItsEvent(t *testing.T) {
 		// The cut falls inside the first continuation line: another target's
 		// event still starts a copy, which git's cut piece of that line matches.
 		"cut in the first continuation": "remote error: A\n" + long + "\rfatal: forged",
-		"over 4 KB, a blank":"remote error: A\n" + long + "\nerror remote error: A\n\nremote: " + refusal,
+		"over 4 KB, a blank":            "remote error: A\n" + long + "\nerror remote error: A\n\nremote: " + refusal,
 	} {
 		untraced := gitPrints("fatal: ", msg)
 		for form, event := range trace2Events {
