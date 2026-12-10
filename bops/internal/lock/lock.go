@@ -20,6 +20,7 @@ import (
 	"math"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -58,6 +59,7 @@ const (
 	CodeForgeRefused    = "forge_refused" // the forge named a reason no retry or credential fixes: a disabled or archived repository, an IP allow list
 	CodeLockUnsupported = "lock_unsupported"
 	CodeContention      = "ref_contention"
+	CodeCollision       = "ref_name_collision" // claim ref names differ only in letter case and cannot all be fetched into this clone
 	CodeJournal         = "state_write_failed"
 	CodeHoldNotRecorded = "hold_not_recorded"
 	CodeGit             = "git_failed"
@@ -669,13 +671,145 @@ func (l *Lock) Read(ctx context.Context, id string) (*Ref, error) {
 	return nil, nil
 }
 
-// Fetch refreshes the local copy of every claim from the remote.
+// Fetch refreshes the local copy of every claim from the remote. When the
+// fetch fails because claim ref names that differ only in letter case collide
+// in this clone's loose refs (a case-insensitive filesystem, or names NTFS
+// refuses), it fails with CodeCollision, naming them; FetchPartial fetches
+// the rest.
 func (l *Lock) Fetch(ctx context.Context) error {
 	spec := "+" + claimsRoot + "*:" + seenRoot + "*"
 	if out, err := l.Git.Run(ctx, Cmd{Args: []string{"fetch", "--no-tags", "--prune", l.remote(), spec}}); err != nil {
+		if c := l.collision(ctx, out); c != nil {
+			return c
+		}
 		return l.localFailure(out, err)
 	}
 	return nil
+}
+
+// FetchPartial is Fetch for a remote holding claim refs whose names differ
+// only in letter case: it fetches every claim ref but the extra one of each
+// such group (a valid bead id's is kept before an invalid name, then the
+// first in byte order), so no two collide locally. It returns every member of
+// every such group, kept or not, each with its name and sha from the remote
+// and no message, which the local copy may not hold: a person removes an
+// invalid one with DeleteInvalid by that sha, which needs no local copy. With
+// no such group on the remote it is Fetch and returns none.
+func (l *Lock) FetchPartial(ctx context.Context) ([]Ref, error) {
+	refs, err := l.Listed(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var members []Ref
+	args := []string{"fetch", "--no-tags", "--prune", l.remote(), "+" + claimsRoot + "*:" + seenRoot + "*"}
+	for _, g := range collidingGroups(refs) {
+		members = append(members, g...)
+		for _, r := range g[1:] {
+			args = append(args, "^"+claimsRoot+r.ID)
+		}
+	}
+	if out, err := l.Git.Run(ctx, Cmd{Args: args}); err != nil {
+		return nil, l.localFailure(out, err)
+	}
+	sort.Slice(members, func(a, b int) bool { return members[a].ID < members[b].ID })
+	return members, nil
+}
+
+// Listed lists every claim ref on the remote by name and sha only, with no
+// local copy and so no message: ls-remote has no filesystem to collide on.
+func (l *Lock) Listed(ctx context.Context) ([]Ref, error) {
+	out, err := l.Git.Run(ctx, Cmd{Args: []string{"ls-remote", l.remote(), claimsRoot + "*"}})
+	if err != nil {
+		return nil, l.failure(out, err)
+	}
+	refs := []Ref{}
+	for _, line := range strings.Split(out.Stdout, "\n") {
+		if sha, name, ok := strings.Cut(line, "\t"); ok && strings.HasPrefix(name, claimsRoot) && fullSHA.MatchString(sha) {
+			refs = append(refs, Ref{ID: strings.TrimPrefix(name, claimsRoot), SHA: sha})
+		}
+	}
+	return refs, nil
+}
+
+// collidingGroups returns each group of two or more refs whose names are equal
+// when folded to lower case. A group is ordered with the ref the local copy
+// keeps first: a valid bead id before an invalid one, then the lowest name.
+func collidingGroups(refs []Ref) [][]Ref {
+	byFold := map[string][]Ref{}
+	for _, r := range refs {
+		k := strings.ToLower(r.ID)
+		byFold[k] = append(byFold[k], r)
+	}
+	var groups [][]Ref
+	for _, g := range byFold {
+		if len(g) < 2 {
+			continue
+		}
+		sort.Slice(g, func(a, b int) bool {
+			if va, vb := isID(g[a].ID), isID(g[b].ID); va != vb {
+				return va
+			}
+			return g[a].ID < g[b].ID
+		})
+		groups = append(groups, g)
+	}
+	sort.Slice(groups, func(a, b int) bool { return groups[a][0].ID < groups[b][0].ID })
+	return groups
+}
+
+// collision is a CodeCollision error when a failed fetch's own lines say git
+// could not update a local ref and the remote does hold claim ref names that
+// differ only in case; otherwise nil. Measured on macOS git 2.56.1: a fetch of
+// such a pair from a reftable remote exits 1 with "unable to update local
+// ref"; a later fetch exits 0 with one of the pair missing locally.
+func (l *Lock) collision(ctx context.Context, out Output) error {
+	// git's status line for the ref it could not write, " ! [new ref] <from> ->
+	// <to>  (unable to update local ref)", opens with neither fatal: nor
+	// error:, so it is not one of its own lines. Naming the seen namespace
+	// only gates the ls-remote below, which decides.
+	hit := false
+	for _, line := range messages(out.Stderr) {
+		hit = hit || strings.Contains(line.text, "(unable to update local ref)") && strings.Contains(line.text, seenRoot)
+	}
+	if !hit {
+		return nil
+	}
+	refs, err := l.Listed(ctx)
+	if err != nil {
+		return nil
+	}
+	groups := collidingGroups(refs)
+	if len(groups) == 0 {
+		return nil
+	}
+	return &Error{Code: CodeCollision, Err: errors.New(CollisionText(slices.Concat(groups...)...))}
+}
+
+// Colliding returns the refs among refs whose names differ from another's
+// only in letter case, sorted by name.
+func Colliding(refs []Ref) []Ref {
+	out := slices.Concat(collidingGroups(refs)...)
+	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
+	return out
+}
+
+// maxCollisionNames is how many colliding names CollisionText shows.
+const maxCollisionNames = 3
+
+// CollisionText says that refs, claim refs on the lock remote, hold names that
+// differ only in letter case, which this clone's refs cannot all hold (a
+// case-insensitive filesystem), naming the first few as ShowID shows them.
+func CollisionText(refs ...Ref) string {
+	var names []string
+	for i, r := range refs {
+		if i == maxCollisionNames {
+			names = append(names, "and "+strconv.Itoa(len(refs)-maxCollisionNames)+" more")
+			break
+		}
+		names = append(names, ShowID(r.ID))
+	}
+	return "the lock remote holds claim ref names that differ only in letter case (" + strings.Join(names, ", ") +
+		"), which this clone's refs cannot all hold (a case-insensitive filesystem)"
 }
 
 // Seen lists the local copy of every claim, with no network.
