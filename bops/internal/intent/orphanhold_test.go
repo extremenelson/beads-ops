@@ -84,7 +84,7 @@ func TestSyncDoesNotReportRefsThatOnlyLookLikeOrphans(t *testing.T) {
 	shown("x-otherrun", "in_progress", "run:H")
 	// A ref named with a character no bead id starts with, a held claim on this machine.
 	msg := "run=G\nactor=tester\nmachine=box\nstate=held\nnonce=n\nat=2026-12-10T00:00:00Z\n"
-	sha := git(t, a.dir, "commit-tree", "-m", msg, "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+	sha := git(t, a.dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit-tree", "-m", msg, "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
 	git(t, a.dir, "push", "-q", remote, sha+":refs/bops/claims/-bad")
 
 	want := map[string]string{"x-landing": lock.StateLanding, "x-blocked": lock.StateHeld, "x-otherrun": lock.StateHeld}
