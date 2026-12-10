@@ -58,6 +58,52 @@ func TestSyncReportsAHoldOfThisMachineThatRunStateLost(t *testing.T) {
 	}
 }
 
+// Each way a ref on this machine with no hold in run state is still not an
+// orphan: a landing ref (sweep's), a bead the ledger does not show in progress,
+// a ledger claim labelled for another run, and a ref whose name is no bead id.
+// A ref on this machine is made for each, and the ledger A reads shows the rest
+// of the orphan, so each case passes on the one condition it names.
+func TestSyncDoesNotReportRefsThatOnlyLookLikeOrphans(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	a := client(t, remote, "A", bd)
+	g := client(t, remote, "G", newBD()) // another clone's run on the same machine
+	shown := func(id, status, label string) {
+		n := bd.add(id)
+		n.Status, n.Labels = status, []string{label}
+		g.bd.add(id)
+		mustClaim(t, g, id)
+		if err := g.store.Drop(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shown("x-landing", "in_progress", "run:G")
+	if res, err := g.env.Lock.Replace(bg, "x-landing", liveSHA(t, g, "x-landing"), lock.StateLanding); err != nil || res.Outcome != lock.Owned {
+		t.Fatalf("landing: %+v, %v", res, err)
+	}
+	shown("x-blocked", "blocked", "run:G")
+	shown("x-otherrun", "in_progress", "run:H")
+	// A ref named with a character no bead id starts with, a held claim on this machine.
+	msg := "run=G\nactor=tester\nmachine=box\nstate=held\nnonce=n\nat=2026-12-10T00:00:00Z\n"
+	sha := git(t, a.dir, "commit-tree", "-m", msg, "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+	git(t, a.dir, "push", "-q", remote, sha+":refs/bops/claims/-bad")
+
+	want := map[string]string{"x-landing": lock.StateLanding, "x-blocked": lock.StateHeld, "x-otherrun": lock.StateHeld}
+	for id, state := range want {
+		if ref, _ := a.env.Lock.Read(bg, id); ref == nil || ref.State != state || ref.Machine != "box" || ref.Run != "G" {
+			t.Fatalf("ref of %s = %+v; want %s on this machine, run G", id, ref, state)
+		}
+	}
+	out, err := intent.Sync(bg, a.env, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range out.Warnings {
+		if strings.Contains(w, "no record") || strings.Contains(w, "ledger reads failed") || strings.Contains(w, "bad") {
+			t.Errorf("sync warned: %q", w)
+		}
+	}
+}
+
 // A sibling worktree of the clone claims a bead after this run opened its run
 // state: the hold is in state.json by the time the check runs, so it is not
 // reported, though this run's view of the file was read before it.

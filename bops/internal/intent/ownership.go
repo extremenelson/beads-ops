@@ -2963,7 +2963,7 @@ func (e *Env) warnOrphanHolds(ctx context.Context, holds []cloneHold, refs map[s
 	}
 	ids := make([]string, 0, len(refs))
 	for id, r := range refs {
-		if have[id] || r.State != lock.StateHeld || r.Run == "" || !e.refOnThisMachine(r) {
+		if have[id] || r.State != lock.StateHeld || r.Run == "" || lock.ValidateID(id) != nil || !e.refOnThisMachine(r) {
 			continue
 		}
 		ids = append(ids, id)
