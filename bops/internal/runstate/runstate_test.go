@@ -1565,7 +1565,9 @@ func TestSetReleaseIntentSurvivesConfirm(t *testing.T) {
 	if err := s.SetReleasePending("x-1", true); err != nil {
 		t.Fatal(err)
 	}
-	if e, _ := open(t, root, Read).Entry("x-1"); !e.ReleasePending || e.ReleaseRun != "" || e.ReleaseOp != "" || e.ReleaseSHA != "" {
+	// It records its own release instead: the hold's run and sha, no op
+	// (bops-1005).
+	if e, _ := open(t, root, Read).Entry("x-1"); !e.ReleasePending || e.ReleaseOp != "" || e.ReleaseRun != s.Run().ID || e.ReleaseSHA != "bbb" {
 		t.Fatalf("entry = %+v; a release that is not done records no done release", e)
 	}
 	// A ref delete of a hold not given (a release that is not done) drops it too.

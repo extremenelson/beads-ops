@@ -251,25 +251,76 @@ func (e *Env) notClaimable(ctx context.Context, cur *ledger.Issue) string {
 // nil when the bead looks like this run's. With the lock off it is the only
 // ownership check: a run: label decides, and the assignee only when there is
 // no run: label, because bd's actor can be spelled differently from bops's.
+// That assignee is this run's if it is the actor of this run or of a
+// stranded run of this clone holding the bead, whose hold this run may be
+// releasing (bops-0xta).
 func (e *Env) ledgerHolder(cur *ledger.Issue) *Holder {
-	mine := map[string]bool{e.Run.ID: true}
-	if e.Store != nil {
-		for _, h := range e.Store.Holds() {
-			if h.ID == cur.ID && h.Stranded {
-				mine[h.Run] = true
-			}
-		}
-	}
+	mine, actors := e.ownRuns(cur.ID)
 	runs := cur.LabelsWithPrefix("run:")
 	for _, r := range runs {
 		if !mine[r] {
 			return &Holder{Actor: cur.Assignee, Run: r}
 		}
 	}
-	if len(runs) == 0 && cur.Assignee != "" && cur.Assignee != e.Run.Actor {
+	if len(runs) == 0 && cur.Assignee != "" && !actors[cur.Assignee] {
 		return &Holder{Actor: cur.Assignee}
 	}
 	return nil
+}
+
+// ownRuns are the runs whose claim of id this run may treat as its own (it
+// and every stranded run of this clone holding id) and their actors.
+func (e *Env) ownRuns(id string) (runs, actors map[string]bool) {
+	runs, actors = map[string]bool{e.Run.ID: true}, map[string]bool{}
+	if e.Run.Actor != "" {
+		actors[e.Run.Actor] = true
+	}
+	if e.Store != nil {
+		for _, h := range e.Store.Holds() {
+			if h.ID == id && h.Stranded {
+				runs[h.Run] = true
+				if h.Actor != "" {
+					actors[h.Actor] = true
+				}
+			}
+		}
+	}
+	return runs, actors
+}
+
+// legacyLedgerHolder is ledgerHolder for the release of hold, a legacy hold
+// (no ref): the ledger is its only claim. A bead still showing the hold's
+// own run: label beside another run's is the hold's only when the hold's
+// run's newest bops:claimed comment is newer than that run's (or that run
+// has none while the hold's run has one): an older label is a leftover,
+// which must not make a legitimate release come back lost and leave the
+// bead in progress with no hold. A bead no longer showing
+// the hold's run is another's, as ledgerHolder finds it. Comments that
+// cannot be read fail the release, writing nothing and keeping the hold, so
+// a transient read failure neither writes over a claim unchecked nor drops
+// a legitimate release's hold; a retry decides (bops-0xta).
+func (e *Env) legacyLedgerHolder(ctx context.Context, cur *ledger.Issue, hold cloneHold) (*Holder, error) {
+	holder := e.ledgerHolder(cur)
+	if holder == nil || holder.Run == "" || hold.run == "" || !cur.HasLabel("run:"+hold.run) {
+		return holder, nil
+	}
+	comments, err := e.comments(ctx, cur.ID)
+	if err != nil {
+		return nil, fmt.Errorf("reading the comments of %s, to tell run %s's claim from a leftover label, failed; nothing was written and the hold is kept, so retry the release: %w", lock.ShowID(cur.ID), ShowRun(holder.Run), err)
+	}
+	runs := cur.LabelsWithPrefix("run:")
+	at := claimedRuns(comments, runs)
+	mine, _ := e.ownRuns(cur.ID)
+	for _, r := range runs {
+		// Only a label the hold's own newer claim shows to be a leftover is
+		// passed over: one with no bops:claimed comment to compare (a claim
+		// whose comment has not landed, or a bops that writes none), or one
+		// as new as the hold's, may be a live claim.
+		if !mine[r] && r != hold.run && !at[hold.run].After(at[r]) {
+			return &Holder{Actor: cur.Assignee, Run: r}, nil
+		}
+	}
+	return nil, nil
 }
 
 // pushLedger publishes local Dolt commits. Every bead shares one Dolt ref, so
@@ -2014,6 +2065,24 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string) 
 				return out.fail(err)
 			} // for another reason a failed read is not closed, and releaseDisplay warns (a legacy hold has no ref to keep)
 			if cur != nil {
+				// With no ref, the ledger is the claim: one another run shows
+				// (a live sibling's, of the same bead) is not this hold's to
+				// release. The hold is lost and dropped, as under lock.mode
+				// off, and nothing is written over that claim (bops-1005).
+				// A leftover label beside the hold's own is not such a
+				// claim (legacyLedgerHolder, bops-0xta).
+				holder, err := env.legacyLedgerHolder(ctx, cur, hold)
+				if err != nil {
+					return out.fail(err)
+				}
+				if holder != nil {
+					if err := env.dropHold(hold); err != nil {
+						return out.fail(err)
+					}
+					out.Outcome, out.Holder = OutcomeLost, holder
+					env.event("release", id, "ledger_check", OutcomeLost, "", nil)
+					return out, nil
+				}
 				if done, err := env.releaseByLedgerStatus(ctx, out, text, cur, ""); done || err != nil {
 					return out, err
 				}
@@ -2893,6 +2962,14 @@ func syncAs(ctx context.Context, env *Env, o syncOpts) (*SyncOut, error) {
 			case h.run == env.Run.ID:
 				mine = append(mine, h)
 				settled = append(settled, h)
+			case h.stranded && !env.LockOff && env.Lock != nil && unrecordedRelease(h):
+				// Marked released with no record of a release of that hold:
+				// bops sync keeps it as a claim, its ref left (bops-0xta),
+				// unless its ref is landing (listStranded). With no claim
+				// ref (lock.mode none) there is no ref to keep, and the
+				// release is settled against the ledger as before.
+				out.Warnings = append(out.Warnings, unrecordedReleaseWarning(h.id, h.run))
+				stranded = append(stranded, h)
 			case h.stranded && h.entry.Given(): // a release, not a claim: bops sync finishes it
 				out.pendingReleases = append(out.pendingReleases, h.id)
 				settled = append(settled, h)
@@ -3266,6 +3343,29 @@ func unrecordedDeleteWarning(id, run string) string {
 	return fmt.Sprintf("%s: run %s's hold was marked delete_pending by an older bops, with no record of a release of that hold, so it may be another claim's: its claim ref is left and the hold kept as a claim; if no one is working on it, release it with bops release %s --reason abandoned from that run's worktree, or from any worktree of this clone if that one was removed", lock.ShowID(id), ShowRun(run), lock.ShowID(id))
 }
 
+// unrecordedRelease reports whether h is marked release_pending (and not
+// delete_pending) with no record of a release of that hold: not its own
+// (Entry.ReleaseOwn) and no done release's op. Settle refuses such a release
+// on a held ref at the hold's sha (settleReleaseAs), so it is listed and
+// warned of as a claim, never as a release sync will finish (bops-0xta).
+func unrecordedRelease(h cloneHold) bool {
+	e := h.entry
+	// A legacy hold (no sha) has no ref for settle to keep: its release is
+	// settled against the ledger, never refused here.
+	return e.ReleasePending && !e.DeletePending && e.SHA != "" && !e.ReleaseOwn(h.run) && !opIDPattern.MatchString(e.ReleaseOp)
+}
+
+// unrecordedReleaseWarning is the warning for run's hold of id marked
+// release_pending, on a held ref, with no record of a release of that hold
+// (Entry.ReleaseOwn): a state file an older bops wrote, which marked
+// whichever run's hold of the bead it found. Settle and sync leave the ref
+// and clear the flag, so the hold is a claim again (bops-1005);
+// session-start, which writes nothing for another run's hold, only warns
+// and lists it as stranded, leaving the clear to bops sync (bops-0xta).
+func unrecordedReleaseWarning(id, run string) string {
+	return fmt.Sprintf("%s: run %s's hold was marked release_pending by an older bops, with no record of a release of that hold, so it may be another claim's: its claim ref is left and the hold kept as a claim; if no one is working on it, release it with bops release %s --reason abandoned from that run's worktree, or from any worktree of this clone if that one was removed", lock.ShowID(id), ShowRun(run), lock.ShowID(id))
+}
+
 // owed is what owesDoneOff finds a given hold owes.
 type owed int
 
@@ -3430,6 +3530,16 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 			}
 			if found && ref.State == lock.StateLanding {
 				out.Warnings = append(out.Warnings, lock.ShowID(h.id)+": its release --reason done is not on the remote ledger yet; "+why)
+			} else if e.Store != nil && found && live == h.entry.SHA && unrecordedRelease(h) {
+				// Not this hold's release, so not one the push would finish:
+				// settleReleaseAs's refusal, made here too (it is local), so
+				// the warning says what happens (bops-0xta).
+				if err := e.Store.ClearReleasePendingOf(h.run, h.id); err != nil {
+					out.Warnings = append(out.Warnings, lock.ShowID(h.id)+": "+lock.Scrub(err.Error()))
+				} else {
+					out.Warnings = append(out.Warnings, unrecordedReleaseWarning(h.id, h.run))
+					e.event(name, h.id, "ledger", "unrecorded", h.entry.SHA, nil)
+				}
 			} else {
 				out.Warnings = append(out.Warnings, lock.ShowID(h.id)+": released on this machine's ledger only, so its claim ref stays; "+why)
 			}

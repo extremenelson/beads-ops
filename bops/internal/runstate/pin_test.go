@@ -131,6 +131,38 @@ func TestAbandonAtStaysOnThePinnedRunsHold(t *testing.T) {
 	}
 }
 
+// A release other than done records the hold's own run and sha with
+// release_pending, on the pinned run's hold; the record is the hold's own
+// only there, and clearing an unrecorded one takes the record with the flag.
+func TestReleasePendingRecordIsTheHoldsOwn(t *testing.T) {
+	m, runA, runB := twoHolds(t, Entry{Phase: PhaseHeld, SHA: "aaa"}, Entry{Phase: PhaseHeld, SHA: "bbb"})
+	unpin := m.Pin(runB, "x-1")
+	if err := m.SetReleasePendingOf("", "x-1", true); err != nil {
+		t.Fatal(err)
+	}
+	unpin()
+	h := heldBy(t, m)
+	if h[runA].ReleasePending {
+		t.Errorf("a's hold = %+v; want it unmarked", h[runA])
+	}
+	b := h[runB]
+	if !b.ReleaseOwn(runB) || b.ReleaseRun != runB || b.ReleaseSHA != "bbb" || b.ReleaseOp != "" {
+		t.Fatalf("b's hold = %+v; want release pending recorded as b's at bbb", b)
+	}
+	if b.ReleaseOwn(runA) {
+		t.Error("b's record is not a's")
+	}
+	if (Entry{ReleasePending: true, SHA: "ccc", ReleaseRun: runB, ReleaseSHA: "bbb"}).ReleaseOwn(runB) {
+		t.Error("a record at another sha is stale")
+	}
+	if err := m.ClearReleasePendingOf(runB, "x-1"); err != nil {
+		t.Fatal(err)
+	}
+	if b := heldBy(t, m)[runB]; b.ReleasePending || b.ReleaseRun != "" || b.ReleaseSHA != "" || !b.LedgerPending {
+		t.Errorf("b's hold = %+v; want the flag and its record cleared, the claim's display owed again", b)
+	}
+}
+
 // A delete record is the hold's own only at the sha it was made at: a
 // confirmed write clears it with delete_pending, and a record a bops that
 // does not know it keeps past a later write is stale.
