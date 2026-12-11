@@ -2725,6 +2725,7 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 		popen     []rune      // their openers, { or [, innermost last
 		again     []heredoc   // bodies read inside an array, read again after it
 		restRead  bool        // the rest after such an array was expanded: later rests are part of it
+		restText  []rune      // that rest as an unquoted body reads it, made once a scan
 		hmax      int         // the deepest depth among heredocs
 		deep      int         // how many of parens are $( ), <( ), >( ) or (( ))
 		pgroups   int         // how many of groups are ( )
@@ -2995,7 +2996,16 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			}
 			body := r[pos:end:end] // a view of r, not a copy
 			if h.owner != nil {
-				h.owner.stdin, h.owner.stdinAt = body, h.at
+				text := body
+				if !h.quoted { // a shell reads what the expansion leaves
+					text = unescapeHeredoc(body)
+				}
+				if end == len(r) && len(text) > 0 && text[len(text)-1] == '\\' {
+					// a body that never closes ends in a newline, so a
+					// last backslash joins nothing: the shell drops it
+					text = append(append(make([]rune, 0, len(text)+1), text...), '\n')
+				}
+				h.owner.stdin, h.owner.stdinAt = text, h.at
 			}
 			if inArray() && !b.earlier {
 				again = append(again, h)
@@ -3459,7 +3469,14 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			for _, h := range again {
 				rest := r[i+1:]
 				if h.owner != nil {
-					h.owner.stdin, h.owner.stdinAt = rest, h.at
+					text := rest
+					if !h.quoted { // the expansion drops its escapes here too
+						if restText == nil { // a later rest is part of the first
+							restText = unescapeHeredoc(rest)
+						}
+						text = restText
+					}
+					h.owner.stdin, h.owner.stdinAt = text, h.at
 				}
 				if !h.quoted && !restRead { // once a scan: a later rest is part of this one
 					cmds = append(cmds, substitutions(rest, nest, b)...)
@@ -4022,6 +4039,84 @@ func unescapeTicks(r []rune, dq bool) []rune {
 	return out
 }
 
+// endsInContinuation reports whether line ends in a backslash that is not
+// itself escaped: an odd run of them.
+func endsInContinuation(line []rune) bool {
+	n := 0
+	for i := len(line) - 1; i >= 0 && line[i] == '\\'; i-- {
+		n++
+	}
+	return n%2 == 1
+}
+
+// dropContinuations is text without its backslash-newline pairs; any other
+// backslash, an escaped one included, stays as written.
+func dropContinuations(text []rune) []rune {
+	out := make([]rune, 0, len(text))
+	for i := 0; i < len(text); i++ {
+		if text[i] == '\\' && i+1 < len(text) {
+			if text[i+1] == '\n' {
+				i++
+				continue
+			}
+			out = append(out, text[i], text[i+1])
+			i++
+			continue
+		}
+		out = append(out, text[i])
+	}
+	return out
+}
+
+// endOfKept is the index in r just past the nth rune dropContinuations
+// keeps of r[from:].
+func endOfKept(r []rune, from, n int) int {
+	i := from
+	for kept := 0; i < len(r) && kept < n; {
+		switch {
+		case r[i] == '\\' && i+1 < len(r) && r[i+1] == '\n':
+			i += 2
+		case r[i] == '\\' && i+1 < len(r):
+			i += 2
+			kept += 2
+		default:
+			i++
+			kept++
+		}
+	}
+	return i
+}
+
+// unescapeHeredoc is an unquoted heredoc body as a shell that reads it on
+// stdin sees it: the expansion drops the backslash before \, $ and `, and
+// drops a backslash-newline whole. Any other backslash stays. A body with
+// none of these is returned as is.
+func unescapeHeredoc(body []rune) []rune {
+	first := -1
+	for i := 0; i+1 < len(body); i++ {
+		if body[i] == '\\' && strings.ContainsRune("\\$`\n", body[i+1]) {
+			first = i
+			break
+		}
+	}
+	if first < 0 {
+		return body
+	}
+	out := make([]rune, 0, len(body))
+	out = append(out, body[:first]...)
+	for i := first; i < len(body); i++ {
+		if body[i] == '\\' && i+1 < len(body) && strings.ContainsRune("\\$`\n", body[i+1]) {
+			i++
+			if body[i] != '\n' {
+				out = append(out, body[i])
+			}
+			continue
+		}
+		out = append(out, body[i])
+	}
+	return out
+}
+
 type heredoc struct {
 	delim  string
 	tabs   bool       // <<- strips leading tabs from the closing line
@@ -4046,15 +4141,34 @@ func (h heredoc) skip(r []rune, from int, closer rune) (end, next int) {
 		for eol < len(r) && r[eol] != '\n' {
 			eol++
 		}
-		j := i
-		for h.tabs && j < eol && r[j] == '\t' {
-			j++
+		joined := false
+		for !h.quoted && eol < len(r) && endsInContinuation(r[i:eol]) {
+			// bash joins a line that ends in a backslash with the next
+			// before it looks for the delimiter (EO\<nl>F closes the body)
+			joined = true
+			eol++
+			for eol < len(r) && r[eol] != '\n' {
+				eol++
+			}
 		}
-		line := string(r[j:eol])
+		text := r[i:eol]
+		if joined {
+			text = dropContinuations(text) // the tabs <<- strips come after the join
+		}
+		tabs := 0
+		for h.tabs && tabs < len(text) && text[tabs] == '\t' {
+			tabs++
+		}
+		text = text[tabs:]
+		j := i + tabs
+		line := string(text)
 		if line == h.delim {
 			return i, min(eol+1, len(r))
 		}
 		if closer != 0 && strings.HasPrefix(line, closing) {
+			if joined {
+				return i, endOfKept(r[:eol], i, tabs+len(delim))
+			}
 			return i, j + len(delim)
 		}
 		i = eol + 1
