@@ -295,7 +295,7 @@ func TestLegacyHeldListStillLoads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(b), `"version": 6`) {
+	if !strings.Contains(string(b), `"version": 7`) {
 		t.Errorf("not migrated:\n%s", b)
 	}
 	if got := open(t, root, Read).Run().HeldIDs(); len(got) != 2 {
@@ -1010,7 +1010,7 @@ func TestOpenStampsAnOlderStateFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(b), `"version": 6`) {
+	if !strings.Contains(string(b), `"version": 7`) {
 		t.Fatalf("opening must stamp the version:\n%s", b)
 	}
 	for id, sha := range map[string]string{"x-1": "aaa", "x-2": "bbb"} {
@@ -1023,13 +1023,13 @@ func TestOpenStampsAnOlderStateFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := open(t, root, Write)
-	if b, _ := os.ReadFile(path); !strings.Contains(string(b), `"version": 6`) {
+	if b, _ := os.ReadFile(path); !strings.Contains(string(b), `"version": 7`) {
 		t.Fatalf("a write open must stamp the version too:\n%s", b)
 	}
 	w.Close()
 
 	// write always indents, so a rewrite of this compact file would show.
-	current := `{"version":6,"runs":{"` + s.worktree + `":{"id":"RUN","machine":"m","actor":"a","started_at":"2026-11-09T00:00:00Z"}}}`
+	current := `{"version":7,"runs":{"` + s.worktree + `":{"id":"RUN","machine":"m","actor":"a","started_at":"2026-11-09T00:00:00Z"}}}`
 	if err := os.WriteFile(path, []byte(current), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1127,7 +1127,7 @@ func TestStampKeepsTheStoredActor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(b), `"version": 6`) || !strings.Contains(string(b), `"actor": "stored"`) || strings.Contains(string(b), "someone-else") {
+	if !strings.Contains(string(b), `"version": 7`) || !strings.Contains(string(b), `"actor": "stored"`) || strings.Contains(string(b), "someone-else") {
 		t.Fatalf("the stamp must keep the stored actor:\n%s", b)
 	}
 }
@@ -1224,7 +1224,7 @@ func TestStampKeepsItsRunWhenTheReReadLacksIt(t *testing.T) {
 		t.Fatal("the store must keep handing out its run")
 	}
 	b, _ := os.ReadFile(path)
-	if !strings.Contains(string(b), `"version": 6`) || !strings.Contains(string(b), `"SIB"`) || strings.Contains(string(b), run.ID) {
+	if !strings.Contains(string(b), `"version": 7`) || !strings.Contains(string(b), `"SIB"`) || strings.Contains(string(b), run.ID) {
 		t.Fatalf("the stamp must write only what it re-read:\n%s", b)
 	}
 }
@@ -1252,7 +1252,7 @@ func TestStampLeavesASiblingsEmptyActor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(b), `"version": 6`) || strings.Contains(string(b), "someone-else") {
+	if !strings.Contains(string(b), `"version": 7`) || strings.Contains(string(b), "someone-else") {
 		t.Fatalf("the stamp must not save this process's actor on any run:\n%s", b)
 	}
 }
@@ -1264,7 +1264,7 @@ func TestOpenDefaultsOnlyItsOwnEmptyActor(t *testing.T) {
 	root, stateHome := repo(t)
 	s := open(t, root, Read)
 	path := firstOrEmpty(stateFiles(t, stateHome))
-	stored := `{"version":6,"runs":{` +
+	stored := `{"version":7,"runs":{` +
 		`"` + s.worktree + `":{"id":"RUN","machine":"m","started_at":"2026-11-09T00:00:00Z"},` +
 		`"/elsewhere":{"id":"SIB","machine":"m","started_at":"2026-11-09T00:00:00Z"}}}`
 	if err := os.WriteFile(path, []byte(stored), 0o600); err != nil {
@@ -1520,6 +1520,23 @@ func TestNamedRunOfARemovedWorktreeIsStranded(t *testing.T) {
 	}
 }
 
+func TestDropOfAHoldWithItsDisplayOwedRecordsItsClaimID(t *testing.T) {
+	r := &Run{Held: Held{
+		"x-1": {Phase: PhaseHeld, Claim: "aaa", LedgerPending: true},
+		"x-2": {Phase: PhaseHeld, Claim: "bbb"},
+		"x-3": {Phase: PhaseHeld, LedgerPending: true},
+	}}
+	for _, id := range []string{"x-1", "x-2", "x-3"} {
+		r.Drop(id)
+	}
+	if r.Unwritten["x-1"] != "aaa" {
+		t.Errorf("x-1: want its claim id recorded: %v", r.Unwritten)
+	}
+	if len(r.Unwritten) != 1 {
+		t.Errorf("a hold with its display whole, or no claim id, records nothing: %v", r.Unwritten)
+	}
+}
+
 // A version 4 file, the last before named runs, loads with its holds and is
 // stamped at the current version, which a bops that knows no named run refuses.
 func TestVersionFourStateLoadsAndIsStamped(t *testing.T) {
@@ -1537,7 +1554,7 @@ func TestVersionFourStateLoadsAndIsStamped(t *testing.T) {
 	if e, ok := w.Entry("x-1"); !ok || e.SHA != "aaa" {
 		t.Fatalf("hold lost: %+v %v", e, ok)
 	}
-	if b, _ := os.ReadFile(path); !strings.Contains(string(b), `"version": 6`) {
+	if b, _ := os.ReadFile(path); !strings.Contains(string(b), `"version": 7`) {
 		t.Fatalf("not stamped:\n%s", b)
 	}
 }
@@ -2178,5 +2195,48 @@ func TestClaimTimeNotTiedToTheHoldsSHAIsUnknown(t *testing.T) {
 	}
 	if e, _ := s.Entry("x-1"); !e.ClaimTime().IsZero() || e.ClaimedSHA != "aaa" {
 		t.Fatalf("a stale stamp revived: %+v", e)
+	}
+}
+
+// A hold takes its claim id at Confirm; dropped with its display owed, the
+// id is recorded and persisted in the run, and a new hold of the bead clears
+// it (bops-k84i).
+func TestUnwrittenClaimPersistsAndANewHoldClearsIt(t *testing.T) {
+	root, _ := repo(t)
+	s := open(t, root, Write)
+	defer s.Close()
+	if err := s.Intend("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm("x-1", "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	e, _ := s.Entry("x-1")
+	if e.Claim == "" {
+		t.Fatalf("a confirmed claim has its claim id: %+v", e)
+	}
+	if err := s.SetLedgerPending("x-1", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Drop("x-1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Run().Unwritten["x-1"]; got != e.Claim {
+		t.Fatalf("unwritten = %q; want %q", got, e.Claim)
+	}
+	if got := open(t, root, Read).Run().Unwritten["x-1"]; got != e.Claim {
+		t.Fatalf("not persisted: %q", got)
+	}
+	if err := s.Intend("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm("x-1", "bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Run().Unwritten["x-1"]; got != "" {
+		t.Errorf("a new hold must clear the marker: %q", got)
+	}
+	if got := open(t, root, Read).Run().Unwritten["x-1"]; got != "" {
+		t.Errorf("the cleared marker is persisted: %q", got)
 	}
 }

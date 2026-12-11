@@ -95,14 +95,18 @@ func eventFields(text string) (kind string, fields map[string]string) {
 // again while the hold is kept, and answers refused (not held) once it is
 // gone: an op written in the claim's second; a hold's ops written before its
 // claim comment (one sync wrote late); every op of a hold with no claim id
-// (taken by a bops before claim ids, or whose claim comment is still owed);
-// and ops before a bops:claimed comment anyone added. And these may still
-// replay an earlier hold's write once the hold is gone: a hold that never got
-// its claim comment (its display owed when another run took the bead), so
-// the run's newest one is the earlier hold's; a clone that held the bead with
-// no claim id, which writes no second bops:claimed comment; and a clock
+// (taken by a bops before claim ids); and ops before a bops:claimed comment
+// anyone added. And these may still replay an earlier hold's write once the
+// hold is gone: a clone that held the bead with no claim id, which writes no
+// second bops:claimed comment (a hold confirmed before version 7 gave its
+// claim id at Confirm is one); and a clock
 // stepped back between two holds, which can list the earlier hold's op after
 // the later claim.
+//
+// A hold dropped with its display owed records its claim id (Run.Drop,
+// Run.Unwritten): when no bops:claimed comment of the run carries it, that
+// hold's comment was never written, the run's newest is an earlier hold's,
+// and nothing replays.
 func (e *Env) findOp(ctx context.Context, id, kind, op string) (*recordedOp, error) {
 	comments, err := e.comments(ctx, id)
 	if err != nil {
@@ -117,10 +121,13 @@ func (e *Env) findOp(ctx context.Context, id, kind, op string) (*recordedOp, err
 	}
 	claimed := evClaimed + " run=" + e.Run.ID + " "
 	var found *recordedOp
-	var claimAt time.Time // the hold's claim comment's created_at, if known
-	seen := false         // the hold's claim comment came before
+	var claimAt time.Time       // the hold's claim comment's created_at, if known
+	seen := false               // the hold's claim comment came before
+	owed := e.Run.Unwritten[id] // the claim id of the last hold this run dropped with its display owed
+	wrote := false              // a bops:claimed comment of the run carries it
 	for _, c := range comments {
 		if strings.HasPrefix(c.Text, claimed) {
+			wrote = wrote || (owed != "" && claimID(c.Text) == owed)
 			if !held || claimID(c.Text) == nonce {
 				found, claimAt, seen = nil, c.CreatedAt, true
 			}
@@ -135,6 +142,9 @@ func (e *Env) findOp(ctx context.Context, id, kind, op string) (*recordedOp, err
 		if k, f := eventFields(c.Text); found == nil && k == kind && f["op"] == op && f["run"] == e.Run.ID {
 			found = &recordedOp{comment: c, fields: f}
 		}
+	}
+	if !held && owed != "" && !wrote {
+		return nil, nil // the last hold was dropped before its claim comment was written: the run's newest is an earlier hold's
 	}
 	return found, nil
 }

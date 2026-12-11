@@ -706,6 +706,59 @@ func TestNoteRepeatedAfterAReclaimOfTheSameHoldReplays(t *testing.T) {
 	}
 }
 
+// A hold that never got its claim comment (its display owed) and was lost to
+// claim --force and dropped leaves the run's newest bops:claimed comment, the
+// earlier hold's, to find ops by: a release or land rerun then answers
+// refused, not the earlier hold's replay (bops-k84i).
+func TestRerunAfterALostHoldWithNoClaimCommentIsRefused(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	n := bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	mustClaim(t, a, "x-1")
+	o := intent.LandOpts{Ref: "https://github.com/o/r/pull/9", SHA: "abc1234"}
+	if out, err := intent.Land(bg, a.env, "x-1", o); err != nil || out.Outcome != intent.OutcomeLanded {
+		t.Fatalf("land: %+v, %v", out, err)
+	}
+	if out, err := intent.Release(bg, a.env, "x-1", "scope"); err != nil || out.Outcome != intent.OutcomeReleased {
+		t.Fatalf("release: %+v, %v", out, err)
+	}
+	n.Labels, n.Status = nil, "open"
+	mustClaim(t, a, "x-1")
+	e, ok := a.store.Entry("x-1")
+	if !ok || e.Claim == "" {
+		t.Fatalf("a hold has its claim id once confirmed: %+v", e)
+	}
+	kept := n.Comments[:0]
+	for _, c := range n.Comments {
+		if !strings.Contains(c, "claim="+e.Claim) {
+			kept = append(kept, c)
+		}
+	}
+	n.Comments = kept // the second claim's comment is never written
+	if err := a.store.SetLedgerPending("x-1", true); err != nil {
+		t.Fatal(err)
+	}
+	takeOver(t, client(t, remote, "B", bd), "x-1")
+	if out, err := intent.Release(bg, a.env, "x-1", "scope"); err != nil || out.Outcome != intent.OutcomeLost {
+		t.Fatalf("lost: %+v, %v", out, err)
+	}
+	if _, ok := a.store.Entry("x-1"); ok {
+		t.Fatal("the lost hold should be dropped")
+	}
+	before := len(bd.calls)
+	out, err := intent.Release(bg, a.env, "x-1", "scope")
+	if err != nil || out.Replayed || out.Outcome != intent.OutcomeRefused {
+		t.Fatalf("release rerun: %+v, %v", out, err)
+	}
+	lo, err := intent.Land(bg, a.env, "x-1", o)
+	if err != nil || lo.Replayed || lo.Outcome != intent.OutcomeRefused {
+		t.Fatalf("land rerun: %+v, %v", lo, err)
+	}
+	if w := writeCalls(bd.calls[before:]); len(w) != 0 {
+		t.Errorf("wrote: %v", w)
+	}
+}
+
 // A hold this clone keeps with no claim id (taken by a bops before claim ids)
 // has no comment to find its ops after: none replays, and a repeat writes again.
 func TestNoteOfAHoldWithNoClaimIDIsWrittenAgain(t *testing.T) {
