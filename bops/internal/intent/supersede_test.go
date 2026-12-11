@@ -1723,17 +1723,18 @@ func TestCommandsOnAPartReleaseWithAnotherRunsLanding(t *testing.T) {
 }
 
 // A note on a bead whose release is pending its push, the ref still its own
-// and the remote still down, fails: it cannot settle the release, so the
-// hold and its ref stay, its push fails and the note writes nothing. The
+// and the remote still down, warns: it cannot settle the release, so the
+// hold and its ref stay, its push fails and the note writes nothing (it
+// warns and answers not held, as beside a done release, bops-7dvh). The
 // next push that lands publishes the release as written, with no warning,
 // and sync then deletes the ref.
-func TestNoteOnAPendingReleaseStillItsOwnFails(t *testing.T) {
+func TestNoteOnAPendingReleaseStillItsOwnWarns(t *testing.T) {
 	s := stopRelease(t, false)
 	sha := liveSHA(t, s.a, "x-1")
 	*s.down = true
 	updates, comments := s.bd.count("update x-1"), s.bd.count("comments add x-1")
-	if out, err := intent.Note(bg, s.a.env, "x-1", "progress"); err == nil || out.Outcome != intent.OutcomeError || !strings.Contains(out.Reason, "a release of x-1 is on this machine's ledger but not on the remote yet") {
-		t.Fatalf("note: %+v, %v; want it failed on the pending release", out, err)
+	if out, err := intent.Note(bg, s.a.env, "x-1", "progress"); err != nil || out.Outcome != intent.OutcomeRefused || !strings.Contains(out.Reason, "not held by this run") || !warned(out.Warnings, "ledger_pending: a release of x-1 is on this machine's ledger but not on the remote yet") {
+		t.Fatalf("note: %+v, %v; want it warned of the pending release and refused as not held", out, err)
 	}
 	if e, ok := s.a.store.Entry("x-1"); !ok || !e.ReleasePending || e.SHA != sha {
 		t.Fatalf("hold = %+v, %v; want the pending release kept", e, ok)

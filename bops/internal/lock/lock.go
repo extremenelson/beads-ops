@@ -350,6 +350,25 @@ func (l *Lock) Acquire(ctx context.Context, id string) (*Result, error) {
 // Replace writes a new commit to the ref, succeeding only if the ref is still
 // at expected. An empty expected means the ref must not exist.
 func (l *Lock) Replace(ctx context.Context, id, expected, state string) (*Result, error) {
+	return l.replace(ctx, id, expected, state, false)
+}
+
+// refreshIntender is a Journal that journals the refresh of a given hold's
+// ref (runstate.Store's IntendRefresh), so its confirm keeps the release or
+// delete the hold waits on rather than take the write for a new claim.
+type refreshIntender interface {
+	IntendRefresh(id, sha string) error
+}
+
+// Refresh is Replace for the ref of a hold that was released and waits only
+// on its ledger push or ref delete: the new commit moves the ref's at, so
+// the ref does not go stale, and its confirm keeps the hold given away. A
+// journal that cannot tell (no IntendRefresh) is given Replace.
+func (l *Lock) Refresh(ctx context.Context, id, expected string) (*Result, error) {
+	return l.replace(ctx, id, expected, StateHeld, true)
+}
+
+func (l *Lock) replace(ctx context.Context, id, expected, state string, given bool) (*Result, error) {
 	if err := ValidateID(id); err != nil {
 		return nil, err
 	}
@@ -358,7 +377,11 @@ func (l *Lock) Replace(ctx context.Context, id, expected, state string) (*Result
 	if err != nil {
 		return nil, err
 	}
-	if err := l.Journal.Intend(id, sha); err != nil {
+	intend := l.Journal.Intend
+	if ri, ok := l.Journal.(refreshIntender); ok && given {
+		intend = ri.IntendRefresh
+	}
+	if err := intend(id, sha); err != nil {
 		return nil, &Error{Code: CodeJournal, Err: err}
 	}
 	ref := claimsRoot + id
