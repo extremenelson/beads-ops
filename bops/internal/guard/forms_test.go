@@ -1394,3 +1394,66 @@ func TestCheckRefusesBash53CurrentShellSubstitutions(t *testing.T) {
 		}
 	}
 }
+
+// An unquoted heredoc body is expanded before the shell that reads it on
+// stdin sees it: \\, \$ and \` lose their backslash, and a backslash-newline
+// goes. The guard reads the body that way, so an escaped form cannot hide a
+// bd command; a quoted delimiter keeps the body as written (bops-ebek). Each
+// row is checked against bash 5.3 where one is on the PATH.
+func TestCheckUnquotedHeredocBodyLosesItsEscapes(t *testing.T) {
+	bash := bash53(t)
+	refused := []string{
+		"sh <<EOF\nbd \\\\\nreclaim\nEOF",
+		"sh <<EOF\n\\`bd reclaim\\`\nEOF",
+		"sh <<EOF\n'\\\n'bd reclaim\nEOF",
+		"sh <<EOF\n\\$(bd reclaim)\nEOF",
+		"bash <<EOF\n\\$(bd reclaim)\nEOF",
+		"cat <<EOF | sh\n\\`bd reclaim\\`\nEOF",
+		"sh <<EOF\nbd rec\\\nlaim\nEOF",
+		"sh <<EOF\n\\$x=1; bd reclaim\nEOF",
+		// A backslash-newline joins the closing line too: EO\<nl>F closes.
+		"cat <<EOF\nEO\\\nF\nbd reclaim\nEOF",
+		"cat <<EOF\nx\\\nEOF\n: '\nEOF\nbd reclaim\n'",
+		"cat <<-EOF\n\tEO\\\nF\nbd reclaim\nEOF",
+		// A body that never closes ends in a newline: a last backslash joins nothing.
+		"sh <<'EOF'\nbd reclaim\\",
+		"sh <<EOF\nbd reclaim\\\\",
+		"cat <<-X\n\\\n\tX\nbd reclaim",
+		"cat <<-X\n\\\n\\\n\t\tX\nbd reclaim",
+		"cat <<-X\n\t\\\n\tX\nbd reclaim",
+		"echo $(cat <<EOF\nEO\\\nF)\nbd reclaim",
+		"echo $(cat <<EOF\nEOF\\\n)\nbd reclaim",
+		// The body read again after an array is expanded the same way.
+		"sh <<EOF; a=(\nEOF\n)\n\\`bd reclaim\\`",
+		"sh <<EOF; a=(\nEOF\n)\n\\$(bd reclaim)",
+		"sh <<EOF; a=(\nEOF\n)\nbd \\\\\nreclaim",
+		"sh <<'EOF'\nbd rec\\\nlaim\nEOF", // sh itself joins the lines
+	}
+	for _, cmd := range refused {
+		if h, ok := Check(cmd); !ok {
+			t.Errorf("Check(%q) allowed, want refused", cmd)
+		} else if h.Matched != "bd reclaim" {
+			t.Errorf("Check(%q) = %q, want bd reclaim", cmd, h.Matched)
+		}
+		if bash != "" && !bashRunsBD(t, bash, cmd) {
+			t.Errorf("bash 5.3 does not run bd for %q: not a gap", cmd)
+		}
+	}
+	allowed := []string{
+		"sh <<'EOF'\n\\`bd reclaim\\`\nEOF",
+		"sh <<\\EOF\n\\`bd reclaim\\`\nEOF",
+		"sh <<EOF\necho '\\$' bd reclaim\nEOF",
+		"cat <<EOF | sh\necho \\\\ bd reclaim\nEOF",
+		"sh <<'EOF'; a=(\nEOF\n)\n\\`bd reclaim\\`",
+		"cat <<'EOF'\nEO\\\nF\nbd reclaim\nEOF", // a quoted body keeps the line apart
+		"cat <<EOF\nEO\\\\\nF\nbd reclaim\nEOF", // an escaped backslash joins nothing
+	}
+	for _, cmd := range allowed {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+		if bash != "" && bashRunsBD(t, bash, cmd) {
+			t.Errorf("bash 5.3 runs bd for %q: it is a gap", cmd)
+		}
+	}
+}

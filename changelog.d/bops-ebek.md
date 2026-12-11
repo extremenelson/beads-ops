@@ -1,0 +1,1 @@
+- Fix: bops guard reads an unquoted heredoc body piped to sh without its backslash escapes (`\\`, `\$`, `` \` `` and backslash-newline), as bash expands it, so an escaped form can no longer hide a bd command (bops-ebek).
