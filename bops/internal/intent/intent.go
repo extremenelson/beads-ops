@@ -315,10 +315,19 @@ func (e *Env) finishReleaseOrWarn(ctx context.Context, cmd, id string, warnings 
 		return true, nil
 	}
 	_, err := e.finishRelease(ctx, cmd, id, warnings)
-	if err == nil || !errors.Is(err, errDoneUnfinished) {
-		return false, err
+	if err == nil {
+		return false, nil
 	}
 	h, ok := e.Lock.Journal.Entry(id)
+	// A release other than done that waits only on its ledger push (its
+	// display is written, its ref kept: release_pending, no op) is owed the
+	// same way: its push failed, or, without resume, the remote is not
+	// reachable to read its ref. The next sync finishes it.
+	plainOwed := ok && h.ReleasePending && !h.DeletePending && !opIDPattern.MatchString(h.ReleaseOp) &&
+		(errors.Is(err, errReleasePush) || !resume && lock.CodeOf(err) == lock.CodeUnreachable)
+	if !errors.Is(err, errDoneUnfinished) && !plainOwed {
+		return false, err
+	}
 	if !ok || !h.Given() || (resume && (h.LedgerPending || errors.Is(err, errRefUnread) || errors.Is(err, errClosedCleanup) || isLedgerConflict(err))) {
 		return false, err
 	}
@@ -573,6 +582,17 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string, war
 			}
 			e.event(cmd, id, "ref_check", "closed", "", nil)
 			return true, nil, nil
+		}
+		if h.Refreshing && h.Intended != "" && ref != nil && ref.SHA == h.Intended {
+			// A refresh of the kept ref (sync's) that landed and stopped before
+			// its confirm: settled first, so the ref at the new sha is not
+			// read as another run's.
+			if _, err := e.Lock.Settle(id, ref.SHA); err != nil {
+				return false, nil, err
+			}
+			if h, ok = e.Lock.Journal.Entry(id); !ok {
+				return true, nil, nil
+			}
 		}
 		if ref == nil || ref.SHA != h.SHA {
 			// The release is moot, but its display is on this machine's

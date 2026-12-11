@@ -76,6 +76,12 @@ type Entry struct {
 	// landed, with ledger_pending set while its display is not written yet;
 	// that ref stays for sweep, and finishing it drops only the hold.
 	ReleasePending bool `json:"release_pending,omitempty"`
+	// Refreshing marks a write in flight (Intended) that refreshes the ref of
+	// a given hold (IntendRefresh), so its Confirm keeps release_pending or
+	// delete_pending and moves the records of them to the new sha. Additive:
+	// a bops without it ignores it and takes the write for a new claim, as
+	// before.
+	Refreshing bool `json:"refreshing,omitempty"`
 	// ReleaseRun and ReleaseOp are the run and op id of a release --reason
 	// done marked owed (SetReleaseOwed), so whoever finishes its display
 	// writes it as that release: a run that released another run's stranded
@@ -945,11 +951,33 @@ func (s *Store) Intend(id, sha string) error {
 		// another run of this clone taking the hold over) stamps its time,
 		// pending until that write is confirmed (Entry.ClaimedAt). Any other
 		// write (the claim's own refresh or landing) drops a pending stamp.
-		e.PendingClaimAt, e.PendingClaimSHA = "", ""
+		e.PendingClaimAt, e.PendingClaimSHA, e.Refreshing = "", "", false // only IntendRefresh sets it
 		if !ok {
 			e = Entry{Phase: PhasePushing}
 		}
 		if !ok || e.Given() || r != s.run {
+			e.PendingClaimAt, e.PendingClaimSHA = s.claimStamp(), sha
+		}
+		e.Intended = sha
+		r.put(id, e)
+	})
+}
+
+// IntendRefresh is Intend for the refresh of a given hold's ref (a release
+// waiting on its ledger push or ref delete): its Confirm keeps the hold
+// given away, at the new sha, instead of taking the write for a new claim.
+// A hold that is not given away is Intend's.
+func (s *Store) IntendRefresh(id, sha string) error {
+	return s.update(func() {
+		r := s.holder(id)
+		e, ok := r.Held[id]
+		e.PendingClaimAt, e.PendingClaimSHA, e.Refreshing = "", "", false
+		if !ok {
+			e = Entry{Phase: PhasePushing}
+		}
+		if e.Given() && e.SHA != "" {
+			e.Refreshing = true
+		} else if !ok || e.Given() || r != s.run { // as Intend
 			e.PendingClaimAt, e.PendingClaimSHA = s.claimStamp(), sha
 		}
 		e.Intended = sha
@@ -975,6 +1003,22 @@ func (s *Store) confirm(id, sha string, landing bool) error {
 	return s.update(func() {
 		r := s.holder(id)
 		e, held := r.Held[id]
+		if held && e.Refreshing && e.Given() && sha != "" && e.Intended == sha {
+			// The refresh of a given hold's ref (IntendRefresh): still the
+			// release or delete it waits on, now at the new sha, which the
+			// records of it that named the old sha follow.
+			old := e.SHA
+			if e.ReleaseSHA == old {
+				e.ReleaseSHA = sha
+			}
+			if e.DeleteSHA == old {
+				e.DeleteSHA = sha
+			}
+			e.SHA, e.Intended, e.Refreshing = sha, "", false
+			e.PendingClaimAt, e.PendingClaimSHA = "", ""
+			r.put(id, e)
+			return
+		}
 		// A write that starts a claim takes the time Intend stamped for it,
 		// before its push; with none (a write journaled by a bops before
 		// claimed_at) its time is unknown, not this confirm's, which may be a
@@ -1028,7 +1072,7 @@ func (s *Store) confirm(id, sha string, landing bool) error {
 		case e.PartSHA != sha:
 			e.clearPart()
 		}
-		e.SHA, e.Intended, e.Phase, e.DeletePending, e.ReleasePending = sha, "", PhaseHeld, false, false
+		e.SHA, e.Intended, e.Phase, e.DeletePending, e.ReleasePending, e.Refreshing = sha, "", PhaseHeld, false, false, false
 		e.DeleteRun, e.DeleteSHA = "", ""
 		if r != s.run {
 			// Another run of this clone took the bead over (claim --force,
@@ -1093,7 +1137,7 @@ func abandonIn(r *Run, id string) {
 	}
 	// The write did not land: a time it stamped is no claim's, and the
 	// standing claim keeps its own.
-	e.Intended, e.PendingClaimAt, e.PendingClaimSHA = "", "", ""
+	e.Intended, e.PendingClaimAt, e.PendingClaimSHA, e.Refreshing = "", "", "", false
 	r.Held[id] = e
 }
 

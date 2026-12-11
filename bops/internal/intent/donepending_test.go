@@ -124,8 +124,10 @@ func TestNoteOfflineAfterADoneReleaseWhosePushFailedAnswers(t *testing.T) {
 	}
 }
 
-// A pending release that is not a done one (reap's) still fails note.
-func TestNoteStillFailsOnAPendingReleaseThatIsNotDone(t *testing.T) {
+// A pending release that is not a done one (reap's) is owed the same way:
+// note warns ledger_pending and answers not held, as for a done one, and the
+// release stays pending (bops-7dvh).
+func TestNoteWarnsOnAPendingReleaseThatIsNotDone(t *testing.T) {
 	a, b, bdB := reapWorld(t, "x-1")
 	down := true
 	var refAtPush []string
@@ -133,8 +135,13 @@ func TestNoteStillFailsOnAPendingReleaseThatIsNotDone(t *testing.T) {
 	if out, err := intent.Reap(bg, b.env, intent.ReapOpts{}); err != nil || len(out.Released) != 1 {
 		t.Fatalf("%+v, %v", out, err)
 	}
-	if out, err := intent.Note(bg, b.env, "x-1", "hi\n\nNEXT: none"); err == nil || out.Outcome != intent.OutcomeError {
-		t.Fatalf("%+v, %v; want an error", out, err)
+	out, err := intent.Note(bg, b.env, "x-1", "hi\n\nNEXT: none")
+	if err != nil || out.Outcome != intent.OutcomeRefused || !strings.Contains(out.Reason, "not held by this run") {
+		t.Fatalf("%+v, %v; want refused, not held", out, err)
+	}
+	ledgerPendingWarned(t, out.Warnings)
+	if e, ok := b.store.Entry("x-1"); !ok || !e.ReleasePending {
+		t.Errorf("journal = %+v, %v; want the release still pending", e, ok)
 	}
 }
 
@@ -284,8 +291,9 @@ func TestLandAfterADoneReleaseWhoseDisplayFailsKeepsItOwed(t *testing.T) {
 	doneReleased(t, bd.beads["x-1"], "A")
 }
 
-// A pending release that is not a done one (reap's) still fails resume.
-func TestResumeStillFailsOnAPendingReleaseThatIsNotDone(t *testing.T) {
+// A pending release that is not a done one (reap's) goes on as a done one
+// does: resume warns ledger_pending, and claims nothing while the ref is held.
+func TestResumeWarnsOnAPendingReleaseThatIsNotDone(t *testing.T) {
 	a, b, bdB := reapWorld(t, "x-1")
 	down := true
 	var refAtPush []string
@@ -293,9 +301,11 @@ func TestResumeStillFailsOnAPendingReleaseThatIsNotDone(t *testing.T) {
 	if out, err := intent.Reap(bg, b.env, intent.ReapOpts{}); err != nil || len(out.Released) != 1 {
 		t.Fatalf("%+v, %v", out, err)
 	}
-	if out, err := intent.ClaimResume(bg, b.env, "x-1"); err == nil || out.Outcome == intent.OutcomeClaimed {
-		t.Fatalf("%+v, %v; want an error", out, err)
+	out, err := intent.ClaimResume(bg, b.env, "x-1")
+	if err != nil || out.Outcome == intent.OutcomeClaimed {
+		t.Fatalf("%+v, %v; want a refusal, no error", out, err)
 	}
+	ledgerPendingWarned(t, out.Warnings)
 	if e, ok := b.store.Entry("x-1"); !ok || !e.ReleasePending {
 		t.Errorf("journal = %+v, %v; want the release still pending", e, ok)
 	}

@@ -3357,6 +3357,30 @@ func (e *Env) syncHeld(ctx context.Context, name string, h cloneHold, refs map[s
 	}
 }
 
+// refreshPendingRef heartbeats the claim ref a release pending its ledger
+// push keeps (as sync heartbeats a live claim's), so a long ledger outage
+// does not leave it stale for another machine's reap to take over and mark
+// abandoned. Only the hold's own release is refreshed: a ref still held at
+// the hold's sha, with a release of this hold recorded (ReleaseOwn). Best
+// effort, as a live claim's heartbeat is: a failure is logged, and the ref
+// left as it was. The caller holds the bead's lock.
+func (e *Env) refreshPendingRef(ctx context.Context, name string, h cloneHold, ref lock.Ref, found bool) {
+	cur, ok := e.Lock.Journal.Entry(h.id)
+	// Only this run's own hold: the refreshed ref names the refreshing run.
+	if e.Store == nil || !found || h.run != e.Run.ID || !ok || !cur.ReleasePending || cur.DeletePending || cur.SHA == "" || ref.SHA != cur.SHA || ref.State != lock.StateHeld || !cur.ReleaseOwn(h.run) {
+		return
+	}
+	res, err := e.Lock.Refresh(ctx, h.id, cur.SHA)
+	switch {
+	case err != nil:
+		e.event(name, h.id, "ref_refresh", "pending", cur.SHA, err)
+	case res.Outcome == lock.Lost:
+		e.event(name, h.id, "ref_refresh", OutcomeLost, "", nil)
+	default:
+		e.event(name, h.id, "ref_refresh", "refreshed", res.SHA, nil)
+	}
+}
+
 // releaseAdvice is the clause naming the bops release that finishes h, a
 // given hold of a done release sync keeps. A release refuses a live hold of
 // another run, so the advice runs as the holding run: under its BOPS_RUN
@@ -3688,6 +3712,7 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 				}
 			} else {
 				out.Warnings = append(out.Warnings, lock.ShowID(h.id)+": released on this machine's ledger only, so its claim ref stays; "+why)
+				e.refreshPendingRef(ctx, name, h, ref, found)
 			}
 			return false
 		}
@@ -3695,6 +3720,9 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 		if err != nil {
 			out.Warnings = append(out.Warnings, lock.ShowID(h.id)+": "+lock.Scrub(err.Error()))
 			out.pushFailed = errors.Is(err, errReleasePush)
+			if out.pushFailed {
+				e.refreshPendingRef(ctx, name, h, ref, found)
+			}
 		}
 		if lost != nil {
 			if lost.gone {
