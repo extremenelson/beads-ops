@@ -200,6 +200,51 @@ func TestReleaseRefusesAnEmptyTextFile(t *testing.T) {
 	}
 }
 
+// release --drop-hold refuses --file and --op-id before the run state or the
+// ledger is touched, and parses its flag in any position (bops-3cue).
+func TestReleaseDropHoldRefusesFileAndOpID(t *testing.T) {
+	for name, args := range map[string][]string{
+		"file":          {"release", "x-1", "--reason", "abandoned", "--drop-hold", "--file", "why.txt", "--json"},
+		"op-id":         {"release", "x-1", "--reason", "abandoned", "--drop-hold", "--op-id", "op-1", "--json"},
+		"flag after id": {"release", "x-1", "--drop-hold", "--reason=abandoned", "--file=why.txt", "--json"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			t.Setenv("PATH", t.TempDir())
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			stdout, _ := os.CreateTemp(t.TempDir(), "out")
+			stderr, _ := os.CreateTemp(t.TempDir(), "err")
+			code := run(args, stdout, stderr)
+			b, _ := os.ReadFile(stdout.Name())
+			if code != exitCantRun || !strings.Contains(string(b), "--drop-hold takes no --file or --op-id") {
+				t.Fatalf("exit %d: %s", code, b)
+			}
+		})
+	}
+}
+
+// release --drop-hold without --reason, or with an id missing, is a usage
+// error, and the usage line names the flag.
+func TestReleaseDropHoldUsage(t *testing.T) {
+	for name, args := range map[string][]string{
+		"no reason": {"release", "x-1", "--drop-hold"},
+		"no id":     {"release", "--reason", "abandoned", "--drop-hold"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			t.Setenv("PATH", t.TempDir())
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			stdout, _ := os.CreateTemp(t.TempDir(), "out")
+			stderr, _ := os.CreateTemp(t.TempDir(), "err")
+			code := run(args, stdout, stderr)
+			b, _ := os.ReadFile(stderr.Name())
+			if code != exitUsage || !strings.Contains(string(b), "[--drop-hold]") {
+				t.Fatalf("exit %d: %s", code, b)
+			}
+		})
+	}
+}
+
 func TestResolveVersion(t *testing.T) {
 	built := func(v string) *debug.BuildInfo {
 		i := &debug.BuildInfo{}

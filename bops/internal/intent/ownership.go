@@ -986,7 +986,10 @@ func claimLocked(ctx context.Context, env *Env, id string, force bool, from *str
 		return nil, err
 	}
 	if why := env.notClaimable(ctx, cur); why != "" {
-		return env.refuseOrLose(ctx, id, why, out), nil
+		// Only a bead the ledger shows claimed and in progress may have its
+		// own ref adopted: a closed or label-blocked one is not work to resume.
+		claimed := cur.Status == "in_progress" && (cur.Assignee != "" || len(cur.LabelsWithPrefix("run:")) > 0)
+		return env.refuseOrLose(ctx, id, why, claimed, out), nil
 	}
 	res, err := env.Lock.Acquire(ctx, id)
 	if err != nil {
@@ -996,7 +999,12 @@ func claimLocked(ctx context.Context, env *Env, id string, force bool, from *str
 	out.Warnings = append(out.Warnings, res.Warnings...)
 	if res.Outcome == lock.Lost {
 		if res.Holder != nil && res.Holder.Run == env.Run.ID {
-			out.Outcome = OutcomeHeld // two commands in one worktree raced
+			// Two commands in one worktree raced, or the run dropped its hold
+			// (release --drop-hold) and left the ref.
+			out.Outcome = OutcomeHeld
+			if err := env.adoptOwnRef(id, res.Holder, &out.Warnings); err != nil {
+				return out.fail(err)
+			}
 			env.event("claim", id, "ref_create", OutcomeHeld, res.Holder.SHA, nil)
 			return out, nil
 		}
@@ -1149,10 +1157,17 @@ func (e *Env) takeLedger(ctx context.Context, cur, after *ledger.Issue, labels l
 // refuseOrLose explains a bead the ledger says is taken. Worktrees of one clone
 // share a ledger, so a racing command can see the winner's assignee before the
 // ref would have told it. If a live claim exists, the ref gives the real answer.
-func (e *Env) refuseOrLose(ctx context.Context, id, why string, out *ClaimOut) *ClaimOut {
+func (e *Env) refuseOrLose(ctx context.Context, id, why string, adopt bool, out *ClaimOut) *ClaimOut {
 	if ref, err := e.Lock.Read(ctx, id); err == nil && ref != nil && ref.State == lock.StateHeld {
 		if ref.Run == e.Run.ID {
 			out.Outcome = OutcomeHeld
+			if adopt {
+				if err := e.adoptOwnRef(id, ref, &out.Warnings); err != nil {
+					_, _ = out.fail(err)
+					e.event("claim", id, "precondition", out.Outcome, ref.SHA, err)
+					return out
+				}
+			}
 		} else {
 			out.Outcome, out.Holder = OutcomeLost, e.holder(ref)
 		}
@@ -1869,6 +1884,42 @@ func (e *Env) dropJournalHold(id string) error {
 	return e.Lock.Journal.Drop(id)
 }
 
+// adoptOwnRef journals the hold of this run's own claim ref (ref), which the
+// journal lost: a hold dropped by release --drop-hold leaves the ref, and a
+// claim that then loses the push to it must take the ref back, or no sync
+// heartbeats it and it goes stale under live work (bops-3cue). It writes the
+// write-ahead and its confirm, as a claim that won would have. A ref that is
+// not in state held, or a run that already journals a hold of id, adopts
+// nothing.
+func (e *Env) adoptOwnRef(id string, ref *lock.Ref, warnings *[]string) error {
+	if ref == nil || ref.State != lock.StateHeld || ref.SHA == "" || e.Lock == nil || e.Lock.Journal == nil {
+		return nil
+	}
+	if _, held := e.Run.Held[id]; held {
+		return nil
+	}
+	if ref.Run != e.Run.ID || ref.Machine != "" && e.Lock.Machine != "" && ref.Machine != e.Lock.Machine {
+		return nil // not this run's own ref on this machine: never adopt it
+	}
+	// Another run of this clone may hold the bead too (a stranded worktree's):
+	// the journal would act on that hold, so act on this run's.
+	defer e.pin(e.Run.ID, id)()
+	// Read again under the pin: a command that raced this one may have
+	// journaled (or be giving back) a hold since e.Run was read, and writing
+	// over it would drop what it owes.
+	if _, held := e.Lock.Journal.Entry(id); held {
+		return nil
+	}
+	if err := e.Lock.Journal.Intend(id, ref.SHA); err != nil {
+		return &lock.Error{Code: lock.CodeJournal, Err: err}
+	}
+	if err := e.Lock.Journal.Confirm(id, ref.SHA); err != nil {
+		return &lock.Error{Code: lock.CodeHoldNotRecorded, SHA: ref.SHA, Err: err}
+	}
+	*warnings = append(*warnings, fmt.Sprintf("%s: its claim ref on the lock remote was already this run's, so the claim adopted it and recorded the hold; the ledger display is as it was", lock.ShowID(id)))
+	return nil
+}
+
 // dropHold forgets h's hold, of its own run only: another run of this clone
 // holding the same bead (a live sibling beside a stranded hold) keeps its.
 func (e *Env) dropHold(h cloneHold) error {
@@ -1968,6 +2019,25 @@ func ReleaseDropHold(ctx context.Context, env *Env, id, reason, text string) (*R
 		out.Outcome, out.Detail = OutcomeRefused, "this run does not hold "+id+"; nothing to drop"
 		return out, nil
 	}
+	if hold.stranded {
+		// Several stranded runs of this clone hold the bead: which owns the
+		// live ref is not known here, and dropping the wrong one leaves the
+		// right one to heartbeat a claim nobody works, so none is dropped.
+		var runs []string
+		for _, h := range env.Store.Holds() {
+			if h.ID == id && h.Stranded {
+				at := "worktree " + orDash(h.Worktree)
+				if h.Name != "" {
+					at += ", BOPS_RUN=" + h.Name
+				}
+				runs = append(runs, fmt.Sprintf("%s (%s)", ShowRun(h.Run), at))
+			}
+		}
+		if len(runs) > 1 {
+			out.Outcome, out.Detail = OutcomeRefused, "more than one stranded run of this clone holds "+id+": "+strings.Join(runs, ", ")+"; --drop-hold will not choose which to drop, so recreate the worktree of the one to drop at its listed path (git worktree add) and run it from there, which drops that run's own hold and no other"
+			return out, nil
+		}
+	}
 	if hold.entry.Given() {
 		// A release that owes its ref delete or done display: dropping the
 		// hold would lose what it owes, and bops sync finishes it.
@@ -1978,7 +2048,7 @@ func ReleaseDropHold(ctx context.Context, env *Env, id, reason, text string) (*R
 		return out.fail(err)
 	}
 	out.Outcome = OutcomeReleased
-	out.Warnings = append(out.Warnings, fmt.Sprintf("%s: this machine's hold of run %s (worktree %s) was dropped without reading the bead (--drop-hold); not done: its claim ref (%s%s), if one was pushed, is not deleted on the lock remote and its ledger display (assignee, run label, any half-written release) is not corrected, so the bead still shows as claimed until `bops claim --force %s` takes it once it is stale (a ref in state landing is refused by claim --force: reap or a lead settles it); claim it again only after that, since a plain claim of the same run finds its own ref, if any, and records no hold", lock.ShowID(id), ShowRun(hold.run), orDash(hold.worktree), lock.ClaimsRoot, lock.ShowID(id), lock.ShowID(id)))
+	out.Warnings = append(out.Warnings, fmt.Sprintf("%s: this machine's hold of run %s (worktree %s) was dropped without reading the bead (--drop-hold); not done: its claim ref (%s%s), if one was pushed, is not deleted on the lock remote and its ledger display (assignee, run label, any half-written release) is not corrected, so the bead still shows as claimed until `bops claim --force %s` takes it once it is stale (a ref in state landing is refused by claim --force: reap or a lead settles it); a plain claim of this run finds its own ref, if one is left, and adopts it", lock.ShowID(id), ShowRun(hold.run), orDash(hold.worktree), lock.ClaimsRoot, lock.ShowID(id), lock.ShowID(id)))
 	env.event("release", id, "drop_hold", OutcomeReleased, hold.entry.SHA, nil)
 	return out, nil
 }
