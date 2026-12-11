@@ -717,11 +717,11 @@ func pipeStdin(c *simpleCmd, b *budget) {
 	// `cat <<EOF | sh`, `echo ... | sh`: what c writes is the next stage's
 	// stdin. The next stage comes later in the list, so it sees it.
 	if n := c.next; n != nil && n.stdin == nil {
-		out, alt, ok := output(c, c.stdin, c.alt, b.runners, &b.differ)
+		out, alt, ok := output(c, c.stdin, c.alt, b.runners, &b.differ, b)
 		if c.altWords != nil { // echo "$(echo 'x\c')": bash's words write bash's output
 			a := *c
 			a.words = c.altWords
-			if aout, aalt, aok := output(&a, c.stdin, c.alt, b.runners, &b.differ); aok {
+			if aout, aalt, aok := output(&a, c.stdin, c.alt, b.runners, &b.differ, b); aok {
 				if aalt != nil { // bash's echo of bash's words
 					aout = aalt
 				}
@@ -818,7 +818,11 @@ func stdoutRedirected(w []string, op []bool) bool {
 // (printfLimit). current reads wrappers as the runners reading does (see
 // wrapperOpts); without it they are read as the guard read them before,
 // and *differ is set at a wrapper the runners reading reads differently.
-func output(c *simpleCmd, stdin, alt []rune, current bool, differ *bool) (out, outAlt []rune, ok bool) {
+// The NUL and zero-precision fixes of echo and printf (see noNUL, and
+// zeroPrecision) are left out in a legacy reading b, and set b.fired where
+// they change the output, so a line the guard refused before is still
+// refused. b is nil outside a reading: the fixes are on.
+func output(c *simpleCmd, stdin, alt []rune, current bool, differ *bool, b *budget) (out, outAlt []rune, ok bool) {
 	w, op := c.words, c.redir
 	i := 0
 	skip := func() { // redirects, assignments and keywords (then echo, ! echo)
@@ -880,7 +884,14 @@ func output(c *simpleCmd, stdin, alt []rune, current bool, differ *bool) (out, o
 		return stdin, alt, stdin != nil && plainTee(args)
 	case "echo":
 		out, alt := echoOutput(args)
-		return out, alt, true
+		if b != nil && b.legacy {
+			return out, alt, true
+		}
+		nout, nalt := noNUL(out), noNUL(alt)
+		if b != nil && (len(nout) != len(out) || len(nalt) != len(alt)) {
+			b.fired = true
+		}
+		return nout, nalt, true
 	case "printf":
 		limit := printfLimit
 		for j := i + 1; j < len(w); j++ { // its arguments: own text 4 times, spliced text once
@@ -896,15 +907,36 @@ func output(c *simpleCmd, stdin, alt []rune, current bool, differ *bool) (out, o
 			}
 			limit += 4*(len(w[j])-sp) + sp
 		}
-		out, ok, formatC := printfOutput(args, limit, false)
-		if ok && formatC { // zsh's printf ends at \c in the format, bash's prints it
-			if bash, ok, _ := printfOutput(args, limit, true); ok {
-				return out, bash, true
+		legacy := b != nil && b.legacy
+		out, bash, ok := printfModel(args, limit, legacy)
+		if b != nil && !legacy {
+			if lout, lbash, lok := printfModel(args, limit, true); ok != lok || !slices.Equal(out, lout) || !slices.Equal(bash, lbash) {
+				b.fired = true
 			}
 		}
-		return out, nil, ok
+		return out, bash, ok
 	}
 	return nil, nil, false
+}
+
+// printfModel is printf's output for args, zsh's as out and bash's as bash
+// when its \c in the format makes them differ (nil otherwise). Without
+// legacy, NUL bytes are dropped and a zero under a zero precision prints no
+// digits, as bash does (see noNUL and zeroPrecision).
+func printfModel(args []string, limit int, legacy bool) (out, bash []rune, ok bool) {
+	out, ok, formatC := printfOutput(args, limit, false, legacy)
+	if ok && formatC { // zsh's printf ends at \c in the format, bash's prints it
+		if bash, bok, _ := printfOutput(args, limit, true, legacy); bok {
+			if !legacy {
+				out, bash = noNUL(out), noNUL(bash)
+			}
+			return out, bash, true
+		}
+	}
+	if !legacy {
+		out = noNUL(out)
+	}
+	return out, nil, ok
 }
 
 // runnerCommand is the index in w of the command that the flock or mise
@@ -1081,7 +1113,7 @@ func echoOutput(args []string) (out, alt []rune) {
 // zsh's printf does, or with bashC is kept, as bash's does; formatC
 // reports one was seen. It is false for printf -v, which prints nothing,
 // and for output past limit bytes.
-func printfOutput(args []string, limit int, bashC bool) (out []rune, ok, formatC bool) {
+func printfOutput(args []string, limit int, bashC, legacy bool) (out []rune, ok, formatC bool) {
 	if len(args) > 0 && args[0] == "--" {
 		args = args[1:]
 	}
@@ -1120,6 +1152,7 @@ func printfOutput(args []string, limit int, bashC bool) (out []rune, ok, formatC
 				j++
 			case ch == '%':
 				k, prec := j+1, -1
+				starVal, starPrec := "", false
 				for k < len(format) && strings.IndexByte("-+ #0123456789*'", format[k]) >= 0 {
 					if format[k] == '*' {
 						next()
@@ -1127,6 +1160,7 @@ func printfOutput(args []string, limit int, bashC bool) (out []rune, ok, formatC
 					}
 					k++
 				}
+				flags := format[j+1 : k]
 				if k < len(format) && format[k] == '.' {
 					prec = 0
 					for k++; k < len(format) && format[k] >= '0' && format[k] <= '9'; k++ {
@@ -1137,7 +1171,7 @@ func printfOutput(args []string, limit int, bashC bool) (out []rune, ok, formatC
 					}
 					if k < len(format) && format[k] == '*' {
 						prec = -1 // its value is an argument
-						next()
+						starPrec, starVal = true, next()
 						used = true
 						k++
 					}
@@ -1159,6 +1193,18 @@ func printfOutput(args []string, limit int, bashC bool) (out []rune, ok, formatC
 				case 'c':
 					if a != "" {
 						b.WriteString(string([]rune(a)[:1]))
+					}
+				case 'd', 'i', 'u', 'o', 'x', 'X':
+					// A zero precision prints no digits for a zero; a sign, a
+					// 0 from # on o, and the width's padding still print. A *
+					// width's value is not read: the output is not known.
+					if !legacy && (prec == 0 || starPrec && zeroNumber(starVal)) && zeroNumber(a) {
+						if strings.Contains(flags, "*") {
+							return nil, false, formatC
+						}
+						b.WriteString(zeroPrecision(flags, format[k]))
+					} else {
+						b.WriteString(a)
 					}
 				case 'q': // quoted, one word for the shell
 					b.WriteString("'" + strings.ReplaceAll(a, "'", `'\''`) + "'")
@@ -1183,6 +1229,82 @@ func printfOutput(args []string, limit int, bashC bool) (out []rune, ok, formatC
 		return nil, false, formatC
 	}
 	return []rune(b.String()), true, formatC
+}
+
+// zeroNumber reports that bash's printf reads a as the number 0 for an
+// integer conversion: it is empty, has no digits (bash prints 0 and an
+// error), or its digits, in decimal, 0x hex or leading-0 octal, are all 0.
+// A '"c or "c constant is the character's value, which is not 0.
+func zeroNumber(a string) bool {
+	if a != "" && (a[0] == '\'' || a[0] == '"') { // only at the start: after a sign it is no number
+		return len(a) == 1
+	}
+	a = strings.TrimLeft(a, " \t\n")
+	if a != "" && (a[0] == '+' || a[0] == '-') {
+		a = a[1:]
+	}
+	set := "0123456789"
+	if len(a) > 1 && a[0] == '0' && (a[1] == 'x' || a[1] == 'X') {
+		a, set = a[2:], "0123456789abcdefABCDEF"
+	} else if len(a) > 1 && a[0] == '0' {
+		set = "01234567"
+	}
+	for i := 0; i < len(a) && strings.IndexByte(set, a[i]) >= 0; i++ {
+		if a[i] != '0' {
+			return false
+		}
+	}
+	return true
+}
+
+// zeroPrecision is what bash's printf prints for the number 0 with the
+// precision 0 (no digits) under flags, the text between the % and the .
+// (flags, then a width), for the integer conversion conv: d and i print a
+// sign for + or space, o prints a 0 for #, and the width pads with spaces.
+func zeroPrecision(flags string, conv byte) string {
+	i, left, sign := 0, false, ""
+	for ; i < len(flags) && strings.IndexByte("-+ #0'", flags[i]) >= 0; i++ {
+		switch flags[i] {
+		case '-':
+			left = true
+		case '+':
+			sign = "+"
+		case ' ':
+			if sign == "" {
+				sign = " "
+			}
+		}
+	}
+	text := ""
+	if conv == 'd' || conv == 'i' {
+		text = sign
+	}
+	if conv == 'o' && strings.Contains(flags[:i], "#") {
+		text = "0"
+	}
+	width, err := strconv.Atoi(flags[i:])
+	if err != nil && flags[i:] != "" || width > 1<<20 {
+		width = 1 << 20 // past any limit: the output is then not read
+	}
+	if pad := width - len(text); pad > 0 {
+		if left {
+			return text + strings.Repeat(" ", pad)
+		}
+		return strings.Repeat(" ", pad) + text
+	}
+	return text
+}
+
+// noNUL is r without NUL bytes, which bash drops from a command
+// substitution and from a script it reads (printf's \x00, \0, \u0000 and
+// %c of an empty argument, echo -e's \0 and \x00 all make one). bash 5.3
+// prints \u0000 as a NUL like the others; a bash that ends the output
+// there reads a prefix of what is read here.
+func noNUL(r []rune) []rune {
+	if !slices.Contains(r, 0) {
+		return r
+	}
+	return slices.DeleteFunc(slices.Clone(r), func(c rune) bool { return c == 0 })
 }
 
 // The escape styles: echo's (octal \0NNN), a printf format's (octal \NNN,
@@ -2918,7 +3040,7 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 					i++
 				} else if sub, end, ok := substitution(r, i, nest, inParam == 0, inParam > 0, b); ok {
 					cmds = append(cmds, sub...)
-					if out, alt := subOutput(sub, b.runners, &b.differ); b.splice(len(out) + len(alt)) {
+					if out, alt := subOutput(sub, b.runners, &b.differ, b); b.splice(len(out) + len(alt)) {
 						if alt != nil {
 							alts = append(alts, altSplice{len(words), cur.Len(), len(string(out)), string(alt)})
 						}
@@ -3383,7 +3505,7 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 // printf prints other text than zsh's, out is zsh's and alt bash's.
 // runners reads its wrappers as the runners reading does, and without it
 // differ is set as output sets it.
-func subOutput(sub []*simpleCmd, runners bool, differ *bool) (out, alt []rune) {
+func subOutput(sub []*simpleCmd, runners bool, differ *bool, b *budget) (out, alt []rune) {
 	var c *simpleCmd
 	for _, s := range sub {
 		if c == nil || s.level < c.level {
@@ -3402,7 +3524,7 @@ func subOutput(sub []*simpleCmd, runners bool, differ *bool) (out, alt []rune) {
 	if text, at, ok := stdinRedirect(c.words, c.redir); ok && (stdin == nil || at >= c.stdinAt) {
 		stdin = text
 	}
-	out, alt, ok := output(c, stdin, nil, runners, differ)
+	out, alt, ok := output(c, stdin, nil, runners, differ, b)
 	if !ok {
 		return nil, nil
 	}

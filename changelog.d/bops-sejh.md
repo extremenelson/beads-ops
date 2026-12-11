@@ -1,0 +1,1 @@
+- Fix: the guard's splice of printf and echo output drops NUL bytes (\0, \x00, \u0000, %c of an empty argument) and prints no digits for a zero under %.0d, as bash 5.3 does, so a claim split by either is read as bash runs it (bops-sejh).
