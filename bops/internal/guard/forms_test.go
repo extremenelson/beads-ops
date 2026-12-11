@@ -392,11 +392,20 @@ func TestCheckReviewPassThree(t *testing.T) {
 		`bash -c "$(echo 'true\c; bd reclaim')"`:                        "bd reclaim",
 		"bash -c \"`echo 'true\\c; bd reclaim'`\"":                      "bd reclaim",
 		"cat <<EOF | tee --output-error=warn log | sh\nbd reclaim\nEOF": "bd reclaim",
+		`bash <<<"$(echo 'true\c; bd reclaim')"`:                        "bd reclaim",
+		`{ bash; } <<<"$(echo 'true\c; bd reclaim')"`:                   "bd reclaim",
+		`cat <<<"$(echo 'true\c; bd reclaim')" | bash`:                  "bd reclaim",
+		`bash -c "$(echo "$(echo 'true\c; bd reclaim')")"`:              "bd reclaim",
 	}, []string{
 		`x=(bd reclaim)`,
 		`command -v echo 'bd reclaim' | sh`,
 		`command -V printf 'bd reclaim' | sh`,
 		"diff <(sh) x <<EOF\nbd reclaim\nEOF",
+		`bash <<<"$(echo 'true\c; echo hi')"`,
+		`{ bash; } <<<"$(echo 'true\c; echo hi')"`,
+		`bash -c "$(echo "$(echo 'true\c; echo hi')")"`,
+		// bash reads the last stdin redirect only.
+		`bash <<<"$(echo 'true\c; bd reclaim')" <<<"true"`,
 	})
 }
 
