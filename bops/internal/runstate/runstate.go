@@ -34,7 +34,11 @@ type Run struct {
 	Actor     string    `json:"actor"`
 	StartedAt time.Time `json:"started_at"`
 	Held      Held      `json:"held,omitempty"` // the journal of this run's holds
-	unknown   string    // members this bops does not know, kept for its writes (unknown.go)
+	// Unwritten maps a bead to the claim id of the last hold this run dropped
+	// with its display owed, whose bops:claimed comment may never have been
+	// written (Run.Drop). A new hold of the bead clears it (Confirm).
+	Unwritten map[string]string `json:"unwritten_claims,omitempty"`
+	unknown   string            // members this bops does not know, kept for its writes (unknown.go)
 }
 
 // Journal phases. A pushing entry has never been confirmed on the remote, so
@@ -295,7 +299,13 @@ func (h *Held) UnmarshalJSON(b []byte) error {
 // done). A bops before it would read
 // such a hold as a live claim, show it again and heartbeat it, and drop the
 // flag on its next write, so it refuses the file instead.
-const stateVersion = 6
+//
+// Version 7 adds unwritten_claims to a run: the claim id of a hold dropped
+// with its claim comment perhaps never written, which a new hold of the bead
+// must clear (bops-k84i). A bops before it keeps the member through a new
+// claim and would leave it stale, so a later replay of the new hold's op is
+// refused wrongly; it refuses the file instead.
+const stateVersion = 7
 
 // Mode says whether a Store may be saved.
 type Mode int
@@ -980,6 +990,16 @@ func (s *Store) Confirm(id, sha string) error {
 		if e.Given() {
 			e.Claim = "" // a new claim, which writes its own bops:claimed comment
 		}
+		// A hold takes its claim id when its claim is confirmed, not when
+		// its comment is first written (ClaimNonce), so a hold whose display
+		// is owed already has the id a later drop records (Run.Drop).
+		if startsClaim && e.Claim == "" && r == s.run {
+			e.Claim = newNonce()
+		}
+		if startsClaim || !held || e.Given() {
+			delete(r.Unwritten, id) // a new hold: the last drop's marker is stale
+			delete(s.run.Unwritten, id)
+		}
 		if e.Given() || e.ReleaseSHA != e.SHA {
 			e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = "", "", ""
 		}
@@ -1627,7 +1647,21 @@ func (r *Run) Hold(id string) {
 }
 
 // Drop forgets id.
-func (r *Run) Drop(id string) { delete(r.Held, id) }
+//
+// A hold dropped while its display is owed (ledger_pending) has perhaps never
+// had its bops:claimed comment written: the run's newest one on the bead is
+// then an earlier hold's, whose ops must not replay. Drop records the hold's
+// claim id in Unwritten, so a lookup finds that comment is not the hold's
+// (findOp); a new hold of the bead clears it (Confirm).
+func (r *Run) Drop(id string) {
+	if e, ok := r.Held[id]; ok && e.Claim != "" && e.LedgerPending {
+		if r.Unwritten == nil {
+			r.Unwritten = map[string]string{}
+		}
+		r.Unwritten[id] = e.Claim
+	}
+	delete(r.Held, id)
+}
 
 // HeldIDs lists the beads this run holds, in order.
 func (r *Run) HeldIDs() []string {

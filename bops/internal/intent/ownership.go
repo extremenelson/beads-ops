@@ -2190,6 +2190,11 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string) 
 		}
 		out.Warnings = append(out.Warnings, w+lock.Scrub(err.Error()))
 		env.event("release", id, "ledger", "pending", sha, err)
+	} else if env.Store != nil {
+		// The release's display is written, the claim's with it: nothing is
+		// owed, so the hold dropped next records no unwritten claim, which
+		// would make a rerun of this release refused, not replayed (bops-k84i).
+		_ = env.Store.SetLedgerPendingOf(hold.run, id, false)
 	}
 	out.Outcome = OutcomeReleased
 	if entry.Legacy() || reason == "done" || env.LockOff {
