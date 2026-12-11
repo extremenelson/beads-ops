@@ -246,7 +246,7 @@ func TestJSONKeysFollowEncodingJSON(t *testing.T) {
 func TestJSONKeysMatchWhatEncodingJSONWrites(t *testing.T) {
 	for _, v := range []any{
 		runFields{ID: "i", Name: "n", Pool: "p", Caps: []string{"c"}, Machine: "m", Actor: "a", StartedAt: time.Unix(1, 0), Held: Held{"x-1": {Phase: PhaseHeld}}, Unwritten: map[string]string{"x-1": "c"}},
-		entryFields{SHA: "s", Intended: "i", Phase: "p", LedgerPending: true, DeletePending: true, DeleteRun: "d", DeleteSHA: "s", ReleasePending: true, Refreshing: true, ReleaseRun: "r", ReleaseOp: "o", ReleaseSHA: "h", PartEvent: "e", PartSHA: "h", Resumed: "u", Claim: "c", ClaimedAt: "t", ClaimedSHA: "s", PendingClaimAt: "p", PendingClaimSHA: "q"},
+		entryFields{SHA: "s", Intended: "i", Phase: "p", LedgerPending: true, DeletePending: true, DeleteRun: "d", DeleteSHA: "s", ReleasePending: true, Refreshing: true, ReleaseRun: "r", ReleaseOp: "o", ReleaseSHA: "h", PartEvent: "e", PartSHA: "h", ReleaseComment: "c", Resumed: "u", Claim: "c", ClaimedAt: "t", ClaimedSHA: "s", PendingClaimAt: "p", PendingClaimSHA: "q"},
 		stateFields{Version: 1, Runs: map[string]*Run{"k": {ID: "i"}}},
 	} {
 		typ := reflect.TypeOf(v)

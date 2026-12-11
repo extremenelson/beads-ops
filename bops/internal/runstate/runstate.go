@@ -135,6 +135,16 @@ type Entry struct {
 	// Additive, as release_run is.
 	PartEvent string `json:"part_event,omitempty"`
 	PartSHA   string `json:"part_sha,omitempty"`
+	// ReleaseComment is the event line of a release other than done's
+	// bops:released comment that is still owed: its update landed, its comment
+	// did not, so the release was finished with the hold release_pending
+	// (SetReleaseCommentOwedOf) and whoever pushes it writes the comment first
+	// (OwedReleaseComment). It is the release's only while release_pending
+	// holds for the hold's own run at the hold's sha (ReleaseOwn), so a record
+	// a bops that does not know it keeps past a new claim, refresh or takeover
+	// (each a write to another sha) is seen as stale and not used. Additive,
+	// as part_event is.
+	ReleaseComment string `json:"release_comment,omitempty"`
 	// Resumed is, on a claim --resume hold whose pull stopped on
 	// ledger_conflict and whose put-back of the replaced ref failed, that
 	// ref's run: the display owed carries resumed=<run>, as the resume's own
@@ -220,6 +230,17 @@ func (e Entry) PartRelease() string {
 		return ""
 	}
 	return e.PartEvent
+}
+
+// OwedReleaseComment returns the event line of the bops:released comment a
+// pending release other than done still owes (ReleaseComment): "" unless the
+// hold is release_pending, not delete_pending, and the release is the hold's
+// own (ReleaseOwn, for run).
+func (e Entry) OwedReleaseComment(run string) string {
+	if e.ReleaseComment == "" || !e.ReleaseOwn(run) || e.DeletePending {
+		return ""
+	}
+	return e.ReleaseComment
 }
 
 // clearPart drops a release's write-ahead record (PartRelease).
@@ -1073,6 +1094,7 @@ func (s *Store) confirm(id, sha string, landing bool) error {
 			e.clearPart()
 		}
 		e.SHA, e.Intended, e.Phase, e.DeletePending, e.ReleasePending, e.Refreshing = sha, "", PhaseHeld, false, false, false
+		e.ReleaseComment = ""
 		e.DeleteRun, e.DeleteSHA = "", ""
 		if r != s.run {
 			// Another run of this clone took the bead over (claim --force,
@@ -1179,6 +1201,7 @@ func (s *Store) ClearReleasePendingOf(holder, id string) error {
 		if e, ok := r.Held[id]; ok {
 			e.ReleasePending = false
 			e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = "", "", ""
+			e.ReleaseComment = ""
 			e.LedgerPending = true
 			e.clearPart()
 			r.Held[id] = e
@@ -1310,11 +1333,36 @@ func (s *Store) SetReleasePending(id string, pending bool) error {
 // SetReleasePendingOf is SetReleasePending on holder's hold of id only
 // (holderOf): "" is any run's, as SetReleasePending.
 func (s *Store) SetReleasePendingOf(holder, id string, pending bool) error {
+	return s.setReleasePending(holder, id, pending, "")
+}
+
+// SetReleaseCommentOwedOf is SetReleasePendingOf(holder, id, true) for a
+// release other than done whose update landed and whose bops:released comment
+// did not: event, the comment's event line, is recorded with it in one write
+// (Entry.OwedReleaseComment), so whoever pushes the release writes the
+// comment first. ClearReleaseCommentOf clears it once written.
+func (s *Store) SetReleaseCommentOwedOf(holder, id, event string) error {
+	return s.setReleasePending(holder, id, true, event)
+}
+
+// ClearReleaseCommentOf clears the owed comment of holder's hold of id.
+func (s *Store) ClearReleaseCommentOf(holder, id string) error {
+	return s.update(func() {
+		r := s.holderOf(holder, id)
+		if e, ok := r.Held[id]; ok {
+			e.ReleaseComment = ""
+			r.Held[id] = e
+		}
+	})
+}
+
+func (s *Store) setReleasePending(holder, id string, pending bool, comment string) error {
 	found := false
 	err := s.update(func() {
 		r := s.holderOf(holder, id)
 		if e, ok := r.Held[id]; ok {
 			found = true
+			e.ReleaseComment = comment
 			if pending && !e.Given() {
 				// Not a done release: a done release's write-ahead goes, and
 				// the release records the hold's own run and sha in its place,
