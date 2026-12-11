@@ -1,0 +1,1 @@
+- Fix: the guard now reads bash's version of a substitution's output through a here-string (`bash <<<"$(echo 'true\c; bd reclaim')"`, `{ bash; } <<<...`, `cat <<<... | bash`) and through a nested substitution (`bash -c "$(echo "$(echo 'true\c; bd reclaim')")"`), and refuses them (bops-v7ll).

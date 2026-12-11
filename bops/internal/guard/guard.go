@@ -704,6 +704,13 @@ func pipeStdin(c *simpleCmd, b *budget) {
 	// the heredoc.
 	if text, at, ok := stdinRedirect(c.words, c.redir); ok && (c.stdin == nil || at >= c.stdinAt) {
 		c.stdin = text
+		c.alt = nil
+		// bash <<<"$(echo 'x\c')": bash's words are bash's here-string.
+		if c.altWords != nil {
+			if atext, _, aok := stdinRedirect(c.altWords, c.redir); aok && !slices.Equal(atext, text) {
+				c.alt = atext
+			}
+		}
 	}
 	// `{ sh; } <<EOF`, `cat <<EOF | (cd x && sh)`: a group's stdin is that of
 	// each command in it that no pipe feeds and that has none of its own; a
@@ -2816,6 +2823,17 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 		eg = 0 // nor does a pattern
 		switch {
 		case cmd != nil && cmd.group:
+			// `{ bash; } <<<"$(echo 'x\c')"`: bash's words of the group's redirects.
+			if alts != nil || cmd.altWords != nil {
+				if cmd.altWords == nil {
+					cmd.altWords = slices.Clone(cmd.words)
+				}
+				if alts != nil {
+					cmd.altWords = append(cmd.altWords, spliceAlts(words, alts)...)
+				} else {
+					cmd.altWords = append(cmd.altWords, words...)
+				}
+			}
 			cmd.words = append(cmd.words, words...)
 			cmd.redir = append(cmd.redir, redir...)
 		case len(words) > 0:
@@ -3525,6 +3543,25 @@ func subOutput(sub []*simpleCmd, runners bool, differ *bool, b *budget) (out, al
 		stdin = text
 	}
 	out, alt, ok := output(c, stdin, nil, runners, differ, b)
+	if c.altWords != nil { // echo "$(echo 'x\c')": bash's words write bash's output
+		a := *c
+		a.words = c.altWords
+		astdin := stdin
+		if text, at, tok := stdinRedirect(c.altWords, c.redir); tok && (c.stdin == nil || at >= c.stdinAt) {
+			astdin = text
+		}
+		if aout, aalt, aok := output(&a, astdin, nil, runners, differ, b); aok {
+			if aalt != nil {
+				aout = aalt
+			}
+			switch {
+			case !ok:
+				out, ok = aout, true
+			case !slices.Equal(out, aout):
+				alt = aout
+			}
+		}
+	}
 	if !ok {
 		return nil, nil
 	}
