@@ -843,7 +843,8 @@ func landingReleaser(id string, h runstate.Entry, ref *lock.Ref) (run, op string
 
 // finishDone finishes a release --reason done whose ledger writes did not all
 // land: it writes the release display if that is still owed, pushes, and
-// drops the hold. The landing ref stays for sweep. The display is the
+// drops the hold. The landing ref stays for sweep, except on a parked bead
+// already given back (givenBackParked, below). The display is the
 // release's that marked the hold (its run; a hold marked without one is its
 // own run's). A repeat by that run writes it with its own op and text;
 // anyone else writes it without text (the first run saved that to a file),
@@ -864,6 +865,12 @@ func landingReleaser(id string, h runstate.Entry, ref *lock.Ref) (run, op string
 // (closedSincePush): one local read, no pull. A failed check keeps the
 // hold, so the next command checks again. A display given back on a parked
 // bead instead (doneOffProgress) warns through warnings, which may be nil.
+//
+// A hold with no ledger_pending whose bead is parked and already given back
+// (givenBackParked: a process was killed between doneOffProgress's give-back
+// and its push) is finished by doneOffProgressAs with no second give-back:
+// the ledger is pushed, the landing ref deleted and the warning said, rather
+// than the ref left. A failed read of the bead keeps the hold.
 func (e *Env) finishDone(ctx context.Context, cmd, id string, h runstate.Entry, cur *ledger.Issue, op, text string, warnings *[]string) (bool, *Holder, error) {
 	closed := false
 	run, dop, dtext := e.owedDoneAs(id, h, "", op, text)
@@ -892,6 +899,28 @@ func (e *Env) finishDone(ctx context.Context, cmd, id string, h runstate.Entry, 
 			if err := e.writeOwedDone(ctx, id, h, op, text); err != nil {
 				return false, nil, err
 			}
+		}
+	}
+	if !h.LedgerPending {
+		// A process killed between doneOffProgress's give-back and its push
+		// leaves the hold with no ledger_pending and no delete intent, the
+		// bead parked and given back (no claim shown, no bops:landing), the
+		// ref landing. Finish it as doneOffProgress would, with no second
+		// give-back, so the ref is deleted and the warning said. A caller's
+		// cur is a closed bead it just read, which this never matches. A
+		// failed read keeps the hold (the next command reads again) rather
+		// than push and drop it, which would leave that ref; a bead gone
+		// from the ledger (bd's no-issue error, or an empty answer) is not
+		// one to read, so no read could ever free the hold.
+		c := cur
+		if c == nil {
+			var err error
+			if c, err = e.show(ctx, id); err != nil && !beadMissing(err) && !strings.Contains(err.Error(), "no issue returned") {
+				return false, nil, fmt.Errorf("the release --reason done of %s is not finished: its bead could not be read: %w: %w", lock.ShowID(id), errDoneUnfinished, err)
+			}
+		}
+		if c != nil && givenBackParked(c) {
+			return e.doneOffProgressAs(ctx, id, h, c, run, dop, dtext, op != "" && run == e.Run.ID, warnings, true)
 		}
 	}
 	if err := e.pushLedger(ctx); err != nil {
@@ -972,12 +1001,29 @@ func (e *Env) doneBesideForeign(ctx context.Context, cmd, id string, h runstate.
 // the ref is that run's, whose own landing decides the bead, nor when the
 // push merged in a close made elsewhere meanwhile. own is whether the
 // command is that release's own repeat, which the warning names as this
-// release.
+// release. doneOffProgressAs is the same with the give-back optional.
 func (e *Env) doneOffProgress(ctx context.Context, id string, h runstate.Entry, cur *ledger.Issue, run, op, text string, own bool, warnings *[]string) (bool, *Holder, error) {
+	return e.doneOffProgressAs(ctx, id, h, cur, run, op, text, own, warnings, false)
+}
+
+// givenBackParked reports whether cur is a bead a person parked (not in
+// progress, not closed) that a give-back already left with no claim shown and
+// no bops:landing.
+func givenBackParked(cur *ledger.Issue) bool {
+	return cur.Status != "in_progress" && cur.Status != "closed" && cur.Assignee == "" &&
+		!cur.HasLabel(labelLanding) && len(cur.LabelsWithPrefix("run:")) == 0
+}
+
+// doneOffProgressAs is doneOffProgress that, with given set, skips the
+// give-back: the bead was given back already, by a process killed before its
+// push, and only the delete and the warning are owed.
+func (e *Env) doneOffProgressAs(ctx context.Context, id string, h runstate.Entry, cur *ledger.Issue, run, op, text string, own bool, warnings *[]string, given bool) (bool, *Holder, error) {
 	warn, armed := func() {}, false
 	if !e.foreignClaim(ctx, cur, id, h, run) {
-		if err := e.giveBackShown(ctx, id, h, "", cur, run, "done", op, text, true); err != nil {
-			return false, nil, err
+		if !given {
+			if err := e.giveBackShown(ctx, id, h, "", cur, run, "done", op, text, true); err != nil {
+				return false, nil, err
+			}
 		}
 		by := settledDoneBy(run)
 		if own {
