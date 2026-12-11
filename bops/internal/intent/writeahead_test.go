@@ -336,6 +336,79 @@ func TestSweepFinishesAnUnmarkedLandingAsItsWriteAheadBeforeDeletingTheRef(t *te
 	}
 }
 
+// A reap whose releaseDisplay fails, after its takeover and before it marks
+// the hold release pending, leaves the live held hold with no done release's
+// write-ahead: the takeover's own confirm dropped it (bops-bs4m).
+func TestAReapWhoseDisplayFailsLeavesNoWriteAheadOnTheHeldHold(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	git(t, a.dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init")
+	wt := filepath.Join(t.TempDir(), "wt")
+	git(t, a.dir, "worktree", "add", "-q", wt, "-b", "wt")
+	mustClaim(t, rigAt(t, wt, "SIB", bd), "x-1")
+	git(t, a.dir, "worktree", "remove", "--force", wt)
+	markLanded(bd.beads["x-1"])
+	main := rigAt(t, a.dir, "A", bd)
+	main.env.Lock.Git = &cutBeforeLanding{Git: main.git}
+	if _, err := intent.ReleaseOp(bg, main.env, "x-1", "done", "shipped", "op-7"); lock.CodeOf(err) != lock.CodeUnreachable {
+		t.Fatalf("release: %v; want its landing push failed", err)
+	}
+	main = rigAt(t, a.dir, "A", bd) // a new process, the network back
+	before, ok := main.store.Entry("x-1")
+	if !ok || before.ReleaseOp != "op-7" {
+		t.Fatalf("hold = %+v, %v; want the done release recorded ahead", before, ok)
+	}
+	bd.beads["x-1"].Metadata = nil
+	later(main, 3*time.Hour)
+	bd.fail = func(args []string) error {
+		if args[0] == "update" {
+			return errors.New("signal: terminated") // the reap's releaseDisplay fails
+		}
+		return nil
+	}
+	_, _ = intent.Reap(bg, main.env, intent.ReapOpts{})
+	e, ok := main.store.Entry("x-1")
+	if !ok || e.SHA == before.SHA || e.ReleaseRun != "" || e.ReleaseOp != "" || e.ReleaseSHA != "" {
+		t.Fatalf("hold = %+v, %v; want it taken over at a new sha with no write-ahead", e, ok)
+	}
+}
+
+// A claim --force from another run of the clone over the stranded hold is a
+// takeover: it leaves the hold held with no write-ahead at once, before any
+// release that follows, so a crash after it leaves none either.
+func TestAForceClaimOverAStrandedDoneReleaseLeavesNoWriteAhead(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	git(t, a.dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init")
+	wt := filepath.Join(t.TempDir(), "wt")
+	git(t, a.dir, "worktree", "add", "-q", wt, "-b", "wt")
+	mustClaim(t, rigAt(t, wt, "SIB", bd), "x-1")
+	git(t, a.dir, "worktree", "remove", "--force", wt)
+	markLanded(bd.beads["x-1"])
+	main := rigAt(t, a.dir, "A", bd)
+	main.env.Lock.Git = &cutBeforeLanding{Git: main.git}
+	if _, err := intent.ReleaseOp(bg, main.env, "x-1", "done", "shipped", "op-7"); lock.CodeOf(err) != lock.CodeUnreachable {
+		t.Fatalf("release: %v; want its landing push failed", err)
+	}
+	if e, ok := main.store.Entry("x-1"); !ok || e.ReleaseOp != "op-7" {
+		t.Fatalf("hold = %+v, %v; want the done release recorded ahead", e, ok)
+	}
+	wt2 := filepath.Join(t.TempDir(), "wt2")
+	git(t, a.dir, "worktree", "add", "-q", wt2, "-b", "wt2")
+	other := rigAt(t, wt2, "B", bd)
+	later(other, 3*time.Hour)
+	out, err := intent.Claim(bg, other.env, "x-1", true)
+	if err != nil || out.Outcome != intent.OutcomeClaimed {
+		t.Fatalf("claim --force: %+v, %v", out, err)
+	}
+	e, ok := other.store.Entry("x-1")
+	if !ok || e.ReleaseRun != "" || e.ReleaseOp != "" || e.ReleaseSHA != "" {
+		t.Fatalf("hold = %+v, %v; want the takeover to leave no write-ahead", e, ok)
+	}
+}
+
 // A reap is not a done release either. A done release of a stranded hold
 // whose landing never landed leaves its write-ahead on that hold, and a reap
 // from the same clone takes the claim over (the takeover replaces the sha

@@ -1,0 +1,1 @@
+- Fix: A same-clone reap or `claim --force` over a stranded hold whose `release --reason done` never landed now leaves the live held claim with no write-ahead of that release, even when the release that follows fails or the process dies first; only a landing write keeps it.

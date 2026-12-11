@@ -134,6 +134,27 @@ type atAbandoner interface {
 	AbandonAt(id, sha string) error
 }
 
+// landingConfirmer is a Journal that confirms the write of a landing ref,
+// which keeps a done release's write-ahead that a confirm of any other write
+// drops (runstate.Store's ConfirmLanding). One that does not is given Confirm.
+type landingConfirmer interface {
+	ConfirmLanding(id, sha string) error
+}
+
+// confirm records that the remote ref now holds sha. A commit that is a held
+// claim (a claim, a refresh, a takeover) or one this clone cannot read is a
+// plain Confirm, which drops a done release's write-ahead; only a landing
+// commit is ConfirmLanding, which keeps it.
+//
+// It reads the commit with a background context: Settle has no ctx to pass,
+// and the read is one local cat-file.
+func (l *Lock) confirm(id, sha string) error {
+	if c, ok := l.Journal.(landingConfirmer); ok && l.localMessage(context.Background(), sha).State == StateLanding {
+		return c.ConfirmLanding(id, sha)
+	}
+	return l.Journal.Confirm(id, sha)
+}
+
 // abandon records that the write of sha to id's ref did not land.
 func (l *Lock) abandon(id, sha string) error {
 	if a, ok := l.Journal.(atAbandoner); ok && sha != "" {
@@ -378,7 +399,7 @@ func (l *Lock) Replace(ctx context.Context, id, expected, state string) (*Result
 // would have an owner nobody knows about, so its ref is taken back. genOK is
 // false when the replaced commit could not be read, so gen is unrecorded.
 func (l *Lock) won(ctx context.Context, id, sha, expected string, gen int, genOK bool) (*Result, error) {
-	if err := l.Journal.Confirm(id, sha); err != nil {
+	if err := l.confirm(id, sha); err != nil {
 		if expected != "" {
 			return nil, &Error{Code: CodeHoldNotRecorded, SHA: sha, Err: err}
 		}
@@ -579,7 +600,7 @@ func (l *Lock) Settle(id, live string) (Reconcile, error) {
 	var out Reconcile
 	switch {
 	case e.Intended != "" && live == e.Intended:
-		out, err = Adopted, l.Journal.Confirm(id, live)
+		out, err = Adopted, l.confirm(id, live)
 	case e.Phase == runstate.PhasePushing:
 		out, err = Discarded, l.abandon(id, e.Intended)
 	case e.Legacy():
