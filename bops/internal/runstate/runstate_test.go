@@ -1573,7 +1573,7 @@ func TestSetReleaseIntentSurvivesConfirm(t *testing.T) {
 	if err := s.SetReleaseIntent("x-1", "run-a", "op-a"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Confirm("x-1", "bbb"); err != nil {
+	if err := s.ConfirmLanding("x-1", "bbb"); err != nil {
 		t.Fatal(err)
 	}
 	if e, _ := open(t, root, Read).Entry("x-1"); e.Given() || e.LedgerPending || e.SHA != "bbb" || e.ReleaseRun != "run-a" || e.ReleaseOp != "op-a" || e.ReleaseSHA != "aaa" {
@@ -1612,6 +1612,26 @@ func TestSetReleaseIntentSurvivesConfirm(t *testing.T) {
 	}
 }
 
+// A confirmed write that is not a landing (a takeover's held claim, a
+// refresh) drops a done release's write-ahead even over the sha it was
+// recorded over (bops-bs4m).
+func TestReleaseIntentGoesWithANonLandingWrite(t *testing.T) {
+	root, _ := repo(t)
+	s := open(t, root, Read)
+	for _, step := range []func() error{
+		func() error { return s.Confirm("x-1", "aaa") },
+		func() error { return s.SetReleaseIntent("x-1", "run-a", "op-a") },
+		func() error { return s.Confirm("x-1", "bbb") }, // a takeover over aaa
+	} {
+		if err := step(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if e, _ := open(t, root, Read).Entry("x-1"); e.SHA != "bbb" || e.ReleaseRun != "" || e.ReleaseOp != "" || e.ReleaseSHA != "" {
+		t.Fatalf("entry = %+v; want the write-ahead dropped by a write that is not a landing", e)
+	}
+}
+
 // A done release's write-ahead is its landing's only: a confirmed write over
 // a later sha than the one it was recorded over drops it, as does one over a
 // record with no sha (a bops before release_sha dropped it).
@@ -1621,8 +1641,8 @@ func TestReleaseIntentGoesWithAWriteNotOverItsSHA(t *testing.T) {
 	for _, step := range []func() error{
 		func() error { return s.Confirm("x-1", "aaa") },
 		func() error { return s.SetReleaseIntent("x-1", "run-a", "op-a") },
-		func() error { return s.Confirm("x-1", "bbb") }, // its landing
-		func() error { return s.Confirm("x-1", "ccc") }, // a later write
+		func() error { return s.ConfirmLanding("x-1", "bbb") }, // its landing
+		func() error { return s.ConfirmLanding("x-1", "ccc") }, // a later write
 	} {
 		if err := step(); err != nil {
 			t.Fatal(err)

@@ -957,8 +957,21 @@ func (s *Store) Intend(id, sha string) error {
 	})
 }
 
-// Confirm records that the remote ref now holds sha.
-func (s *Store) Confirm(id, sha string) error {
+// Confirm records that the remote ref now holds sha, a write that is not a
+// landing: a claim, a refresh, or a takeover (reap, claim --force). It drops
+// a done release's write-ahead (ReleaseRun, ReleaseOp, ReleaseSHA), which
+// only a landing keeps (ConfirmLanding), so a hold a takeover left live never
+// carries the old release's record whether or not the release that follows
+// finishes.
+func (s *Store) Confirm(id, sha string) error { return s.confirm(id, sha, false) }
+
+// ConfirmLanding is Confirm for the write of a landing ref (a release
+// --reason done's), which keeps a done release's write-ahead recorded over
+// the sha it replaces: the record is that release's, and markLanding and
+// landingReleaser read it from the landing.
+func (s *Store) ConfirmLanding(id, sha string) error { return s.confirm(id, sha, true) }
+
+func (s *Store) confirm(id, sha string, landing bool) error {
 	return s.update(func() {
 		r := s.holder(id)
 		e, held := r.Held[id]
@@ -982,11 +995,12 @@ func (s *Store) Confirm(id, sha string) error {
 		// A confirmed write supersedes a delete that never finished: the ref
 		// is this claim now, and sync must not go on to delete it. What a
 		// given hold recorded of its release goes with it; a done release's
-		// write-ahead stays, as the write confirmed may be its landing.
-		// That write-ahead is the release's only while this write replaces
-		// the sha it was recorded over: a write over any later sha is not
-		// its landing, and one with no sha recorded (a bops before
-		// release_sha, which drops it) is not tied to one.
+		// write-ahead stays only for a landing write (ConfirmLanding), which
+		// is its own. Any other write (a takeover, a refresh) drops it, so a
+		// live held claim never carries it. A landing keeps it only while it
+		// replaces the sha the record was made over: a write over any later
+		// sha is not its landing, and one with no sha recorded (a bops
+		// before release_sha, which drops it) is not tied to one.
 		if e.Given() {
 			e.Claim = "" // a new claim, which writes its own bops:claimed comment
 		}
@@ -1000,7 +1014,7 @@ func (s *Store) Confirm(id, sha string) error {
 			delete(r.Unwritten, id) // a new hold: the last drop's marker is stale
 			delete(s.run.Unwritten, id)
 		}
-		if e.Given() || e.ReleaseSHA != e.SHA {
+		if e.Given() || !landing || e.ReleaseSHA != e.SHA {
 			e.ReleaseRun, e.ReleaseOp, e.ReleaseSHA = "", "", ""
 		}
 		// A release's write-ahead is good for its own sha only: the hold's own
@@ -1317,8 +1331,9 @@ func (s *Store) SetReleaseOwedOf(holder, id, run, op string) error {
 // --reason done before its ref goes landing (write-ahead): one killed before
 // it marks the hold owed (SetReleaseOwed) is then finished as that release,
 // not as the hold's own run's. It records the hold's sha with it
-// (ReleaseSHA) and marks nothing pending. A confirmed write over that sha
-// keeps it (the landing's own) and any later one drops it; SetReleaseOwed
+// (ReleaseSHA) and marks nothing pending. A confirmed landing write over
+// that sha keeps it (ConfirmLanding), any other confirmed write drops it
+// (Confirm), and so does a landing over a later sha; SetReleaseOwed
 // replaces it, and a release that is not a done one (SetReleasePending,
 // IntendDelete) drops it.
 func (s *Store) SetReleaseIntent(id, run, op string) error {
