@@ -103,7 +103,8 @@
 // two reads the line, so it cannot hide what the first two refuse. A fifth
 // (inline) reading reads an unquoted $( ), backtick text or $(( )) inside
 // the word it is in, so a leading assignment that holds one stays the
-// prefix of its command (see inspect); it too only adds refusals.
+// prefix of its command (see inspect), and a sixth reads it with the runners
+// too; they too only add refusals.
 //
 // A bug in the guard fails open for the least it can: a panic while reading
 // one simple command counts as no hit for that command only, and the
@@ -143,7 +144,7 @@ type Hit struct {
 // lock.mode is.
 func (h Hit) FailClosed() bool {
 	switch h {
-	case arrayRejected, dollarRejected, hereRejected, funsubRejected, delimRejected, openRejected, contRejected, fdRejected:
+	case arrayRejected, dollarRejected, hereRejected, funsubRejected, delimRejected, openRejected, contRejected, fdRejected, nameRejected:
 		return true
 	}
 	return false
@@ -172,6 +173,8 @@ var (
 	funsubRejected = Hit{"a bash 5.3 ${ command; } or ${| command; } substitution", "bash 5.3 runs the commands in it, and after a syntax error in them the lines after it, which the guard does not read with certainty; bash 5.2, bash 3.2 and zsh reject it", "use $(command) instead", "", ""}
 
 	hereRejected = Hit{"more than 16 here-documents pending at once", "bash stops with an error at a 17th here-document before the first one's body, so the guard cannot say what the line does", "split the command across lines, with each here-document's body right after the line that opens it", "", ""}
+
+	nameRejected = Hit{"a command name that a substitution builds, on a line that names bd or bops", "bash runs whatever the substitution prints, which the guard cannot read, so $(echo bd) reclaim may be a raw claim", "write the command name out, and put the substitution in an argument or an assignment", "", ""}
 
 	fdRejected = Hit{"a shell or . reading its script from a file descriptor other than stdin", "a script on a descriptor opened earlier (exec 3<<E, <&3, /dev/fd/3) is text the guard does not follow, so it cannot say what the shell runs", "pipe or redirect the script to the shell's stdin (a here-document or here-string), or run it from a file", "", ""}
 
@@ -257,8 +260,8 @@ func InspectPersonOnly(m *manifest.Manifest, cmd string) Result {
 	return inspect(cmd, cmds)
 }
 
-// A command line is read up to five times, each reading with its own
-// budget, at most five times hardFactor*total in all, and a hit in any is
+// A command line is read up to six times, each reading with its own
+// budget, at most six times hardFactor*total in all, and a hit in any is
 // refused. The
 // first reading follows bash 5.x inside arrays, $( ), ${ } and backticks:
 // it reads the heredoc bodies pending on a line at a newline inside an
@@ -295,9 +298,16 @@ func InspectPersonOnly(m *manifest.Manifest, cmd string) Result {
 // text or $(( )) outside an array is read inside the word it is in rather
 // than ending the command there, so a leading assignment that holds one
 // (BEADS_DIR=$(pwd)/.beads bd update x --claim) stays the prefix of its
-// command. It runs only when the first four find nothing and the first met
+// command. It runs only when the first four find nothing and a reading met
 // such a substitution (see budget.glued); it only adds refusals, since the
-// four before it read the line as they did before it.
+// four before it read the line as they did before it. The sixth is the fifth
+// with the third's runners (BEADS_DIR=$(pwd)/.beads flock l bd reclaim),
+// and it runs wherever the fifth does, since a runner's script is one only
+// a runner reads. A heredoc a substitution leaves pending is read at the
+// newline where the word it is in goes on (X=$(cat <<E)/y bd reclaim); a
+// case pattern's ) does not close it; a command name a substitution builds
+// is refused where the guard cannot rule bd and bops out of it (see
+// budget.nameErr).
 //
 // The guard has fixes that let it allow a line it refused before, where bash
 // does not run the claim in it (extglob read from the script's state, a
@@ -325,29 +335,31 @@ func inspect(cmd string, cmds map[string]bopsCmd) Result {
 func inspectAs(cmd string, cmds map[string]bopsCmd, legacy bool) (h Hit, ok bool, bugs []Bug, fired bool) {
 	total := max(minWork, workPerByte*len(cmd))
 	extglob, shoptText := extglobFlag.MatchString(cmd), extglobShopt.MatchString(cmd)
-	b := &budget{left: hardFactor * total, total: total, cmds: cmds, extglob: extglob, shoptText: shoptText, legacy: legacy}
+	b := &budget{left: hardFactor * total, total: total, cmds: cmds, extglob: extglob, shoptText: shoptText, legacy: legacy, line: cmd}
 	h, ok = check([]rune(cmd), 0, b)
 	fired = b.fired
 	differ := [2]bool{b.differ} // the first and second readings' differ: may the third and fourth read more?
-	for _, next := range []budget{{earlier: true}, {runners: true}, {earlier: true, runners: true}, {inline: true}} {
+	for _, next := range []budget{{earlier: true}, {runners: true}, {earlier: true, runners: true}, {inline: true}, {inline: true, runners: true}} {
 		if ok {
 			break
 		}
-		if next.inline && !b.glued { // the first reading met no unquoted substitution
+		if next.inline && !b.glued { // no reading met an unquoted substitution
 			continue
 		}
 		was := 0 // the reading next adds runners to
 		if next.earlier {
 			was = 1
 		}
-		if next.runners && !differ[was] { // it would read the line as that reading did
+		if next.runners && !next.inline && !differ[was] { // it would read the line as that reading did
 			continue
 		}
 		w := &next
 		w.left, w.total, w.cmds = hardFactor*total, total, cmds
-		w.extglob, w.shoptText, w.legacy = extglob, shoptText, legacy
+		w.extglob, w.shoptText, w.legacy, w.line = extglob, shoptText, legacy, cmd
 		h, ok = check([]rune(cmd), 0, w)
 		fired = fired || w.fired
+		b.glued = b.glued || w.glued // a script only a runner reads may hold the substitution (flock l sh -c 'x=$(pwd) bd reclaim')
+		b.nameErr = b.nameErr || w.nameErr
 		if !next.runners && !next.inline {
 			differ[was] = w.differ
 		}
@@ -371,6 +383,8 @@ func inspectAs(cmd string, cmds map[string]bopsCmd, legacy bool) (h Hit, ok bool
 		h, ok = openRejected, true
 	} else if !ok && b.contErr {
 		h, ok = contRejected, true
+	} else if !ok && b.nameErr {
+		h, ok = nameRejected, true
 	}
 	return h, ok, b.bugs, fired
 }
@@ -456,7 +470,7 @@ type budget struct {
 	legacy, fired bool
 	// scans counts the scans open: the script's own is 1.
 	scans int
-	// inline marks the fifth reading (see inspect): an unquoted $( ),
+	// inline marks the fifth and sixth readings (see inspect): an unquoted $( ),
 	// backtick text or $(( )) outside an array is read inside its word.
 	inline bool
 	// glued is set when a reading without inline meets an unquoted $( ) or
@@ -493,6 +507,23 @@ type budget struct {
 	// an unquoted $(( )), and cleared by that scan, which starts inside the
 	// arithmetic.
 	arith bool
+	// nameErr is set when the inline reading meets a command name a
+	// substitution builds (x=$(pwd) $(echo bd) reclaim) that it cannot rule
+	// out as bd or bops: its output names one, or is not known and the
+	// line has a bd or bops word. inspect then refuses the line, as for
+	// arrayErr.
+	nameErr bool
+	line    string // the command line being inspected (see nameErr)
+	// lineBops is whether line has a bd or bops word (0 unknown, 1 yes, 2
+	// no), and textAt, textLen and textBops the same for the script text
+	// last asked about (see hasBops).
+	lineBops int8
+	textAt   *rune
+	textLen  int
+	textBops bool
+	// carry is the heredocs a scan left pending as it returned, to read
+	// their bodies where the word the substitution is in goes on.
+	carry []heredoc
 	// pending is set as each scan returns: whether a heredoc it opened was
 	// still waiting for its body. In the inline reading a substitution that
 	// leaves one is read again as the first reading reads it.
@@ -2738,6 +2769,8 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 		subParens int         // len(parens) where the sub-counted [ opened
 		sub       int         // open [ of a command-position name[ ... ] word: bash reads it as one word, so a << in it is no heredoc
 		eg        int         // open ( of an extglob pattern (@( ) with extglob on): bash reads it to its ) as part of one word
+		cstack    []byte      // the inline reading of a $( ): each open case, 'p' while it reads patterns and 'c' its commands
+		cwait     int         // after case: 1 for its word, 2 for the in
 	)
 	b.scans++
 	defer func() { b.scans-- }()
@@ -2750,7 +2783,7 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 	// where that frame, or such backtick text, opens.
 	fb, skip := -1, -1
 	defer func() {
-		b.pending = len(heredocs) > 0
+		b.pending, b.carry = len(heredocs) > 0, heredocs
 		if fb >= 0 { // returned with the frame open
 			b.reread--
 		}
@@ -2812,6 +2845,19 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 				}
 				cmd = closeGroup('{') // the redirects after it are the group's
 			default:
+				if b.inline && stop == ')' { // a case pattern's ) does not close the $( ) (see inPattern)
+					switch {
+					case cwait == 1:
+						cwait = 2
+					case cwait == 2 && w == "in":
+						cwait = 0
+						cstack = append(cstack, 'p')
+					case bare && lead && w == "case":
+						cwait = 1
+					case bare && len(words) == 0 && w == "esac" && len(cstack) > 0:
+						cstack = cstack[:len(cstack)-1]
+					}
+				}
 				if bare && lead && b.scans == 1 { // the script's own compound commands
 					switch w {
 					case "if", "while", "until", "for", "select", "case":
@@ -2903,6 +2949,96 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 		cur.Truncate(cur.Len() - 1) // one byte: raw == '$' means it was the last write
 	}
 	inArray := func() bool { return len(parens) > 0 && (parens[len(parens)-1] == 'r' || parens[len(parens)-1] == 'R') }
+	// inPattern reports that the inline reading of a $( ) is reading a case
+	// pattern, whose ) ends the pattern, not the substitution (the esac
+	// being read is not one).
+	inPattern := func() bool {
+		return len(cstack) > 0 && cstack[len(cstack)-1] == 'p' && len(parens) == 0 &&
+			!(len(words) == 0 && inWord && quotedAt < 0 && cur.String() == "esac")
+	}
+	// nameSub reports that the substitution the inline reading has just read
+	// (a backtick text if tick, else a $( ) whose closing rune is r[end]) builds
+	// the name of the command it is in, and that the guard cannot rule bd
+	// and bops out of it (see budget.nameErr): the whole word is the
+	// substitution and the guard knows its output, which names one; or it
+	// does not know it, or the word has more in it, and the line has a bd or
+	// bops word. So $(which go) test is allowed, and x=$(pwd) $(echo bd)
+	// reclaim is not.
+	nameSub := func(tick bool, end int, sub []*simpleCmd) bool {
+		prefix := cur.String()
+		if !tick {
+			prefix = strings.TrimSuffix(prefix, "$")
+		}
+		if isAssignment(prefix) || strings.Contains(prefix, "[") && isName(prefix[:strings.IndexByte(prefix, '[')]) {
+			return false // the value of an assignment, or an assignment's subscript
+		}
+		if !b.spend(len(words) + 1) { // the loop below reads every word, for each substitution
+			return true
+		}
+		after := false   // the word is a redirect's target
+		wrapped := false // a wrapper or runner came before: its arguments may hold the command (sudo $(echo bd) reclaim)
+		fn := false      // the word before is function or coproc: this one names it
+		for k, w := range words {
+			if fn {
+				fn = false
+				continue
+			}
+			_, wrapper := plainWrappers[path.Base(w)]
+			_, runner := runnerValued[path.Base(w)]
+			runner = runner || w == "eval" || w == "time" || w == "find" // their arguments are a command too (find -exec $(echo bd) reclaim \;)
+			switch {
+			case after:
+				after = false
+			case redir[k]:
+				after = redirectNeedsTarget(w)
+			case w == "time" && !wrapped: // a keyword with options (time -p)
+				wrapped = true
+			case (w == "function" || w == "coproc") && !wrapped:
+				fn = true
+			case isAssignment(w) || keywords[w] || compoundEnds[w]:
+			case wrapped:
+			case wrapper || runner:
+				wrapped = true
+			default:
+				return false // an argument
+			}
+		}
+		if after {
+			return false
+		}
+		next := skipJoin(r, end+1)
+		whole := next >= len(r) || strings.ContainsRune(wordEnds, r[next])
+		// A known output that still has an expansion, a glob or a ~ in it is
+		// text the shell expands again ($(echo $X)), so it is not known.
+		if out, alt := subOutput(sub, b.runners, &b.differ, b); out != nil && !strings.ContainsAny(string(out)+string(alt), "$`*?[~\\{}") {
+			// A known output: the word names bd or bops if the output alone
+			// does, or with the plain text round it ($(echo b)d, b$(echo d)).
+			if prefix == "" && whole {
+				// A shell or a wrapper it names runs the bd on the line
+				// ($(echo sh) -c 'bd reclaim'), so only a plain program is ruled out.
+				return namesBops(out) || namesBops(alt) || (namesRunner(out) || namesRunner(alt)) && b.hasBops(r)
+			}
+			next = min(next, len(r))
+			tail := next
+			for tail < len(r) && !strings.ContainsRune(wordEnds+"$`'\"\\{}[]*?~#", r[tail]) {
+				tail++
+			}
+			if !b.spend(len(prefix) + tail - next) { // the word is read again for each substitution in it
+				return true
+			}
+			if tail < len(r) && strings.ContainsRune("$`'\"\\{", r[tail]) {
+				return true // more is glued on that bash expands or unquotes ($(echo b)$(echo d), $(echo b)'d'): the name is its to build
+			}
+			if tail >= len(r) || strings.ContainsRune(wordEnds, r[tail]) {
+				text := strings.TrimRight(string(out), "\n")
+				altText := strings.TrimRight(string(alt), "\n")
+				if namesBops([]rune(prefix+text+string(r[next:tail]))) || alt != nil && namesBops([]rune(prefix+altText+string(r[next:tail]))) {
+					return true
+				}
+			}
+		}
+		return b.hasBops(r)
+	}
 	// split marks the array being read ('R'): a substitution among its words
 	// ended the command the array's name started, so the words after the
 	// array are a command of their own (see closeSplit).
@@ -3031,7 +3167,7 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			b.glued = true // the inline reading may read this line otherwise (see inspect)
 		}
 		switch {
-		case stop != 0 && c == stop && (stop != ')' || (len(parens) == 0 && (b.earlier || params == 0))): // a ) in a ${ } is part of the word
+		case stop != 0 && c == stop && (stop != ')' || (len(parens) == 0 && (b.earlier || params == 0) && !inPattern())): // a ) in a ${ } is part of the word
 			endCmd()
 			return cmds, i
 		case c == '\\' && i+1 < len(r):
@@ -3210,6 +3346,7 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			// command at it.
 			var sub []*simpleCmd
 			var end int
+			isArith := false
 			switch {
 			case c == '`':
 				end = ticksEnd(r, i)
@@ -3219,11 +3356,45 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 				sub, end = scan(r, i+2, ')', nest+1, b)
 				if end+1 < len(r) && r[end+1] == ')' {
 					end++
+					isArith = true
+				} else {
+					// $((pwd) ): its first ) is not followed by another, so bash
+					// reads no arithmetic: a $( ) holding the group (pwd).
+					sub, end = scan(r, i+1, ')', nest+1, b)
+					if b.pending { // it leaves a heredoc open: read it as the arithmetic it began as, as this reading did before
+						b.arith = true
+						sub, end = scan(r, i+2, ')', nest+1, b)
+					}
 				}
 			default:
 				sub, end = scan(r, i+1, ')', nest+1, b)
 			}
-			if b.pending && b.left >= 0 {
+			if !isArith { // a $(( )) builds no command name
+				pending, carry := b.pending, b.carry // output reads scripts, which reset them
+				if nameSub(c == '`', end, sub) {
+					b.nameErr = true
+				}
+				b.pending, b.carry = pending, carry
+			}
+			if b.pending && b.left >= 0 && end < len(r) && skipJoin(r, end+1) < len(r) && !strings.ContainsRune(wordEnds, r[skipJoin(r, end+1)]) {
+				// A heredoc it opened waits for a body after it, and the
+				// word goes on after the substitution (X=$(cat <<E)/y bd
+				// reclaim): the command the word is in goes on too, so the
+				// heredoc stays pending here, for the newline at which bash
+				// reads its body. A backtick's body is in its own text,
+				// which ends it: it is dropped.
+				if c == '(' {
+					for _, h := range b.carry {
+						if len(heredocs) >= maxHeredocs {
+							b.hereErr = true
+							return cmds, len(r)
+						}
+						h.depth = depth()
+						heredocs = append(heredocs, h)
+						hmax = max(hmax, h.depth)
+					}
+				}
+			} else if b.pending && b.left >= 0 {
 				// A heredoc it opened waits for a body after it: read it
 				// again from here as the first reading reads it, which ends
 				// the command at it and keeps the heredoc pending.
@@ -3238,6 +3409,9 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			if c == '(' {
 				dropDollar() // the $ before it is not part of the word
 				inWord = cur.Len() > 0 || quotedAt >= 0
+			}
+			if cwait == 1 { // case $(echo a) in: the substitution is the case word
+				cwait = 2
 			}
 			cmds = append(cmds, sub...)
 			i = end
@@ -3287,6 +3461,9 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			}
 		case c == ')':
 			endCmd()
+			if stop == ')' && len(parens) == 0 && inPattern() {
+				cstack[len(cstack)-1] = 'c' // the pattern ends: its commands follow
+			}
 			if n := len(parens); n > 0 && parens[n-1] != 't' { // in the earlier reading a case pattern's ) inside backticks pops nothing (an array's ) is read above)
 				kind := parens[n-1]
 				if kind == 'a' {
@@ -3507,6 +3684,9 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 			}
 		case c == ';' || c == '&':
 			endCmd()
+			if c == ';' && len(cstack) > 0 && cstack[len(cstack)-1] == 'c' && len(parens) == 0 && i+1 < len(r) && (r[i+1] == ';' || r[i+1] == '&') {
+				cstack[len(cstack)-1] = 'p' // ;; ;& ;;&: the next clause's patterns
+			}
 		case c == ' ' || c == '\t':
 			endWord()
 		case (c == '<' || c == '>') && arith == 0 && inWord && !opOnly && !b.legacy && quotedAt < 0 && fdName(cur.String()):
@@ -3946,7 +4126,59 @@ func (b *budget) extglobOn() bool {
 var (
 	extglobFlag  = regexp.MustCompile(`\b(?:ba)?sh(?:\s+-\S+)*\s+-O\s*extglob\b`)
 	extglobShopt = regexp.MustCompile(`(?m)(?:^|[;&|({])\s*shopt(?:\s+-[a-zA-Z]+)*\s+-[a-zA-Z]*s[a-zA-Z]*(?:\s+[\w-]+)*\s+extglob\b`)
+	bopsWord     = regexp.MustCompile(`\b(?:bd|bops)\b`)
 )
+
+// nameRunners are the programs, beside the wrappers and runners, that run a
+// command from their arguments or their stdin: shells, eval and find -exec.
+var nameRunners = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "eval": true, "source": true, "find": true, "time": true}
+
+// namesRunner reports that the first word of t, a substitution's output, is
+// a shell, a wrapper or a runner.
+func namesRunner(t []rune) bool {
+	f := strings.Fields(string(t))
+	if len(f) == 0 {
+		return false
+	}
+	p := path.Base(f[0])
+	_, wrapper := plainWrappers[p]
+	_, runner := runnerValued[p]
+	return wrapper || runner || nameRunners[p]
+}
+
+// hasBops reports that the command line, or the script text r the scan is
+// reading, has a bd or bops word. Each is matched once: nameSub asks per
+// substitution, so matching each time would be quadratic and uncharged.
+func (b *budget) hasBops(r []rune) bool {
+	if b.lineBops == 0 {
+		b.lineBops = 2
+		if bopsWord.MatchString(b.line) {
+			b.lineBops = 1
+		}
+	}
+	if b.lineBops == 1 {
+		return true
+	}
+	if len(r) == 0 {
+		return false
+	}
+	if b.textAt != &r[0] || b.textLen != len(r) {
+		b.textAt, b.textLen = &r[0], len(r)
+		b.textBops = bopsWord.MatchString(string(r))
+	}
+	return b.textBops
+}
+
+// namesBops reports that a word of t, a substitution's output, is bd or
+// bops, by name or by path.
+func namesBops(t []rune) bool {
+	for _, f := range strings.Fields(string(t)) {
+		if p := path.Base(f); p == "bd" || p == "bops" {
+			return true
+		}
+	}
+	return false
+}
 
 // dollarOpens reports whether the $ before r[i] opens an expansion with
 // it ($( ${ $[): an odd run of $ does, $$ being a parameter, and \$ is a
@@ -3998,16 +4230,16 @@ func joined(r []rune, k int) bool {
 }
 
 // inline reports that the unquoted r[i] opens an expansion that scan reads
-// inside the word it is in: a backtick, or the ( of a $( or $(( (not $$( ,
-// nor one whose $ a \ newline joins to it); raw is the rune written before
-// it. A <( or >( is not: a < or > glued to a word starts a word of its own
+// inside the word it is in: a backtick, or the ( of a $( or $(( (not $$( ;
+// a \ newline between the $ and the ( is joined away); raw is the rune
+// written before it. A <( or >( is not: a < or > glued to a word starts a word of its own
 // (x>f), so its word is not the assignment's.
 func inline(r []rune, i int, raw rune, b *budget) bool {
 	switch r[i] {
 	case '`':
 		return true
 	case '(':
-		return raw == '$' && i > 0 && r[i-1] == '$' && dollarOpens(r, i, b)
+		return raw == '$' && i > 0 && r[skipBack(r, i-1)] == '$' && dollarOpens(r, i, b) // $\ newline ( is $(
 	}
 	return false
 }
