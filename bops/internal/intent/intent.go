@@ -332,8 +332,9 @@ func (e *Env) finishReleaseOrWarn(ctx context.Context, cmd, id string, warnings 
 }
 
 // supersedeRelease drops a given hold of id that a claim --resume is about to
-// replace (finishReleaseOrWarn let it go on), whichever run of this clone
-// holds it, so the resume records its own claim under this run. The release's
+// replace (finishReleaseOrWarn let it go on): the hold the journal's entry of
+// id is, and no other run's hold of the bead, so the resume records its own
+// claim under this run. The release's
 // display is on this machine's ledger and goes out with its next push, even
 // if the ref write then fails: nothing then records that push as owed, and
 // sync, which always pushes, sends it. The caller holds the bead's lock.
@@ -342,7 +343,7 @@ func (e *Env) supersedeRelease(id string) error {
 	if !ok || !h.Given() {
 		return nil
 	}
-	if err := e.Lock.Journal.Drop(id); err != nil {
+	if err := e.dropJournalHold(id); err != nil {
 		return err
 	}
 	e.event("claim", id, "release", "superseded", h.SHA, nil)
@@ -713,7 +714,7 @@ func (e *Env) markLanding(ctx context.Context, cmd, id string, ref *lock.Ref) (*
 		return nil, false, false, nil
 	}
 	if e.Store == nil {
-		if err := e.Lock.Journal.Drop(id); err != nil {
+		if err := e.dropJournalHold(id); err != nil {
 			return nil, false, false, err
 		}
 		e.event(cmd, id, "ref_check", "landing", live, nil)
@@ -824,7 +825,7 @@ func (e *Env) finishDone(ctx context.Context, cmd, id string, h runstate.Entry, 
 			return false, nil, err
 		}
 	}
-	if err := e.Lock.Journal.Drop(id); err != nil {
+	if err := e.dropJournalHold(id); err != nil {
 		return false, nil, err
 	}
 	e.event("release", id, "done", "finished", h.SHA, nil)
@@ -2316,7 +2317,7 @@ func Land(ctx context.Context, env *Env, id string, o LandOpts) (*LandOut, error
 	}
 	if env.LockOff {
 		if holder := env.ledgerHolder(cur); holder != nil {
-			if err := env.Lock.Journal.Drop(id); err != nil {
+			if err := env.dropJournalHold(id); err != nil {
 				return nil, err
 			}
 			env.event("land", id, "ledger_check", OutcomeLost, "", nil)
