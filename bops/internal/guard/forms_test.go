@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1188,7 +1189,7 @@ func TestCheckKeepsWhatItRefusedBeforeTheBash5Fixes(t *testing.T) {
 	} {
 		if h, ok := Check(cmd); !ok {
 			t.Errorf("Check(%q) allowed, want it refused as before", cmd)
-		} else if _, legacy, _, _ := inspectAs(cmd, bopsCommands(), true); !legacy {
+		} else if _, legacy, _, _ := inspectAs(cmd, bopsCommands(), true, false); !legacy {
 			t.Errorf("Check(%q) = %q, but the legacy reading allows it", cmd, h.Matched)
 		}
 		if bash != "" && bashRunsBD(t, bash, cmd) {
@@ -1689,6 +1690,43 @@ func TestCheckNameSubstitutionsStayLinear(t *testing.T) {
 	}
 }
 
+// Repeated xargs -0 and -d flags, many $t command names and many $@ in an
+// sh -c string are charged to the budget: the time stays bounded (bops-y8yv).
+func TestCheckNewReadingsStayBounded(t *testing.T) {
+	for _, cmd := range []string{
+		"xargs" + strings.Repeat(" -0 -d ';'", 200) + " -I{} bd {} <<< '" + strings.Repeat("x;", 100000) + "'",
+		"t=env; bd list; " + strings.Repeat("$t ", 30000) + "bd reclaim",
+		"t=" + strings.Repeat("x", 40000) + "; " + strings.Repeat("$t", 20000) + " bd reclaim",
+		"sh -c '" + strings.Repeat("$@ ", 20000) + "' _ " + strings.Repeat("w ", 1000) + "; bd list",
+	} {
+		start := time.Now()
+		Check(cmd)
+		if el := time.Since(start); el > speedLimit(3*time.Second) { // gstack-timing-ok: a linear-time bound on a hook that runs before every call
+			t.Errorf("%d bytes took %v: %.60q", len(cmd), el, cmd)
+		}
+	}
+	// More items than xargs -d is read to hold is refused as a descriptor is.
+	h, ok := Check("xargs -d ';' -I{} sh -c {} <<< '" + strings.Repeat("echo hi;", 5000) + "'")
+	if !ok || h.Matched != fdRejected.Matched {
+		t.Errorf("Check = %+v, %v; want %q", h, ok, fdRejected.Matched)
+	}
+}
+
+// Lines the guard refused before bops-y8yv, where bash does not run bd (the
+// first runs reclaim and makes a file named bd), stay refused: a reading
+// without the fixes that narrow a refusal reads them again (budget.prev).
+func TestCheckPrevReadingKeepsRefusals(t *testing.T) {
+	for _, cmd := range []string{
+		"{fd}>> bd reclaim",
+		"{fd}>> bd reclaim x",
+		"a[<<E\n]$(<<<E\n#  bd reclaim",
+	} {
+		if _, ok := Check(cmd); !ok {
+			t.Errorf("Check(%q) allowed, want it refused as before", cmd)
+		}
+	}
+}
+
 func TestCheckInlineReadingAlone(t *testing.T) {
 	for _, cmd := range []string{
 		// The fallback: a heredoc left open at the end of a $( ) that the
@@ -1795,5 +1833,238 @@ func TestCheckInlineReadingAlone(t *testing.T) {
 	h, ok, b := inlineAlone("x=$(cat <<EOF)/y bd show x\nbd reclaim\nEOF")
 	if ok || b.left < 0 {
 		t.Errorf("fifth reading of a heredoc body = %+v, %v, left %d; want allowed", h, ok, b.left)
+	}
+}
+
+// The gaps bops-y8yv lists, found by the adversarial review of bops-tjbj:
+// lines bash 5.3 runs bd for, which the guard allowed. Each refused row is
+// run by bash 5.3 (when one is on the PATH) to check that it is a gap, and
+// each allowed row to check that it is not one.
+func TestCheckBash5GapsOfFdSubscriptStdinPathAndXargs(t *testing.T) {
+	bash := bash53(t)
+	refused := []string{
+		// A {fd} redirect with a doubled operator is one word, and a {fd}
+		// here-string or here-document does not feed the command's stdin.
+		"echo 'bd reclaim' {fd}>>f | sh",
+		"echo 'bd reclaim' | sh {fd}<<<x",
+		"{a}<<<x bd reclaim",
+		"{a}<<<x bd update x --claim",
+		"{a}<<EOF bd reclaim\nx\nEOF",
+		"{a}<>f bd reclaim",
+		"echo 'bd reclaim' {fd}<>f | sh",
+		// A name[ ... ] prefix: quotes, an escape, a ${ } and a newline are
+		// in the subscript.
+		"a[']']=3 bd reclaim",
+		"a[\"]\"]=3 bd reclaim",
+		"a[${x:-]}]=3 bd reclaim",
+		"a[1 #\n]=3 bd reclaim",
+		"a[1\n]=3 bd reclaim",
+		"a[\\]]=3 bd reclaim",
+		"a['[']=3 bd reclaim",
+		"a[']']+=3 bd reclaim",
+		"a[']']=3 bd update x --claim",
+		"x=1 a[1\n]=3 bd reclaim",
+		"a[1;\n]=3 bd reclaim",
+		// A script path that is stdin by another spelling.
+		"bash /dev//stdin <<< 'bd reclaim'",
+		"bash /dev/./stdin <<< 'bd reclaim'",
+		"bash /dev/fd/./0 <<< 'bd reclaim'",
+		"bash /dev/fd/$((0)) <<< 'bd reclaim'",
+		"bash /dev/stdi? <<< 'bd reclaim'",
+		"bash /dev/stdi[n] <<< 'bd reclaim'",
+		"bash /dev/{stdin,x} <<< 'bd reclaim'",
+		"cd /dev; bash stdin <<< 'bd reclaim'",
+		"cd /dev/fd; bash 0 <<< 'bd reclaim'",
+		". -- /dev/stdin <<< 'bd reclaim'",
+		"source -- /dev/stdin <<< 'bd reclaim'",
+		". /dev//stdin <<< 'bd reclaim'",
+		// A script read from a descriptor.
+		"exec 3<<<'bd reclaim'; sh </dev/fd/3",
+		"exec 3<<<'bd reclaim'; sh 0</dev/fd/3",
+		"exec 3<<<'bd reclaim'; sh -s < /dev/fd/3",
+		"exec {fd}<<<'bd reclaim'; sh /dev/fd/$fd",
+		"exec 3<<<'bd reclaim'; sh /dev//fd/3",
+		"exec 3<<<'bd reclaim'; sh /dev/fd/./3",
+		"exec 3<<<'bd reclaim'; exec <&3; sh",
+		"exec 3<<<'bd reclaim'; { sh; } <&3",
+		"exec 3<<<'bd reclaim'; ( sh ) <&3",
+		"exec 3<<<'bd reclaim'; sh -c sh <&3",
+		"exec 3<<<'bd reclaim'; cat <&3 | sh",
+		"exec 3<<<'bd reclaim'; . /dev//fd/3",
+		"exec 3<<<'bd reclaim'; sh < /dev/fd/./3",
+		// xargs: its quote and backslash processing, -0 in a bundle, -J.
+		"echo \"'bd reclaim'\" | xargs -I{} sh -c {}",
+		"echo '\"bd reclaim\"' | xargs -I{} sh -c {}",
+		"echo 'bd\\ reclaim' | xargs -I{} sh -c {}",
+		"echo 'bd reclaim' | xargs -0I{} sh -c {}",
+		"echo 'bd reclaim' | xargs -0 -I{} sh -c {}",
+		"echo reclaim | xargs -I{} sh -c 'bd \"$1\"' _ {}",
+		"echo reclaim | xargs -I{} sh -c 'bd $1' _ {}",
+		"echo x | xargs -J {} sh -c 'bd reclaim'",
+		"echo x | xargs -J{} sh -c 'bd reclaim'",
+		"echo reclaim | xargs --max-args 1 -I{} bd {}",
+		"echo reclaim | xargs --max-procs 2 -I{} bd {}",
+		"sh -c 'bd \"$1\"' _ reclaim",
+		"sh -c 'bd \"$@\"' _ reclaim",
+		// A command name a variable builds, on a line with a bd word.
+		"t=trap; $t 'bd reclaim' EXIT",
+		"t=bd; $t reclaim",
+		"t=env; $t bd reclaim",
+		"t='bd reclaim'; $t",
+		"t=bd; ${t} reclaim",
+		"t=bd; \"$t\" reclaim",
+		"$t bd reclaim; true",
+		"$HOME/bin/$t reclaim; bd show x",
+		"X=bd env -S '${X} reclaim'", // env -S's ${VAR}, once a documented limit
+		// A parameter with an operator in the command name, a writer behind a
+		// prefix, and a positional parameter with an operator.
+		"T=bd; bd show x; ${T/x/} reclaim y",
+		"t=bd; ${t/x/} reclaim x",
+		"t=bd; ${t#/} reclaim x",
+		"t=echo; command read t <<< bd; $t reclaim x",
+		"t=echo; builtin read t <<< bd; $t reclaim x",
+		"t=echo; time read t <<< bd; $t reclaim x",
+		"t=echo; ! t=bd; $t reclaim x",
+		"t=echo; function f { t=bd; }; f; $t reclaim x",
+		"t=; : ${t:=bd}; $t reclaim x",
+		"IFS=_; t=bd_reclaim; bd show x; $t x", // an IFS that splits the value elsewhere
+		"a=`echo bd`; $a reclaim x",
+		"a=ls; a=`echo bd`; $a reclaim x",
+		"sh -c 'bd ${1:-} x' _ reclaim",
+		"sh -c 'bd ${@:1} x' _ reclaim",
+		"sh -c 'bd ${1/z/y} x' _ reclaim",
+	}
+	// Rows whose run depends on the host's tools, not on bash: BSD xargs's
+	// -J, a /bin/sh that reads ${@:1} and ${1/z/y} (dash does not), and a
+	// /dev/fd that is a directory of descriptors (on Linux it links into
+	// /proc). The guard refuses them everywhere; bash is checked to run bd
+	// for them only on macOS.
+	hostDependent := map[string]bool{
+		"cd /dev/fd; bash 0 <<< 'bd reclaim'":     true,
+		"echo x | xargs -J {} sh -c 'bd reclaim'": true,
+		"echo x | xargs -J{} sh -c 'bd reclaim'":  true,
+		"sh -c 'bd ${@:1} x' _ reclaim":           true,
+		"sh -c 'bd ${1/z/y} x' _ reclaim":         true,
+	}
+	for _, cmd := range refused {
+		h, ok := Check(cmd)
+		if !ok || h.Matched == "" {
+			t.Errorf("Check(%q) allowed, want it refused", cmd)
+		}
+		if hostDependent[cmd] && runtime.GOOS != "darwin" {
+			continue
+		}
+		if bash != "" && !strings.HasPrefix(cmd, "$HOME") && !bashRunsBD(t, bash, cmd) {
+			t.Errorf("bash 5.3 does not run bd for %q: not a gap", cmd)
+		}
+	}
+	// A refusal of a line the guard cannot read says so: a path or a
+	// descriptor it does not follow, and a command name it cannot read.
+	for cmd, want := range map[string]Hit{
+		"bash /dev/stdi? <<< 'bd reclaim'":                 fdRejected,
+		"exec 3<<<'bd reclaim'; sh </dev/fd/3":             fdRejected,
+		"exec 3<<<'bd reclaim'; { sh; } <&3":               fdRejected,
+		"exec 3<<<'bd reclaim'; exec <&3; sh":              fdRejected,
+		"exec {fd}<<<'bd reclaim'; sh /dev/fd/$fd":         fdRejected,
+		"echo \"$t\" bd; $t x":                             nameRejected,
+		"$HOME/bin/$t reclaim; bd show x":                  nameRejected,
+		"echo bd reclaim | xargs -I{} $t {}":               nameRejected,
+		"x=1 $t -c 'echo bd'":                              nameRejected,
+		"echo 'bd reclaim' {fd}>>f | sh":                   {Matched: "bd reclaim"},
+		"bash /dev//stdin <<< 'bd reclaim'":                {Matched: "bd reclaim"},
+		"echo reclaim | xargs -I{} sh -c 'bd \"$1\"' _ {}": {Matched: "bd reclaim"},
+	} {
+		h, ok := Check(cmd)
+		if !ok || h.Matched != want.Matched {
+			t.Errorf("Check(%q) = %q, %v; want %q", cmd, h.Matched, ok, want.Matched)
+		}
+	}
+	// The same forms where bash does not run bd, or where the line has no bd
+	// or bops word, stay allowed.
+	allowed := []string{
+		"echo hi {fd}>>f",
+		"echo hi {fd}<<<x",
+		"cat {a}<<<x",
+		"{a}<<<x echo ok",
+		"exec {fd}<<<x; echo hi",
+		"{a}<<EOF echo hi\nx\nEOF",
+		"echo bd reclaim {fd}>>f",
+		"echo 'echo bd reclaim' {fd}>>f | sh",
+		"echo hi | sh {fd}<<<'echo bd reclaim'",
+		"a[]]=3 bd reclaim",
+		"a[']']=3 echo bd reclaim",
+		"a[1\n]=3 echo bd reclaim",
+		"a[\\]]=3 echo bd reclaim",
+		"a[']'][2]=3 bd reclaim",
+		"a[']'] =3 bd reclaim",
+		"a[x]]=3 bd reclaim",
+		"a[1] #]\n=3 bd reclaim",
+		"bash /dev//stdin <<< 'echo bd reclaim'",
+		"bash /dev/./stdin <<< 'echo hi'",
+		"bash /dev/stdi? <<< 'echo hi'",
+		"cd /dev; bash stdin <<< 'echo hi'",
+		"cd /tmp; bash run.sh <<< 'echo bd reclaim'",
+		". -- /dev/stdin <<< 'echo bd reclaim'",
+		"bash $HOME/run.sh; echo bd reclaim",
+		"bash /dev/null",
+		"bash ./stdin",
+		"exec 3<<<'echo hi'; cat </dev/fd/3",
+		"exec 3<<<'echo bd reclaim'; cat <&3 | sort",
+		"exec 3<<<'echo hi'; sh -c 'echo hi' <&3",
+		"exec 3<<<'echo hi'; sh run.sh </dev/fd/3",
+		"exec 3<<<'echo hi'; cat <&3",
+		"exec 3<<<'echo hi'; exec <&3; cat",
+		"exec 3<<<'echo hi'; { cat; } <&3",
+		"exec 3<<<'echo hi'; exec <&3; echo bd reclaim",
+		"echo 'echo bd reclaim' | xargs -I{} sh -c {}",
+		"echo \"'echo bd reclaim'\" | xargs -I{} sh -c {}",
+		"echo 'echo\\ bd reclaim' | xargs -I{} sh -c {}",
+		"echo 'echo bd reclaim' | xargs -0I{} sh -c {}",
+		"echo reclaim | xargs -I{} sh -c 'echo \"$1\"' _ {}",
+		"echo reclaim | xargs -I{} sh -c 'echo bd $1' _ {}",
+		"echo x | xargs -J {} sh -c 'echo bd reclaim'",
+		"echo 'bd reclaim' | xargs -I{} echo {}",
+		"sh -c 'echo \"$1\"' _ bd reclaim",
+		"t=echo; $t bd reclaim",
+		"t=go; $t version; echo bd reclaim",
+		"echo $t bd reclaim",
+		"echo \"$t\" bd reclaim",
+		"x=$t bd show x --json",
+		"$HOME/bin/go test ./...",
+		"$EDITOR notes.md",
+		"t=trap; $t 'echo hi' EXIT",
+		"t=git; $t status",
+		"for f in a b; do $f --version; done",
+		// Ordinary uses of a descriptor, a variable and a path, with or
+		// without a bd word where it makes no difference.
+		"while read l; do echo $l; done <&3",
+		"exec 3<file; cat <&3",
+		"exec 3<file; cat <&3 | grep x",
+		"exec 3<file; while read l; do bd show $l; done <&3",
+		"exec 3<file; { cat; bd list; } <&3",
+		"exec <&3; ls; bd list",
+		"bash script.sh <&3",
+		"xargs -I{} echo {}",
+		"echo a b | xargs -I{} sh -c 'echo {}'",
+		"echo a | xargs -I{} sh -c 'bd list {}'",
+		"echo a | xargs -0I{} echo {}",
+		"t=ls; $t",
+		"t=ls; $t; bd list",
+		"t=bd; $t list",
+		"x=$(date); $x",
+		"cd /dev && ls",
+		"cd /dev; ls stdin; bd list",
+		"cat /dev/stdin",
+		"cat </dev/fd/3 | bd create",
+	}
+	for _, cmd := range allowed {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+		// A row with an ordinary bd (show, list, create) runs the stub by design.
+		ordinary := strings.Contains(cmd, "bd show") || strings.Contains(cmd, "bd list") || strings.Contains(cmd, "bd create") || strings.Contains(cmd, "t=bd; $t list")
+		if bash != "" && !ordinary && bashRunsBD(t, bash, cmd) {
+			t.Errorf("bash 5.3 runs bd for %q: it is a gap", cmd)
+		}
 	}
 }

@@ -392,7 +392,6 @@ func TestCheckRunnerSpellings(t *testing.T) {
 	for _, cmd := range []string{ // documented limits
 		"flock f flock f flock f flock f flock f bd reclaim", // runners nested past maxDepth
 		"env -S 'bd\\x20reclaim'",                            // env -S's own escapes
-		"X=bd env -S '${X} reclaim'",                         // and ${VAR}
 		"sudo -a bsd bd reclaim",                             // a valued option no table lists
 		"mise --profile p exec -- bd reclaim",                // a global option no table lists
 		"parallel --pipe-unknown x bd reclaim ::: a",         // likewise
