@@ -617,7 +617,29 @@ func (b *budget) leave() {
 // read: the line is refused if it holds one (see budget.funsubErr). A
 // reading that is not the first does not look.
 func funsub(r []rune, i int, b *budget) bool {
-	return !b.earlier && !b.legacy && i+1 < len(r) && strings.ContainsRune(" \t\n|", r[i+1])
+	if b.earlier || b.legacy {
+		return false
+	}
+	j := skipJoin(r, i+1) // bash drops a \ newline before it reads the blank
+	return j < len(r) && strings.ContainsRune(" \t\n|", r[j])
+}
+
+// skipJoin returns the index of the first rune at or after j that is not
+// the start of a \ newline pair, which bash removes before it reads on.
+func skipJoin(r []rune, j int) int {
+	for j+1 < len(r) && r[j] == '\\' && r[j+1] == '\n' {
+		j += 2
+	}
+	return j
+}
+
+// skipBack returns the index of the last rune at or before k that does not
+// end a \ newline pair.
+func skipBack(r []rune, k int) int {
+	for k >= 2 && r[k] == '\n' && r[k-1] == '\\' {
+		k -= 2
+	}
+	return k
 }
 
 // wordEnds are the runes that end a word where they are unquoted.
@@ -3053,6 +3075,8 @@ func scan(r []rune, start int, stop rune, nest int, b *budget) ([]*simpleCmd, in
 					if funsub(r, i+1, b) && dollarOpens(r, i+1, b) {
 						b.funsubErr = true
 					}
+				} else if j := skipJoin(r, i+1); r[i] == '$' && j > i+1 && j < len(r) && r[j] == '{' && funsub(r, j, b) && dollarOpens(r, j, b) {
+					b.funsubErr = true // $\ newline { bd reclaim; }: bash joins the lines first
 				}
 				if r[i] == '\\' && i+1 < len(r) && strings.ContainsRune("\"\\$`", r[i+1]) {
 					i++
@@ -3787,7 +3811,7 @@ func substitutions(r []rune, nest int, b *budget) []*simpleCmd {
 	for i := 0; i < len(r) && b.spend(1); i++ {
 		if r[i] == '\\' {
 			i++
-		} else if r[i] == '{' && i > 0 && r[i-1] == '$' && funsub(r, i, b) && dollarOpens(r, i, b) {
+		} else if r[i] == '{' && i > 0 && r[skipBack(r, i-1)] == '$' && funsub(r, i, b) && dollarOpens(r, i, b) {
 			b.funsubErr = true
 		} else if sub, end, ok := substitution(r, i, nest, false, false, b); ok {
 			cmds = append(cmds, sub...)

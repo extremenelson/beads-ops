@@ -1325,3 +1325,72 @@ func TestCheckBash5GapsOfAssignmentRedirectCommentAndEval(t *testing.T) {
 		}
 	}
 }
+
+// bash 5.3's ${ cmd; } and ${| cmd; } run their body in the current shell. The
+// guard cannot read one with certainty (bash runs the lines after a syntax
+// error in it), so it refuses a line holding one, either as the command the
+// body runs or as the ${ } refusal. A ${ bash reads as a parameter, or text
+// bash does not expand, stays allowed. Each refused row is run by bash 5.3
+// (when one is on the PATH) to check that bash runs bd for it, and each
+// allowed row to check that it does not.
+func TestCheckRefusesBash53CurrentShellSubstitutions(t *testing.T) {
+	bash := bash53(t)
+	refused := []string{
+		"echo ${ bd reclaim; }",
+		"echo ${| bd reclaim; }",
+		"echo ${\tbd reclaim; }",
+		"echo ${\nbd reclaim; }",
+		// bash drops a \ newline before it reads the { or the blank after it.
+		"echo ${\\\n bd reclaim; }",
+		"echo ${\\\n\\\n| bd reclaim; }",
+		"echo $\\\n{ bd reclaim; }",
+		"echo \"$\\\n{ bd reclaim; }\"",
+		"cat <<EOF\n$\\\n{ bd reclaim; }\nEOF\n",
+		"cat <<EOF\n${\\\n bd reclaim; }\nEOF\n",
+		"echo ${ echo hi; bd reclaim; }",
+		"echo ${ echo hi\nbd reclaim\n}",
+		"a=${| bd reclaim; }; echo $a",
+		"echo \"${ bd reclaim; }\"",
+		"echo \"${| bd reclaim; }\"",
+		"cat <<EOF\n${ bd reclaim; }\nEOF\n",
+		"echo ${x:-${ bd reclaim; }}",
+		"echo $(echo ${ bd reclaim; })",
+		"echo `echo ${ bd reclaim; }`",
+		"echo ${ echo ${ bd reclaim; }; }",
+		"echo ${ echo $(bd reclaim); }",
+		"x=${ echo hi; }\nbd reclaim",
+		"eval ${ echo bd reclaim; }",
+		"eval \"${ echo bd reclaim; }\"",
+		"bash -c \"${ echo bd reclaim; }\"",
+		"bash -c ${ printf 'bd reclaim'; }",
+		"${ echo bd; } reclaim",
+		"${| REPLY=bd; } reclaim",
+		"(${ bd reclaim; })",
+		"{ ${ bd reclaim; }; }",
+	}
+	for _, cmd := range refused {
+		if h, ok := Check(cmd); !ok {
+			t.Errorf("Check(%q) allowed, want refused", cmd)
+		} else if h.Matched != funsubRejected.Matched && h.Matched != "bd reclaim" {
+			t.Errorf("Check(%q) = %q, want the ${ } refusal or bd reclaim", cmd, h.Matched)
+		}
+		if bash != "" && !bashRunsBD(t, bash, cmd) {
+			t.Errorf("bash 5.3 does not run bd for %q: not a gap", cmd)
+		}
+	}
+	allowed := []string{
+		"echo ${x:-a}",
+		"echo '${ bd reclaim; }'",
+		"echo \\${ bd reclaim; }",
+		"echo ${x:-$(date)}",
+		"# ${ bd reclaim; }\necho ok",
+	}
+	for _, cmd := range allowed {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+		if bash != "" && bashRunsBD(t, bash, cmd) {
+			t.Errorf("bash 5.3 runs bd for %q: it is a gap", cmd)
+		}
+	}
+}

@@ -1,0 +1,1 @@
+- Fix: The guard now refuses a bash 5.3 `${ cmd; }` or `${| cmd; }` substitution whose `$`, `{` or following blank is split by a backslash-newline, in double quotes and in an unquoted here-document body as well as in a word, and its forms tests run bash 5.3 over each such line, such as `echo ${ bd reclaim; }`.
