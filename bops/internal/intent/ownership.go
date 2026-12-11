@@ -2038,7 +2038,15 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string) 
 	if reason == "done" {
 		sop, stext = op, text
 	}
+	// The release settles the hold it found (a stranded given one before a
+	// live sibling's, cloneHoldFor), not whichever run's hold of the bead the
+	// journal would meet first.
+	unpin := func() {}
+	if h, ok := env.cloneHoldFor(id); ok {
+		unpin = env.pin(h.run, id)
+	}
 	finished, lost, err := env.settleReleaseAs(ctx, "release", id, sop, stext, &out.Warnings)
+	unpin()
 	if err != nil {
 		if env.replayPendingRelease(ctx, out, text, err) {
 			return out, nil
@@ -2867,6 +2875,9 @@ type LostClaim struct {
 
 // lost reports id in lost_claims, and in lost_claims_detail with holder.
 func (o *SyncOut) lost(id string, holder *Holder) {
+	if slices.Contains(o.LostClaims, id) { // two holds of one bead, both lost: named once
+		return
+	}
 	o.LostClaims = append(o.LostClaims, id)
 	o.LostClaimsDetail = append(o.LostClaimsDetail, LostClaim{ID: id, Holder: holder})
 }
@@ -2942,16 +2953,13 @@ func (e *Env) clearOwnDisplay(ctx context.Context, name string, h cloneHold) err
 	return nil
 }
 
-// allHolds lists every hold in this clone, this worktree's first, one per
-// bead. Under lock.mode none another run's given hold is listed even when a
-// hold of its bead is listed already: what is done to it (writeOwedDoneOff,
-// dropHold) touches that run's hold only, and listing the first hold of the
-// bead alone could leave a release owed behind a live sibling's claim.
+// allHolds lists every hold in this clone, this worktree's first: one per
+// (run, bead), so two runs holding one bead (a stranded worktree's beside a
+// live sibling's) are both listed, and what is done to each (syncHeld,
+// writeOwedDoneOff, dropHold) touches that run's hold only (bops-njg0).
 func (e *Env) allHolds() []cloneHold {
 	holds := []cloneHold{}
-	seen := map[string]bool{}
 	for _, id := range e.Run.HeldIDs() {
-		seen[id] = true
 		holds = append(holds, cloneHold{id: id, run: e.Run.ID, entry: e.Run.Held[id]})
 	}
 	if e.Store == nil {
@@ -2961,12 +2969,18 @@ func (e *Env) allHolds() []cloneHold {
 		if h.Run == e.Run.ID {
 			continue // listed above
 		}
-		if !seen[h.ID] || e.LockOff && h.Entry.Given() {
-			seen[h.ID] = true
-			holds = append(holds, cloneHold{id: h.ID, run: h.Run, worktree: h.Worktree, name: h.Name, stranded: h.Stranded, entry: h.Entry})
-		}
+		holds = append(holds, cloneHold{id: h.ID, run: h.Run, worktree: h.Worktree, name: h.Name, stranded: h.Stranded, entry: h.Entry})
 	}
 	return holds
+}
+
+// addID appends id to ids unless it is there: a sync's list of beads names
+// each once, though two holds of one bead are listed.
+func addID[S ~[]string](ids S, id string) S {
+	if slices.Contains(ids, id) {
+		return ids
+	}
+	return append(ids, id)
 }
 
 // Sync reads the claims, pulls, settles every hold in this clone against its
@@ -3026,7 +3040,7 @@ func syncAs(ctx context.Context, env *Env, o syncOpts) (*SyncOut, error) {
 				out.Warnings = append(out.Warnings, unrecordedReleaseWarning(h.id, h.run))
 				stranded = append(stranded, h)
 			case h.stranded && h.entry.Given(): // a release, not a claim: bops sync finishes it
-				out.pendingReleases = append(out.pendingReleases, h.id)
+				out.pendingReleases = addID(out.pendingReleases, h.id)
 				settled = append(settled, h)
 			case h.stranded:
 				stranded = append(stranded, h)
@@ -3118,9 +3132,9 @@ func listStranded(holds []cloneHold, refs map[string]lock.Ref, out *SyncOut) {
 	for _, h := range holds {
 		ref, ok := refs[h.id]
 		if ok && ref.State == lock.StateLanding && !h.entry.Legacy() && (ref.SHA == h.entry.SHA || ref.SHA == h.entry.Intended) {
-			out.pendingReleases = append(out.pendingReleases, h.id)
+			out.pendingReleases = addID(out.pendingReleases, h.id)
 		} else {
-			out.StrandedHolds = append(out.StrandedHolds, h.id)
+			out.StrandedHolds = addID(out.StrandedHolds, h.id)
 		}
 	}
 }
@@ -3206,7 +3220,7 @@ func (e *Env) settleDeletes(ctx context.Context, name string, holds []cloneHold,
 	if dl, ok := ctx.Deadline(); ok && reserve > 0 {
 		if time.Until(dl) <= reserve {
 			for _, h := range due {
-				out.Deferred = append(out.Deferred, h.id) // its ref delete waits for the next sync
+				out.Deferred = addID(out.Deferred, h.id) // its ref delete waits for the next sync
 			}
 			return
 		}
@@ -3315,7 +3329,7 @@ func (e *Env) syncHeld(ctx context.Context, name string, h cloneHold, refs map[s
 	defer delete(e.refCache, h.id)
 	unlock, err := e.lockBead(ctx, name, h.id, &out.Warnings, 0)
 	if lock.CodeOf(err) == lock.CodeContention {
-		out.Deferred = append(out.Deferred, h.id)
+		out.Deferred = addID(out.Deferred, h.id)
 		e.event(name, h.id, "bead_lock", eventDeferred, "", nil)
 		return
 	}
@@ -3329,7 +3343,7 @@ func (e *Env) syncHeld(ctx context.Context, name string, h cloneHold, refs map[s
 			if out.droppedBeside[h.run+" "+h.id] {
 				return // this sync dropped it, its release owing nothing (dropGivenBeside)
 			}
-			out.Deferred = append(out.Deferred, h.id)
+			out.Deferred = addID(out.Deferred, h.id)
 			e.event(name, h.id, "entry_changed", eventDeferred, "", nil)
 			return
 		}
@@ -3596,7 +3610,7 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 			return false
 		}
 		if h.stranded {
-			out.StrandedHolds = append(out.StrandedHolds, h.id)
+			out.StrandedHolds = addID(out.StrandedHolds, h.id)
 			return false
 		}
 		return mine
@@ -3634,7 +3648,7 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 			// dropping the hold, with no store to record its owed display:
 			// drop the hold, and sweep closes the landing. With a store, the
 			// block below marks the display owed and finishes it instead.
-			if err := e.Lock.Journal.Drop(h.id); err != nil {
+			if err := e.dropJournalHold(h.id); err != nil {
 				out.Warnings = append(out.Warnings, lock.ShowID(h.id)+": "+lock.Scrub(err.Error()))
 			}
 			e.event(name, h.id, "ref_check", "landing", live, nil)
@@ -3720,7 +3734,7 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 		}
 	}
 	if h.stranded {
-		out.StrandedHolds = append(out.StrandedHolds, h.id)
+		out.StrandedHolds = addID(out.StrandedHolds, h.id)
 		return false
 	}
 	if h.entry.Legacy() {

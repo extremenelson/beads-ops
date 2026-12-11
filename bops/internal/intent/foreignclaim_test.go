@@ -42,7 +42,9 @@ func TestHoldWithoutAReleaseRunBesideALiveSiblingDoesNotReadItsOwnLabelAsAnother
 	n := bd.beads["x-1"]
 	n.Status, n.Assignee, n.Labels = "closed", "tester", []string{"run:A"}
 	out, err := intent.Sync(bg, a.env, false)
-	if err != nil || len(out.LostClaims) != 0 {
+	// The live sibling's own hold, whose ref is gone too, is listed now (one
+	// per run, bops-njg0) and settled as lost; this run's hold is not.
+	if err != nil || !slices.Equal(out.LostClaims, []string{"x-1"}) {
 		t.Fatalf("%+v, %v", out, err)
 	}
 	closedReleased(t, n, "A")

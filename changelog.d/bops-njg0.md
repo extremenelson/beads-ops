@@ -1,0 +1,1 @@
+- Fix: with two runs of one clone holding the same bead, sync and session-start now list both holds (each bead once in their id lists), and a lost land, a superseded release or a finished done release drops only the hold it acted on, not the other run's hold or its owed display (bops-njg0).
