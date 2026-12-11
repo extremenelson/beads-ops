@@ -1025,6 +1025,17 @@ func bashRunsBD(t *testing.T, bash, script string) bool {
 	if err := os.WriteFile(filepath.Join(bin, "bd"), []byte("#!/bin/sh\necho BDRAN\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// The runners run the command after their own options (sudo -iu x bd).
+	for name, body := range map[string]string{
+		"flock":      "shift\nexec \"$@\"\n",
+		"sudo":       "shift 2\nexec \"$@\"\n",
+		"caffeinate": "while [ \"${1#-}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
+		"ionice":     "while [ \"${1#-}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	file := filepath.Join(dir, "script.sh")
 	if err := os.WriteFile(file, []byte(script), 0o644); err != nil {
 		t.Fatal(err)
@@ -1455,5 +1466,334 @@ func TestCheckUnquotedHeredocBodyLosesItsEscapes(t *testing.T) {
 		if bash != "" && bashRunsBD(t, bash, cmd) {
 			t.Errorf("bash 5.3 runs bd for %q: it is a gap", cmd)
 		}
+	}
+}
+
+// The lines bops-73bv listed, which the inline reading (a leading assignment
+// that holds a substitution stays the prefix of its command) did not refuse:
+// each refused row is a line bash 5.3 runs bd for, run with a bd on the PATH
+// to check it; the allowed rows are the same shapes where bash runs no claim.
+func TestCheckInlineReadingGaps(t *testing.T) {
+	bash := bash53(t)
+	refused := []struct{ cmd, want string }{
+		// A glued substitution before a runner, a wrapper or a function body:
+		// the inline reading reads them too.
+		{"BEADS_DIR=$(pwd)/.beads flock l bd reclaim", "bd reclaim"},
+		{"BEADS_DIR=$(pwd)/.beads sudo -iu x bd reclaim", "bd reclaim"},
+		{"BEADS_DIR=$(pwd)/.beads caffeinate bd reclaim", "bd reclaim"},
+		{"BEADS_DIR=$(pwd)/.beads ionice -c3 bd reclaim", "bd reclaim"},
+		{"BEADS_DIR=`pwd`/.beads flock l bd update x --claim", "bd update --claim"},
+		{"function f { BEADS_DIR=$(pwd)/.beads bd reclaim; }; f", "bd reclaim"},
+		{"f() { BEADS_DIR=$(pwd)/.beads flock l bd reclaim; }; f", "bd reclaim"},
+		// A script that no reading but a runner's reads.
+		{"flock l sh -c 'BEADS_DIR=$(pwd)/.beads bd update x --claim'", "bd update --claim"},
+		{"x=`pwd` flock l sh -c 'BEADS_DIR=`pwd`/.beads bd reclaim'", "bd reclaim"},
+		// A heredoc still pending where the word the substitution is in goes
+		// on: its body is read at the newline, and the command goes on.
+		{"X=$(cat <<E)/y bd reclaim\nbody\nE", "bd reclaim"},
+		{"x=$(cat <<EOF)y bd reclaim\nbody\nEOF", "bd reclaim"},
+		{"x=$(cat <<EOF)\"/y\" bd reclaim\nbody\nEOF", "bd reclaim"},
+		{"x=$(cat <<EOF)$(true) bd reclaim\n\"\nEOF", "bd reclaim"},
+		{"x=$(cat <<A; cat <<B)/y bd reclaim\na\nA\nb\nB", "bd reclaim"},
+		{"x=`cat <<EOF`/y bd reclaim\nbody\nEOF", "bd reclaim"},
+		{"x=`cat <<EOF`\nbd reclaim\nEOF", "bd reclaim"},
+		{"x=$(( $(cat <<EOF) )) bd reclaim\nbody\nEOF", "bd reclaim"},
+		// $ \ newline ( is $(.
+		{"BEADS_DIR=$\\\n(pwd)/.beads bd update x --claim", "bd update --claim"},
+		{"BEADS_DIR=$\\\n(\\\npwd)/.beads bd reclaim", "bd reclaim"},
+		// A case pattern's ) does not close the $( ).
+		{"BEADS_DIR=$(case x in x) pwd;; esac)/.beads bd reclaim", "bd reclaim"},
+		{"BEADS_DIR=$(case $(echo a) in a) pwd;; esac)/.beads bd reclaim", "bd reclaim"},
+		{"BEADS_DIR=$(case `echo a` in a) pwd;; esac)/.beads bd reclaim", "bd reclaim"},
+		{"BEADS_DIR=$(case x in (x) pwd;; esac)/.beads bd reclaim", "bd reclaim"},
+		{"BEADS_DIR=$(case x in x|y) pwd;; z) pwd;& w) pwd;; esac)/.beads bd reclaim", "bd reclaim"},
+		{"BEADS_DIR=$(case x in x) case y in y) pwd;; esac;; esac)/.beads bd reclaim", "bd reclaim"},
+		{"BEADS_DIR=$(case x in\nx)\npwd\n;;\nesac\n)/.beads bd reclaim", "bd reclaim"},
+		// Prefixes: a subscript, an array, a # after a substitution.
+		{"x[1]=1 bd update x --claim", "bd update --claim"},
+		{"x[$(pwd)]=1 bd reclaim", "bd reclaim"},
+		{"a=($(pwd)) bd reclaim", "bd reclaim"},
+		{"x=$(true)#; bd reclaim", "bd reclaim"},
+		{"$(true)#; bd reclaim", "bd reclaim"},
+		{"x[1]=1 flock l bd update x --claim", "bd update --claim"},
+		{"a=($(pwd)) caffeinate bd reclaim", "bd reclaim"},
+		// $((pwd) ) is a $( ) holding a group, not arithmetic.
+		{"echo $((bd reclaim) )", "bd reclaim"},
+		{"BEADS_DIR=$((pwd) )/.beads bd reclaim", "bd reclaim"},
+		{"BEADS_DIR=$((cd x; pwd)\n)/.beads bd reclaim", "bd reclaim"},
+		// A command name a substitution builds, where the guard knows its
+		// output, or does not and the line has a bd or bops word.
+		{"x=$(pwd) $(echo bd) reclaim", nameRejected.Matched},
+		{"$(echo bd) reclaim", nameRejected.Matched},
+		{"x=$(pwd) `echo bd` reclaim", nameRejected.Matched},
+		{"$(printf bd) update x --claim", nameRejected.Matched},
+		{"$(command -v bd) reclaim", nameRejected.Matched},
+		{"if $(echo bd) reclaim; then :; fi", nameRejected.Matched},
+		// A substitution as a wrapper's or a runner's argument, and one that
+		// builds the name with the text round it.
+		{"command $(echo bd) reclaim", nameRejected.Matched},
+		{"flock l $(echo bd) reclaim", nameRejected.Matched},
+		{"x=$(pwd) nice $(command -v bd) reclaim", nameRejected.Matched},
+		{"$(echo b)d reclaim", nameRejected.Matched},
+		{"b$(echo d) reclaim", nameRejected.Matched},
+		{"$(echo b)d update x --claim", nameRejected.Matched},
+		// More glued on that bash expands or unquotes, and a known output
+		// that names a shell, a wrapper or find -exec, which runs the bd on the line.
+		{"$(echo b)$(echo d) reclaim", nameRejected.Matched},
+		{"$(echo b)'d' reclaim", nameRejected.Matched},
+		{"$(echo b)\"d\" reclaim", nameRejected.Matched},
+		{"$(echo b)\\d reclaim", nameRejected.Matched},
+		{"$(echo sh) -c 'bd reclaim'", nameRejected.Matched},
+		{"echo 'bd reclaim' | $(echo sh)", nameRejected.Matched},
+		{"find . -maxdepth 0 -exec $(echo bd) reclaim \\;", nameRejected.Matched},
+		{"time -p $(echo bd) reclaim", nameRejected.Matched},
+		{"eval $(echo bd reclaim)", nameRejected.Matched},
+		{"$(echo flock) l bd reclaim", nameRejected.Matched},
+		{"$(echo sudo) -iu x bd reclaim", nameRejected.Matched},
+		// An output that the shell expands again is not a known one.
+		{"X=bd; $(echo $X) reclaim", nameRejected.Matched},
+		{"bd ready; $(echo {bd,}) update x --claim", nameRejected.Matched},
+		{"bd ready; $(echo b{d..d}) update x --claim", nameRejected.Matched},
+		{"function foo { $(echo bd) reclaim; }; foo", nameRejected.Matched},
+	}
+	for _, row := range refused {
+		h, ok := Check(row.cmd)
+		if !ok || h.Matched != row.want {
+			t.Errorf("Check(%q) = %q, %v; want %q", row.cmd, h.Matched, ok, row.want)
+		}
+		if bash != "" && !bashRunsBD(t, bash, row.cmd) {
+			t.Errorf("bash 5.3 does not run bd for %q: not a gap", row.cmd)
+		}
+	}
+	// Refused, though bash's output does not show bd running: a coprocess's
+	// output goes to a pipe nobody reads, env -S is not the same in every
+	// env, and the rest the guard refused before and still does.
+	for _, row := range []struct{ cmd, want string }{
+		{"coproc X { BEADS_DIR=$(pwd)/.beads bd reclaim; }; wait", "bd reclaim"},
+		{"coproc X { $(echo bd) reclaim; }; wait", nameRejected.Matched},
+		{"env -S 'BEADS_DIR=$(pwd)/.beads bd update x --claim'", "bd update --claim"},
+		{"env -S 'BEADS_DIR=`pwd`/.beads bd reclaim'", "bd reclaim"},
+		// Malformed $(( )): bash fails on them, and the guard refuses what
+		// it refused before (an unclosed one, or one that leaves a heredoc
+		// open, is read as the arithmetic it began as).
+		{"bd reclaim$((<<'E'", "bd reclaim"},
+		{"bd reclaim$((x", "bd reclaim"},
+		{"x x) )) &bd update x --claim$({$(( \n } echo ", "bd update --claim"},
+		{"bd update x --claim$(( x) case <<'E' ;;;;<<E bd update x --claimy) pwd;; ", "bd update --claim"},
+		{"x=$(( $(cat <<EOF) ));\nbd reclaim\nEOF", "bd reclaim"},
+		{"x=$(( $(cat <<EOF) )) true\nbd reclaim\nEOF", "bd reclaim"},
+		{"x=$(cat <<EOF)$(true)\n\"\nEOF\nbd reclaim", "bd reclaim"},
+		{"echo `echo '`; x=$(cat <<EOF)\n\"\nEOF\nbd reclaim", "bd reclaim"},
+	} {
+		if h, ok := Check(row.cmd); !ok || h.Matched != row.want {
+			t.Errorf("Check(%q) = %q, %v; want %q", row.cmd, h.Matched, ok, row.want)
+		}
+	}
+	for _, h := range []Hit{nameRejected} { // the name rule fails closed, as the other *Rejected hits do
+		if !h.FailClosed() {
+			t.Errorf("%q is not fail-closed", h.Matched)
+		}
+	}
+	allowed := []string{
+		// The body of a pending heredoc is not a command.
+		"x=$(cat <<EOF)\nbd reclaim\nEOF",
+		"x=$(cat <<EOF)y true\nbd reclaim\nEOF",
+		// A name a substitution builds, which the guard can rule bd and bops
+		// out of: its output is known, or the line has no bd or bops word.
+		"$(which go) test ./...",
+		"x=$(pwd) $(which go) test ./...",
+		"x=$(pwd) $(echo go) test",
+		"$(go env GOPATH)/bin/foo --flag",
+		"$((echo go; true)) test",
+		"command $(which go) test ./...",
+		// A redirect's target is not a command name.
+		"echo hi >$(pwd)/out",
+		"bd show x >$(echo bd).log",
+		"bd show x > $(echo bd).log",
+		"$(echo go) test; echo bd",
+		"$(echo sh) -c 'echo hi'",
+		"$(echo sudo) true",
+		"$(echo b)ar test",
+	}
+	for _, cmd := range allowed {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+		if bash != "" && bashRunsBD(t, bash, cmd) {
+			t.Errorf("bash 5.3 runs bd for %q: it is a gap", cmd)
+		}
+	}
+	// The same shapes with a command that is no claim stay allowed.
+	for _, cmd := range []string{
+		"BEADS_DIR=$(pwd)/.beads flock l bd show x",
+		"BEADS_DIR=$(pwd)/.beads sudo -iu x bd show x",
+		"flock l sh -c 'BEADS_DIR=$(pwd)/.beads bd show x'",
+		"X=$(cat <<E)/y bd show x\nbd reclaim\nE",
+		"BEADS_DIR=$(case x in x) pwd;; esac)/.beads bd show x",
+		"BEADS_DIR=$\\\n(pwd)/.beads bd show x",
+		"BEADS_DIR=$((pwd) )/.beads bd show x",
+		"x[$(pwd)]=1 bd show x",
+		"case $x in a) echo $(pwd);; esac",
+		"x=$(case y in y) echo bd;; esac)",
+		"cd $(git rev-parse --show-toplevel) && bd ready",
+	} {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) refused (%+v), want allowed", cmd, h)
+		}
+	}
+}
+
+// inlineAlone reads cmd in the fifth reading only (see inspect), as the
+// first four find nothing in it, and returns what it found with the budget it
+// read on.
+func inlineAlone(cmd string) (Hit, bool, *budget) {
+	total := max(minWork, workPerByte*len(cmd))
+	b := &budget{inline: true, left: hardFactor * total, total: total, cmds: bopsCommands(), line: cmd}
+	h, ok := check([]rune(cmd), 0, b)
+	return h, ok, b
+}
+
+// The fifth reading is tested alone: the first four readings refuse most
+// lines the other tests give it before it reads them (the rows that start
+// with the backtick blinder, the deep nesting), so those tests pass without
+// the reading's heredoc fallback and its reread guard. Each row is a line
+// only that reading can refuse; without the fallback the pending heredoc's
+// body is read as commands, and without the guard nesting reads each level
+// twice, a budget no later command is read with.
+// A line of many command-name substitutions is checked for a bd or bops
+// word once, not once per substitution: the time stays linear in its size.
+func TestCheckNameSubstitutionsStayLinear(t *testing.T) {
+	const n = 6000
+	cmd := "x=$(case x in " + strings.Repeat("a) $(", n) + "echo " + strings.Repeat(");; ", n) + "esac) bd"
+	start := time.Now()
+	h, ok := Check(cmd)
+	if el := time.Since(start); el > speedLimit(2*time.Second) {
+		t.Errorf("%d name substitutions took %v", n, el)
+	}
+	if !ok || h.Matched != nameRejected.Matched {
+		t.Errorf("Check = %+v, %v; want %q", h, ok, nameRejected.Matched)
+	}
+	// With no bd word on the line nothing refuses it, and the time is the
+	// same: the bd word is looked for once, not once per substitution, and
+	// the words before each substitution are charged to the budget.
+	for _, cmd := range []string{
+		"x=$(case x in " + strings.Repeat("a) $(", 20000) + "echo " + strings.Repeat(");; ", 20000) + "esac) true",
+		strings.Repeat("x=$(foo) $(foo) ", 20000) + "true",
+		strings.Repeat("x=$(foo) $(foo) ", 20000) + "bd show x",
+	} {
+		start := time.Now()
+		Check(cmd)
+		if el := time.Since(start); el > speedLimit(3*time.Second) {
+			t.Errorf("%d bytes of name substitutions took %v", len(cmd), el)
+		}
+	}
+}
+
+func TestCheckInlineReadingAlone(t *testing.T) {
+	for _, cmd := range []string{
+		// The fallback: a heredoc left open at the end of a $( ) that the
+		// word does not go on after is read at the next newline, not
+		// dropped, so its body is no command; here it holds a quote.
+		"echo `echo '`; x=$(cat <<EOF)\n\"\nEOF\nbd reclaim",
+		"echo `echo '`; echo $(cat <<EOF)\n\"\nEOF\nbd reclaim",
+		"echo `echo '`; x=$(cat <<'EOF')\n\"\nEOF\nbd reclaim",
+		"echo `echo '`; x=$(cat <<EOF; true)\n\"\nEOF\nbd reclaim",
+		"echo `echo '`; x=$( (cat <<EOF) )\n\"\nEOF\nbd reclaim",
+		"x=$(cat <<EOF)\n\"\nEOF\nbd reclaim",
+		// The heredoc carried to where the word goes on.
+		"x=$(cat <<EOF)$(true)\n\"\nEOF\nbd reclaim",
+		"echo `echo '`; echo $(cat <<EOF)$(true)\n\"\nEOF\nbd reclaim",
+		"X=$(cat <<E)/y bd reclaim\nbody\nE",
+		// Arithmetic, backtick text and the quotes inside them.
+		"x=$(( $(echo \"(\" >/dev/null; echo 1) )) ; echo `echo '`; bd reclaim; echo '`'",
+		"echo $(( '(' )) ; bd reclaim",
+		"BEADS_DIR=$((1<<2))/.beads bd update x --claim",
+	} {
+		h, ok, b := inlineAlone(cmd)
+		if !ok || h.Matched != "bd reclaim" && h.Matched != "bd update --claim" {
+			t.Errorf("fifth reading of %q = %q, %v; want a bd claim refused", cmd, h.Matched, ok)
+		}
+		if b.left < 0 {
+			t.Errorf("fifth reading of %q ran out of budget", cmd)
+		}
+	}
+	// The reread guard: a substitution read again after its inline read
+	// left a heredoc pending is read again once, nothing under it inline, so
+	// nesting cannot double the work at each level. The reading finishes
+	// well inside its budget and still finds the claim at the end.
+	for _, depth := range []int{8, 20, 32} {
+		s := "true"
+		for d := range depth {
+			if d%4 == 3 {
+				s = "`" + strings.NewReplacer(`\`, `\\`, "`", "\\`").Replace(s) + "`"
+			} else {
+				s = "$(cat <<E " + s + ")"
+			}
+		}
+		cmd := "x=" + s + "; echo `echo '`; bd reclaim; echo '`'\n" + strings.Repeat("E\n", depth)
+		start := time.Now()
+		h, ok, b := inlineAlone(cmd)
+		if el := time.Since(start); el > speedLimit(time.Second) {
+			t.Errorf("depth %d: the fifth reading took %v", depth, el)
+		}
+		if !ok || h.Matched != "bd reclaim" {
+			t.Errorf("depth %d: fifth reading = %+v, %v; want bd reclaim refused", depth, h, ok)
+		}
+		if total := max(minWork, workPerByte*len(cmd)); b.left < hardFactor*total/2 {
+			t.Errorf("depth %d: the fifth reading spent %d of its %d", depth, hardFactor*total-b.left, hardFactor*total)
+		}
+	}
+	// An unclosed $(( is read as the arithmetic it began as, not as a $( )
+	// holding a group: only that clause finds the claim in these lines, which
+	// start with the backtick blinder the other readings read differently.
+	for _, cmd := range []string{
+		"echo `echo '`; bd reclaim$((pwd",
+	} {
+		if h, ok, _ := inlineAlone(cmd); !ok || h.Matched != "bd reclaim" {
+			t.Errorf("fifth reading of %q = %+v, %v; want bd reclaim refused", cmd, h, ok)
+		}
+	}
+	// A case pattern's ) ends the pattern: the ) after a clause's command
+	// text is not another pattern's, so the substitution is read to its own.
+	for _, cmd := range []string{
+		"BEADS_DIR=$(case x in x) (echo a) ;; y) pwd;; esac)/.beads bd reclaim",
+	} {
+		if h, ok, _ := inlineAlone(cmd); !ok || h.Matched != "bd reclaim" {
+			t.Errorf("fifth reading of %q = %+v, %v; want bd reclaim refused", cmd, h, ok)
+		}
+	}
+	// More than 16 heredocs carried to where the word goes on is refused as
+	// such, as when 17 are opened on one line.
+	many := "x=$(cat" + strings.Repeat(" <<E", 17) + ")/y bd reclaim\n" + strings.Repeat("b\nE\n", 17)
+	if _, _, b := inlineAlone(many); !b.hereErr {
+		t.Errorf("17 carried heredocs did not set hereErr")
+	}
+	if h, ok := Check(many); !ok || h.Matched != hereRejected.Matched {
+		t.Errorf("Check(17 carried heredocs) = %+v, %v; want %q", h, ok, hereRejected.Matched)
+	}
+	// The sixth reading (the fifth with the runners) alone.
+	for _, cmd := range []string{
+		"x=$(pwd) flock l bd reclaim",
+		"BEADS_DIR=$(pwd)/.beads sudo -iu x bd reclaim",
+		"BEADS_DIR=$(pwd)/.beads caffeinate bd reclaim",
+		"BEADS_DIR=$(pwd)/.beads ionice -c3 bd reclaim",
+		"flock l sh -c 'BEADS_DIR=$(pwd)/.beads bd update x --claim'",
+		"echo `echo '`; BEADS_DIR=$(pwd)/.beads flock l bd reclaim",
+	} {
+		total := max(minWork, workPerByte*len(cmd))
+		b := &budget{inline: true, runners: true, left: hardFactor * total, total: total, cmds: bopsCommands(), line: cmd}
+		h, ok := check([]rune(cmd), 0, b)
+		if !ok || h.Matched != "bd reclaim" && h.Matched != "bd update --claim" {
+			t.Errorf("sixth reading of %q = %+v, %v; want a bd claim refused", cmd, h, ok)
+		}
+		// Without the runners the fifth reading alone does not see it.
+		if h, ok, _ := inlineAlone(cmd); ok && !strings.Contains(cmd, "`") {
+			t.Errorf("fifth reading of %q = %+v, want it to need the runners", cmd, h)
+		}
+	}
+	// A line with no claim is read to its end, allowed, and inside budget.
+	h, ok, b := inlineAlone("x=$(cat <<EOF)/y bd show x\nbd reclaim\nEOF")
+	if ok || b.left < 0 {
+		t.Errorf("fifth reading of a heredoc body = %+v, %v, left %d; want allowed", h, ok, b.left)
 	}
 }
