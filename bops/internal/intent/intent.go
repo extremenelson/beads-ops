@@ -136,6 +136,11 @@ type HoldStore interface {
 	SetReleaseIntent(id, run, op string) error
 	// SetPartReleaseOf is a release other than done's write-ahead.
 	SetPartReleaseOf(holder, id, event string) error
+	// SetReleaseCommentOwedOf marks a release other than done pending with
+	// its bops:released comment still to write, and ClearReleaseCommentOf
+	// records that it is written (bops-5l73).
+	SetReleaseCommentOwedOf(holder, id, event string) error
+	ClearReleaseCommentOf(holder, id string) error
 	SetResumeHeld(id, run string) error
 	// ClaimNonce is the claim id a claim's bops:claimed comment carries.
 	ClaimNonce(id, run string) (string, error)
@@ -633,6 +638,9 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string, war
 			e.event(cmd, id, "ledger", "unrecorded", h.SHA, nil)
 			return false, nil, nil
 		}
+		if err := e.writeOwedReleaseComment(ctx, cmd, id, h); err != nil {
+			return false, nil, fmt.Errorf("a release of %s is on this machine's ledger but its bops:released comment is not written yet, so its claim ref stays until it is and a ledger push lands: %w: %w", lock.ShowID(id), errReleasePush, err)
+		}
 		if err := e.pushLedger(ctx); err != nil {
 			return false, nil, fmt.Errorf("a release of %s is on this machine's ledger but not on the remote yet, so its claim ref stays until a ledger push lands: %w: %w", lock.ShowID(id), errReleasePush, err)
 		}
@@ -656,6 +664,65 @@ func (e *Env) settleReleaseAs(ctx context.Context, cmd, id, op, text string, war
 	}
 	e.event("release", id, "ref_delete", "finished", h.SHA, nil)
 	return true, nil, nil
+}
+
+// errCommentOwed marks a release whose ledger update landed and whose
+// bops:released comment did not (releaseDisplayAs): the release is finished
+// with the comment owed (writeOwedReleaseComment), not undone.
+var errCommentOwed = errors.New("release comment not written")
+
+// releaseCommentRollsForward is on in production; tests turn it off to build
+// the part-way release a kill between the two writes leaves
+// (SetReleaseCommentRollForward). The package's TestMain turns it off for the
+// whole test binary, so the tests of that state, which production still
+// reaches by a kill, fail the comment write to build it; the roll-forward
+// tests turn it back on (failReleasedComment).
+var releaseCommentRollsForward = true
+
+// writeOwedReleaseComment writes the bops:released comment a release other
+// than done still owes (Entry.ReleaseComment: its update landed, its comment
+// did not) on this machine's ledger before the release's push, and records it
+// written. A comment already on the bead after the hold's own claim comment
+// (a write whose record was lost) is not written twice. The release's text,
+// if it had any, is not on the hold: the release that returned saved it to
+// the file its saved_to named. The caller holds the bead's lock.
+func (e *Env) writeOwedReleaseComment(ctx context.Context, cmd, id string, h runstate.Entry) error {
+	if e.Store == nil {
+		return nil
+	}
+	run := e.Store.HolderRun(id)
+	ev := h.OwedReleaseComment(run)
+	if ev == "" {
+		return nil
+	}
+	comments, err := e.comments(ctx, id)
+	if err != nil {
+		return err
+	}
+	claimed := evClaimed + " run=" + run + " "
+	written, sawClaim := false, false
+	for _, c := range comments {
+		if h.Claim != "" && strings.HasPrefix(c.Text, claimed) && claimID(c.Text) == h.Claim {
+			written, sawClaim = false, true // only what follows the hold's own claim is this release's
+			continue
+		}
+		// Without the hold's claim comment to anchor on, an equal line may be
+		// an earlier hold's release: a second comment is harmless, a skipped
+		// one is lost for good.
+		if first, _, _ := strings.Cut(c.Text, "\n"); sawClaim && strings.TrimSpace(first) == ev {
+			written = true
+		}
+	}
+	if !written {
+		if err := e.addReleasedComment(ctx, id, ev, ""); err != nil {
+			return err
+		}
+		e.event(cmd, id, "release", "comment_written", h.SHA, nil)
+	}
+	if err := e.Store.ClearReleaseCommentOf(run, id); err != nil {
+		return &lock.Error{Code: lock.CodeJournal, Err: err}
+	}
+	return nil
 }
 
 // markLandingHold finds a release --reason done that stopped after its ref

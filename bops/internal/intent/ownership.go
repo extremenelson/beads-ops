@@ -2166,11 +2166,27 @@ func releaseLocked(ctx context.Context, env *Env, out *ReleaseOut, text string) 
 		if err := env.Store.SetPartReleaseOf(hold.run, id, releasedEvent(env.Run.ID, reason, op)); err != nil {
 			return out.fail(&lock.Error{Code: lock.CodeJournal, Err: err})
 		}
-		if err := env.releaseDisplay(ctx, id, reason, text, op, false); err != nil {
+		displayErr := env.releaseDisplay(ctx, id, reason, text, op, false)
+		owed := errors.Is(displayErr, errCommentOwed) && releaseCommentRollsForward
+		if displayErr != nil && !owed {
 			// Not released: the claim stands, and sync shows it again.
 			env.setLedgerPending(id, true)
-			env.event("release", id, "ledger", OutcomeError, sha, err)
-			return out.fail(err)
+			env.event("release", id, "ledger", OutcomeError, sha, displayErr)
+			return out.fail(displayErr)
+		}
+		if owed {
+			// The update landed and the comment did not: the release stands
+			// (a redisplayed claim would be a held bead still blocked or
+			// needing a human), and the comment is owed, written by the next
+			// push of it. Nothing is pushed here; the hold keeps the ref.
+			if err := env.Store.SetReleaseCommentOwedOf(hold.run, id, releasedEvent(env.Run.ID, reason, op)); err != nil {
+				env.setLedgerPending(id, true)
+				return out.fail(&lock.Error{Code: lock.CodeJournal, Err: err})
+			}
+			out.Outcome, out.LedgerPending, out.RefPending = OutcomeReleased, true, true
+			out.Warnings = append(out.Warnings, "ledger comment pending: the release's update is written but its bops:released comment is not, so the claim ref stays until bops sync from this checkout writes the comment, pushes the ledger and deletes it: "+lock.Scrub(displayErr.Error()))
+			env.event("release", id, "ledger", "pending", sha, displayErr)
+			return out, nil
 		}
 		// Write-ahead: a process killed during the push leaves the hold
 		// marked, so sync finishes the release rather than show the claim
@@ -2823,7 +2839,10 @@ func (e *Env) releaseDisplayAs(ctx context.Context, id, run, reason, text, op st
 	// an earlier hold's release by this run, whose record must not stand in
 	// for this one. A release that stopped part way may so write it twice.
 	if err := e.addReleasedComment(ctx, id, releasedEvent(run, reason, op), text); err != nil {
-		return err
+		// The update landed: the bead is released on this ledger, and only
+		// the comment is owed (errCommentOwed). The caller finishes the
+		// release and leaves the comment to the next bops sync.
+		return fmt.Errorf("%w: %w", errCommentOwed, err)
 	}
 	if !publish {
 		return nil
