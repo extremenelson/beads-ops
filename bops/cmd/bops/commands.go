@@ -385,6 +385,11 @@ func newEnv(mode runstate.Mode) (*intent.Env, *runstate.Store, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("run state: %w", err)
 	}
+	store.Warn = func(w string) { // Holds' warning that git worktree list failed
+		if !slices.Contains(pushWarnings, w) {
+			addPushWarning(w)
+		}
+	}
 	for _, k := range store.MisreadKeys() { // an older bops's key under a "#run=" root: reported, never changed (bops-08bl)
 		if w := k.Warning(); !slices.Contains(pushWarnings, w) { // a command that opens run state twice reports once
 			addPushWarning(w)

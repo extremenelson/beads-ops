@@ -27,7 +27,8 @@ import (
 // run in a worktree (BOPS_RUN).
 type Run struct {
 	ID        string    `json:"id"`
-	Name      string    `json:"name,omitempty"` // BOPS_RUN; empty for the worktree's own run
+	Name      string    `json:"name,omitempty"`    // BOPS_RUN; empty for the worktree's own run
+	GitDir    string    `json:"git_dir,omitempty"` // the worktree's git directory, which git keeps through a move (Store.Holds); empty on a run an older bops made
 	Pool      string    `json:"pool,omitempty"`
 	Caps      []string  `json:"caps,omitempty"`
 	Machine   string    `json:"machine"`
@@ -429,6 +430,8 @@ func RunName() (string, error) {
 type Store struct {
 	dir      string
 	worktree string
+	gitDir   string // the worktree's own git directory (locate); "" outside a repository
+	common   string // the clone's common git directory (locate)
 	name     string // BOPS_RUN, or "" for the worktree's own run
 	key      string // the run's key in state.Runs (runKey)
 	st       state
@@ -447,6 +450,15 @@ type Store struct {
 	// command acts on (Pin): every journal call on that bead acts on that
 	// run's hold, not on whichever run's hold holder finds first.
 	pins map[string]string
+	// Warn receives the warning Holds makes where git worktree list fails;
+	// nil writes it to standard error. The command sets it, so the warning
+	// reaches the command's own warnings.
+	Warn func(string)
+	// The worktrees git lists, read by the first Holds that needs them and
+	// kept for this Store's life: git runs at most once per Store.
+	listRead bool
+	listed   map[string]bool
+	listErr  error
 	// Now is the clock a hold's claim time is stamped with (Entry.ClaimedAt);
 	// nil is the system clock.
 	Now func() time.Time
@@ -464,20 +476,23 @@ func (s *Store) claimStamp() string {
 
 // locate finds the clone and worktree containing dir. Outside a git
 // repository, dir stands in for both.
-func locate(dir string) (commonDir, worktree string, err error) {
+// gitDir is the worktree's own git directory (the clone's .git for the main
+// worktree, .git/worktrees/<name> for a linked one), which git keeps through
+// a git worktree move; "" outside a git repository.
+func locate(dir string) (commonDir, worktree, gitDir string, err error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
-	out, err := exec.Command("git", "-C", abs, "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel").Output()
+	out, err := exec.Command("git", "-C", abs, "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel", "--absolute-git-dir").Output()
 	if err != nil {
-		return abs, abs, nil
+		return abs, abs, "", nil
 	}
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	if len(lines) != 2 {
-		return abs, abs, nil
+	if len(lines) != 3 {
+		return abs, abs, "", nil
 	}
-	return lines[0], lines[1], nil
+	return lines[0], lines[1], lines[2], nil
 }
 
 func stateDir(commonDir string) (string, error) {
@@ -492,7 +507,7 @@ func stateDir(commonDir string) (string, error) {
 // Open loads the state for the clone containing start, creating a run for
 // its worktree if there is none. Callers must Close the Store.
 func Open(start string, mode Mode) (*Store, error) {
-	commonDir, worktree, err := locate(start)
+	commonDir, worktree, gitDir, err := locate(start)
 	if err != nil {
 		return nil, err
 	}
@@ -511,7 +526,15 @@ func Open(start string, mode Mode) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{dir: dir, worktree: worktree, name: name, key: runKey(worktree, name), readOnly: mode == ReadOnly}
+	// No git directory is recorded where the environment names the
+	// repository (a git hook's GIT_DIR): locate then describes that one, not
+	// the one git worktree list reads, and a wrong value would persist.
+	commonDirForList := commonDir // adminDirOf searches it, so it is dropped likewise
+	if os.Getenv("GIT_DIR") != "" || os.Getenv("GIT_COMMON_DIR") != "" || os.Getenv("GIT_WORK_TREE") != "" {
+		gitDir = ""
+		commonDirForList = ""
+	}
+	s := &Store{dir: dir, worktree: worktree, gitDir: gitDir, common: commonDirForList, name: name, key: runKey(worktree, name), readOnly: mode == ReadOnly}
 	if mode == Write {
 		if err := s.lock(); err != nil {
 			return nil, err
@@ -522,6 +545,14 @@ func Open(start string, mode Mode) (*Store, error) {
 		return nil, err
 	}
 	s.run = s.st.Runs[s.key]
+	// A run recorded before git_dir learns it here, in this process, and
+	// writes it with its next save. A moved worktree's old run, made before
+	// it, cannot be matched to the worktree and stays stranded by its path.
+	// A worktree made at a path an earlier one was removed from, which gets
+	// a git directory of its own, replaces the old value too.
+	if gitDir != "" {
+		s.run.GitDir = gitDir
+	}
 	// Stamp an older file at once, not at this process's first write: from
 	// then on an older bops, which takes no bead lock, refuses the clone
 	// rather than run beside this one unserialized (bops-j9k). It comes
@@ -613,7 +644,7 @@ func (s *Store) ensureRun() error {
 
 // newRun is a new run for this Store's key.
 func (s *Store) newRun() *Run {
-	return &Run{ID: NewID(), Name: s.name, Machine: MachineID(), Actor: Actor(), StartedAt: time.Now().UTC()}
+	return &Run{ID: NewID(), Name: s.name, GitDir: s.gitDir, Machine: MachineID(), Actor: Actor(), StartedAt: time.Now().UTC()}
 }
 
 func (s *Store) read() error {
@@ -770,9 +801,12 @@ func (s *Store) refresh() error {
 		return nil
 	}
 	if fresh := s.st.Runs[s.key]; fresh != nil {
-		pool, caps, actor := s.run.Pool, s.run.Caps, s.run.Actor
+		pool, caps, actor, gitDir := s.run.Pool, s.run.Caps, s.run.Actor, s.run.GitDir
 		*s.run = *fresh
 		s.run.Pool, s.run.Caps, s.run.Actor = pool, caps, actor
+		if gitDir != "" {
+			s.run.GitDir = gitDir // what Open learned of this worktree outlasts a re-read of an older file
+		}
 		if s.machine != "" {
 			s.run.Machine = s.machine
 		}
@@ -1707,13 +1741,26 @@ func (s *Store) Worktree() string { return s.worktree }
 func (s *Store) Dir() string { return s.dir }
 
 // Holds lists every bead held by any run in this clone, ordered by bead id.
+//
+// A hold is stranded when its worktree's path is gone and git no longer lists
+// a worktree with the git directory the run recorded (Run.GitDir): a worktree
+// that was moved is gone from its old path but still listed, and its run is
+// alive. Where git cannot list the clone's worktrees, such a hold is not
+// stranded and a warning says so, so no live run's hold is dropped on a guess.
 func (s *Store) Holds() []Hold {
 	out := []Hold{}
 	for key, r := range s.st.Runs {
 		worktree := keyWorktree(key)
 		_, err := os.Stat(worktree)
+		gone := errors.Is(err, os.ErrNotExist)
+		if gone && r.GitDir != "" && len(r.Held) > 0 {
+			listed, listErr := s.listedGitDirs()
+			if listErr != nil || listed[canonDir(r.GitDir)] {
+				gone = false
+			}
+		}
 		for id, e := range r.Held {
-			out = append(out, Hold{ID: id, Run: r.ID, Actor: r.Actor, Worktree: worktree, Name: keyName(key), Stranded: errors.Is(err, os.ErrNotExist), Entry: e})
+			out = append(out, Hold{ID: id, Run: r.ID, Actor: r.Actor, Worktree: worktree, Name: keyName(key), Stranded: gone, Entry: e})
 		}
 	}
 	sort.Slice(out, func(a, b int) bool {
