@@ -409,7 +409,7 @@ func (e *Env) finishGivenOff(ctx context.Context, cmd string, h cloneHold, op, t
 		return false, nil
 	}
 	id := h.id
-	shown, unmatched, err := e.writeOwedDoneOff(ctx, h, op, text)
+	shown, unmatched, foreign, err := e.writeOwedDoneOff(ctx, h, op, text)
 	if err != nil {
 		return false, err
 	}
@@ -437,6 +437,8 @@ func (e *Env) finishGivenOff(ctx context.Context, cmd string, h cloneHold, op, t
 	switch {
 	case unmatched:
 		w = unmatchedWarning(id, run)
+	case foreign:
+		w = foreignClosedWarning(id, false)
 	case shown == "":
 		w = fmt.Sprintf("finished the release of %s by run %s that lock.mode ref left pending; the ledger no longer shows its claim (its display written already, or another run's claim shown), so nothing is written, and its hold is dropped", lock.ShowID(id), ShowRun(run))
 	case shown == "in_progress":
@@ -1464,6 +1466,18 @@ func (e *Env) claimComments(ctx context.Context, cur *ledger.Issue) ([]bdComment
 // back if a half-written display left it. A failed write or push is an error
 // that keeps the hold, still owed, which the next command does again.
 func (e *Env) takeOwnOffBesideForeign(ctx context.Context, id string, h runstate.Entry, cur *ledger.Issue, run string) error {
+	if err := e.takeOwnLabelsOff(ctx, id, h, cur, run); err != nil {
+		return err
+	}
+	if err := e.pushLedger(ctx); err != nil {
+		return fmt.Errorf("the release --reason done of %s found the bead closed and showing another run's claim, and took its own leftovers off on this machine's ledger, which is not on the remote yet: %w: %w: %w", lock.ShowID(id), errReleasePush, errDoneUnfinished, err)
+	}
+	return nil
+}
+
+// takeOwnLabelsOff is takeOwnOffBesideForeign's local write, with no push:
+// lock.mode none pushes nothing here (finishGivenOff).
+func (e *Env) takeOwnLabelsOff(ctx context.Context, id string, h runstate.Entry, cur *ledger.Issue, run string) error {
 	holder := e.holdRunOf(id, h)
 	own := func(r string) bool { return r != "" && (r == holder || r == h.ReleaseRun || r == run) }
 	var labels labelOps
@@ -1481,9 +1495,6 @@ func (e *Env) takeOwnOffBesideForeign(ctx context.Context, id string, h runstate
 		if _, err := e.BD.Run(ctx, append([]string{"update", id}, labels.args()...)...); err != nil {
 			return fmt.Errorf("the release --reason done of %s found the bead closed and showing another run's claim, and its own leftovers are not off the ledger yet: %w: %w", lock.ShowID(id), errDoneUnfinished, err)
 		}
-	}
-	if err := e.pushLedger(ctx); err != nil {
-		return fmt.Errorf("the release --reason done of %s found the bead closed and showing another run's claim, and took its own leftovers off on this machine's ledger, which is not on the remote yet: %w: %w: %w", lock.ShowID(id), errReleasePush, errDoneUnfinished, err)
 	}
 	return nil
 }
