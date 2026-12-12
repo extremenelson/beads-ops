@@ -232,7 +232,10 @@ func TestLockOffSyncGivesBackAnOwedReleaseOnAParkedBead(t *testing.T) {
 			if _, ok := r.store.Entry("x-1"); ok {
 				t.Error("hold not dropped")
 			}
+			// A person closes it after the merge; with needs-human on it, no
+			// run claims it before then, so the label is cleared first.
 			r.bd.beads["x-1"].Status = "open"
+			r.bd.beads["x-1"].Labels = slices.DeleteFunc(r.bd.beads["x-1"].Labels, func(l string) bool { return l == intent.LabelNeedsHuman })
 			b := lockOffRig(t, "B", r.bd)
 			if out, err := intent.Claim(bg, b.env, "x-1", false); err != nil || out.Outcome != intent.OutcomeClaimed {
 				t.Fatalf("claim after the give-back: %+v, %v", out, err)
