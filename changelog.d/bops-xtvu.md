@@ -1,1 +1,0 @@
-- Fix: `claim --resume` whose put-back fails after `ledger_conflict` on a clone with no journal entry for the bead no longer promises that `bops sync` finishes the hold: the claim warns that nothing here finishes it and names `bops claim --force` for once the ref is stale, and a failed `ledger_pending` fallback write is reported instead of dropped
