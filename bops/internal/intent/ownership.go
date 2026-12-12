@@ -942,8 +942,23 @@ func claimOne(ctx context.Context, env *Env, id string, force bool) (*ClaimOut, 
 	return claimLocked(ctx, env, id, force, nil, out)
 }
 
-// claimLocked is claimOne once the bead's lock is held.
+// claimLocked is claimOne once the bead's lock is held. A claim that finished
+// a stranded done release on a parked bead it meant to reclaim, and then did
+// not take the bead, still owes that bead the needs-human label and the
+// warning (takeBackReclaim, bops-9xxq).
 func claimLocked(ctx context.Context, env *Env, id string, force bool, from *string, out *ClaimOut) (*ClaimOut, error) {
+	env.reclaimOwed = nil
+	res, err := claimLockedBody(ctx, env, id, force, from, out)
+	taken := err == nil && res != nil && (res.Outcome == OutcomeClaimed || res.Outcome == OutcomeHeld || res.Outcome == OutcomeLost) // lost: another run took the bead for rework
+	into := res
+	if into == nil {
+		into = out
+	}
+	env.takeBackReclaim(ctx, taken, &into.Warnings)
+	return res, err
+}
+
+func claimLockedBody(ctx context.Context, env *Env, id string, force bool, from *string, out *ClaimOut) (*ClaimOut, error) {
 	if err := env.claimIdentity(); err != nil {
 		return out.fail(err)
 	}
@@ -1634,7 +1649,11 @@ func ClaimResume(ctx context.Context, env *Env, id string) (*ClaimOut, error) {
 		return out.fail(err)
 	}
 	defer unlock()
+	// A resume never reclaims a parked bead the way a claim does (isReclaim),
+	// so it warns and marks as any other command (bops-9xxq).
+	env.resuming = true
 	supersede, err := env.finishReleaseOrWarn(ctx, "claim", id, &out.Warnings, true)
+	env.resuming = false
 	if err != nil {
 		return out.fail(err)
 	}
