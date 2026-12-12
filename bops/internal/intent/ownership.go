@@ -1333,6 +1333,13 @@ func (e *Env) giveBackStuck(ctx context.Context, id, sha string, pullErr error, 
 // claim --force (or reap) takes it, or its actor resumes it again from
 // another machine. The resumer cannot see that journal, so it keeps the
 // put-back and says so in a warning (heldPutBackWarning).
+//
+// If this clone's journal holds no entry of the bead (SetResumeHeld fails
+// with runstate.ErrNoHold, where the ledger_pending fallback would be a
+// no-op too), nothing here finishes the hold: the claim answers without
+// ledger_pending and its next names claim --force (unjournaledResumeNext),
+// not sync. If the entry is there but neither write lands, the claim warns
+// that sync writes no claim comment for it.
 func (e *Env) restoreStuck(ctx context.Context, id string, prevRef *lock.Ref, resumed *lock.Result, pullErr error, out *ClaimOut) (*ClaimOut, error) {
 	prev := prevRef.SHA
 	sha := resumed.SHA
@@ -1341,13 +1348,34 @@ func (e *Env) restoreStuck(ctx context.Context, id string, prevRef *lock.Ref, re
 	res, err := e.Lock.Restore(rctx, id, prev, sha)
 	switch {
 	case err != nil:
+		unjournaled := false
 		out.LedgerPending, out.ClaimedAt, out.Generation = true, e.now(), resumed.Gen
 		out.Held, out.Next = true, resumeHeldNext(lock.ShowID(id))
 		if e.Store != nil {
-			if err := e.Store.SetResumeHeld(id, prevRef.Run); err != nil {
-				e.setLedgerPending(id, true) // the display is owed still, only without resumed=
-				out.Warnings = append(out.Warnings, "hold not marked as a resume: bops status will not list it under resume_holds, and the display sync writes lacks resumed=: "+lock.Scrub(err.Error()))
+			if markErr := e.Store.SetResumeHeld(id, prevRef.Run); markErr != nil {
+				switch {
+				case errors.Is(markErr, runstate.ErrNoHold):
+					// No entry to mark owed either: nothing on this clone
+					// finishes the hold, so sync is not promised.
+					unjournaled = true
+					out.LedgerPending, out.Next = false, unjournaledResumeNext(lock.ShowID(id))
+					out.Warnings = append(out.Warnings, "hold not journaled: this clone has no entry for the bead, so no bops command here writes its display or gives it back: "+lock.Scrub(markErr.Error()))
+				default:
+					// The display is owed still, only without resumed=, if
+					// the fallback lands.
+					if pendErr := e.Store.SetLedgerPending(id, true); pendErr != nil {
+						out.LedgerPending = false
+						out.Warnings = append(out.Warnings, "hold neither marked as a resume nor as owing its display: bops status will not list it under resume_holds, and bops sync repairs its display without the bops:claimed comment: "+lock.Scrub(markErr.Error())+"; "+lock.Scrub(pendErr.Error()))
+					} else {
+						out.Warnings = append(out.Warnings, "hold not marked as a resume: bops status will not list it under resume_holds, and the display sync writes lacks resumed=: "+lock.Scrub(markErr.Error()))
+					}
+				}
 			}
+		}
+		if unjournaled {
+			e.event("claim", id, "ref_restore", "unjournaled", sha, err)
+			out.Warnings = append(out.Warnings, "claim ref not put back as it was: it names this run, which holds the bead in no journal, its ledger display not written: "+lock.Scrub(err.Error()))
+			break
 		}
 		e.event("claim", id, "ref_restore", "pending", sha, err)
 		out.Warnings = append(out.Warnings, "claim ref not put back as it was: this run holds the bead, its ledger display not written; once the conflict is resolved, bops sync writes it (or, if the put-back did land after all, reports the hold lost), then carry on with the rework, or land or release the bead again: "+lock.Scrub(err.Error()))
@@ -1367,6 +1395,15 @@ func (e *Env) restoreStuck(ctx context.Context, id string, prevRef *lock.Ref, re
 	}
 	e.event("claim", id, "pull_check", OutcomeError, sha, pullErr)
 	return out.fail(pullErr)
+}
+
+// unjournaledResumeNext is the next step of a claim --resume that failed
+// on ledger_conflict whose put-back failed too, and whose hold this clone
+// could not journal: no sync, claim --resume or release here finishes it.
+// The put-back may have landed after all, so the ref may be the replaced
+// one again, held by its own run.
+func unjournaledResumeNext(id string) string {
+	return "the claim ref of " + id + " may name this run, but this clone holds it in no journal, so no bops command here writes its display or gives it back (if the put-back landed after all, the ref is the replaced one again); once the ledger conflict is resolved and the ref is stale, a person runs bops claim --force " + id + " to take it (an agent stops here and reports)"
 }
 
 // resumeHeldNext is the next step of a claim --resume that failed on

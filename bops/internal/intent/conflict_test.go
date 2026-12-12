@@ -1370,6 +1370,91 @@ func TestClaimResumeWhoseResumeMarkFailsStillOwesTheDisplay(t *testing.T) {
 	}
 }
 
+// noEntryResume is a store that holds no entry for the bead by the time
+// the hold is marked as a resume, so neither that mark nor its
+// ledger_pending fallback lands.
+type noEntryResume struct{ intent.HoldStore }
+
+func (s noEntryResume) SetResumeHeld(id, run string) error {
+	if err := s.HoldStore.DropOf("", id); err != nil {
+		return err
+	}
+	return s.HoldStore.SetResumeHeld(id, run)
+}
+
+// A resume hold that no journal entry holds is finished by nothing on this
+// clone: the claim says so and gives the claim --force advice, not a promise
+// that sync finishes it.
+func TestClaimResumeWithNoJournalEntryDoesNotPromiseSync(t *testing.T) {
+	a, b, bd, landing := resumeOnAStuckLedger(t)
+	b.env.Lock.Git = &pushOf{Git: b.git, sha: landing}
+	b.env.Store = noEntryResume{b.env.Store}
+	out, err := intent.ClaimResume(bg, b.env, "x-1")
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || !out.Held || out.LedgerPending {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	if _, ok := b.env.Lock.Journal.Entry("x-1"); ok {
+		t.Fatal("the test store left a journal entry")
+	}
+	if strings.Contains(out.Next, "bops sync") || !strings.Contains(out.Next, "bops claim --force x-1") {
+		t.Errorf("next = %q", out.Next)
+	}
+	for _, w := range out.Warnings {
+		if strings.Contains(w, "bops sync writes it") {
+			t.Errorf("warning promises sync finishes the hold: %q", w)
+		}
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool {
+		return strings.HasPrefix(w, "hold not journaled") && strings.Contains(w, "no hold of x-1")
+	}) {
+		t.Errorf("warnings = %v", out.Warnings)
+	}
+	// What next names: once the ref is stale, claim --force takes it.
+	b.env.Lock.Git, bd.fail = b.git, nil
+	later(a, 3*time.Hour)
+	mustForce(t, a, "x-1")
+	if ref, err := a.env.Lock.Read(bg, "x-1"); err != nil || ref == nil || ref.Run != "A" {
+		t.Errorf("ref after force = %+v, %v; want A's", ref, err)
+	}
+}
+
+// failMarks is a store whose writes fail while the hold stays journaled.
+type failMarks struct{ intent.HoldStore }
+
+func (failMarks) SetResumeHeld(string, string) error { return errors.New("disk full") }
+func (failMarks) SetLedgerPending(string, bool) error {
+	return errors.New("pending write failed")
+}
+
+// A failed write is not a missing entry: the hold is still journaled, so
+// the claim keeps the usual next, without ledger_pending, and warns that
+// neither mark landed, rather than sending the bead to claim --force.
+func TestClaimResumeWhosePendingMarkFailsKeepsTheJournaledHold(t *testing.T) {
+	_, b, bd, landing := resumeOnAStuckLedger(t)
+	b.env.Lock.Git = &pushOf{Git: b.git, sha: landing}
+	store := b.env.Store
+	b.env.Store = failMarks{store}
+	out, err := intent.ClaimResume(bg, b.env, "x-1")
+	if lock.CodeOf(err) != lock.CodeLedgerConflict || out == nil || !out.Held || out.LedgerPending {
+		t.Fatalf("out %+v, err %v", out, err)
+	}
+	if _, ok := b.env.Lock.Journal.Entry("x-1"); !ok {
+		t.Fatal("the hold is not journaled")
+	}
+	if strings.Contains(out.Next, "claim --force") {
+		t.Errorf("next = %q", out.Next)
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool {
+		return strings.HasPrefix(w, "hold neither marked as a resume nor as owing its display") && strings.Contains(w, "pending write failed")
+	}) {
+		t.Errorf("warnings = %v", out.Warnings)
+	}
+	b.env.Store, b.env.Lock.Git, bd.fail = store, b.git, nil
+	if rel, err := intent.Release(bg, b.env, "x-1", "scope"); err != nil || rel.Outcome != intent.OutcomeReleased {
+		t.Fatalf("release: %+v, %v", rel, err)
+	}
+}
+
 // A held ref's put-back that fails is marked held too, and a release gives
 // the hold back once the conflict is resolved.
 func TestClaimResumeWhoseHeldPutBackFailsIsHeldUntilReleased(t *testing.T) {
