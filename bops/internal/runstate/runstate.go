@@ -1337,8 +1337,14 @@ func newNonce() string {
 	return hex.EncodeToString(b[:])
 }
 
+// ErrNoHold is SetResumeHeld's failure when no run of this clone holds the
+// bead: a failed state read is a different error, so a caller can tell a
+// bead nothing here finishes from a write that failed.
+var ErrNoHold = errors.New("no hold of the bead in this clone's journal")
+
 // SetResumeHeld marks id's hold as a claim --resume that holds the bead
 // after ledger_conflict, its display owed with resumed=<run> (Entry.Resumed).
+// It fails with ErrNoHold when the journal has no hold of id.
 func (s *Store) SetResumeHeld(id, run string) error {
 	found := false
 	err := s.update(func() {
@@ -1350,7 +1356,7 @@ func (s *Store) SetResumeHeld(id, run string) error {
 		}
 	})
 	if err == nil && !found {
-		err = fmt.Errorf("no hold of %s to mark resumed", id)
+		err = fmt.Errorf("no hold of %s to mark resumed: %w", id, ErrNoHold)
 	}
 	return err
 }
