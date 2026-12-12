@@ -4,7 +4,7 @@
 
 Beads gives agents a dependency-aware, git-synced task memory. It deliberately stops at the mechanics (`bd ready`, `bd prime`, Dolt sync) and leaves the *policy* open: who closes epics, what a handoff note must contain, when a bead is actually workable, how sync runs on a laptop that's sometimes offline. This repo fills that gap with opinionated, tested defaults you can adopt wholesale or cherry-pick.
 
-> Status: **early.** `bops` v0.1.0 (contract 1) shipped 2026-11-12; the process docs are at v0.2. Used daily by the maintainer across Claude Code, Hermes, and a Clojure orchestrator. Field names and `bd` behaviors are verified against upstream at the commit pinned in [`vendor/beads-skill/SOURCE.md`](vendor/beads-skill/SOURCE.md). Requires `bd` ≥ 1.3 (CI tests 1.3.4); pin one `bd` version per shared ledger.
+> Status: **early.** `bops` v0.6.0 (contract 1, frozen since v0.1.0 on 2026-11-12) is the latest release; the process docs are at v0.2. Used daily by the maintainer across Claude Code, Hermes, and a Clojure orchestrator. Field names and `bd` behaviors are verified against upstream at the commit pinned in [`vendor/beads-skill/SOURCE.md`](vendor/beads-skill/SOURCE.md). Requires `bd` ≥ 1.3 (CI tests 1.3.4); pin one `bd` version per shared ledger.
 
 ## What's here
 
@@ -33,7 +33,7 @@ bd init                                   # or: bd dolt remote list  (verify ori
 bd setup claude                           # upstream hooks + CLAUDE.md section
 
 # 1. install bops
-go install github.com/extremenelson/beads-ops/bops/cmd/bops@v0.5.1
+go install github.com/extremenelson/beads-ops/bops/cmd/bops@v0.6.0
 #    or the latest main, from a clone of this repo:  (cd bops && go install ./cmd/bops)
 #    no Go? release binaries (linux, macOS, windows, Termux): see bops/README.md#install
 bops version                              # prints contract 1 and the bd it found
