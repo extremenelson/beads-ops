@@ -65,7 +65,7 @@ func (s *Store) MisreadKeys() []MisreadKey {
 // in any worktree, including one whose root Open refuses, so bops doctor can
 // run there. A clone with no state file has none.
 func MisreadKeysAt(start string) ([]MisreadKey, error) {
-	commonDir, _, err := locate(start)
+	commonDir, _, _, err := locate(start)
 	if err != nil {
 		return nil, err
 	}

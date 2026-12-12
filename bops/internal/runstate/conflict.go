@@ -105,7 +105,7 @@ func readRecord(dir, name string, v any) (bool, error) {
 // clonesStateDir is the state directory of the clone holding start, found
 // without opening its state.
 func clonesStateDir(start string) (string, error) {
-	commonDir, _, err := locate(start)
+	commonDir, _, _, err := locate(start)
 	if err != nil {
 		return "", err
 	}
