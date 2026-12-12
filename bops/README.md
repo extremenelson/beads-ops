@@ -1,6 +1,6 @@
 # bops — reference implementation
 
-Go module for the intent-level command layer specified in [`../SPEC.md`](../SPEC.md). Contract 1. Latest release `bops/v0.6.0`; contract 1 has been frozen since `bops/v0.1.0`.
+Go module for the intent-level command layer specified in [`../SPEC.md`](../SPEC.md). Contract 1. Latest release `bops/v0.6.0` (2026-12-12); contract 1 has been frozen since `bops/v0.1.0`.
 
 ## Install
 
