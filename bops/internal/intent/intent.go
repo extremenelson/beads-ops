@@ -405,6 +405,13 @@ func (e *Env) finishGivenOff(ctx context.Context, cmd string, h cloneHold, op, t
 	if err != nil {
 		return false, err
 	}
+	// A done release given back on a bead a person parked is marked before the
+	// holds are dropped, as syncHold does. A kill between the display and the
+	// label still loses the label: the retry finds the display written.
+	var labelErr error
+	if shown != "" && shown != "in_progress" && shown != "closed" {
+		labelErr = e.markParkedDone(ctx, id)
+	}
 	// Another run's given hold goes first: should this stop before h is
 	// dropped, h is finished again, its own display found written.
 	if shown != "" {
@@ -428,7 +435,7 @@ func (e *Env) finishGivenOff(ctx context.Context, cmd string, h cloneHold, op, t
 	case shown == "closed":
 		w = fmt.Sprintf("finished the release --reason done of %s by run %s (op %s) that lock.mode ref left owing its ledger display: the bead is closed, so it is given back with no bops:landing and stays closed", lock.ShowID(id), ShowRun(run), op)
 	default: // a status a person set, so shown as any ledger text is
-		w = fmt.Sprintf("finished the release --reason done of %s by run %s (op %s) that lock.mode ref left owing its ledger display: the bead is %s, so it is given back with no bops:landing; %s", lock.ShowID(id), ShowRun(run), op, lock.Scrub(shown), parkedDoneAdvice)
+		w = fmt.Sprintf("finished the release --reason done of %s by run %s (op %s) that lock.mode ref left owing its ledger display: the bead is %s, so it is given back with no bops:landing; %s", lock.ShowID(id), ShowRun(run), op, lock.Scrub(shown), parkedDoneAdvice) + needsHumanSaid(labelErr)
 	}
 	*warnings = append(*warnings, w)
 	return true, nil
@@ -1029,7 +1036,8 @@ func (e *Env) doneOffProgressAs(ctx context.Context, id string, h runstate.Entry
 		if own {
 			by = "this release --reason done"
 		}
-		warn, armed = func() { e.addWarning(warnings, parkedDoneWarning(id, cur.Status, by)) }, true
+		labelErr := e.markParkedDone(ctx, id)
+		warn, armed = func() { e.addWarning(warnings, parkedDoneWarning(id, cur.Status, by, labelErr)) }, true
 	} else if e.Store != nil {
 		if err := e.Store.SetLedgerPending(id, false); err != nil {
 			return false, nil, &lock.Error{Code: lock.CodeJournal, Err: err}
@@ -1074,8 +1082,36 @@ func (e *Env) doneOffProgressAs(ctx context.Context, id string, h runstate.Entry
 // on a bead a person set status (blocked, deferred or open) leaves it for a
 // person to close: by names the release ("this release --reason done", or
 // settledDoneBy's). Sweep reads in-progress beads only.
-func parkedDoneWarning(id, status, by string) string {
-	return lock.ShowID(id) + " was set " + lock.Scrub(status) + " on the ledger before " + by + ", so it got no bops:landing (" + parkedDoneAdvice + ")"
+//
+// labelErr is the result of marking the bead (markParkedDone): nil says the
+// needs-human label was added, so the bead is out of every loop's ready list
+// and sits for a person; an error says it was not, so nothing else marks it.
+func parkedDoneWarning(id, status, by string, labelErr error) string {
+	w := lock.ShowID(id) + " was set " + lock.Scrub(status) + " on the ledger before " + by + ", so it got no bops:landing (" + parkedDoneAdvice + ")"
+	return w + needsHumanSaid(labelErr)
+}
+
+// needsHumanSaid is the clause that ends a parked-done warning: whether the
+// needs-human label was added (labelErr nil) or why it was not.
+func needsHumanSaid(labelErr error) string {
+	if labelErr != nil {
+		return "; adding the " + LabelNeedsHuman + " label failed, so nothing on the bead marks it for a person: " + lock.Scrub(labelErr.Error())
+	}
+	return "; the " + LabelNeedsHuman + " label was added, which takes it out of every loop's ready list"
+}
+
+// markParkedDone adds the needs-human label to id, a bead a release --reason
+// done was given back on while parked, so that the bead leaves every loop's
+// ready list and a person closes it after its merge request merges (bops-p79b).
+// It is written on this machine's ledger before the push that publishes the
+// give-back. A failure is returned for parkedDoneWarning to say: the release
+// goes on.
+func (e *Env) markParkedDone(ctx context.Context, id string) error {
+	_, err := e.BD.Run(ctx, "label", "add", id, LabelNeedsHuman)
+	if err != nil {
+		e.event("release", id, "label_add", "failed", "", err)
+	}
+	return err
 }
 
 // parkedDoneAdvice is why a done release given back on a parked bead is a

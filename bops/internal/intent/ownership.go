@@ -2519,7 +2519,7 @@ func (e *Env) releasedNotInProgress(ctx context.Context, out *ReleaseOut, text s
 		warn(lock.ShowID(out.ID) + " was closed on the ledger (bd close) before this release --reason " + out.Reason + "; it stays closed")
 	} else {
 		out.Detail = out.ID + " is " + lock.Scrub(cur.Status) + " on the ledger, not in progress, so its claim was taken off with no bops:landing and no status change"
-		warn(parkedDoneWarning(out.ID, cur.Status, "this release --reason done"))
+		warn(parkedDoneWarning(out.ID, cur.Status, "this release --reason done", e.markParkedDone(ctx, out.ID)))
 	}
 	if err := e.dropOrDelete(ctx, out, sha); err != nil {
 		return true, err
@@ -2896,8 +2896,10 @@ func (e *Env) releaseDisplayAs(ctx context.Context, id, run, reason, text, op st
 		// which sweep (in-progress beads only) would never take off. The
 		// rest is written, as releasedNotInProgress gives it back; the
 		// landing ref stays, and gc deletes it once it sees this release's
-		// comment on a bead with no bops:landing.
-		labels.add = nil
+		// comment on a bead with no bops:landing. needs-human goes in the
+		// same update, as markParkedDone adds it on the other give-backs of a
+		// parked bead (bops-p79b).
+		labels.add = []string{LabelNeedsHuman}
 	}
 	for _, r := range cur.LabelsWithPrefix("run:") {
 		labels.remove = append(labels.remove, "run:"+r)
@@ -3702,7 +3704,7 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 				// warns: sweep will not close it. Said once, since a retry
 				// finds the display written and shows nothing.
 				run, _ := e.owedDoneBy(h.id, h.entry, h.run)
-				e.addWarning(&out.Warnings, parkedDoneWarning(h.id, shown, settledDoneBy(run)))
+				e.addWarning(&out.Warnings, parkedDoneWarning(h.id, shown, settledDoneBy(run), e.markParkedDone(ctx, h.id)))
 			}
 			if shown != "" { // before h's own drop, as finishGivenOff does
 				dropped, err := e.dropGivenBeside(h)
