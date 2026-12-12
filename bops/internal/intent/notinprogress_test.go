@@ -513,6 +513,119 @@ func TestAStrandedDoneReleaseFinishedOnAParkedBeadWarns(t *testing.T) {
 	}
 }
 
+// A process killed between doneOffProgress's give-back and its push leaves
+// the hold with no ledger_pending and no delete intent, its ref landing, the
+// bead parked and given back. The next command still deletes the landing ref
+// and warns, once, that sweep will not close the bead (bops-ymuh).
+func TestADoneReleaseKilledBetweenGiveBackAndPushOnAParkedBeadStillDeletesAndWarns(t *testing.T) {
+	cmds := map[string]func(a *rig) ([]string, error){
+		"note": func(a *rig) ([]string, error) {
+			out, err := intent.Note(bg, a.env, "x-1", "NEXT: more")
+			return warningsOf(out, err, func() []string { return out.Warnings })
+		},
+		"renew": func(a *rig) ([]string, error) {
+			out, err := intent.Renew(bg, a.env, []string{"x-1"})
+			return warningsOf(out, err, func() []string { return out.Warnings })
+		},
+		"claim": func(a *rig) ([]string, error) {
+			out, err := intent.Claim(bg, a.env, "x-1", false)
+			return warningsOf(out, err, func() []string { return out.Warnings })
+		},
+		"land": func(a *rig) ([]string, error) {
+			out, err := intent.Land(bg, a.env, "x-1", intent.LandOpts{Ref: prRef, SHA: prSHA})
+			return warningsOf(out, err, func() []string { return out.Warnings })
+		},
+		"release": func(a *rig) ([]string, error) {
+			out, err := intent.Release(bg, a.env, "x-1", "scope")
+			return warningsOf(out, err, func() []string { return out.Warnings })
+		},
+		"sync": func(a *rig) ([]string, error) {
+			out, err := intent.Sync(bg, a.env, false)
+			return warningsOf(out, err, func() []string { return out.Warnings })
+		},
+	}
+	for name, run := range cmds {
+		t.Run(name, func(t *testing.T) {
+			a, bd := killedAfterGiveBack(t)
+			before := len(bd.calls)
+			ws, err := run(a)
+			if err != nil {
+				t.Fatalf("%v; warnings %q", err, ws)
+			}
+			if !parkedDoneWarned(ws, "blocked") {
+				t.Errorf("warnings = %q; want the sweep-will-not-close warning", ws)
+			}
+			if _, ok := a.store.Entry("x-1"); ok {
+				t.Error("hold kept")
+			}
+			claimRefDeleted(t, a, "x-1")
+			// One bops:released comment still (the killed process's), none
+			// from the finishing command.
+			givenBack(t, bd, before, "x-1", "blocked", "A")
+		})
+	}
+}
+
+// killedAfterGiveBack is a rig whose done release on a parked bead was killed
+// at its ledger push, after the give-back: the hold is kept with neither
+// ledger_pending nor delete pending, the ref landing.
+func killedAfterGiveBack(t *testing.T) (*rig, *fakeBD) {
+	t.Helper()
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-1")
+	a := client(t, remote, "A", bd)
+	doneDisplayFails(t, a, bd, "")()
+	bd.beads["x-1"].Status = "blocked"
+	killed, hit := true, false
+	bd.fail = func(args []string) error {
+		if killed && args[0] == "dolt" && args[1] == "push" {
+			hit = true
+			panic("killed")
+		}
+		return nil
+	}
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = intent.Note(bg, a.env, "x-1", "NEXT: more")
+	}()
+	killed = false
+	bd.fail = nil
+	if !hit {
+		t.Fatal("the push the process was killed at never ran")
+	}
+	e, ok := a.store.Entry("x-1")
+	if !ok || e.LedgerPending || e.DeletePending {
+		t.Fatalf("journal = %+v, %v; want the hold kept with neither ledger_pending nor delete pending", e, ok)
+	}
+	return a, bd
+}
+
+// A failed read of the bead on that finishing path keeps the hold, so a later
+// command finishes it, rather than pushing and dropping the hold with the
+// landing ref left (bops-ymuh).
+func TestAKilledDoneReleaseOnAParkedBeadWithAFailedReadKeepsTheHold(t *testing.T) {
+	a, bd := killedAfterGiveBack(t)
+	bd.fail = func(args []string) error {
+		if args[0] == "show" {
+			return errors.New("bd show: unreadable")
+		}
+		return nil
+	}
+	// Whether the command itself errs is its own business; the hold must stay.
+	_, _ = intent.Note(bg, a.env, "x-1", "NEXT: more")
+	if _, ok := a.store.Entry("x-1"); !ok {
+		t.Fatal("hold dropped on a failed read")
+	}
+	bd.fail = nil
+	before := len(bd.calls)
+	out, err := intent.Note(bg, a.env, "x-1", "NEXT: more")
+	if err != nil || !parkedDoneWarned(out.Warnings, "blocked") {
+		t.Fatalf("%+v, %v; want the warning once the read works", out, err)
+	}
+	claimRefDeleted(t, a, "x-1")
+	givenBack(t, bd, before, "x-1", "blocked", "A")
+}
+
 // warningsOf is a command's warnings, or none for a nil result.
 func warningsOf[T any](out *T, err error, ws func() []string) ([]string, error) {
 	if out == nil {
