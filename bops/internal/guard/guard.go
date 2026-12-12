@@ -68,16 +68,28 @@
 // tables hold sudo's long options, env's -a, --argv0 and BSD -P, nice
 // --adjustment, mise --log-level and the valued options of chrt, doas and
 // parallel. Besides the wrappers, setsid, chrt, taskset (after its mask or
-// -c list), doas, unbuffer and busybox (its applet is read as the command)
-// are read, and parallel (its command, as sh -c runs it, up to the first
-// :::). script's -t and -F take a value in some variants and not in
+// -c list), doas, unbuffer, chronic, eatmydata, gtimeout, sshpass and
+// busybox (its applet is read as the command) are read, as are the launchers that run a
+// plain command after their options: strace, ltrace, nsenter, unshare,
+// setpriv, numactl, prlimit, systemd-run, firejail, bwrap (with its
+// options that take two or three words) and chroot (after its new-root
+// operand); ssh reads its options, then its host operand, and runs the
+// words after it as a script, as the remote shell does (ssh h bd reclaim
+// is refused, ssh h bd show is not). The -c script of su, runuser and sg is
+// read (their user and group operands are skipped; runuser -u USER and sg
+// GROUP read the command after them), and so is parallel (its command, as
+// sh -c runs it, up to the first :::). script's -t and -F take a value in some variants and not in
 // others, so script is read with each valued and not; watch's -x counts
 // only before a bundle's first valued option (watch -s/tmp/x is not -x).
 // mise exec with no -- reads as its command the first word with no @, so a
 // tool with no @version before the command (mise exec node bd reclaim) is
 // not read; with no command at all it starts a shell, which reads its
-// stdin. A script string (sh -c, eval, env -S, a runner's -c) gets no
-// stdin, so a shell it names does not read the outer heredoc. Runners nest
+// stdin. Rarer launchers are not read (documented limits): valgrind, gdb,
+// entr, docker, uv run, npx, mosh, kubectl exec, tmux and screen run what
+// follows them unchecked, as does an ssh -o ProxyCommand, LocalCommand or
+// RemoteCommand and the stdin of an ssh or su (ssh h <<EOF, echo ... | ssh h
+// sh), and a bd line is not refused for the sake of one. A script string
+// (sh -c, eval, env -S, a runner's -c) gets no stdin, so a shell it names does not read the outer heredoc. Runners nest
 // at most maxDepth deep, as sh -c strings do. What a flock or mise exec
 // runs and prints is read as a pipe's or a substitution's text (flock f
 // echo 'bd reclaim' | sh), as is a function or coproc body's first pipe
@@ -1159,9 +1171,14 @@ func skipWrapperWith(w []string, i int, bundled bool, valued map[string]bool) in
 		if bundled {
 			_, _, takes = readOpt(w[i], valued)
 		}
-		if takes && i+1 < len(w) { // its value, when it has one
-			i++
+		n := 0
+		if takes {
+			n = 1
 		}
+		if bundled { // bwrap --bind SRC DEST
+			n = max(n, wrapperArity[prog][w[i]])
+		}
+		i = min(i+n, len(w)-1) // its values, when it has them
 	}
 	if positional[prog] && i < len(w) { // its duration, priority or mask
 		i++
@@ -1606,6 +1623,37 @@ var runnerWrappers = map[string]map[string]bool{
 	"doas":       {"-u": true, "-C": true},
 	"unbuffer":   {},
 	"busybox":    {}, // busybox sh -c ..., busybox env ...: the applet is the next word
+	"chronic":    {}, // moreutils: chronic [-e] [-v] cmd
+	"eatmydata":  {},
+	"gtimeout":   {"-s": true, "--signal": true, "-k": true, "--kill-after": true}, // coreutils' timeout under Homebrew
+	// sshpass [-p pw] ssh h cmd
+	"sshpass": {"-p": true, "-f": true, "-d": true, "-P": true},
+	// Launchers that run a plain command after their options (bops-a62u).
+	"strace":  {"-a": true, "-b": true, "-e": true, "-E": true, "-I": true, "-o": true, "-O": true, "-p": true, "-P": true, "-s": true, "-S": true, "-u": true, "-U": true, "-X": true, "--output": true, "--trace": true, "--env": true, "--attach": true, "--user": true},
+	"ltrace":  {"-D": true, "-a": true, "-A": true, "-e": true, "-F": true, "-l": true, "-n": true, "-o": true, "-p": true, "-s": true, "-u": true, "-w": true, "-x": true, "--output": true},
+	"nsenter": {"-W": true, "--wdns": true, "-t": true, "--target": true, "-S": true, "--setuid": true, "-G": true, "--setgid": true},
+	"chroot":  {"--userspec": true, "--groups": true}, // then its new-root operand: see positional
+	"unshare": {"--load-interp": true, "--setgroups": true, "-S": true, "--setuid": true, "-G": true, "--setgid": true, "-R": true, "--root": true, "-w": true, "--wd": true, "--monotonic": true, "--boottime": true, "--propagation": true, "--map-user": true, "--map-group": true, "--map-users": true, "--map-groups": true},
+	"setpriv": {"--ptracer": true, "--seccomp-filter": true, "--reuid": true, "--regid": true, "--euid": true, "--ruid": true, "--egid": true, "--rgid": true, "--groups": true, "--inh-caps": true, "--ambient-caps": true, "--bounding-set": true, "--securebits": true, "--pdeathsig": true, "--selinux-label": true, "--apparmor-profile": true, "--landlock-access": true, "--landlock-rule": true},
+	"numactl": {"-P": true, "--preferred-many": true, "-w": true, "--shm": true, "--shmmode": true, "--length": true, "--offset": true, "--file": true, "-N": true, "--cpunodebind": true, "-m": true, "--membind": true, "-i": true, "--interleave": true, "-C": true, "--physcpubind": true, "-p": true, "--preferred": true, "--weighted-interleave": true},
+	// systemd-run, firejail and bwrap: see wrapperArity for bwrap's options
+	// with two or three values; firejail's take theirs after an =.
+	"systemd-run": {"-D": true, "-u": true, "--unit": true, "-p": true, "--property": true, "--description": true, "--slice": true, "-E": true, "--setenv": true, "--uid": true, "--gid": true, "-H": true, "--host": true, "-M": true, "--machine": true, "--working-directory": true, "--on-active": true, "--on-boot": true, "--on-startup": true, "--on-unit-active": true, "--on-unit-inactive": true, "--on-calendar": true, "--timer-property": true, "--service-type": true, "--nice": true},
+	"firejail":    {},
+	"prlimit":     {"-p": true, "--pid": true, "-o": true, "--output": true},
+	"bwrap":       {"--argv0": true, "--userns-block-fd": true, "--chdir": true, "--uid": true, "--gid": true, "--hostname": true, "--unsetenv": true, "--dir": true, "--tmpfs": true, "--proc": true, "--dev": true, "--mqueue": true, "--remount-ro": true, "--lock-file": true, "--perms": true, "--size": true, "--cap-add": true, "--cap-drop": true, "--userns": true, "--userns2": true, "--pidns": true, "--seccomp": true, "--add-seccomp-fd": true, "--args": true, "--info-fd": true, "--json-status-fd": true, "--sync-fd": true, "--block-fd": true, "--exec-label": true, "--file-label": true, "--overlay-src": true, "--tmp-overlay": true, "--ro-overlay": true},
+}
+
+// userSwitchers are the runners that take user and group operands before
+// their -c script or command.
+var userSwitchers = map[string]bool{"su": true, "runuser": true, "sg": true}
+
+// wrapperArity are the options of a wrapper that take more than one value
+// word: bwrap's --bind SRC DEST, --setenv VAR VAL, --overlay RWSRC WORKDIR
+// DEST. Only the runners reading uses it (the bundled path); the earlier
+// readings skip one value per valued option.
+var wrapperArity = map[string]map[string]int{
+	"bwrap": {"--bind-fd": 2, "--ro-bind-fd": 2, "--bind": 2, "--bind-try": 2, "--dev-bind": 2, "--dev-bind-try": 2, "--ro-bind": 2, "--ro-bind-try": 2, "--symlink": 2, "--setenv": 2, "--file": 2, "--bind-data": 2, "--ro-bind-data": 2, "--chmod": 2, "--overlay": 3},
 }
 
 // runnerExtra are valued options of wrappers (and a runner) that only the
@@ -1643,9 +1691,9 @@ var plainWrappers = func() map[string]map[string]bool {
 }()
 
 // positional are the wrappers whose command comes after one operand their
-// options leave: timeout's duration, chrt's priority, taskset's mask or
-// (with -c) CPU list.
-var positional = map[string]bool{"timeout": true, "chrt": true, "taskset": true}
+// options leave: timeout's and gtimeout's duration, chrt's priority,
+// taskset's mask or (with -c) CPU list, chroot's new root.
+var positional = map[string]bool{"timeout": true, "gtimeout": true, "chrt": true, "taskset": true, "chroot": true}
 
 // wrapperOpts is prog's valued options when it is a wrapper: one of
 // wrappers, or with current (the runners reading) of runnerWrappers too, and
@@ -1812,7 +1860,15 @@ var runnerValued = map[string]map[string]bool{
 	"mise":   {"-c": true, "--command": true, "-j": true, "--jobs": true, "-C": true, "--cd": true, "-E": true, "--env": true, "--log-level": true},
 	"flock":  {"-c": true, "--command": true, "-w": true, "--wait": true, "--timeout": true, "-E": true, "--conflict-exit-code": true},
 	"script": {"-c": true, "--command": true, "-E": true, "--echo": true, "-I": true, "--log-in": true, "-O": true, "--log-out": true, "-B": true, "--log-io": true, "-T": true, "--log-timing": true, "-m": true, "--logging-format": true}, // not -t or -F: see scriptFlexible
-	"watch":  {"-n": true, "--interval": true, "-q": true, "--equexit": true, "-s": true, "--shotsdir": true},
+	// su, runuser and sg run their -c script by the user's shell; their
+	// user and group operands are read as the lock file flock has.
+	"su":      {"--session-command": true, "-c": true, "--command": true, "-s": true, "--shell": true, "-g": true, "--group": true, "-G": true, "--supp-group": true, "-w": true, "--whitelist-environment": true},
+	"runuser": {"-u": true, "--user": true, "--session-command": true, "-c": true, "--command": true, "-s": true, "--shell": true, "-g": true, "--group": true, "-G": true, "--supp-group": true, "-w": true, "--whitelist-environment": true},
+	"sg":      {"-c": true},
+	// ssh: after its options and its host operand, its words are the command
+	// string the remote shell runs, read as a script. -c is a cipher, not a script.
+	"ssh":   {"-B": true, "-b": true, "-c": true, "-D": true, "-E": true, "-e": true, "-F": true, "-I": true, "-i": true, "-J": true, "-L": true, "-l": true, "-m": true, "-O": true, "-o": true, "-p": true, "-Q": true, "-R": true, "-S": true, "-W": true, "-w": true},
+	"watch": {"-n": true, "--interval": true, "-q": true, "--equexit": true, "-s": true, "--shotsdir": true},
 	// GNU parallel: the command, as sh -c runs it, ends at its first :::
 	"parallel": {"-j": true, "--jobs": true, "-n": true, "--max-args": true, "-N": true, "-L": true, "--max-lines": true, "-S": true, "--sshlogin": true, "--sshloginfile": true, "-a": true, "--arg-file": true, "-I": true, "--replace": true, "-d": true, "--delimiter": true, "-C": true, "--colsep": true, "-E": true, "--eof": true, "--joblog": true, "--results": true, "--timeout": true, "--delay": true, "--retries": true, "--block": true, "--tmpdir": true, "--workdir": true, "--wd": true, "--load": true, "--nice": true, "--memfree": true, "--env": true, "--shell": true, "-P": true, "--max-procs": true, "--procs": true, "--halt": true, "--halt-on-error": true, "--tagstring": true, "--header": true, "-l": true, "-s": true, "--recend": true, "--recstart": true, "--sshdelay": true, "--trim": true, "--rpl": true, "--basefile": true, "--return": true, "--plus-sep": true, "--hostgroups": true, "--max-replace-args": true},
 }
@@ -1932,8 +1988,11 @@ func readRunner(prog string, valued map[string]bool, args []string, op []bool, s
 			continue
 		}
 		if a == "--" {
+			if userSwitchers[prog] { // su -- root -c script: the options go on
+				continue
+			}
 			rest = j + 1
-			if !sawFile && (prog == "flock" || prog == "script") { // -- FILE cmd
+			if !sawFile && (prog == "flock" || prog == "script" || prog == "ssh") { // -- FILE cmd
 				rest++
 			}
 			break
@@ -1943,6 +2002,14 @@ func readRunner(prog string, valued map[string]bool, args []string, op []bool, s
 				if cmdAt < 0 && !strings.Contains(a, "@") {
 					cmdAt = j
 				}
+				continue
+			}
+			if userSwitchers[prog] { // user and group operands: only -c's script runs
+				if prog == "sg" && sawFile { // sg GROUP COMMAND, with no -c: the shell runs the words
+					rest = j
+					break
+				}
+				sawFile = true
 				continue
 			}
 			if prog == "watch" || prog == "parallel" || sawFile {
@@ -1965,18 +2032,25 @@ func readRunner(prog string, valued map[string]bool, args []string, op []bool, s
 			}
 			val = args[j]
 		}
-		if name == "-c" || name == "--command" {
+		if (name == "-c" || name == "--command" || name == "--session-command") && prog != "ssh" { // ssh -c is a cipher
 			cflag = true
 			if h, ok := run(val); ok {
 				return h, true
 			}
+		}
+		if prog == "runuser" && (name == "-u" || name == "--user") { // runuser -u USER COMMAND: the words run as they are
+			rest = j + 1
+			if rest < len(args) && args[rest] == "--" {
+				rest++
+			}
+			break
 		}
 	}
 	if rest < 0 {
 		rest = cmdAt
 	}
 	if rest >= 0 && rest < len(args) {
-		if (prog == "watch" && !xflag) || prog == "parallel" { // sh -c "$*"
+		if (prog == "watch" && !xflag) || prog == "parallel" || prog == "ssh" || prog == "sg" { // sh -c "$*"; ssh's remote shell and sg's shell run their words joined
 			if b.left <= 0 {
 				return Hit{}, false
 			}

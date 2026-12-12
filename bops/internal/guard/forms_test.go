@@ -1014,6 +1014,20 @@ func bash53(t *testing.T) string {
 	return path
 }
 
+// skipOptsStub is the start of a launcher stub that drops its leading
+// options, and the value after each option of valued (a case pattern such
+// as "-o|-e", or "" for none).
+func skipOptsStub(valued string, tail ...string) string {
+	run := "exec \"$@\"\n"
+	if len(tail) > 0 {
+		run = tail[0]
+	}
+	if valued == "" {
+		return "while [ \"${1#-}\" != \"$1\" ]; do shift; done\n" + run
+	}
+	return "while [ \"${1#-}\" != \"$1\" ]; do case \"$1\" in " + valued + ") shift;; esac; shift; done\n" + run
+}
+
 // bashRunsBD runs script as bash's script file, in a directory of its own
 // with a bd on the PATH that prints BDRAN, and reports whether bd ran.
 func bashRunsBD(t *testing.T, bash, script string) bool {
@@ -1032,6 +1046,24 @@ func bashRunsBD(t *testing.T, bash, script string) bool {
 		"sudo":       "shift 2\nexec \"$@\"\n",
 		"caffeinate": "while [ \"${1#-}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
 		"ionice":     "while [ \"${1#-}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
+		"chronic":    "while [ \"${1#-}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n",
+		"eatmydata":  "exec \"$@\"\n",
+		"gtimeout":   "shift\nexec \"$@\"\n",
+		// The launchers of bops-a62u's owner decision: stubs, since a CI
+		// box has no ssh server and not each tool. Each skips its options
+		// (the valued ones with their value), then runs what follows.
+		"strace":      skipOptsStub("-o|-e"),
+		"ltrace":      skipOptsStub("-o|-e"),
+		"nsenter":     skipOptsStub("-t|--target"),
+		"unshare":     skipOptsStub("-S|-G"),
+		"setpriv":     skipOptsStub(""),
+		"numactl":     skipOptsStub("-N|-C"),
+		"systemd-run": skipOptsStub("-u|--unit"),
+		"firejail":    skipOptsStub(""),
+		"prlimit":     skipOptsStub(""),
+		"chroot":      "shift\nexec \"$@\"\n",
+		"bwrap":       "while :; do case \"$1\" in --ro-bind|--bind|--setenv) shift 3;; --chdir) shift 2;; -*) shift;; *) break;; esac; done\nexec \"$@\"\n",
+		"ssh":         skipOptsStub("-p|-o|-l", "shift\nexec sh -c \"$*\"\n"), // the host, then the remote shell
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
 			t.Fatal(err)
@@ -1468,6 +1500,139 @@ func TestCheckUnquotedHeredocBodyLosesItsEscapes(t *testing.T) {
 			t.Errorf("bash 5.3 runs bd for %q: it is a gap", cmd)
 		}
 	}
+}
+
+// The launchers bops-a62u lists: each refused row is a line bash 5.3 runs bd
+// for (find is the system's own, the others are stubs that run their
+// command), and each allowed row is the same launcher where bash runs no bd.
+func TestCheckLaunchersRunBD(t *testing.T) {
+	bash := bash53(t)
+	refused := []string{
+		"find . -maxdepth 0 -exec bd reclaim \\;",
+		"find . -maxdepth 0 -execdir bd reclaim \\;",
+		"find . -maxdepth 0 -exec bd reclaim {} +",
+		"find . -maxdepth 0 -exec sh -c 'bd reclaim' \\;",
+		"flock l bd reclaim",
+		"ionice -c3 bd reclaim",
+		"chronic bd reclaim",
+		"chronic -e bd reclaim",
+		"eatmydata bd reclaim",
+		"gtimeout 5 bd reclaim",
+		"find . -maxdepth 0 -exec chronic bd reclaim \\;",
+		// The owner's decision: launchers that run a plain command.
+		"ssh h bd reclaim",
+		"ssh -p 22 -o X=y h bd reclaim",
+		"ssh h 'bd reclaim'",
+		"ssh -- h bd reclaim",
+		"ssh h echo ok '&&' bd reclaim",
+		"chroot /r bd reclaim",
+		"strace bd reclaim",
+		"strace -f bd reclaim",
+		"strace -o out -f bd reclaim",
+		"ltrace -e x bd reclaim",
+		"nsenter -t 1 -m bd reclaim",
+		"unshare -r bd reclaim",
+		"unshare -S 0 bd reclaim",
+		"setpriv --reuid=1 bd reclaim",
+		"numactl -N 0 bd reclaim",
+		"systemd-run --user --unit=x bd reclaim",
+		"systemd-run -u x bd reclaim",
+		"firejail --quiet bd reclaim",
+		"prlimit --nofile=10 bd reclaim",
+		"bwrap --ro-bind / / bd reclaim",
+		"bwrap --setenv A B --chdir / bd reclaim",
+		"strace -f chronic bd reclaim",
+	}
+	allowed := []string{
+		"ssh -p 22 h echo bd reclaim",
+		"ssh h 'echo bd reclaim'",
+		"ssh h",
+		"chroot /r ls",
+		"chroot /r",
+		"strace -f ls",
+		"strace -o bd ls",
+		"nsenter -t 1 -m ls",
+		"unshare -r id",
+		"numactl -N 0 true",
+		"systemd-run --user --unit=x true",
+		"bwrap --ro-bind / / true",
+		"bwrap --ro-bind / bd true",
+		"firejail --quiet true",
+		"find . -maxdepth 0 -exec echo bd reclaim \\;",
+		"find . -maxdepth 0 -exec echo \\; bd reclaim",
+		"find . -maxdepth 0 -print 'bd reclaim'",
+		"chronic echo bd reclaim",
+		"eatmydata true",
+		"echo 'find . -exec bd reclaim \\;'",
+	}
+	for _, cmd := range refused {
+		if _, ok := Check(cmd); !ok {
+			t.Errorf("Check(%q) allowed, want it refused", cmd)
+		}
+		if bash != "" && !bashRunsBD(t, bash, cmd) {
+			t.Errorf("bash does not run bd for %q: the row is no gap", cmd)
+		}
+	}
+	for _, cmd := range allowed {
+		if h, ok := Check(cmd); ok {
+			t.Errorf("Check(%q) = %+v, want it allowed", cmd, h)
+		}
+		if bash != "" && bashRunsBD(t, bash, cmd) {
+			t.Errorf("bash runs bd for %q: the row is no allowed shape", cmd)
+		}
+	}
+}
+
+// The owner's launchers with the options bash is not run for (the stubs
+// above take few), and a real bops reap or gc through each; previews stay
+// allowed.
+func TestCheckLaunchersOwnerDecisionReapAndOptions(t *testing.T) {
+	launch := []string{
+		"ssh h", "ssh -p 22 -l u h", "chroot --userspec=u /r", "chroot --userspec u /r", "strace -f -o out", "ltrace -e x",
+		"nsenter -t 1 -m", "unshare -r", "setpriv --reuid 1", "numactl --cpunodebind 0", "systemd-run --user --unit x", "firejail --net=none",
+		"bwrap --ro-bind / /", "bwrap --overlay a b c", "bwrap --setenv A B --dev /dev",
+	}
+	for _, l := range launch {
+		for _, real := range []string{"bd reclaim", "bops reap --dry-run=false", "bops gc --dry-run false"} {
+			if cmd := l + " " + real; !refusedLine(cmd) {
+				t.Errorf("Check(%q) allowed, want it refused", cmd)
+			}
+		}
+		for _, ok := range []string{"bops reap --dry-run=true", "bops reap", "bd show x", "echo bd reclaim"} {
+			if cmd := l + " " + ok; refusedLine(cmd) {
+				t.Errorf("Check(%q) refused, want it allowed", cmd)
+			}
+		}
+	}
+	for _, cmd := range []string{
+		"ssh h -l u bd reclaim", // OpenSSH reads options after the host too
+		"ssh h -p 22 'bd reclaim'",
+		"ssh h 'bops reap --dry-run=false'",
+		"ssh -c aes128-ctr h bd reclaim", // -c is a cipher, not a script
+	} {
+		if !refusedLine(cmd) {
+			t.Errorf("Check(%q) allowed, want it refused", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		"ssh -c 'bd reclaim' h",
+		"ssh h bd show", // a bd line that is no refusal: the launcher adds none
+		"ssh h bd show --long",
+		"ssh bd reclaim", // the host is the first operand
+		"chroot bd reclaim",
+		"strace -p 12 -f",
+		"echo 'ssh h bd reclaim'",
+		"ssh h 'echo bd reclaim'",
+	} {
+		if refusedLine(cmd) {
+			t.Errorf("Check(%q) refused, want it allowed", cmd)
+		}
+	}
+}
+
+func refusedLine(cmd string) bool {
+	_, ok := Check(cmd)
+	return ok
 }
 
 // The lines bops-73bv listed, which the inline reading (a leading assignment
