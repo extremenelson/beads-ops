@@ -3553,33 +3553,45 @@ func (e *Env) retryAdvice(h cloneHold, retry string) string {
 // it is finishDone's display write, as the release that marked the hold; the
 // sync's own push, when it makes one, carries it. It returns the status the
 // display was written on ("" when none was owed or the claim was
-// unmatched). A failure returns an error, and the caller keeps the hold for
-// the next sync. op and text are a release's own, as finishDone takes them
+// unmatched, or dropped as foreign). foreign is true when the bead is closed
+// and shows another run's claim made since (owedForeign): the display is not
+// written, the hold's own run: and bops:landing labels are taken off locally
+// with no push (the next push carries it), and the caller warns with
+// foreignClosedWarning. A failure returns an error, and the caller keeps the
+// hold for the next sync. op and text are a release's own, as finishDone takes them
 // (owedDoneAs): used only when that release is the releasing run's; ""
 // otherwise.
-func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold, op, text string) (shown string, unmatched bool, err error) {
+func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold, op, text string) (shown string, unmatched, foreign bool, err error) {
 	if !h.entry.LedgerPending || !h.entry.ReleasePending || h.entry.DeletePending {
-		return "", false, nil
+		return "", false, false, nil
 	}
 	cur, err := e.showWithComments(ctx, h.id)
 	if err != nil {
 		if beadMissing(err) {
 			e.event("release", h.id, "ledger_check", "not_owed", h.entry.SHA, nil)
-			return "", false, nil
+			return "", false, false, nil
 		}
-		return "", false, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", lock.ShowID(h.id), errDoneUnfinished, err)
+		return "", false, false, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", lock.ShowID(h.id), errDoneUnfinished, err)
 	}
 	owes, err := e.owesDoneOff(ctx, cur, h)
 	if err != nil {
-		return "", false, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", lock.ShowID(h.id), errDoneUnfinished, err)
+		return "", false, false, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", lock.ShowID(h.id), errDoneUnfinished, err)
 	}
 	switch owes {
 	case owedNone:
 		e.event("release", h.id, "ledger_check", "not_owed", h.entry.SHA, nil)
-		return "", false, nil
+		return "", false, false, nil
 	case owedUnmatched:
 		e.event("release", h.id, "ledger_check", "claim_unmatched", h.entry.SHA, nil)
-		return "", true, nil
+		return "", true, false, nil
+	case owedForeign:
+		// The display is dropped, text and all, as the lock path drops it
+		// (finishDone): its own leftovers are taken off, with no push.
+		e.event("release", h.id, "ledger_check", "foreign_closed", h.entry.SHA, nil)
+		if err := e.takeOwnLabelsOff(ctx, h.id, h.entry, cur, ""); err != nil {
+			return "", false, false, err
+		}
+		return "", false, true, nil
 	}
 	given := op
 	run, op, text := e.owedDoneAs(h.id, h.entry, h.run, op, text)
@@ -3588,7 +3600,7 @@ func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold, op, text string
 		// hold records it first, and a check after a crash in between finds
 		// the display written whole rather than write it again (owesDoneOff).
 		if err := e.Store.SetReleaseOwedOf(h.run, h.id, run, op); err != nil {
-			return "", false, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", lock.ShowID(h.id), errDoneUnfinished, &lock.Error{Code: lock.CodeJournal, Err: err})
+			return "", false, false, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", lock.ShowID(h.id), errDoneUnfinished, &lock.Error{Code: lock.CodeJournal, Err: err})
 		}
 		h.entry.ReleaseRun, h.entry.ReleaseOp = run, op
 	}
@@ -3596,13 +3608,13 @@ func (e *Env) writeOwedDoneOff(ctx context.Context, h cloneHold, op, text string
 		// A sweep elsewhere closed it on an earlier landing: reopened, it
 		// gets the display as on a bead in progress.
 		if _, err := e.reopenUnjudged(ctx, h.id, cur, run, nil); err != nil {
-			return "", false, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", lock.ShowID(h.id), errDoneUnfinished, err)
+			return "", false, false, fmt.Errorf("the release --reason done of %s is not on the ledger yet: %w: %w", lock.ShowID(h.id), errDoneUnfinished, err)
 		}
 	}
 	if cur.Status != "in_progress" {
-		return cur.Status, false, e.giveBackShown(ctx, h.id, h.entry, h.run, cur, run, "done", op, text, true)
+		return cur.Status, false, false, e.giveBackShown(ctx, h.id, h.entry, h.run, cur, run, "done", op, text, true)
 	}
-	return cur.Status, false, e.writeOwedDoneAs(ctx, h.id, h.entry, h.run, op, text)
+	return cur.Status, false, false, e.writeOwedDoneAs(ctx, h.id, h.entry, h.run, op, text)
 }
 
 // unmatchedWarning says a given hold's owed done display was not written
@@ -3653,6 +3665,7 @@ const (
 	owedNone      owed = iota // nothing: another run's claim shown, or the display written whole
 	owedDisplay               // its display, over the hold's own claim or the part written
 	owedUnmatched             // nothing: the claim shown is not the one the hold made
+	owedForeign               // its display, dropped: the bead is closed and shows another run's claim made since
 )
 
 // owesDoneOff is writeOwedDoneOff's reading of the ledger. It reads the
@@ -3662,13 +3675,12 @@ func (e *Env) owesDoneOff(ctx context.Context, cur *ledger.Issue, h cloneHold) (
 		return owedNone, nil
 	}
 	runs := cur.LabelsWithPrefix("run:")
-	for _, r := range runs {
-		if r != h.run {
-			return owedNone, nil // another run's claim, or one bops cannot tell from it
-		}
-	}
+	other := slices.ContainsFunc(runs, func(r string) bool { return r != h.run })
 	if len(runs) == 0 && !cur.HasLabel("bops:landing") {
 		return owedNone, nil // giveBackShown writes its comment first, so leaves the claim shown
+	}
+	if other && cur.Status != "closed" {
+		return owedNone, nil // another run's claim, or one bops cannot tell from it
 	}
 	var texts []string
 	if cur.CommentsRead {
@@ -3683,6 +3695,24 @@ func (e *Env) owesDoneOff(ctx context.Context, cur *ledger.Issue, h cloneHold) (
 		for _, c := range comments {
 			texts = append(texts, c.Text)
 		}
+	}
+	if other {
+		// Closed, showing another run's label. A done display still owed and
+		// dropped beside a claim made since (foreignClaimBy) is told from one
+		// written whole (its bops:released comment), as the lock path does
+		// (finishDone, foreignClosedWarning, bops-wl34); a non-done release
+		// (no op, no label of its own) never owed one.
+		run, op := e.owedDoneBy(h.id, h.entry, h.run)
+		ev := fmt.Sprintf("%s run=%s reason=done op=%s", evReleased, run, op)
+		for _, t := range texts {
+			if first, _, _ := strings.Cut(t, "\n"); first == ev {
+				return owedNone, nil // written whole
+			}
+		}
+		if (opIDPattern.MatchString(h.entry.ReleaseOp) || cur.HasLabel("run:"+h.run)) && e.foreignClaimBy(ctx, cur, h.run, h.entry, run) {
+			return owedForeign, nil
+		}
+		return owedNone, nil
 	}
 	if len(runs) > 0 { // the claim is still shown: owed only over the hold's own
 		if !claimMatches(texts, h.entry.Claim) {
@@ -3709,10 +3739,13 @@ func (e *Env) syncHold(ctx context.Context, name string, h cloneHold, refs map[s
 	mine := h.run == e.Run.ID // only this run's live holds are re-displayed and heartbeat (bops-yr2)
 	if e.LockOff {            // no ref to settle against, so no hold is lost here
 		if h.entry.Given() { // released under the lock, which is off now: only an owed display is left
-			shown, unmatched, err := e.writeOwedDoneOff(ctx, h, "", "")
+			shown, unmatched, foreign, err := e.writeOwedDoneOff(ctx, h, "", "")
 			if err != nil {
 				out.Warnings = append(out.Warnings, lock.ShowID(h.id)+": "+lock.Scrub(err.Error())+"; "+e.retryAdvice(h, "the next bops sync retries it"))
 				return false // kept, so that sync retries the display
+			}
+			if foreign {
+				e.addWarning(&out.Warnings, foreignClosedWarning(h.id, false))
 			}
 			if unmatched {
 				run, _ := e.owedDoneBy(h.id, h.entry, h.run)
