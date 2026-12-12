@@ -772,9 +772,9 @@ func (f parkingForge) IsMerged(ctx context.Context, ref string) forge.Merged {
 }
 
 // Sweep, finishing a stranded done release of a bead parked after its list
-// read, gives the bead back and warns that it will not close it, and closes
-// nothing.
-func TestSweepFinishingAStrandedDoneReleaseOnAParkedBeadWarns(t *testing.T) {
+// read, gives the bead back, lists it pending and closes nothing. It says
+// nothing to close it by hand: the bead is pending (bops-9xxq).
+func TestSweepFinishingAStrandedDoneReleaseOnAParkedBeadListsItPendingWithoutWarning(t *testing.T) {
 	remote, bd := bareRemote(t), newBD()
 	bd.add("x-1")
 	a := client(t, remote, "A", bd)
@@ -783,8 +783,8 @@ func TestSweepFinishingAStrandedDoneReleaseOnAParkedBeadWarns(t *testing.T) {
 	bd.beads["x-1"].Metadata = json.RawMessage(`{"bops":{"landed":[{"ref":"https://github.com/o/r/pull/1","sha":"abc1234","run":"` + a.env.Run.ID + `","at":"t"}]}}`)
 	before := len(bd.calls)
 	out, err := intent.Sweep(bg, a.env, parkingForge{bd: bd}, false)
-	if err != nil || len(out.Closed) != 0 || !parkedDoneWarned(out.Warnings, "blocked") {
-		t.Fatalf("%+v, %v; want nothing closed and the sweep-will-not-close warning", out, err)
+	if err != nil || len(out.Closed) != 0 || !slices.Contains(out.Pending, "x-1") || parkedAdviceSaid(out.Warnings) {
+		t.Fatalf("%+v, %v; want nothing closed, x-1 pending and no sweep-will-not-close warning", out, err)
 	}
 	givenBack(t, bd, before, "x-1", "blocked", "A")
 	claimRefDeleted(t, a, "x-1")

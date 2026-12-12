@@ -1773,7 +1773,11 @@ func TestLockOffClaimOfAReopenedBeadFinishesTheOldReleaseThenClaims(t *testing.T
 	if err != nil || out.Outcome != intent.OutcomeClaimed {
 		t.Fatalf("%+v, %v", out, err)
 	}
-	finishedRelease(t, out.Warnings, "A", "the bead is open, so it is given back with no bops:landing; sweep reads in-progress beads only, so it will not be closed when its merge request merges: close it by hand once it does")
+	// The claim reclaims the bead, so nothing is left for a person to close
+	// and no needs-human label refuses the rework (bops-9xxq).
+	if parkedAdviceSaid(out.Warnings) || needsHumanAdded(r.bd) {
+		t.Errorf("warnings %q, labels %q; want no close-by-hand warning and no needs-human", out.Warnings, r.bd.beads["x-1"].Labels)
+	}
 	b := r.bd.beads["x-1"]
 	if !slices.ContainsFunc(b.Comments, func(c string) bool { return strings.HasPrefix(c, "bops:released run=A reason=done op=") }) {
 		t.Errorf("comments = %v", b.Comments)
@@ -1989,7 +1993,9 @@ func TestLockOffClaimFinishesAnotherRunsOwedRelease(t *testing.T) {
 	if err != nil || out.Outcome != intent.OutcomeClaimed {
 		t.Fatalf("%+v, %v", out, err)
 	}
-	finishedRelease(t, out.Warnings, "SIB", "given back with no bops:landing")
+	if parkedAdviceSaid(out.Warnings) {
+		t.Errorf("warnings = %q; want no close-by-hand warning from a claim that reclaims", out.Warnings)
+	}
 	if !slices.ContainsFunc(n.Comments, func(c string) bool { return strings.HasPrefix(c, "bops:released run=SIB reason=done op=") }) {
 		t.Errorf("comments = %v", n.Comments)
 	}

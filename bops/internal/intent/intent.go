@@ -117,6 +117,14 @@ type Env struct {
 	// command's push check skipped, for another process's lock on the bead
 	// (recheckOne): their records are kept, not cleared by the push.
 	supersedeSkipped map[string]bool
+	// reclaimOwed is set by a claim's finish of a stranded done release on a
+	// parked bead it is about to reclaim (isReclaim): it adds the needs-human
+	// label and returns the warning, for the claim to call if it ends without
+	// taking the bead (takeBackReclaim, bops-9xxq).
+	reclaimOwed func(ctx context.Context) string
+	// resuming is set while claim --resume finishes a stranded release: that
+	// claim is not a reclaim (isReclaim).
+	resuming bool
 }
 
 // HoldStore is the part of the clone's state that spans worktrees.
@@ -409,7 +417,8 @@ func (e *Env) finishGivenOff(ctx context.Context, cmd string, h cloneHold, op, t
 	// holds are dropped, as syncHold does. A kill between the display and the
 	// label still loses the label: the retry finds the display written.
 	var labelErr error
-	if shown != "" && shown != "in_progress" && shown != "closed" {
+	// A claim reclaims the bead right after, so it is not marked (bops-9xxq).
+	if shown != "" && shown != "in_progress" && shown != "closed" && !e.isReclaim(cmd, shown) {
 		labelErr = e.markParkedDone(ctx, id)
 	}
 	// Another run's given hold goes first: should this stop before h is
@@ -434,10 +443,18 @@ func (e *Env) finishGivenOff(ctx context.Context, cmd string, h cloneHold, op, t
 		w = fmt.Sprintf("finished the release --reason done of %s by run %s (op %s) that lock.mode ref left owing its ledger display: the bead is marked bops:landing for sweep; to rework it, run `bd label remove %s bops:landing` and `bd update %s --status open`, then claim it", lock.ShowID(id), ShowRun(run), op, lock.ShowID(id), lock.ShowID(id))
 	case shown == "closed":
 		w = fmt.Sprintf("finished the release --reason done of %s by run %s (op %s) that lock.mode ref left owing its ledger display: the bead is closed, so it is given back with no bops:landing and stays closed", lock.ShowID(id), ShowRun(run), op)
+	case e.isReclaim(cmd, shown):
+		// The claim that finished it claims the bead next: nothing to close by
+		// hand, unless that claim ends refused (reclaimOwed, bops-9xxq).
+		e.reclaimOwed = func(ctx context.Context) string {
+			return parkedGivenOffWarning(id, run, op, shown, e.markParkedDone(ctx, id))
+		}
 	default: // a status a person set, so shown as any ledger text is
-		w = fmt.Sprintf("finished the release --reason done of %s by run %s (op %s) that lock.mode ref left owing its ledger display: the bead is %s, so it is given back with no bops:landing; %s", lock.ShowID(id), ShowRun(run), op, lock.Scrub(shown), parkedDoneAdvice) + needsHumanSaid(labelErr)
+		w = parkedGivenOffWarning(id, run, op, shown, labelErr)
 	}
-	*warnings = append(*warnings, w)
+	if w != "" {
+		*warnings = append(*warnings, w)
+	}
 	return true, nil
 }
 
@@ -900,7 +917,7 @@ func (e *Env) finishDone(ctx context.Context, cmd, id string, h runstate.Entry, 
 			return false, nil, err
 		}
 		if !closed && cur.Status != "in_progress" {
-			return e.doneOffProgress(ctx, id, h, cur, run, dop, dtext, op != "" && run == e.Run.ID, warnings)
+			return e.doneOffProgress(ctx, cmd, id, h, cur, run, dop, dtext, op != "" && run == e.Run.ID, warnings)
 		}
 		if !closed {
 			if err := e.writeOwedDone(ctx, id, h, op, text); err != nil {
@@ -927,7 +944,7 @@ func (e *Env) finishDone(ctx context.Context, cmd, id string, h runstate.Entry, 
 			}
 		}
 		if c != nil && givenBackParked(c) {
-			return e.doneOffProgressAs(ctx, id, h, c, run, dop, dtext, op != "" && run == e.Run.ID, warnings, true)
+			return e.doneOffProgressAs(ctx, cmd, id, h, c, run, dop, dtext, op != "" && run == e.Run.ID, warnings, true)
 		}
 	}
 	if err := e.pushLedger(ctx); err != nil {
@@ -1009,8 +1026,8 @@ func (e *Env) doneBesideForeign(ctx context.Context, cmd, id string, h runstate.
 // push merged in a close made elsewhere meanwhile. own is whether the
 // command is that release's own repeat, which the warning names as this
 // release. doneOffProgressAs is the same with the give-back optional.
-func (e *Env) doneOffProgress(ctx context.Context, id string, h runstate.Entry, cur *ledger.Issue, run, op, text string, own bool, warnings *[]string) (bool, *Holder, error) {
-	return e.doneOffProgressAs(ctx, id, h, cur, run, op, text, own, warnings, false)
+func (e *Env) doneOffProgress(ctx context.Context, cmd, id string, h runstate.Entry, cur *ledger.Issue, run, op, text string, own bool, warnings *[]string) (bool, *Holder, error) {
+	return e.doneOffProgressAs(ctx, cmd, id, h, cur, run, op, text, own, warnings, false)
 }
 
 // givenBackParked reports whether cur is a bead a person parked (not in
@@ -1024,20 +1041,32 @@ func givenBackParked(cur *ledger.Issue) bool {
 // doneOffProgressAs is doneOffProgress that, with given set, skips the
 // give-back: the bead was given back already, by a process killed before its
 // push, and only the delete and the warning are owed.
-func (e *Env) doneOffProgressAs(ctx context.Context, id string, h runstate.Entry, cur *ledger.Issue, run, op, text string, own bool, warnings *[]string, given bool) (bool, *Holder, error) {
+func (e *Env) doneOffProgressAs(ctx context.Context, cmd, id string, h runstate.Entry, cur *ledger.Issue, run, op, text string, own bool, warnings *[]string, given bool) (bool, *Holder, error) {
 	warn, armed := func() {}, false
+	by := settledDoneBy(run)
+	if own {
+		by = "this release --reason done"
+	}
+	var labelErr error
 	if !e.foreignClaim(ctx, cur, id, h, run) {
 		if !given {
 			if err := e.giveBackShown(ctx, id, h, "", cur, run, "done", op, text, true); err != nil {
 				return false, nil, err
 			}
 		}
-		by := settledDoneBy(run)
-		if own {
-			by = "this release --reason done"
+		// A claim reclaims the bead right after: no warning that a person
+		// closes it, and no needs-human label, which would refuse the claim
+		// or leave the reworked bead blocked (bops-9xxq).
+		// Where that claim ends refused, reclaimOwed adds both after all.
+		if e.isReclaim(cmd, cur.Status) {
+			status := cur.Status
+			e.reclaimOwed = func(ctx context.Context) string {
+				return parkedDoneWarning(id, status, by, e.markParkedDone(ctx, id))
+			}
+		} else {
+			labelErr = e.markParkedDone(ctx, id)
+			warn, armed = func() { e.addWarning(warnings, parkedDoneWarning(id, cur.Status, by, labelErr)) }, true
 		}
-		labelErr := e.markParkedDone(ctx, id)
-		warn, armed = func() { e.addWarning(warnings, parkedDoneWarning(id, cur.Status, by, labelErr)) }, true
 	} else if e.Store != nil {
 		if err := e.Store.SetLedgerPending(id, false); err != nil {
 			return false, nil, &lock.Error{Code: lock.CodeJournal, Err: err}
@@ -1054,10 +1083,30 @@ func (e *Env) doneOffProgressAs(ctx context.Context, id string, h runstate.Entry
 		return false, nil, fmt.Errorf("the release --reason done of %s found the bead %s and gave it back on this machine's ledger, which is not on the remote yet; its landing ref is deleted by the next command or bops sync: %w: %w: %w", lock.ShowID(id), lock.Scrub(cur.Status), errReleasePush, errDoneUnfinished, err)
 	}
 	if armed {
-		if now, err := e.show(ctx, id); err == nil && now.Status == "closed" {
-			// The push's pull merged in a close made elsewhere: no one
-			// need close it by hand. A failed read keeps the warning.
-			warn = func() {}
+		// The push's pull may have merged in a status change made elsewhere.
+		// A failed read keeps the warning, naming the status read before.
+		if now, err := e.show(ctx, id); err == nil {
+			switch {
+			case now.Status == "closed":
+				// A close: no one need close it by hand.
+				warn = func() {}
+			case now.Status == "in_progress":
+				// Back in progress: sweep reads it again, and the needs-human
+				// label would leave the rework blocked, so it comes off.
+				warn = func() {}
+				if labelErr == nil && !cur.HasLabel(LabelNeedsHuman) && now.HasLabel(LabelNeedsHuman) {
+					if _, err := e.BD.Run(ctx, "label", "remove", id, LabelNeedsHuman); err != nil {
+						e.addWarning(warnings, lock.ShowID(id)+" is back in progress on the ledger, but removing the "+LabelNeedsHuman+" label failed, so remove it by hand: "+lock.Scrub(err.Error()))
+					} else if err := e.pushLedger(ctx); err != nil {
+						e.addWarning(warnings, lock.ShowID(id)+" is back in progress on the ledger and the "+LabelNeedsHuman+" label came off on this machine's ledger, but the push of that failed, so it is not on the remote yet; the next bops command that pushes the ledger, or bops sync, publishes it: "+lock.Scrub(err.Error()))
+						e.event("release", id, "label_remove", "push_pending", "", err)
+					}
+				}
+			case now.Status != cur.Status:
+				// Another status merged in: name that one.
+				status := now.Status
+				warn = func() { e.addWarning(warnings, parkedDoneWarning(id, status, by, labelErr)) }
+			}
 		}
 	}
 	res, err := e.Lock.Delete(ctx, id, h.SHA)
@@ -1087,9 +1136,77 @@ func (e *Env) doneOffProgressAs(ctx context.Context, id string, h runstate.Entry
 // needs-human label was added, so the bead is out of every loop's ready list
 // and sits for a person; an error says it was not, so nothing else marks it.
 func parkedDoneWarning(id, status, by string, labelErr error) string {
-	w := lock.ShowID(id) + " was set " + lock.Scrub(status) + " on the ledger before " + by + ", so it got no bops:landing (" + parkedDoneAdvice + ")"
+	w := lock.ShowID(id) + " was set " + lock.Scrub(status) + " on the ledger before " + by + ", " + parkedDoneMarker + " (" + parkedDoneAdviceFor(status) + ")"
 	return w + needsHumanSaid(labelErr)
 }
+
+// parkedGivenOffWarning is the lock.mode none warning (finishGivenOff) that a
+// done release was given back on a bead a person parked, with its status.
+func parkedGivenOffWarning(id, run, op, status string, labelErr error) string {
+	return fmt.Sprintf("finished the release --reason done of %s by run %s (op %s) that lock.mode ref left owing its ledger display: the bead is %s, %s; %s", lock.ShowID(id), ShowRun(run), op, lock.Scrub(status), parkedGivenOffMarker, parkedDoneAdviceFor(status)) + needsHumanSaid(labelErr)
+}
+
+// parkedDoneMarker and parkedGivenOffMarker are the clauses the two parked-done
+// warnings carry, which sweep reads to take such a warning back when it lists
+// the bead pending.
+const (
+	parkedDoneMarker     = "so it got no bops:landing"
+	parkedGivenOffMarker = "so it is given back with no bops:landing"
+)
+
+// takeBackReclaim finishes what a reclaiming claim left owing when it ended
+// without taking the bead (refused, lost, failed): the needs-human label and
+// the warning a person needs, as if the claim had not been a reclaim. It
+// clears the debt either way. The caller holds the bead's lock.
+func (e *Env) takeBackReclaim(ctx context.Context, taken bool, warnings *[]string) {
+	owed := e.reclaimOwed
+	e.reclaimOwed = nil
+	if owed != nil && !taken {
+		e.addWarning(warnings, owed(ctx))
+	}
+}
+
+// isReclaim reports whether cmd is a claim of a bead with status that it can
+// take (open or ready, as notClaimable allows): it finishes an earlier release
+// of the bead and then claims the bead itself, so a warning that a person must
+// close the bead, and the needs-human label that marks it, would be stale. A
+// claim of a bead in any other parked status is refused after it finishes the
+// release, so the bead still waits for a person and is warned and marked.
+func (e *Env) isReclaim(cmd, status string) bool {
+	return !e.resuming && (cmd == "claim" || cmd == "claim --force") && (status == "open" || status == "ready")
+}
+
+// dropParkedDoneWarnings removes from ws[from:] the parked-done warnings
+// (parkedDoneMarker), those a command added before sweep found the bead
+// pending: sweep closes it on a later pass, or a person's rework decides it.
+func dropParkedDoneWarnings(ws *[]string, from int) {
+	if from > len(*ws) {
+		return
+	}
+	kept := (*ws)[:from]
+	for _, w := range (*ws)[from:] {
+		if !strings.Contains(w, parkedDoneMarker) && !strings.Contains(w, parkedGivenOffMarker) {
+			kept = append(kept, w)
+		}
+	}
+	*ws = kept
+}
+
+// parkedDoneAdviceFor is the advice for a done release given back on a bead
+// with status: close-by-hand for the statuses a person sets by hand (blocked,
+// deferred, open), and only what sweep does for any other status, which is
+// not known to be one a person closes by hand.
+func parkedDoneAdviceFor(status string) string {
+	switch status {
+	case "blocked", "deferred", "open":
+		return parkedDoneAdvice
+	}
+	return parkedDoneNeutral
+}
+
+// parkedDoneNeutral is the advice for a status that is not blocked, deferred,
+// open, in_progress or closed (a custom status).
+const parkedDoneNeutral = "sweep reads in-progress beads only, so it will not close the bead when its merge request merges"
 
 // needsHumanSaid is the clause that ends a parked-done warning: whether the
 // needs-human label was added (labelErr nil) or why it was not.
@@ -3249,7 +3366,11 @@ func (e *Env) sweepOne(ctx context.Context, c sweepCandidate, refs map[string]lo
 	defer unlock()
 	// A done release of this clone still owing its display or push finishes
 	// first, so the bead is not closed with its claim still shown.
+	// A parked-done warning it adds is taken back where the bead is listed
+	// pending: the bead is not sweep's to close this pass (bops-9xxq).
+	mark := len(out.Warnings)
 	if _, err := e.finishRelease(ctx, "sweep", id, &out.Warnings); err != nil {
+		dropParkedDoneWarnings(&out.Warnings, mark)
 		out.Pending = append(out.Pending, id)
 		out.Warnings = append(out.Warnings, lock.ShowID(id)+": "+lock.Scrub(err.Error()))
 		e.event("sweep", id, "release", eventDeferred, "", err)
@@ -3281,6 +3402,7 @@ func (e *Env) sweepOne(ctx context.Context, c sweepCandidate, refs map[string]lo
 		}
 	}
 	if step != "" {
+		dropParkedDoneWarnings(&out.Warnings, mark)
 		out.Pending = append(out.Pending, id)
 		if inFlight != "" {
 			out.Warnings = append(out.Warnings, fmt.Sprintf("%s: its hold has a write in flight (to %s) that sweep could not settle, so sweep does not close it; bops sync settles it once the remote is reachable, and a later sweep then closes the landing", lock.ShowID(id), lock.Scrub(inFlight)))
@@ -3294,6 +3416,7 @@ func (e *Env) sweepOne(ctx context.Context, c sweepCandidate, refs map[string]lo
 		out.Unknown = append(out.Unknown, id)
 		return err
 	} else if !still {
+		dropParkedDoneWarnings(&out.Warnings, mark)
 		out.Pending = append(out.Pending, id)
 		e.event("sweep", id, "ledger_changed", eventDeferred, want, nil)
 		return nil
