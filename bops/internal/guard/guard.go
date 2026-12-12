@@ -456,7 +456,7 @@ const (
 // reads commands by.
 type budget struct {
 	left      int               // hard: past it nothing more is read
-	total     int               // the work budget: level n > 0 may spend total>>n
+	total     int               // the work budget: level n >= 2 may spend total>>n (levels 0 and 1 only the hard limit)
 	level     int               // the nesting level being read
 	spent     []int             // work spent at each level
 	output    []int             // substitution output spliced at each level (see splice)
