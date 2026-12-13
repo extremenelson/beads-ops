@@ -29,4 +29,12 @@ jobs:
         run: |
           awk -v h="## bops ${VERSION#v} " 'index($0, h) == 1 {on = 1; next} on && /^## / {exit} on' CHANGELOG.md >"$RUNNER_TEMP/notes.md"
           test -s "$RUNNER_TEMP/notes.md" || echo "See CHANGELOG.md." >"$RUNNER_TEMP/notes.md"
+          # GitHub refuses release notes over 125000 characters: cut longer ones at a line
+          # boundary under 100000 bytes and link the full section at the tag.
+          full="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/CHANGELOG.md"
+          if [ "$(wc -c <"$RUNNER_TEMP/notes.md")" -gt 100000 ]; then
+            LC_ALL=C awk '{n += length($0) + 1; if (n > 100000) exit; print}' "$RUNNER_TEMP/notes.md" >"$RUNNER_TEMP/short.md"
+            printf '\n…\n\nThese notes are cut short; the full list is in [CHANGELOG.md](%s).\n' "$full" >>"$RUNNER_TEMP/short.md"
+            mv "$RUNNER_TEMP/short.md" "$RUNNER_TEMP/notes.md"
+          fi
           gh release create "$GITHUB_REF_NAME" dist/* --title "bops $VERSION" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag
