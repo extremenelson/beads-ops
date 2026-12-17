@@ -187,7 +187,23 @@ func runIn(root context.Context, args []string, stdout, stderr *os.File) int {
 
 // budget bounds a whole command. Each git and bd call has its own, shorter
 // limit, so a command that uses the network has room to finish. Cancelling a
-// push partway would leave its outcome unknown.
+// push partway would leave its outcome unknown. A command that ends in a dolt
+// push gets the top tier: on a slow or distant Dolt remote one push can take
+// well over a minute, and cutting it off leaves the ledger unpushed (and sync,
+// its recovery path, would cut off too). note and renew are in that tier for
+// the same reason at one remove: neither pushes for its own sake, but either
+// settles a release left pending if it finds one, and that settle pushes.
+// A command that cannot push stays short, so a hook like session-start still
+// fails fast.
+//
+// The top tier is room, not a promise the push finishes: a section that runs
+// detached under its own write clock is bounded by that clock instead, and two
+// of those are still 60s — gcDeleteClock over the push at
+// internal/intent/gc.go:398, and releaseClock, set at internal/intent/reap.go:1256,
+// over the abandon-release at 1258. Widening those is bops-kthx: reapReserve is
+// the sum of reap's four clocks (reap.go:169), and reap starts no takeover with
+// less than that left (reap.go:720), so the sum has to stay inside reap's own
+// 5m — today it is 200s, leaving 100s of room.
 func budget(name string) time.Duration {
 	switch name {
 	case "sweep": // one forge call per landed bead
@@ -196,9 +212,11 @@ func budget(name string) time.Duration {
 		return 5 * time.Minute
 	case "gc": // per orphan or reopened closed bead: a branch listing and a forge search, and the delete
 		return 5 * time.Minute
-	case "sync", "renew": // renew: a ref push per bead
-		return 2 * time.Minute
-	case "claim", "release", "note", "land", "session-start", "doctor", "status": // status: a comment read per claim
+	case "sync", "claim", "release", "land": // each ends in a dolt push; sync is also the recovery path for one left pending
+		return 5 * time.Minute
+	case "note", "renew": // neither pushes for its own sake, but either settles a release left pending, and that settle pushes
+		return 5 * time.Minute
+	case "session-start", "doctor", "status": // doctor and status only read; session-start syncs with noPush, so it cannot push either, and as a hook it should fail fast
 		return time.Minute
 	}
 	return 30 * time.Second
