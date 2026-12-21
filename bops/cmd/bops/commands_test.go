@@ -114,6 +114,72 @@ func TestBudgets(t *testing.T) {
 	}
 }
 
+// Every tier is pinned to its exact value. TestBudgets asserts only lower
+// bounds, so on its own it would pass a command that fell back to the 60s
+// that cut off a 2m42s dolt push and sent us here. A command that can reach
+// a dolt push, its own or one settling a release left pending, belongs in the
+// 5m arm; a command that cannot stays short so a hook fails fast.
+func TestBudgetTiers(t *testing.T) {
+	for name, want := range map[string]time.Duration{
+		// Reaches a dolt push.
+		"sweep":   5 * time.Minute,
+		"reap":    5 * time.Minute,
+		"gc":      5 * time.Minute,
+		"sync":    5 * time.Minute,
+		"claim":   5 * time.Minute,
+		"release": 5 * time.Minute,
+		"land":    5 * time.Minute,
+		"note":    5 * time.Minute,
+		"renew":   5 * time.Minute,
+		// Cannot.
+		"session-start": time.Minute,
+		"doctor":        time.Minute,
+		"status":        time.Minute,
+		// Everything else. version takes ctx, so its budget is live; guard's is
+		// not, since main.go takes the budget at line 100 but hands cmdGuard no
+		// context at 106. Pinned anyway: a hook on every Bash call must stay in
+		// the short arm whether or not the deadline is read.
+		"next":          30 * time.Second,
+		"stale":         30 * time.Second,
+		"lint":          30 * time.Second,
+		"gates":         30 * time.Second,
+		"deps":          30 * time.Second,
+		"guard":         30 * time.Second,
+		"version":       30 * time.Second,
+		"no-such-thing": 30 * time.Second,
+	} {
+		if got := budget(name); got != want {
+			t.Errorf("budget(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+// Every command the manifest declares has a tier, and the tier follows the
+// manifest's own kind: a write mutates the ledger, a ledger write ends in a
+// dolt push, so a write needs the push tier, and a read cannot push, so it
+// stays short. TestBudgetTiers pins the names bops has today; this pins the
+// rule, so a command added later cannot quietly take the 30s default. It fails
+// in the direction that matters: a new write with no tier is the bug this
+// change fixes, while a new read in the short arm is already correct.
+func TestBudgetTierMatchesManifestKind(t *testing.T) {
+	m, err := manifest.Parse(bops.ManifestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range m.Commands {
+		got := budget(c.Name)
+		if c.Kind == "write" {
+			if got != 5*time.Minute {
+				t.Errorf("budget(%q) = %v, want 5m: kind=write reaches a dolt push", c.Name, got)
+			}
+			continue
+		}
+		if got > time.Minute {
+			t.Errorf("budget(%q) = %v, want <= 1m: kind=%s reaches no push", c.Name, got, c.Kind)
+		}
+	}
+}
+
 func TestNoteTextFromStdin(t *testing.T) {
 	got, err := noteText("", strings.NewReader("from stdin\n\nNEXT: x"), false)
 	if err != nil || got != "from stdin\n\nNEXT: x" {
