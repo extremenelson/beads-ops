@@ -23,7 +23,7 @@ Before you open a PR, from `bops/`:
 ```bash
 gofmt -l .        # must print nothing
 go vet ./...
-go test ./...     # unit + golden tests, fake bd, no Dolt needed
+bash ../scripts/test-bops.sh   # unit + golden tests, fake bd, no Dolt needed; go test ./... runs the same tests, slower
 go run ./cmd/bops gen docs | diff - ../docs/COMMANDS.md   # CI fails on any diff
 sh ../scripts/check-bindings.sh                           # same, for the generated Claude Code and Codex bindings
 ```
