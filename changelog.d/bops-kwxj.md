@@ -1,0 +1,1 @@
+- Fix: a pull request that touched only paths outside the CI workflow's filter, such as a ledger export or a docs change, never got the three checks `main` requires and stayed blocked. The workflow now starts on every pull request, and its jobs pass without running the suites when no relevant path changed (bops-kwxj).
