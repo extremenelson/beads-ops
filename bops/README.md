@@ -65,7 +65,7 @@ Output is JSON when stdout is not a terminal or with `--json`, and `key=value` l
 ```bash
 cd bops
 go build -o bops ./cmd/bops
-go test ./...                            # unit + golden tests with a fake bd; no Dolt needed
+bash ../scripts/test-bops.sh             # unit + golden tests with a fake bd; no Dolt needed (go test ./... is the same, slower)
 gofmt -l .                               # must print nothing (CI checks it)
 go vet ./...
 go run ./cmd/bops gen docs > ../docs/COMMANDS.md   # after any change to commands.json

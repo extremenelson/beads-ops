@@ -1,0 +1,1 @@
+- Change: the gate, CI's `test` job and the pregate runner now run the tests through `scripts/test-bops.sh`, which splits `bops/internal/intent` across 2 to 4 processes (`BOPS_TEST_SHARDS` sets the count). The same tests run: the script fails if any test the package lists does not report exactly one result.

@@ -1,6 +1,6 @@
 name: bops
 on:
-  push: { paths: ["bops/**", "SPEC.md", ".github/workflows/bops.yml", "bindings/claude-code/**", "bindings/codex/**", "bindings/clojure/**", "bindings/mcp/**", ".claude/skills/bops/**", ".agents/skills/bops/**", "scripts/check-bindings.sh", "scripts/release-build.sh", "scripts/changelog-assemble.sh", ".bops.json", "docs/COMMANDS.md", "docs/research/*.sh", ".gitattributes", "go.work"] }
+  push: { paths: ["bops/**", "SPEC.md", ".github/workflows/bops.yml", "bindings/claude-code/**", "bindings/codex/**", "bindings/clojure/**", "bindings/mcp/**", ".claude/skills/bops/**", ".agents/skills/bops/**", "scripts/check-bindings.sh", "scripts/release-build.sh", "scripts/changelog-assemble.sh", "scripts/test-bops.sh", ".bops.json", "docs/COMMANDS.md", "docs/research/*.sh", ".gitattributes", "go.work"] }
   # No paths filter: main requires these checks, and a check that never starts
   # blocks the pull request. The changes job decides what they run instead.
   pull_request:
@@ -43,6 +43,7 @@ jobs:
               scripts/check-bindings.sh \
               scripts/release-build.sh \
               scripts/changelog-assemble.sh \
+              scripts/test-bops.sh \
               .bops.json \
               docs/COMMANDS.md \
               'docs/research/*.sh' \
@@ -67,8 +68,10 @@ jobs:
         run: test -z "$(gofmt -l .)"
       - if: needs.changes.outputs.relevant != 'false'
         run: go vet ./...
+      # Runs every package; internal/intent in 4 processes, this runner's CPUs.
       - if: needs.changes.outputs.relevant != 'false'
-        run: go test ./...
+        run: bash ../scripts/test-bops.sh
+        env: { BOPS_TEST_SHARDS: "4" }
       - if: needs.changes.outputs.relevant != 'false'
         name: docs/COMMANDS.md is in sync with the manifest
         run: go run ./cmd/bops gen docs | diff - ../docs/COMMANDS.md
