@@ -443,6 +443,7 @@ func runDoctorWith(t *testing.T, prepare func(clone string), remotes func(origin
 	fake := &bdx.Fake{Responses: map[string][]byte{
 		"federation status --json":           []byte(`{"peers":[{"URL":"git+file://` + strings.TrimSpace(string(origin)) + `","Reachable":true,"ReachError":"","Status":{"LocalAhead":0,"LocalBehind":0,"Peer":"origin"}}],"pendingChanges":0,"schema_version":1}`),
 		"config get dolt.auto-commit --json": []byte(`{"key":"dolt.auto-commit","location":"config.yaml","schema_version":1,"value":"on"}`),
+		"flatten --dry-run --json":           []byte(`{"commit_count":39,"dry_run":true,"schema_version":1,"would_flatten":true}`),
 	}}
 	if list := remotes(strings.TrimSpace(string(origin))); list != "" {
 		fake.Responses["dolt remote list --json"] = []byte(list)
@@ -967,6 +968,55 @@ func TestDoctorSaysWhenItCouldNotCheckAutoCommit(t *testing.T) {
 	}
 	if named := autoCommitWarnings(got); len(named) != 1 || !strings.HasPrefix(named[0], "dolt.auto-commit not checked: ") {
 		t.Fatalf("want a not-checked warning, got %q", named)
+	}
+}
+
+// Past 2,000 Dolt commits doctor names the count and PROCESS §8, and a count
+// bd cannot give is unknown; neither changes the exit status (bops-gqgy).
+func TestDoctorWarnsOfALedgerDueASquash(t *testing.T) {
+	const key = "flatten --dry-run --json"
+	for _, tc := range []struct{ name, count, cfg, want string }{
+		{"at the limit", "2000", "", ""},
+		{"above", "2001", "", "ledger has 2001 Dolt commits"},
+		{"above, lock off", "2001", `{"lock":{"mode":"none"}}`, "ledger has 2001 Dolt commits"},
+		{"unknown", "", "", "ledger commit count unknown: "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, got := runDoctor(t, func(clone string) {
+				if tc.cfg != "" {
+					if err := os.WriteFile(filepath.Join(clone, ".bops.json"), []byte(tc.cfg), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				responses := doctorBD.(*bdx.Fake).Responses
+				delete(responses, key)
+				if tc.count != "" {
+					responses[key] = []byte(`{"commit_count":` + tc.count + `,"dry_run":true}`)
+				}
+			})
+			if code != exitVerdict || got["ok"] != true {
+				t.Fatalf("a warning must not fail doctor: exit %d: %v", code, got)
+			}
+			var named []string
+			warnings, _ := got["warnings"].([]any)
+			for _, w := range warnings {
+				if s, _ := w.(string); strings.HasPrefix(s, "ledger has ") || strings.HasPrefix(s, "ledger commit count") {
+					named = append(named, s)
+				}
+			}
+			if tc.want == "" {
+				if len(named) != 0 {
+					t.Fatalf("unexpected warning %q", named)
+				}
+				return
+			}
+			if len(named) != 1 || !strings.HasPrefix(named[0], tc.want) {
+				t.Fatalf("want one warning %q, got %q", tc.want, named)
+			}
+			if tc.count != "" && !strings.Contains(named[0], "PROCESS §8") {
+				t.Fatalf("warning does not point at the steps: %q", named[0])
+			}
+		})
 	}
 }
 
