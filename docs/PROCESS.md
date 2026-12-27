@@ -355,6 +355,25 @@ Beads is Dolt-backed; `.beads/issues.jsonl` is an export for viewers, not the so
 
 From a linked worktree, run step 1 from the worktree root. The hook there also rewrites the main checkout's `.beads/issues.jsonl`. That file is only an export, so ignore the change or discard it. Root cause and reproduction: [research/2026-11-beads-hook-export-skew.md](research/2026-11-beads-hook-export-skew.md) (bops-7fw).
 
+**Squashing the ledger's history.** Every bd write is a Dolt commit, so history only grows, and pushes slow down with it: this repo's ledger took 162 s to push at 5,830 commits and 9 s after a flatten (bops-ghcs). Squash it by hand once it passes about 2,000 commits, where a push is estimated to reach 60 s. Never put `bd flatten`, `bd compact` or `bd gc` on a timer: a squash is safe only when every clone takes part. A clone that still has the old history merges it back on its next `bd dolt pull`, with no error, and its next push restores it on the remote. A clone with unpushed writes can instead fail to pull or push at all (both measured on bd 1.4.2). Batching commits is not a way out, since `bops` needs auto-commit `on` (above).
+
+`bd flatten --dry-run` prints the commit count and changes nothing. A lead runs the squash:
+
+1. **Stop every writer** on every machine: loops, agent sessions and timers. Nothing writes to the ledger until step 5.
+2. **Publish every clone.** On each one run `bops sync` (without `bops`: `bd dolt pull`, then `bd dolt push`) and check that it succeeded. A write left unpushed here is lost in step 4.
+3. **Squash from one clone.** The push must be forced, because the remote still has the old history, and it overwrites anything another machine pushed after the pull:
+   ```bash
+   bd dolt pull && bd flatten --force && bd dolt push --force
+   ```
+   This cannot be undone. Beads, comments and claim refs are kept; only the ledger's commit history goes.
+4. **Replace the ledger on every other clone**, from its main checkout, before anything else there runs `bd` or `bops`. Do not pull instead:
+   ```bash
+   mv .beads/embeddeddolt ../beads-ledger-before-squash
+   bd bootstrap --yes
+   ```
+   A clone you cannot reach now needs this before its next sync.
+5. **Check, then resume.** `bd flatten --dry-run` shows a handful of commits on every clone. If the count jumps back later, a clone was missed: replace that clone's ledger, then squash again. Delete the moved folders once every clone looks right.
+
 Never `export BEADS_DIR` globally — it overrides every project's own `.beads/`. Use it per-command for the user-level `~/.beads` only.
 
 ---
