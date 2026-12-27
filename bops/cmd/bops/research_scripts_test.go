@@ -13,6 +13,7 @@ import (
 var researchScripts = []string{
 	"../../../docs/research/2026-11-ledger-contention.sh",
 	"../../../docs/research/2026-11-session-start-prime-race.sh",
+	"../../../docs/research/2026-12-ledger-remote-size.sh",
 }
 
 // TestResearchScriptsParse checks that every measurement harness under
