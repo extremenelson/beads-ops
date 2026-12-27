@@ -392,6 +392,24 @@ func (e *Env) pushLedger(ctx context.Context) error {
 	return err
 }
 
+// ledgerPushFloor is the least time a detached step that ends in a ledger
+// push gets, however little of the command's own is left.
+const ledgerPushFloor = 60 * time.Second
+
+// pushClock is the clock of a detached step that ends in a ledger push: until
+// the command's own deadline, or floor from now when that is later. One push to
+// a slow or distant remote can take minutes (bops-kthx), so the step may use
+// what the command has left, yet the command ends no later than on a fixed
+// clock of floor. ctx's cancellation does not reach the step; one that came
+// before it (a signal) leaves it floor alone.
+func pushClock(ctx context.Context, floor time.Duration) (context.Context, context.CancelFunc) {
+	until := time.Now().Add(floor)
+	if dl, ok := ctx.Deadline(); ok && ctx.Err() == nil && dl.After(until) {
+		until = dl
+	}
+	return context.WithDeadline(context.WithoutCancel(ctx), until)
+}
+
 func (e *Env) pushLedgerTries(ctx context.Context, tries *int) error {
 	if e.ledgerConflict != nil {
 		return e.ledgerConflict

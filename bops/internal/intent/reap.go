@@ -158,14 +158,16 @@ const ReapNotSeen = "worktrees on other machines, and other clones on this one, 
 // takeover, the evidence read and forge search after it, and its release,
 // each on its own clock. reap starts no takeover with less than all of them
 // left, so they end inside the command's budget and a claim it took is given
-// back.
+// back. releaseClock is the least the release gets: it ends in a ledger push,
+// so it may use whatever the command has left beyond that (pushClock), and the
+// claims a slow push leaves no time for are listed as not reached.
 const (
 	takeoverClock = 90 * time.Second
 	recheckClock  = 30 * time.Second // the evidence read between the two
 	// forgeClock bounds one forge search, and the listing run beside it. One
 	// that does not answer in time keeps the claim.
 	forgeClock   = 20 * time.Second
-	releaseClock = 60 * time.Second
+	releaseClock = ledgerPushFloor
 	reapReserve  = takeoverClock + recheckClock + forgeClock + releaseClock
 )
 
@@ -1413,7 +1415,7 @@ func (e *Env) reapOne(ctx context.Context, c StaleClaim, d *ReapDone, warnings *
 	note := fmt.Sprintf("Reaped: the claim by %s (run %s) was idle %d minutes, and no needs-land label, merge request, branch or worktree of this clone carried its work%s.\n\n"+
 		"NEXT: pick it up again from the bead once its bops:hold cooling-off ends; anything left in a worktree on the holder's machine is not on the remote.",
 		orDash(ShowActor(c.Actor)), orDash(ShowRun(c.Run)), c.AgeMinutes, searched)
-	relctx, relcancel := context.WithTimeout(context.WithoutCancel(ctx), releaseClock)
+	relctx, relcancel := pushClock(ctx, releaseClock)
 	defer relcancel()
 	rel, err := releaseUnderLock(relctx, e, c.ID, "abandoned", note)
 	if rel != nil {

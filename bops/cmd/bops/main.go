@@ -196,14 +196,11 @@ func runIn(root context.Context, args []string, stdout, stderr *os.File) int {
 // A command that cannot push stays short, so a hook like session-start still
 // fails fast.
 //
-// The top tier is room, not a promise the push finishes: a section that runs
-// detached under its own write clock is bounded by that clock instead, and two
-// of those are still 60s — gcDeleteClock over the push at
-// internal/intent/gc.go:398, and releaseClock, set at internal/intent/reap.go:1256,
-// over the abandon-release at 1258. Widening those is bops-kthx: reapReserve is
-// the sum of reap's four clocks (reap.go:169), and reap starts no takeover with
-// less than that left (reap.go:720), so the sum has to stay inside reap's own
-// 5m — today it is 200s, leaving 100s of room.
+// The top tier is room, not a promise the push finishes. gc's push and reap's
+// release run detached, until this budget's end or 60s from their start,
+// whichever is later (intent.pushClock). reap starts no takeover with less than
+// reapReserve left, the sum of its four clocks, so that sum has to stay inside
+// reap's own 5m: today it is 200s.
 func budget(name string) time.Duration {
 	switch name {
 	case "sweep": // one forge call per landed bead

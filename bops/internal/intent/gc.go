@@ -399,8 +399,8 @@ func GC(ctx context.Context, env *Env, o GCOpts) (*GCOut, error) {
 		}
 	}
 	if !o.DryRun && slices.ContainsFunc(out.Deleted, func(g GCRef) bool { return g.Label != "" || g.RunLabel != "" || g.Assignee != "" }) {
-		// On its own clock, as the deletes: the labels are off already.
-		pctx, pcancel := context.WithTimeout(context.WithoutCancel(ctx), gcDeleteClock)
+		// Detached, as the deletes: the labels are off already.
+		pctx, pcancel := pushClock(ctx, ledgerPushFloor)
 		err := env.pushLedger(pctx)
 		pcancel()
 		if err != nil {
