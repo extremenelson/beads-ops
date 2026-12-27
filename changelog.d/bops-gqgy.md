@@ -1,0 +1,1 @@
+- `bops doctor` warns when the ledger holds more than 2,000 Dolt commits, naming the count and pointing at the squash steps in PROCESS §8. A count `bd` cannot give is reported as unknown. Neither changes the exit status, and doctor never squashes anything (bops-gqgy).

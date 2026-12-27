@@ -355,7 +355,7 @@ Put the team pin in `AGENTS.md` and have the SessionStart hook compare `bd versi
 | Every 15 min (timer, always-on boxes) | automatic | `bd sync`; `bd reclaim --older-than 2h` only on a ledger without `bops` |
 | Daily | automatic | `bd backup sync` to a NAS/S3 path registered with `bd backup init` (full Dolt backup, unlike JSONL) |
 | Weekly | lead | `bd stats`; review exit-2/4 journal; `bd mol wisp gc --closed --force` |
-| Monthly | lead | `bd prune --older-than 90d --dry-run` → `--force`; squash the history if `bd flatten --dry-run` shows more than about 2,000 commits, only by the steps in [PROCESS §8](PROCESS.md#8-multi-machine-and-offline); `bd doctor --deep` |
+| Monthly | lead | `bd prune --older-than 90d --dry-run` → `--force`; squash the history if `bops doctor` warns of more than 2,000 commits (or `bd flatten --dry-run` shows it), only by the steps in [PROCESS §8](PROCESS.md#8-multi-machine-and-offline); `bd doctor --deep` |
 | Per release | upgrade owner | §7 |
 
 Observability: the systemd journal for the timer is the metric source. `journalctl --user -u 'beads-sync@*' | grep -c 'exit=2'` is your conflict rate.
