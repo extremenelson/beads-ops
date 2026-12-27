@@ -25,9 +25,12 @@ skill (`.claude/skills/bops/SKILL.md`) and [PROCESS.md](PROCESS.md).
   **Open the MR with:** a push, `git push -u origin HEAD`, then `gh pr create --base main`.
   **MR body:** the bead ID, what changed and why, and the gate commands that ran with their
   result.
-  **Pre-push audit:** none. The gate is the check before commit. CI runs only for pull
-  requests that touch `bops/`, `SPEC.md`, the bindings, the installed skills or their
-  scripts, so a docs-only pull request has no CI and the gate is its only check.
+  **Pre-push audit:** none. The gate is the check before commit. CI reports its
+  checks on every pull request, but runs the suites only when one touches a path the
+  suites depend on: `bops/`, `SPEC.md`, the bindings, the installed skills, their scripts,
+  the workflows, `docs/COMMANDS.md` and a few more (the `changes` job in
+  `.github/workflows/bops.yml` has the list). On any other docs-only pull request the
+  checks pass without testing anything, so the gate is its only real check.
 - **Host:** github. Origin is `github.com/extremenelson/beads-ops`.
 - **Carve-outs:** changes to the contract (`SPEC.md`, `bops/commands.json`), CI
   (`.github/`), agent instructions (`AGENTS.md`, `CLAUDE.md`, `.claude/`, `.agents/`) and
