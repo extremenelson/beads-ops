@@ -662,12 +662,39 @@ func withMembers(seen, members []lock.Ref) (merged []lock.Ref, unread map[string
 	return append(others, merged...), unread
 }
 
+// caseGroups is the listed refs, the remote's own list, whose names differ
+// only in letter case from another name in listed or in seen, the local copy.
+// On a case-insensitive filesystem a fetch of such a pair can exit 0 with one
+// missing locally or stored under the other's name at the other's sha
+// (measured on macOS, git 2.98.0), so only the remote's list tells which is
+// which. Every other ref is left to the fetch: a claim renewed between the
+// fetch and the list has a new sha there and is not misplaced.
+func caseGroups(seen, listed []lock.Ref) []lock.Ref {
+	names := map[string]map[string]bool{}
+	for _, r := range slices.Concat(seen, listed) {
+		k := strings.ToLower(r.ID)
+		if names[k] == nil {
+			names[k] = map[string]bool{}
+		}
+		names[k][r.ID] = true
+	}
+	var members []lock.Ref
+	for _, r := range listed {
+		if len(names[strings.ToLower(r.ID)]) > 1 {
+			members = append(members, r)
+		}
+	}
+	return members
+}
+
 // claimSnapshot fetches the claim refs (keeping the last sync's copy, with a
-// warning, when the fetch fails) and reads every in-progress bead. refs is
+// warning, when the fetch fails), checks them against the remote's own list
+// (caseGroups) and reads every in-progress bead. refs is
 // empty under lock.mode none, which adds its warning. A ref or bead whose id
 // is not a valid bead id is left out of both, recorded in invalid (which
 // warns once per id, up to InvalidIDsMax of each kind), so nothing built on
-// the snapshot passes it to bd or the forge. fetched is false when the fetch failed or was not tried.
+// the snapshot passes it to bd or the forge. fetched is false when the fetch
+// or that list failed, or neither was tried.
 func (e *Env) claimSnapshot(ctx context.Context, warnings *[]string, invalid *invalidSet) (refs map[string]lock.Ref, issues []ledger.Issue, fetched bool, err error) {
 	refs = map[string]lock.Ref{}
 	if e.LockOff {
@@ -679,18 +706,34 @@ func (e *Env) claimSnapshot(ctx context.Context, warnings *[]string, invalid *in
 		} else {
 			fetched = true
 		}
-		seen, err := e.Lock.Seen(ctx)
-		if err != nil {
-			return nil, nil, false, err
+		seen, serr := e.Lock.Seen(ctx)
+		if serr != nil {
+			return nil, nil, false, serr
+		}
+		// A fetch that worked can still have put one claim's sha under
+		// another's name (see caseGroups), so it is checked every time. One
+		// that failed is not: the remote would not answer, or members is
+		// already its list.
+		silent := err == nil && len(members) == 0
+		if silent {
+			listed, lerr := e.Lock.Listed(ctx)
+			if lerr != nil {
+				fetched = false // the remote stopped answering
+				*warnings = append(*warnings, "the remote's list of claim refs could not be read, so the fetched local copy is used as it is; where claim ref names differ only in letter case it may show one claim as another: "+lock.Scrub(lerr.Error()))
+			}
+			members = caseGroups(seen, listed)
 		}
 		seen, unread := withMembers(seen, members)
+		if c := lock.Colliding(members); silent && len(unread) > 0 && len(c) > 0 {
+			*warnings = append(*warnings, collisionWarning(c))
+		}
 		for _, r := range validRefs(seen, warnings, invalid) {
 			if unread[r.ID] {
 				// A valid id with no message: its state cannot be read here. It
 				// stays in refs as a held claim stamped now, so no judgment
 				// falls back to the ledger alone and lists a live claim as
 				// stale or an orphan.
-				*warnings = append(*warnings, lock.ShowID(r.ID)+": its claim ref is one of a pair whose names differ only in letter case and could not be fetched, so its state is unknown here and it is treated as live")
+				*warnings = append(*warnings, lock.ShowID(r.ID)+": its claim ref is one of a pair whose names differ only in letter case and has no local copy here, so its state is unknown here and it is treated as live")
 				r.Message = lock.Message{State: lock.StateHeld, At: e.now()}
 				fetched = false
 			}

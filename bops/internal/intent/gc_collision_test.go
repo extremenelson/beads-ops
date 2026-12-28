@@ -23,11 +23,21 @@ type collideGit struct {
 	lock.Git
 	full int  // fetches of the whole namespace refused
 	off  bool // the pair is gone: fetch as git does
+
+	// after, once off, is run after each fetch of the whole namespace, to
+	// leave the local copy as git does on a case-insensitive filesystem.
+	after func()
 }
 
 func (g *collideGit) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
-	if !g.off && c.Args[0] == "fetch" && !slices.ContainsFunc(c.Args, func(a string) bool { return strings.HasPrefix(a, "^") }) &&
-		slices.ContainsFunc(c.Args, func(a string) bool { return strings.HasSuffix(a, "refs/bops/claims/*:refs/bops/seen/*") }) {
+	whole := c.Args[0] == "fetch" && !slices.ContainsFunc(c.Args, func(a string) bool { return strings.HasPrefix(a, "^") }) &&
+		slices.ContainsFunc(c.Args, func(a string) bool { return strings.HasSuffix(a, "refs/bops/claims/*:refs/bops/seen/*") })
+	if whole && g.off && g.after != nil {
+		_, _ = g.Git.Run(ctx, c) // on a folding filesystem it may well exit 1; the silent exit 0 is the case under test
+		g.after()
+		return lock.Output{}, nil
+	}
+	if whole && !g.off {
 		g.full++
 		return lock.Output{Stderr: " ! [new ref]         refs/bops/claims/bad;ref -> refs/bops/seen/bad;ref  (unable to update local ref)\n" +
 			"error: some local refs could not be updated; try running\n 'git remote prune origin' to remove any old, conflicting branches\n"}, errors.New("exit status 1")
@@ -248,5 +258,96 @@ func TestStatusReadsThroughACaseCollision(t *testing.T) {
 	}
 	if !slices.ContainsFunc(s.Warnings, func(w string) bool { return strings.Contains(w, "differ only in letter case") }) {
 		t.Errorf("status: no warning names the collision: %v", s.Warnings)
+	}
+}
+
+// A fetch of claim refs that differ only in case can exit 0 with one missing
+// locally, or stored under the other's name at the other's sha: measured on
+// macOS with git 2.98.0 on the first fetch after the twin appears, when this
+// clone already had a copy of x-live, and with git 2.56.1 on every fetch after
+// the first that failed. stale and status must not judge x-live, claimed just
+// now, by its twin's three-hour-old claim or by the ledger alone (bops-b3wx).
+func TestStaleAndStatusSeeAClaimASilentFetchMisplaced(t *testing.T) {
+	for _, tc := range []struct{ name, leaves string }{
+		{"real git", ""}, // only where the filesystem folds case
+		{"own copy missing", "X-LIVE"},
+		{"twin's sha under its name", "x-live"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.leaves == "" && !caseInsensitive(t) {
+				t.Skip("this filesystem keeps both names")
+			}
+			bareRemote(t) // the environment of a scratch repo
+			remote := filepath.Join(t.TempDir(), "remote.git")
+			if out, err := exec.Command("git", "init", "-q", "--bare", "--ref-format=reftable", remote).CombinedOutput(); err != nil {
+				t.Skipf("this git cannot make a reftable remote: %v: %s", err, out)
+			}
+			bd := newBD()
+			bd.add("x-live")
+			bd.add("X-LIVE")
+			a, c := client(t, remote, "A", bd), client(t, remote, "C", bd)
+			mustClaim(t, a, "x-live")
+			if err := a.env.Lock.Fetch(bg); err != nil { // a holds a good copy of x-live
+				t.Fatal(err)
+			}
+			c.env.Lock.Now = func() time.Time { return time.Now().UTC().Add(-3 * time.Hour) }
+			mustClaim(t, c, "X-LIVE")
+			twin := liveSHA(t, c, "X-LIVE")
+			bd.beads["x-live"].Updated = time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+			if tc.leaves != "" {
+				a.env.Lock.Git = &collideGit{Git: a.env.Lock.Git, off: true, after: func() {
+					git(t, a.dir, "update-ref", "-d", "refs/bops/seen/X-LIVE")
+					git(t, a.dir, "update-ref", "-d", "refs/bops/seen/x-live")
+					git(t, a.dir, "update-ref", "refs/bops/seen/"+tc.leaves, twin)
+				}}
+			}
+			st, err := intent.Stale(bg, a.env, intent.StaleOpts{AllMachines: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if slices.ContainsFunc(st.Stale, func(s intent.StaleClaim) bool { return s.ID == "x-live" }) ||
+				slices.ContainsFunc(st.Orphans, func(o intent.Orphan) bool { return o.ID == "x-live" }) {
+				t.Errorf("a live claim is listed: stale %+v, orphans %+v", st.Stale, st.Orphans)
+			}
+			if !slices.ContainsFunc(st.Warnings, func(w string) bool { return strings.Contains(w, "differ only in letter case") }) {
+				t.Errorf("no warning names the collision: %v", st.Warnings)
+			}
+			if tc.leaves == "" { // stale's fetch has already met the twin: status needs the same first fetch
+				git(t, a.dir, "update-ref", "refs/bops/seen/x-live", liveSHA(t, a, "x-live"))
+			}
+			s, err := intent.Status(bg, a.env, intent.StatusOpts{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			i := slices.IndexFunc(s.Claims, func(c intent.StatusClaim) bool { return c.ID == "x-live" })
+			if i < 0 {
+				t.Fatalf("status does not show x-live: %+v", s.Claims)
+			}
+			if c := s.Claims[i]; c.State != "live" || c.Source != "ref+ledger" {
+				t.Errorf("status shows the live claim as %s from %s: %+v", c.State, c.Source, c)
+			}
+		})
+	}
+}
+
+// A remote list that cannot be read is said, and the fetched copy is used.
+func TestStaleAndStatusWarnWhenTheRemoteListCannotBeRead(t *testing.T) {
+	const want = "remote's list of claim refs could not be read"
+	warned := func(ws []string) bool {
+		return slices.ContainsFunc(ws, func(w string) bool { return strings.Contains(w, want) })
+	}
+	bd := newBD()
+	bd.add("x-1")
+	g := client(t, bareRemote(t), "A", bd)
+	mustClaim(t, g, "x-1")
+	g.git.failReads = 1
+	st, err := intent.Stale(bg, g.env, intent.StaleOpts{AllMachines: true})
+	if err != nil || !warned(st.Warnings) {
+		t.Errorf("stale: %v, %+v", err, st)
+	}
+	g.git.failReads = 1
+	s, err := intent.Status(bg, g.env, intent.StatusOpts{})
+	if err != nil || !warned(s.Warnings) {
+		t.Errorf("status: %v, %+v", err, s)
 	}
 }
