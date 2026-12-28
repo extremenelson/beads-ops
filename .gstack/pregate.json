@@ -21,6 +21,12 @@
       "bops/internal/runstate/runstate_test.go"
     ],
     "scripts/bd-lint-claim.sh": [],
+    "scripts/record-claim-race.py": [
+      "bops/cmd/bops/claim_race_recording_test.go"
+    ],
+    "docs/assets/claim-race.svg": [
+      "bops/cmd/bops/claim_race_recording_test.go"
+    ],
     "scripts/release-build.sh": [
       "bops/cmd/bops/release_build_test.go"
     ],

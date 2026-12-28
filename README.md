@@ -4,29 +4,32 @@
 [![Release](https://img.shields.io/github/v/release/extremenelson/beads-ops)](https://github.com/extremenelson/beads-ops/releases/latest)
 [![License: MIT](https://img.shields.io/github/license/extremenelson/beads-ops)](LICENSE)
 
-**The operating layer for [beads](https://github.com/gastownhall/beads): process, lint, sync automation, and agent-harness bindings for teams running multiple developers, multiple machines, and multiple coding agents on one issue graph.**
+**Run several coding agents on one [beads](https://github.com/gastownhall/beads) issue list without two of them doing the same work.**
 
-Beads gives agents a dependency-aware, git-synced task memory. It deliberately stops at the mechanics (`bd ready`, `bd prime`, Dolt sync) and leaves the *policy* open: who closes epics, what a handoff note must contain, when a bead is actually workable, how sync runs on a laptop that's sometimes offline. This repo fills that gap with opinionated, tested defaults you can adopt wholesale or cherry-pick.
+Beads gives agents a shared to-do list that syncs through git. But `bd update --claim` only checks the copy on its own machine, so two machines can both claim the same issue (a "bead") and find out after they sync. `bops` is a small command-line tool on top of `bd`. It takes each claim through your git remote, so one agent gets the bead and the other is told right away, with another bead to try:
 
-> Status: **early.** `bops` v0.7.0 (contract 1, frozen since v0.1.0 on 2026-11-12) is the latest release; the process docs are at v0.2. The maintainer uses it daily with Claude Code; the bindings for Hermes, another agent harness, and Kestrel, the maintainer's Clojure orchestrator, are drafts. Field names and `bd` behaviors are verified against upstream at the commit pinned in [`vendor/beads-skill/SOURCE.md`](vendor/beads-skill/SOURCE.md). Requires `bd` ≥ 1.3 (CI tests 1.3.4 and 1.4.2); pin one `bd` version per shared ledger.
+![Two terminals, alice on a laptop and bob on a server, run bops claim on the same bead at the same moment. One prints outcome=claimed and exits 0. The other prints outcome=lost, names the next free bead and exits 3, then claims that bead.](docs/assets/claim-race.svg)
 
-## What's here
+It covers the rest of an agent's working day too:
 
-| Path | What it is |
-|---|---|
-| [`SPEC.md`](SPEC.md) | **`bops` contract 1** — the intent-level command layer over `bd`: glossary, ledger state conventions, the claim lock, command manifest, outcomes and exit codes, `next` ordering, lint rules, forge adapter, generated bindings |
-| [`bops/`](bops/) | Go reference implementation of `SPEC.md`: `session-start next claim note renew release land sweep sync status stale reap gc lint gates deps doctor version`, plus `serve-mcp` for MCP clients; `bops/commands.json` is the manifest every binding is generated from; [`docs/COMMANDS.md`](docs/COMMANDS.md) is its generated reference |
-| [`docs/`](docs/README.md) | **Start here.** Index of everything below, plus a [tutorial](docs/tutorial-first-loop.md) (one bead through the loop in ten minutes), [how to set up the claim lock](docs/howto-claim-lock.md), the [configuration reference](docs/reference/configuration.md) and the [architecture](docs/ARCHITECTURE.md) |
-| [`docs/adr/`](docs/adr/) | Architecture decisions with ranked options and switching conditions: [0001](docs/adr/0001-derived-read-model-not-write-path.md) derived read model, never a write path; [0002](docs/adr/0002-go-reference-implementation.md) manifest-driven CLI, Go reference implementation |
-| [`docs/plan/`](docs/plan/) | One file per milestone; [`v0.1.0.md`](docs/plan/v0.1.0.md) is the epic + 14 tasks that [`scripts/plan/v0.1.0-beads.sh`](scripts/plan/v0.1.0-beads.sh) creates in the ledger |
-| [`docs/research/`](docs/research/) | Dated research snapshots behind the ADRs; each carries a "status as of" header |
-| [`docs/PROCESS.md`](docs/PROCESS.md) | The operating process: invariants, roles, session protocol, handoff-note contract, decomposition rules, gates, formulas, offline/multi-machine rules, a 21-row **workability checklist** for beads, and a **recovery runbook** for stuck claims |
-| [`docs/MULTI-DEV-PLAN.md`](docs/MULTI-DEV-PLAN.md) | Topology decision (hub-and-spoke on your git remote, embedded Dolt, `bd sync`) with ranked alternatives and exact switching conditions; five-phase rollout; conflict and recovery runbooks; upgrade procedure |
-| [`scripts/bd-lint-claim.sh`](scripts/bd-lint-claim.sh) | Pre-claim lint. Exit 0 = workable, 1 = fix the bead, 2 = tool error. `--json` for agents |
-| [`scripts/systemd/`](scripts/systemd/) | `beads-sync@.timer` for always-on machines, keyed on `bd sync` exit codes. No `bd reclaim` on a `bops` ledger |
-| [`bindings/`](bindings/) | How each agent harness meets the process. [`claude-code/`](bindings/claude-code/) is the reference; [`hermes/`](bindings/hermes/) and [`kestrel/`](bindings/kestrel/) are the maintainer's stack. The [binding contract](bindings/README.md) is small — add yours |
-| [`formulas/`](formulas/) | Distilled `bd` formulas (`*.formula.toml`) for repeatable workflows. Empty until a workflow has run twice |
-| [`vendor/beads-skill/`](vendor/beads-skill/) | Upstream's `plugins/beads` tree, pinned. Theirs, not ours; refreshed by copy |
+- **Pick work that's ready.** `bops next` lists beads that nothing blocks and that say what "done" means.
+- **Pick up where another agent stopped.** `bops note` records progress and the next step on the bead, and warns when the next step is missing.
+- **Close work only when it has merged.** `bops land` records the pull request, and `bops sweep` closes the bead after GitHub or GitLab says it merged.
+- **Find abandoned work.** `bops stale` lists claims that have gone quiet, and `bops reap` gives back the ones with no work in them.
+
+Every command prints JSON when piped and answers with its exit code, so any agent that can run a shell command can use it. Claude Code is the best-tested; [other harnesses](bindings/README.md) are at different stages.
+
+## Install
+
+You need `git`, [`bd`](https://github.com/gastownhall/beads) 1.3 or later, and Go:
+
+```bash
+go install github.com/extremenelson/beads-ops/bops/cmd/bops@v0.7.0
+```
+
+No Go? Download a [release binary](bops/README.md#install) for Linux, macOS, Windows or Termux. Then take the [ten-minute tutorial](docs/tutorial-first-loop.md) on a scratch ledger, or go to the [quickstart](#quickstart-one-developer-one-repo) to set up a real repo.
+
+**Status: early.** `bops` v0.7.0 is the latest release. Its output format, contract 1, has been frozen since v0.1.0 (2026-11-12); the process docs are at v0.2. The maintainer uses it daily with Claude Code. The bindings for Hermes, another agent harness, and Kestrel, the maintainer's Clojure orchestrator, are drafts. CI tests `bd` 1.3.4 and 1.4.2; pin one `bd` version per shared ledger. Field names and `bd` behaviors are verified against upstream at the commit pinned in [`vendor/beads-skill/SOURCE.md`](vendor/beads-skill/SOURCE.md).
 
 ## Quickstart (one developer, one repo)
 
@@ -65,6 +68,26 @@ New to `bops`? The [tutorial](docs/tutorial-first-loop.md) walks this loop on a 
 `bops claim` takes a bead through a git ref on your remote (`refs/bops/claims/<id>`), so two machines can never both hold it. `bd update --claim` cannot promise that across machines. Claims made with raw `bd` bypass the lock. The Kestrel binding claims through `bops claim`. Docs here also mention `/bead-loop`, the maintainer's Claude Code skill that runs several agents on one ledger; it isn't part of this repo, and `bops` doesn't need it. If you do use it, set `**Claim tool:** bops` in the repo's protocol file, or it claims through raw `bd`. When something gets stuck, [`PROCESS.md` §12](docs/PROCESS.md#12-recovery-runbook-bops-ledgers) is the runbook.
 
 For a team on many machines, follow [`docs/MULTI-DEV-PLAN.md`](docs/MULTI-DEV-PLAN.md) phases 0–5.
+
+## What's here
+
+`bops` is one part of this repo: an operating layer for beads, for teams running multiple developers, machines and coding agents on one issue graph. Beads deliberately stops at the mechanics (`bd ready`, `bd prime`, Dolt sync) and leaves the *policy* open: who closes epics, what a handoff note must contain, when a bead is actually workable, how sync runs on a laptop that's sometimes offline. This repo fills that gap with opinionated, tested defaults you can adopt wholesale or cherry-pick.
+
+| Path | What it is |
+|---|---|
+| [`SPEC.md`](SPEC.md) | **`bops` contract 1** — the intent-level command layer over `bd`: glossary, ledger state conventions, the claim lock, command manifest, outcomes and exit codes, `next` ordering, lint rules, forge adapter, generated bindings |
+| [`bops/`](bops/) | Go reference implementation of `SPEC.md`: `session-start next claim note renew release land sweep sync status stale reap gc lint gates deps doctor version`, plus `serve-mcp` for MCP clients; `bops/commands.json` is the manifest every binding is generated from; [`docs/COMMANDS.md`](docs/COMMANDS.md) is its generated reference |
+| [`docs/`](docs/README.md) | **Start here.** Index of everything below, plus a [tutorial](docs/tutorial-first-loop.md) (one bead through the loop in ten minutes), [how to set up the claim lock](docs/howto-claim-lock.md), the [configuration reference](docs/reference/configuration.md) and the [architecture](docs/ARCHITECTURE.md) |
+| [`docs/adr/`](docs/adr/) | Architecture decisions with ranked options and switching conditions: [0001](docs/adr/0001-derived-read-model-not-write-path.md) derived read model, never a write path; [0002](docs/adr/0002-go-reference-implementation.md) manifest-driven CLI, Go reference implementation |
+| [`docs/plan/`](docs/plan/) | One file per milestone; [`v0.1.0.md`](docs/plan/v0.1.0.md) is the epic + 14 tasks that [`scripts/plan/v0.1.0-beads.sh`](scripts/plan/v0.1.0-beads.sh) creates in the ledger |
+| [`docs/research/`](docs/research/) | Dated research snapshots behind the ADRs; each carries a "status as of" header |
+| [`docs/PROCESS.md`](docs/PROCESS.md) | The operating process: invariants, roles, session protocol, handoff-note contract, decomposition rules, gates, formulas, offline/multi-machine rules, a 21-row **workability checklist** for beads, and a **recovery runbook** for stuck claims |
+| [`docs/MULTI-DEV-PLAN.md`](docs/MULTI-DEV-PLAN.md) | Topology decision (hub-and-spoke on your git remote, embedded Dolt, `bd sync`) with ranked alternatives and exact switching conditions; five-phase rollout; conflict and recovery runbooks; upgrade procedure |
+| [`scripts/bd-lint-claim.sh`](scripts/bd-lint-claim.sh) | Pre-claim lint. Exit 0 = workable, 1 = fix the bead, 2 = tool error. `--json` for agents |
+| [`scripts/systemd/`](scripts/systemd/) | `beads-sync@.timer` for always-on machines, keyed on `bd sync` exit codes. No `bd reclaim` on a `bops` ledger |
+| [`bindings/`](bindings/) | How each agent harness meets the process. [`claude-code/`](bindings/claude-code/) is the reference; [`hermes/`](bindings/hermes/) and [`kestrel/`](bindings/kestrel/) are the maintainer's stack. The [binding contract](bindings/README.md) is small — add yours |
+| [`formulas/`](formulas/) | Distilled `bd` formulas (`*.formula.toml`) for repeatable workflows. Empty until a workflow has run twice |
+| [`vendor/beads-skill/`](vendor/beads-skill/) | Upstream's `plugins/beads` tree, pinned. Theirs, not ours; refreshed by copy |
 
 ## The three invariants
 
