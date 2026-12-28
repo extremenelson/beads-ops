@@ -80,6 +80,8 @@ Everything in `PROCESS.md` derives from these:
 
 Bindings for other harnesses (Aider, Cursor, Codex, OpenCode, Gemini CLI…) are the most useful contribution — see [`bindings/README.md`](bindings/README.md) for the four-point contract. Process changes should come with the failure they prevent. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
+Found a vulnerability? Report it privately: [`SECURITY.md`](SECURITY.md).
+
 ## License and attribution
 
-MIT © Alex Nelson. Developed and maintained with support from [ArchWise](https://archwise.cloud) — solution architecture for mid-market teams adopting agentic development. Upstream beads is MIT © Steve Yegge; see `vendor/beads-skill/SOURCE.md`.
+MIT © Alex Nelson. Developed and maintained with support from [ArchWise](https://archwise.cloud) — solution architecture for mid-market teams adopting agentic development. Upstream beads is MIT © Steve Yegge; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

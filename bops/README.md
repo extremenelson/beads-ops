@@ -21,6 +21,8 @@ grep " bops_${v}_$t.tar.gz\$" checksums.txt | sha256sum -c -    # macOS: shasum 
 tar xzf "bops_${v}_$t.tar.gz" && install "bops_${v}_$t/bops" ~/.local/bin/   # Termux: $PREFIX/bin/
 ```
 
+Releases after v0.6.0 also carry a build attestation: `gh attestation verify <archive> --repo extremenelson/beads-ops` proves this repo's release workflow built it.
+
 Release binaries start at v0.2.0; v0.1.0 is `go install` only (`@v0.1.0`).
 
 **Termux:** the `android_arm64` build installs and runs natively, and `bops doctor` passes, fetching from and pushing to the remote. Commands that open the ledger (`next`, `claim`, `note`, `sync` and the rest) don't work natively yet. That's a `bd` limit, not a `bops` one. bd 1.3.4's `android_arm64` build has no cgo, so it can't open an embedded ledger (`bd bootstrap` fails with `embeddeddolt: requires CGO`), and its `linux_arm64` build needs glibc, which Termux doesn't have. Until bd ships an Android build with cgo, run both inside `proot-distro` (Debian, say) with their `linux_arm64` builds. That route is untested (bops-ced).

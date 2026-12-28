@@ -146,9 +146,10 @@ func withUnknown(b []byte, extra string) []byte {
 	if bytes.Equal(b, []byte("{}")) {
 		return []byte(extra)
 	}
-	out := make([]byte, 0, len(b)+len(extra))
-	out = append(out, b[:len(b)-1]...)
-	out = append(out, ',')
+	// b without its closing brace (extra ends with its own), capped so append
+	// copies it and leaves b as it is.
+	end := len(b) - 1
+	out := append(b[:end:end], ',')
 	return append(out, extra[1:]...)
 }
 
