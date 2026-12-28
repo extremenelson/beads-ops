@@ -1,1 +1,0 @@
-- Fix: over ssh, GitHub's refusals of more than one line for a disabled repository ("disabled by GitHub staff due to ...", "Repository 'o/r' is disabled." with a second line) and its "Account 'o' is disabled" now read `forge_refused`, so agents stop and report them instead of retrying. Only GitHub's known lines count (bops-ug90).

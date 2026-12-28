@@ -1,1 +1,0 @@
-- Docs: PROCESS §8 says when and how to squash a ledger's Dolt history, and why never on a timer: a clone that keeps the old history merges it back and pushes it again (bops-ghcs).
