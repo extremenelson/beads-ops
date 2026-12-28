@@ -8,14 +8,14 @@
 
 Beads gives agents a dependency-aware, git-synced task memory. It deliberately stops at the mechanics (`bd ready`, `bd prime`, Dolt sync) and leaves the *policy* open: who closes epics, what a handoff note must contain, when a bead is actually workable, how sync runs on a laptop that's sometimes offline. This repo fills that gap with opinionated, tested defaults you can adopt wholesale or cherry-pick.
 
-> Status: **early.** `bops` v0.7.0 (contract 1, frozen since v0.1.0 on 2026-11-12) is the latest release; the process docs are at v0.2. Used daily by the maintainer across Claude Code, Hermes, and a Clojure orchestrator. Field names and `bd` behaviors are verified against upstream at the commit pinned in [`vendor/beads-skill/SOURCE.md`](vendor/beads-skill/SOURCE.md). Requires `bd` ≥ 1.3 (CI tests 1.3.4); pin one `bd` version per shared ledger.
+> Status: **early.** `bops` v0.7.0 (contract 1, frozen since v0.1.0 on 2026-11-12) is the latest release; the process docs are at v0.2. The maintainer uses it daily with Claude Code; the bindings for Hermes, another agent harness, and Kestrel, the maintainer's Clojure orchestrator, are drafts. Field names and `bd` behaviors are verified against upstream at the commit pinned in [`vendor/beads-skill/SOURCE.md`](vendor/beads-skill/SOURCE.md). Requires `bd` ≥ 1.3 (CI tests 1.3.4 and 1.4.2); pin one `bd` version per shared ledger.
 
 ## What's here
 
 | Path | What it is |
 |---|---|
 | [`SPEC.md`](SPEC.md) | **`bops` contract 1** — the intent-level command layer over `bd`: glossary, ledger state conventions, the claim lock, command manifest, outcomes and exit codes, `next` ordering, lint rules, forge adapter, generated bindings |
-| [`bops/`](bops/) | Go reference implementation of `SPEC.md`: `session-start next claim note release land sweep sync stale lint doctor version` (`gates deps` are specified, not built); `bops/commands.json` is the manifest every binding is generated from; [`docs/COMMANDS.md`](docs/COMMANDS.md) is its generated reference |
+| [`bops/`](bops/) | Go reference implementation of `SPEC.md`: `session-start next claim note renew release land sweep sync status stale reap gc lint gates deps doctor version`, plus `serve-mcp` for MCP clients; `bops/commands.json` is the manifest every binding is generated from; [`docs/COMMANDS.md`](docs/COMMANDS.md) is its generated reference |
 | [`docs/`](docs/README.md) | **Start here.** Index of everything below, plus a [tutorial](docs/tutorial-first-loop.md) (one bead through the loop in ten minutes), [how to set up the claim lock](docs/howto-claim-lock.md), the [configuration reference](docs/reference/configuration.md) and the [architecture](docs/ARCHITECTURE.md) |
 | [`docs/adr/`](docs/adr/) | Architecture decisions with ranked options and switching conditions: [0001](docs/adr/0001-derived-read-model-not-write-path.md) derived read model, never a write path; [0002](docs/adr/0002-go-reference-implementation.md) manifest-driven CLI, Go reference implementation |
 | [`docs/plan/`](docs/plan/) | One file per milestone; [`v0.1.0.md`](docs/plan/v0.1.0.md) is the epic + 14 tasks that [`scripts/plan/v0.1.0-beads.sh`](scripts/plan/v0.1.0-beads.sh) creates in the ledger |
@@ -62,7 +62,7 @@ bops sweep --dry-run=false                # closes landed beads once their PRs m
 
 New to `bops`? The [tutorial](docs/tutorial-first-loop.md) walks this loop on a scratch ledger with real output at every step.
 
-`bops claim` takes a bead through a git ref on your remote (`refs/bops/claims/<id>`), so two machines can never both hold it. `bd update --claim` cannot promise that across machines. Claims made with raw `bd` bypass the lock. The Kestrel binding claims through `bops claim`. `/bead-loop` claims through `bops claim` when the repo's protocol file sets `**Claim tool:** bops`; with no such line it claims through raw `bd` and is outside the guarantee, so set that line on every `bops` ledger. When something gets stuck, [`PROCESS.md` §12](docs/PROCESS.md#12-recovery-runbook-bops-ledgers) is the runbook.
+`bops claim` takes a bead through a git ref on your remote (`refs/bops/claims/<id>`), so two machines can never both hold it. `bd update --claim` cannot promise that across machines. Claims made with raw `bd` bypass the lock. The Kestrel binding claims through `bops claim`. Docs here also mention `/bead-loop`, the maintainer's Claude Code skill that runs several agents on one ledger; it isn't part of this repo, and `bops` doesn't need it. If you do use it, set `**Claim tool:** bops` in the repo's protocol file, or it claims through raw `bd`. When something gets stuck, [`PROCESS.md` §12](docs/PROCESS.md#12-recovery-runbook-bops-ledgers) is the runbook.
 
 For a team on many machines, follow [`docs/MULTI-DEV-PLAN.md`](docs/MULTI-DEV-PLAN.md) phases 0–5.
 

@@ -74,7 +74,7 @@ Properties:
 
 | Item | Requirement | Why |
 |---|---|---|
-| `bd` | ≥ 1.3 (CI tests 1.3.4), one version per shared ledger | What `bops` is verified against (README); `bd sync` exists; schema compatibility |
+| `bd` | ≥ 1.3 (CI tests 1.3.4 and 1.4.2), one version per shared ledger | What `bops` is verified against (README); `bd sync` exists; schema compatibility |
 | `bops` (a `bops` ledger) | The same release on every machine, installed before anyone claims | An older `bops` ignores the claim lock or refuses newer state files (PROCESS §8 Upgrades) |
 | `dolt` CLI | **Not required** for embedded mode. If anyone goes to option 2/3: pin **2.6.0** exactly, never `releases/latest` | 2.3.x has a `DOLT_RESET('--hard')` regression that breaks `bd dolt pull`'s rollback; `latest` can resolve backwards |
 | git remote | SSH preferred: `git+ssh://git@host/org/repo.git` | HTTPS works but credential handling via `DOLT_REMOTE_*` is clumsier |

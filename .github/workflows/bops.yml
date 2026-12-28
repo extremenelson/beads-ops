@@ -91,20 +91,30 @@ jobs:
     needs: changes
     if: ${{ !cancelled() }}
     # Raw JSON and bd's envelope (BD_JSON_ENVELOPE=1, bd 2.0's default) in
-    # parallel, so a parse that only works in one mode fails here.
-    name: replicas (bd JSON envelope=${{ matrix.envelope }})
+    # parallel, so a parse that only works in one mode fails here. Each runs on
+    # the bd the docs were measured on and on the current bd release, which is
+    # what a new user installs. main requires these job names, so they carry no
+    # version: a new bd changes the version and sha256 below and nothing else.
+    name: replicas (${{ matrix.bd.label }} JSON envelope=${{ matrix.envelope }})
     strategy:
       fail-fast: false
       matrix:
         envelope: ["0", "1"]
+        # sha256 is the linux_amd64 tarball's, kept here so that a release
+        # replaced upstream fails the job. Change it with the version.
+        bd:
+          - label: bd
+            version: 1.3.4
+            sha256: 175c26904bde3ff9168d2282ff6b56f17b17f60c22fa5acb3dacc9fb3465303a
+          - label: current bd,
+            version: 1.4.2
+            sha256: 14b7d8edd3c45a1799f45bdfdfcf1a57dd85a83ec05432d9bcc8f4eb434d676b
     runs-on: ubuntu-latest
     timeout-minutes: 45
     defaults: { run: { working-directory: bops } }
     env:
-      BD_VERSION: 1.3.4
-      # The sha256 of its linux_amd64 tarball, kept here so that a release
-      # replaced upstream fails the job. Change it with the version.
-      BD_SHA256: 175c26904bde3ff9168d2282ff6b56f17b17f60c22fa5acb3dacc9fb3465303a
+      BD_VERSION: ${{ matrix.bd.version }}
+      BD_SHA256: ${{ matrix.bd.sha256 }}
     # A dolt sql-server for the server-mode ledger that deps --engine cte
     # needs (bd sql does not run on an embedded ledger).
     services:

@@ -6,7 +6,7 @@ Everything here runs on one machine with no git remote, so nothing leaves your l
 
 ## What you'll need
 
-- `bd` 1.3 or later on your `PATH` (`bd version`). The output below is from `bd` 1.3.4.
+- `bd` 1.3 or later on your `PATH` (`bd version`). The output below is from `bd` 1.3.4; other versions may print it differently.
 - Go 1.24 or later (`go version`).
 - `git` and `jq`.
 - A clone of this repo. The tutorial builds `bops` from `main`, because one behavior it shows (step 6) landed after the `bops/v0.1.0` tag.
