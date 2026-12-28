@@ -27,7 +27,7 @@ Release binaries start at v0.2.0; v0.1.0 is `go install` only (`@v0.1.0`).
 
 **Termux:** the `android_arm64` build installs and runs natively, and `bops doctor` passes, fetching from and pushing to the remote. Commands that open the ledger (`next`, `claim`, `note`, `sync` and the rest) don't work natively yet. That's a `bd` limit, not a `bops` one. bd 1.3.4's `android_arm64` build has no cgo, so it can't open an embedded ledger (`bd bootstrap` fails with `embeddeddolt: requires CGO`), and its `linux_arm64` build needs glibc, which Termux doesn't have. Until bd ships an Android build with cgo, run both inside `proot-distro` (Debian, say) with their `linux_arm64` builds. That route is untested (bops-ced).
 
-Needs `bd` ≥ 1.3 on `PATH` at run time (CI tests 1.3.4) and `git`. `sweep` and `land --verify` also use `gh` or `glab` when the forge is GitHub or GitLab.
+Needs `bd` ≥ 1.3 on `PATH` at run time (CI tests 1.3.4 and 1.4.2) and `git`. `sweep` and `land --verify` also use `gh` or `glab` when the forge is GitHub or GitLab.
 
 New to `bops`? Start with the [tutorial](../docs/tutorial-first-loop.md). Every command, flag and output field is in the generated [command reference](../docs/COMMANDS.md); config keys are in the [configuration reference](../docs/reference/configuration.md).
 
@@ -38,13 +38,20 @@ New to `bops`? Start with the [tutorial](../docs/tutorial-first-loop.md). Every 
 | `next` | What should I work on? | read |
 | `claim` | Take this bead for this run | write |
 | `note` | Record where I am, keep the claim | write |
+| `renew` | Heartbeat my claims, no comment | write |
 | `release` | Give the claim back | write |
 | `land` | Record that work reached its destination | write |
 | `sweep` | Close landed beads whose refs are merged | write |
 | `stale` | Claims nobody is working | read |
+| `status` | Every claim on every machine | read |
+| `reap` | Release stale claims that hold no work | write |
+| `gc` | Delete claim refs nothing needs | write |
 | `lint` | Is this bead workable? | read |
+| `gates` | What is blocking this bead's path? | read |
+| `deps` | Blockers, dependents, longest path | read |
 | `sync` | Pull, heartbeat, push, with the one retry | write |
 | `session-start` | Orient a fresh agent session | read+sync |
+| `guard` | Refuse a raw bd claim, a real reap or gc, or claim --force before it runs | read |
 | `doctor` | Can the claim lock work against its remote? | read |
 | `version` | Report bops, contract, and detected bd | read |
 | `manifest` | Print the embedded `commands.json` | read |
@@ -78,7 +85,7 @@ go test ./internal/gen -update           # regenerate goldens; review the diff a
 BOPS_INTEGRATION=1 go test -count=1 -timeout 40m ./cmd/bops ./internal/intent   # real bd: live ledger and two-replica race suites
 ```
 
-CI ([`.github/workflows/bops.yml`](../.github/workflows/bops.yml)) runs `gofmt`, `go vet`, `go test`, checks that `docs/COMMANDS.md` and the Claude Code and Codex bindings match the manifest, and runs the integration suites against a checksum-verified `bd` 1.3.4. `BOPS_RACE_TRIALS` sets the claim-race trial count.
+CI ([`.github/workflows/bops.yml`](../.github/workflows/bops.yml)) runs `gofmt`, `go vet`, `go test`, checks that `docs/COMMANDS.md` and the Claude Code and Codex bindings match the manifest, and runs the integration suites against a checksum-verified `bd` 1.3.4 and 1.4.2. `BOPS_RACE_TRIALS` sets the claim-race trial count.
 
 ## Layout
 
