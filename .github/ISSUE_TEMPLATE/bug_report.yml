@@ -1,0 +1,52 @@
+name: Bug report
+description: bops, a script or a binding does something wrong.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. Remove tokens, private repository names and private bead text from anything you paste. Report a vulnerability [privately](https://github.com/extremenelson/beads-ops/security/advisories/new) instead.
+
+        If an agent fills this in: answer only from what you saw, and write `not known` rather than guess.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: The exact commands, from a scratch repository if you can.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: The full JSON or error text, and the exit code (`echo $?`).
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: version
+    attributes:
+      label: Versions
+      description: Output of `bops version`, which includes the bd version. For a script or binding, the commit you copied it from.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: macOS 15 (arm64), Ubuntu 24.04 (amd64), Termux, ...
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Anything else
+      description: For claim, sync or remote problems, add the output of `bops doctor`, how many machines share the ledger, and whether the remote is GitHub, GitLab or something else.

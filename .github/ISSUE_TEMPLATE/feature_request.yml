@@ -1,0 +1,28 @@
+name: Feature or process change
+description: Propose a change to bops, the lint rules or the process docs.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What goes wrong today?
+      description: Name the failure this would prevent. "We lost a day because X" is the bar.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What should change?
+      description: The command, flag, output field, rule or wording you want.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What do you do instead now?
+      description: Workarounds, or other designs you considered.
+  - type: textarea
+    id: compat
+    attributes:
+      label: Who could this break?
+      description: Contract 1 is frozen, so removing or renaming a command, argument, output field or outcome needs a new contract number. For a stricter process rule, give an example bead it would now reject.

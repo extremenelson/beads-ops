@@ -2,6 +2,23 @@
 
 Thanks for looking. Three kinds of contribution are especially welcome, in this order. Changes to the `bops` Go code follow the extra rules in §4.
 
+## Your first pull request
+
+1. **Small fix? Just open the pull request.** For a new command, a contract change or a process change, [open an issue](https://github.com/extremenelson/beads-ops/issues/new/choose) first, so you don't build something that won't be merged.
+2. **Fork the repo and branch from `main`.** Any branch name works. The `work/<bead-id>` names and the beads ledger are how the maintainer tracks work. You don't need a bead, and you can't claim one from a fork: a claim is a ref pushed to this repo.
+3. **Install what the change needs.** `bops/` needs Go 1.24 or later and `git`. Its unit tests use a fake `bd`, so you only need the real one for the claim lock suites in §4. Docs changes need nothing.
+4. **Run the checks in §4** if you touched `bops/`, `docs/COMMANDS.md` or a generated binding. After a lint change, run `bash scripts/test/run.sh`.
+5. **Add a changelog fragment** if users will notice the change. With no bead, name it with two or more lowercase words, such as `changelog.d/fix-windows-paths.md`; §4 has the format.
+6. **Open the pull request.** The maintainer has to approve CI runs from forks, so checks may not start straight away. This project has one maintainer: expect a reply in days, not hours.
+
+Leave `.beads/` out of your commits. It is an export of the ledger, and the maintainer regenerates it.
+
+By taking part you agree to the [code of conduct](CODE_OF_CONDUCT.md). Report vulnerabilities [privately](SECURITY.md), not in an issue or pull request.
+
+### Using AI
+
+Coding agents are welcome here; this project exists for them. A person has to read the whole change before it is submitted, be able to explain it, and answer review questions. Say what was actually run, not what should pass. Pull requests that nobody stands behind will be closed.
+
 ## 1. Harness bindings
 
 A binding is how one coding agent / orchestrator meets `docs/PROCESS.md`. The contract is four points, documented in [`bindings/README.md`](bindings/README.md): session start, claim, handoff note, stop. A new binding is a directory under `bindings/<harness>/` with a `README.md` that says which of the four it covers and how, plus whatever config files the harness needs. Mark anything you haven't run.
@@ -51,7 +68,7 @@ If you use gstack, `/verify` runs the tests for you: [`.gstack/pregate.json`](.g
 - Docs: Markdown, one sentence per claim, cite the upstream doc or `bd` command a mechanical claim rests on.
 - Commits: work tracked by a bead starts the subject with its id (`bops-0g6: refuse release --reason done with no land record`). Other commits use a short prefix: `docs:`, `lint:`, `binding(kestrel):`, `process:`, `chore:`, and `beads:` for a ledger export.
 - Branches: `work/<bead-id>` for bead work, `docs/…` or `chore/…` otherwise. Changes land through a PR to `main`.
-- Track your own work on this repo in beads, naturally. `bd init` is set up; `bops next` (or `bd ready`) shows what's open.
+- With push access, track your work on this repo in beads: `bops next` (or `bd ready`) shows what's open.
 
 ## License
 

@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/extremenelson/beads-ops/security/advisories/new
+    about: Report it privately here, never in a public issue.
+  - name: Problem with bd itself
+    url: https://github.com/gastownhall/beads/issues
+    about: bops runs on top of bd. If a plain bd command shows the same problem, report it upstream.
+  - name: Documentation
+    url: https://github.com/extremenelson/beads-ops/blob/main/docs/README.md
+    about: Tutorial, claim lock setup, configuration and command reference.
