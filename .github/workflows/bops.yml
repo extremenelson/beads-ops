@@ -47,6 +47,8 @@ jobs:
               scripts/release-build.sh \
               scripts/changelog-assemble.sh \
               scripts/test-bops.sh \
+              scripts/record-claim-race.py \
+              docs/assets/claim-race.svg \
               .bops.json \
               docs/COMMANDS.md \
               'docs/research/*.sh' \
