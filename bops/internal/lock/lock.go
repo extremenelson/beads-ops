@@ -1078,7 +1078,7 @@ const forgeReasonText = `(?:error:\s*)?(?:repository \S+ is disabled\b|.*(?:acce
 // lines and a "remote: ====" rule, so a remote: line takes forgeRefusal's
 // wording. Neither carries a 403 or a [remote rejected], so it counts only
 // where sshReasons finds it.
-var sshRefusal = regexp.MustCompile(`^(?:remote:\s*` + forgeReasonText + `|(?:error:\s*)?(?:repository \S+ is disabled\b|access to this repository has been disabled|this repository was archived so it is read-only|the repository owner has an ip allow list enabled))`)
+var sshRefusal = regexp.MustCompile(`^(?:remote:\s*` + forgeReasonText + `|(?:error:\s*)?(?:(?:repository|account) \S+ is disabled\b|access to this repository has been disabled|this repository was archived so it is read-only|the repository owner has an ip allow list enabled))`)
 
 // forgePassing is the part of forgeRefusal that clears by itself, lower-cased:
 // a rate limit, a maintenance window, a temporarily read-only repository, or a
@@ -1310,8 +1310,9 @@ func forgeReasons(stderr string) (named, lasting bool) {
 
 // sshReasons reports whether stderr holds a forge's refusal written over ssh
 // (sshRefusal), and whether one of its reasons lasts (not forgePassing). A
-// line counts only when the next one past the server's blank or ruled lines
-// (and git's tracing, which messages drops) is git's "fatal: Could not read
+// line counts only when the next one past the server's blank or ruled lines,
+// GitHub's known later lines (githubMore), the lines ssh writes as the session
+// ends (sshVerbose) and git's tracing (which messages drops) is git's "fatal: Could not read
 // from remote repository." (sshHungUp), which git writes when an ssh (or
 // git://) server hung up before git started, never over HTTP. An ssh banner
 // may hold the same wording, but OpenSSH shows a banner only at LogLevel INFO
@@ -1328,7 +1329,7 @@ func sshReasons(stderr string) (named, lasting bool) {
 			continue
 		}
 		next := i + 1
-		for next < len(lines) && !lines[next].own && (ruled(lines[next].text) || sshVerbose.MatchString(lines[next].text)) {
+		for next < len(lines) && !lines[next].own && (ruled(lines[next].text) || githubMore.MatchString(lines[next].text) || sshVerbose.MatchString(lines[next].text)) {
 			next++
 		}
 		if next < len(lines) && lines[next].own && lines[next].text == sshHungUp {
@@ -1338,6 +1339,26 @@ func sshReasons(stderr string) (named, lasting bool) {
 	}
 	return named, lasting
 }
+
+// githubMore is a whole line, lower-cased, that GitHub writes over ssh after
+// the line naming its reason. Only its known sentences count, so any other
+// line after a reason (a banner's, or another answer) still ends the refusal;
+// a sentence GitHub rewords reads unreachable. As users posted them:
+//   - "ERROR: Access to this repository has been disabled by GitHub staff due
+//     to" and four lines more: the README of github.com/csm10495/commit-ment;
+//   - "ERROR: Repository 'o/r' is disabled." and one more:
+//     github.com/Comfy-Org/ComfyUI/issues/11686.
+//
+// The "if you are the repository owner" line is the one GitHub writes over
+// HTTPS after "disabled by GitHub staff."; no ssh capture of it is known.
+var githubMore = regexp.MustCompile(`^(?:` +
+	`excessive resource use\. please contact support via` +
+	`|https://support\.github\.com/contact to restore access to this repository\.` +
+	`|read about how to decrease the size of your repository:` +
+	`|https://docs\.github\.com/articles/what-is-my-disk-quota` +
+	`|please ask the owner to check their account\.` +
+	`|if you are the repository owner, you can contact support via https://support\.github\.com/contact for more information\.` +
+	`)$`)
 
 // sshHungUp is git's line, lower-cased, for a server that hung up before git
 // started (connect.c).

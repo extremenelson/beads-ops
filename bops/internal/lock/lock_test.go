@@ -1300,6 +1300,13 @@ func TestFailureClassifiesOnlyGitsAuthWording(t *testing.T) {
 	}
 }
 
+// GitHub's refusals of more than one line over ssh, as users posted them
+// (sources on githubMore), with the repository's name replaced.
+const (
+	githubStaffDisabled = "ERROR: Access to this repository has been disabled by GitHub staff due to\nexcessive resource use. Please contact support via\nhttps://support.github.com/contact to restore access to this repository.\nRead about how to decrease the size of your repository:\n  https://docs.github.com/articles/what-is-my-disk-quota\n\n"
+	githubDisabled      = "ERROR: Repository 'o/r' is disabled.\nPlease ask the owner to check their account.\n\n"
+)
+
 // Over ssh a forge's reason has no 403 to excuse it, so it counts only on the
 // server's line just before git's "fatal: Could not read from remote
 // repository.", past gitlab-shell's blank and ruled lines (sshReasons).
@@ -1315,6 +1322,23 @@ func TestFailureReadsSSHRefusals(t *testing.T) {
 		{"remote: \nremote: The repository is temporarily read-only. Please try again later.\nremote: \n" + gitsLine, CodeUnreachable, true},
 		// At LogLevel VERBOSE ssh writes its own lines as it exits.
 		{"ERROR: This repository was archived so it is read-only.\ndebug1: client_input_channel_req: channel 0 rtype exit-status reply 0\ndebug1: channel 0: free: client-session, nchannels 1\nTransferred: sent 2164, received 2328 bytes, in 0.2 seconds\nBytes per second: sent 10391.6, received 11179.2\ndebug1: fd 0 clearing O_NONBLOCK\ndebug1: Exit status 1\n" + gitsLine, CodeForgeRefused, true},
+		// GitHub's refusals of more than one line, as users posted them
+		// (sources on githubMore), and its older one-line forms.
+		{githubStaffDisabled + gitsLine, CodeForgeRefused, true},
+		{githubDisabled + gitsLine, CodeForgeRefused, true},
+		{"ERROR: Access to this repository has been disabled by GitHub staff.\nIf you are the repository owner, you can contact support via https://support.github.com/contact for more information.\n" + gitsLine, CodeForgeRefused, true},
+		{"ERROR: Repository `o/r' is disabled. Please ask the owner to check their account.\n" + gitsLine, CodeForgeRefused, true},
+		{"ERROR: Account `o' is disabled. Please ask the owner to check their account.\n" + gitsLine, CodeForgeRefused, true},
+		// A banner holding all of it is still a banner, and a line that is not
+		// GitHub's own, or only holds or opens with one, ends the refusal.
+		{githubStaffDisabled + "Connection closed by 203.0.113.1 port 22\n" + gitsLine, CodeUnreachable, false},
+		{githubDisabled + "Connection closed by 203.0.113.1 port 22\n" + gitsLine, CodeUnreachable, false},
+		{githubDisabled + "ERROR: Repository not found.\n" + gitsLine, CodeUnreachable, false},
+		{"ERROR: Repository 'o/r' is disabled.\nWelcome to h.\n" + gitsLine, CodeUnreachable, false},
+		{"ERROR: Repository 'o/r' is disabled.\nbastion: Please ask the owner to check their account.\n" + gitsLine, CodeUnreachable, false},
+		{"ERROR: Repository 'o/r' is disabled.\nPlease ask the owner to check their account. Tunnel closed\n" + gitsLine, CodeUnreachable, false},
+		// GitHub's later lines name no reason alone.
+		{"Please ask the owner to check their account.\n" + gitsLine, CodeUnreachable, false},
 		// A banner holding the wording: ssh's own line comes before git's.
 		{"ERROR: This repository was archived so it is read-only.\nConnection closed by 203.0.113.1 port 22\n" + gitsLine, CodeUnreachable, false},
 		{"ERROR: This repository was archived so it is read-only.\ndebug1: Exit status 255\nConnection closed by 203.0.113.1 port 22\n" + gitsLine, CodeUnreachable, false},
@@ -1710,11 +1734,14 @@ func TestFailureClassifiesRealGitSSHForgeRefusals(t *testing.T) {
 	}{
 		{"github archived", "ERROR: This repository was archived so it is read-only.\n", true, CodeForgeRefused, true},
 		{"github disabled", "ERROR: Access to this repository has been disabled by GitHub staff.\n", false, CodeForgeRefused, true},
+		{"github disabled by staff, five lines", githubStaffDisabled, false, CodeForgeRefused, true},
+		{"github disabled, two lines", githubDisabled, false, CodeForgeRefused, true},
 		{"gitlab archived", gitlab("You can't push code to an archived project."), true, CodeForgeRefused, true},
 		{"gitlab read-only", gitlab("The repository is temporarily read-only. Please try again later."), true, CodeUnreachable, true},
 		{"banner, then the refusal", "Welcome to h.\nERROR: This repository was archived so it is read-only.\n", true, CodeForgeRefused, true},
 		{"banner holding the wording, then a dropped connection", "ERROR: This repository was archived so it is read-only.\n" + closed, false, CodeUnreachable, false},
 		{"prefixed banner holding the wording, then a dropped connection", gitlab("You can't push code to an archived project.") + closed, false, CodeUnreachable, false},
+		{"banner holding github's lines, then a dropped connection", githubStaffDisabled + closed, false, CodeUnreachable, false},
 		{"banner holding the wording, then another answer", "This repository was archived so it is read-only.\nERROR: Repository not found.\n", true, CodeUnreachable, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
