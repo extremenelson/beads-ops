@@ -100,6 +100,11 @@ func (e Exec) env(ctx context.Context, c Cmd) []string {
 	return vars
 }
 
+// SSHCommand is the GIT_SSH_COMMAND that keeps ssh from prompting under a git
+// that would otherwise run what the environment, or else configured, its
+// core.sshCommand, names. Empty means set none.
+func SSHCommand(configured string) string { return sshCommand(os.Getenv, configured) }
+
 // sshCommand adds BatchMode and ConnectTimeout to the command git would run,
 // because setting GIT_SSH_COMMAND outright replaces core.sshCommand (probed). An
 // option already present is left as the user set it. A wrapper that is not ssh

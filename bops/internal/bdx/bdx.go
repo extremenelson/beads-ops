@@ -46,7 +46,7 @@ func (e Exec) Run(ctx context.Context, args ...string) ([]byte, error) {
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
 	proc.Stop(cmd, TermGrace)
-	cmd.Env = GitEnv(os.Environ())
+	cmd.Env = append(GitEnv(os.Environ()), noPromptEnv(ctx)...)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	err := cmd.Run()
@@ -83,6 +83,52 @@ func (e Exec) Run(ctx context.Context, args ...string) ([]byte, error) {
 // killed there, by SIGTERM or SIGKILL, left the store mid-merge; a larger
 // merge was not tried. Tests shorten it.
 var TermGrace = 5 * time.Second
+
+// noPromptEnv keeps the git and ssh under bd from asking for a password, a
+// passphrase or a host key. bd runs in a process group of its own (proc.Stop),
+// in the background of the terminal, where a prompt's read stops it silently
+// until the command's time is up; without a prompt it fails at once and says
+// why. The lock's own git calls run the same way (lock.Exec).
+//
+// GIT_SSH_COMMAND replaces core.sshCommand, so it is built from the one bd's
+// git would have used. Where that cannot be read it is not set: plain ssh in
+// its place could offer another key.
+func noPromptEnv(ctx context.Context) []string {
+	vars := []string{"GIT_TERMINAL_PROMPT=0"}
+	configured := ""
+	if os.Getenv("GIT_SSH_COMMAND") == "" && os.Getenv("GIT_SSH") == "" {
+		var ok bool
+		if configured, ok = userSSHCommand(ctx); !ok {
+			return vars
+		}
+	}
+	if ssh := lock.SSHCommand(configured); ssh != "" {
+		vars = append(vars, "GIT_SSH_COMMAND="+ssh)
+	}
+	return vars
+}
+
+// userSSHCommand is the core.sshCommand bd's git reads: the system's, the
+// user's or the environment's, but not this repository's own, since bd's git
+// runs in the cache repository inside the Dolt database (probed: a
+// core.sshCommand in the repository's config is not used). ok is false when
+// git could not say.
+func userSSHCommand(ctx context.Context) (command string, ok bool) {
+	cmd := exec.CommandContext(ctx, "git", "config", "--null", "--show-scope", "--get-all", "core.sshCommand")
+	proc.Stop(cmd, TermGrace)
+	out, err := cmd.Output()
+	if err != nil {
+		var ee *exec.ExitError
+		return "", errors.As(err, &ee) && ee.ExitCode() == 1 // 1: it is not set
+	}
+	f := strings.Split(string(out), "\x00") // scope, value, scope, value, ""
+	for i := 0; i+1 < len(f); i += 2 {
+		if f[i] != "local" && f[i] != "worktree" {
+			command = strings.TrimSpace(f[i+1]) // the last one wins, as in git
+		}
+	}
+	return command, true
+}
 
 // foregroundMaintenance keeps git's automatic maintenance from detaching.
 // bd syncs through a git remote cache inside the Dolt database, and each

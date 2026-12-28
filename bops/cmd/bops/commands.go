@@ -148,7 +148,7 @@ func (u untilDone) Read(p []byte) (int, error) {
 // interruptWarning ends the document of a command a signal cut short. The
 // command's own warnings put what it did not reach down to its time running
 // out, which a signal looks like from inside.
-const interruptWarning = "stopped early by a signal (SIGINT or SIGTERM): what it did not reach, including anything a warning puts down to the command's time running out, was cut short by the signal; run the command again"
+const interruptWarning = "stopped early by a signal (SIGINT, SIGTERM or SIGHUP): what it did not reach, including anything a warning puts down to the command's time running out, was cut short by the signal; run the command again"
 
 // pushWarnings are added to this command's document by its ledger pushes
 // (at most one auto-commit warning per command) and by a release finished

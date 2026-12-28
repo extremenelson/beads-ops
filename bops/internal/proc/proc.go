@@ -20,7 +20,17 @@ import (
 // member is gone the kill grace later goes to a pid that is free again; that
 // needs the whole pid space to wrap inside the grace, which is unlikely but,
 // unlike exec's own kill of a reaped child, not guarded. A command's children
-// that start their own group (a nested bops, a daemon) are not signalled.
+// that start their own group (a nested bops, a daemon) are not signalled, and
+// a daemon that does not (one started without setsid) is stopped with the
+// command. A nested bops killed at the end of its grace leaves its own
+// children running. So do SIGQUIT and SIGKILL to bops itself. These limits
+// are accepted (bops-9xny).
+//
+// The group is also in the background of the caller's terminal, so a child
+// that reads or prompts there is stopped by SIGTTIN or SIGTTOU, silently,
+// until the context ends: a command that could prompt must be told not to
+// (lock.Exec and bdx.Exec do).
+//
 // Call Stop before cmd starts.
 //
 // A signal the process can handle lets it clean up first: git, for one,

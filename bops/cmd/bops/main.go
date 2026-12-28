@@ -46,7 +46,7 @@ func main() {
 	os.Exit(code)
 }
 
-// interruptible returns a context the first SIGINT or SIGTERM cancels. Every
+// interruptible returns a context the first SIGINT, SIGTERM or SIGHUP cancels. Every
 // git and bd call runs under it through proc.Stop, so it gets SIGTERM and can
 // clean up (git removes the ref *.lock files it holds) rather than run on
 // orphaned, past the deadline that died with bops. The command then reports
@@ -56,10 +56,24 @@ func main() {
 // It is signal.NotifyContext with one change: the signals' default action
 // is restored before the context is cancelled, not after, so a second
 // signal, however soon, ends bops at once.
+//
+// SIGHUP, a closed terminal, differs twice. A repeat of it does not end bops:
+// the kernel and the shell can each send one, and nobody is there to mean
+// the second. And where bops starts with it ignored (nohup) it stays ignored.
+// SIGQUIT is left to Go, whose stack dump is what it is for: it and SIGKILL
+// end bops at once, and the calls it had running, in groups of their own, go
+// on without it (bops-9xny).
 func interruptible(stderr *os.File) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(context.Background())
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	if !signal.Ignored(syscall.SIGHUP) {
+		// Nothing reads hup: while it is registered, a SIGHUP after sig is
+		// stopped is dropped rather than given its default action.
+		hup := make(chan os.Signal, 1)
+		signal.Notify(hup, syscall.SIGHUP)
+		signal.Notify(sig, syscall.SIGHUP)
+	}
 	go func() {
 		select {
 		case <-sig:
