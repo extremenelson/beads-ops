@@ -58,3 +58,22 @@ func TestWithMembersScopesToTheGroupsAndHandlesValidPairs(t *testing.T) {
 		t.Errorf("no members changed the list: %v %v", m, u)
 	}
 }
+
+// caseGroups takes the listed refs that share a folded name with another name
+// on either side, and leaves alone a plain ref whose sha moved since the fetch.
+func TestCaseGroupsTakesOnlyNamesThatDifferInCase(t *testing.T) {
+	seen := []lock.Ref{{ID: "x-1", SHA: "old"}, {ID: "x-2", SHA: "bbb"}, {ID: "X-3", SHA: "ccc"}}
+	listed := []lock.Ref{
+		{ID: "x-1", SHA: "new"},                          // renewed between the two calls
+		{ID: "X-2", SHA: "bbb"}, {ID: "x-2", SHA: "aaa"}, // a pair on the remote
+		{ID: "x-3", SHA: "ccc"}, // the local copy is under another case
+		{ID: "x-4", SHA: "ddd"}, // claimed between the two calls
+	}
+	var got []string
+	for _, r := range caseGroups(seen, listed) {
+		got = append(got, r.ID)
+	}
+	if !slices.Equal(got, []string{"X-2", "x-2", "x-3"}) {
+		t.Errorf("members %v", got)
+	}
+}
