@@ -1,5 +1,9 @@
 # beads-ops
 
+[![CI](https://github.com/extremenelson/beads-ops/actions/workflows/bops.yml/badge.svg?branch=main)](https://github.com/extremenelson/beads-ops/actions/workflows/bops.yml?query=branch%3Amain)
+[![Release](https://img.shields.io/github/v/release/extremenelson/beads-ops)](https://github.com/extremenelson/beads-ops/releases/latest)
+[![License: MIT](https://img.shields.io/github/license/extremenelson/beads-ops)](LICENSE)
+
 **The operating layer for [beads](https://github.com/gastownhall/beads): process, lint, sync automation, and agent-harness bindings for teams running multiple developers, multiple machines, and multiple coding agents on one issue graph.**
 
 Beads gives agents a dependency-aware, git-synced task memory. It deliberately stops at the mechanics (`bd ready`, `bd prime`, Dolt sync) and leaves the *policy* open: who closes epics, what a handoff note must contain, when a bead is actually workable, how sync runs on a laptop that's sometimes offline. This repo fills that gap with opinionated, tested defaults you can adopt wholesale or cherry-pick.
@@ -78,7 +82,7 @@ Everything in `PROCESS.md` derives from these:
 
 ## Contributing
 
-Bindings for other harnesses (Aider, Cursor, Codex, OpenCode, Gemini CLI…) are the most useful contribution — see [`bindings/README.md`](bindings/README.md) for the four-point contract. Process changes should come with the failure they prevent. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
+Bindings for other harnesses (Aider, Cursor, Codex, OpenCode, Gemini CLI…) are the most useful contribution — see [`bindings/README.md`](bindings/README.md) for the four-point contract. Process changes should come with the failure they prevent. [`CONTRIBUTING.md`](CONTRIBUTING.md) walks through a first pull request, and the [code of conduct](CODE_OF_CONDUCT.md) applies everywhere in this project.
 
 Found a vulnerability? Report it privately: [`SECURITY.md`](SECURITY.md).
 

@@ -1,0 +1,32 @@
+name: Harness binding
+description: Ask for, or offer, a binding for another coding agent or orchestrator.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A binding covers up to four points: session start, claim, handoff note and stop. See the [binding contract](https://github.com/extremenelson/beads-ops/blob/main/bindings/README.md).
+  - type: input
+    id: harness
+    attributes:
+      label: Harness and version
+      placeholder: Cursor, Aider, OpenCode, Gemini CLI, ...
+    validations:
+      required: true
+  - type: textarea
+    id: surface
+    attributes:
+      label: What can it do?
+      description: Which file it reads for instructions, whether it has session-start and stop hooks, and whether it can run shell commands. Link its docs.
+    validations:
+      required: true
+  - type: dropdown
+    id: intent
+    attributes:
+      label: Who would write it?
+      options:
+        - I plan to open a pull request
+        - I can test one but not write it
+        - I'm only asking for it
+    validations:
+      required: true
