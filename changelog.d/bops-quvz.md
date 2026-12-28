@@ -1,1 +1,0 @@
-- Docs: the agent protocol no longer says a docs-only pull request has no CI. The checks report on every pull request, but pass without running the suites when no path the suites depend on changed (bops-quvz).

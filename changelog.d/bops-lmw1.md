@@ -1,1 +1,0 @@
-- Docs: a research note on why the ledger on GitHub stays large after a squash (the remote's manifest keeps every old table file) and how to shrink it with `bd dolt remote reset-data`, tested on a scratch copy of the real ledger: 65.7 MB to 1.8 MB. It has not been run on the real remote (bops-lmw1).

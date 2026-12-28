@@ -1,2 +1,0 @@
-- Change: release binaries are built with the newest Go, not go.mod's oldest (v0.6.0 was built with Go 1.24.13, whose standard library has known vulnerabilities), and a release stops if `govulncheck` finds one. Each archive carries a build attestation, checked with `gh attestation verify`. Building from source still needs only Go 1.24 (bops-k00x).
-- Docs: `SECURITY.md` says how to report a vulnerability privately (bops-k00x).
