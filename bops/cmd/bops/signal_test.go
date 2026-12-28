@@ -91,7 +91,13 @@ func waitFor(t *testing.T, path, what string) {
 // refs/bops/seen/*.lock until it finished, and every later fetch failing.
 // A reference-transaction hook holds the fetch at "prepared", where git holds
 // the locks. Everything runs in a scratch clone of a scratch bare remote.
-func TestSIGTERMMidFetchLeavesNoRefLock(t *testing.T) {
+func TestSIGTERMMidFetchLeavesNoRefLock(t *testing.T) { midFetchSignal(t, syscall.SIGTERM) }
+
+// A closed terminal's SIGHUP does the same (bops-9xny).
+func TestSIGHUPMidFetchLeavesNoRefLock(t *testing.T) { midFetchSignal(t, syscall.SIGHUP) }
+
+func midFetchSignal(t *testing.T, sig syscall.Signal) {
+	t.Helper()
 	skipNoSignals(t)
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("no git")
@@ -138,7 +144,7 @@ func TestSIGTERMMidFetchLeavesNoRefLock(t *testing.T) {
 	if held := refLockFiles(t, gitDir); len(held) == 0 {
 		t.Fatal("no ref lock held at prepared; the test would prove nothing")
 	}
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+	if err := cmd.Process.Signal(sig); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -148,7 +154,7 @@ func TestSIGTERMMidFetchLeavesNoRefLock(t *testing.T) {
 			t.Errorf("exit = %v; want exit %d, the command reporting what stopped it, not a death by signal", err, exitCantRun)
 		}
 	case <-time.After(15 * time.Second):
-		t.Fatal("bops did not exit after SIGTERM")
+		t.Fatalf("bops did not exit after %v", sig)
 	}
 	if left := refLockFiles(t, gitDir); len(left) != 0 {
 		t.Fatalf("bops stopped mid-fetch and left ref locks behind: %v", left)
@@ -289,5 +295,88 @@ func TestStdinReadEndsOnSignal(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the read kept waiting after the signal")
+	}
+}
+
+// holdHelper starts a process that waits on interruptible's context, by way of
+// argv when it is not empty (nohup, say), and returns it once it is ready.
+func holdHelper(t *testing.T, argv ...string) (cmd *exec.Cmd, expect func(string)) {
+	t.Helper()
+	skipNoSignals(t)
+	argv = append(argv, os.Args[0])
+	cmd = exec.Command(argv[0], argv[1:]...)
+	cmd.Env = append(os.Environ(), asMainEnv+"=1", "BOPS_TEST_HOLD=1")
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	lines := bufio.NewScanner(out)
+	expect = func(want string) {
+		t.Helper()
+		if !lines.Scan() || lines.Text() != want {
+			t.Fatalf("helper said %q (%v); want %q", lines.Text(), lines.Err(), want)
+		}
+	}
+	expect("ready")
+	return cmd, expect
+}
+
+// Closing the terminal (SIGHUP) stops bops as SIGTERM does, and a repeat, from
+// the kernel and the shell both, does not end it before its children have
+// stopped. A SIGTERM after it still does (bops-9xny).
+func TestSIGHUPStopsBopsGently(t *testing.T) {
+	cmd, expect := holdHelper(t)
+	if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	expect("cancelled")
+	for range 5 { // over the moment the other signals' default action returns
+		if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+			t.Fatalf("a repeated SIGHUP ended bops: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("bops was gone before SIGTERM: %v", err)
+	}
+	var ee *exec.ExitError
+	if err := cmd.Wait(); !errors.As(err, &ee) {
+		t.Fatalf("exit = %v; want death by SIGTERM", err)
+	}
+	if ws, ok := ee.Sys().(syscall.WaitStatus); !ok || !ws.Signaled() || ws.Signal() != syscall.SIGTERM {
+		t.Errorf("exit = %v; want death by SIGTERM", ee)
+	}
+}
+
+// Under nohup, which starts bops with SIGHUP ignored, it stays ignored.
+func TestSIGHUPStaysIgnoredUnderNohup(t *testing.T) {
+	skipNoSignals(t)
+	nohup, err := exec.LookPath("nohup")
+	if err != nil {
+		t.Skip("no nohup")
+	}
+	cmd, expect := holdHelper(t, nohup)
+	if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	// "cancelled" may come only now. The helper prints it for either signal, so
+	// the SIGTERM after it tells them apart: the first one only cancels.
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	expect("cancelled")
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	select {
+	case err := <-exited:
+		t.Errorf("SIGTERM was taken as the second signal, so SIGHUP was not ignored: %v", err)
+	case <-time.After(500 * time.Millisecond):
+		_ = cmd.Process.Kill()
+		<-exited
 	}
 }
