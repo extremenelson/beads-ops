@@ -1,0 +1,1 @@
+- `bops session-start` no longer reads the same things twice: after a sync that worked it fetches the claim refs once and lists the in-progress beads once, so the SessionStart hook finishes sooner. Its output is unchanged.

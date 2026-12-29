@@ -1858,6 +1858,9 @@ type NextOpts struct {
 	// claimsOnly limits AvoidConflicts to live claims, for claim's callers:
 	// they take one bead, so candidates do not screen each other.
 	claimsOnly bool
+	// unordered skips the in-progress list, which without AvoidConflicts only
+	// orders candidates, for a caller that just counts them (session-start).
+	unordered bool
 }
 
 // warnClaimsUnread opens next's warning that it could not read the claim
@@ -1929,7 +1932,11 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 		return nil, err
 	}
 	// Parents with an in-progress sibling come first in the ordering.
-	inProgress, listErr := listInProgress(ctx, env)
+	var inProgress []ledger.Issue
+	var listErr error
+	if !o.unordered || o.AvoidConflicts {
+		inProgress, listErr = listInProgress(ctx, env)
+	}
 	activeParents := map[string]bool{}
 	for _, i := range inProgress {
 		if i.Parent != "" {

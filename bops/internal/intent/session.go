@@ -158,7 +158,7 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 	// A count: the old refs' beads are read in a few batched calls, under
 	// a short clock so next and bd prime keep most of the reserve, and a
 	// parked claim is not counted.
-	if st, err := Stale(ctx, env, StaleOpts{AllMachines: true, readClock: sessionParkedClock}); err != nil {
+	if st, err := Stale(ctx, env, StaleOpts{AllMachines: true, readClock: sessionParkedClock, synced: syncErr == nil}); err != nil {
 		warn("stale", err)
 	} else {
 		out.Stale = len(st.Stale) + len(st.Orphans)
@@ -180,7 +180,7 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 		}
 	}
 
-	if n, err := Next(ctx, env, NextOpts{N: 1 << 20, Local: syncErr == nil}); err != nil { // a sync that worked just fetched the refs
+	if n, err := Next(ctx, env, NextOpts{N: 1 << 20, Local: syncErr == nil, unordered: true}); err != nil { // a sync that worked just fetched the refs
 		warn("next", err)
 	} else {
 		for _, c := range n.Candidates {
