@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/bdx"
@@ -29,6 +30,9 @@ type StaleOpts struct {
 	// (session-start, which must leave its budget to next): the refs not
 	// read by then are listed under orphans, unread.
 	readClock time.Duration
+	// synced says the caller's sync has just fetched the claim refs
+	// (session-start): the local copy is used without fetching it again.
+	synced bool
 	// only, when not empty, limits those reads to these ids (gc --only):
 	// the other refs are listed under orphans, their beads not read (and
 	// not marked unread, which means a read was due).
@@ -256,7 +260,7 @@ func Stale(ctx context.Context, env *Env, o StaleOpts) (*StaleOut, error) {
 	}
 	out := &StaleOut{Stale: []StaleClaim{}, Orphans: []Orphan{}, Parked: []Parked{}, Warnings: []string{}, invalid: newCappedInvalidSet()}
 	machineFileWarning(&out.Warnings)
-	refs, issues, _, err := env.claimSnapshot(ctx, &out.Warnings, out.invalid)
+	refs, issues, _, err := env.claimSnapshot(ctx, &out.Warnings, out.invalid, o.synced)
 	if err != nil {
 		return nil, err
 	}
@@ -694,13 +698,34 @@ func caseGroups(seen, listed []lock.Ref) []lock.Ref {
 // is not a valid bead id is left out of both, recorded in invalid (which
 // warns once per id, up to InvalidIDsMax of each kind), so nothing built on
 // the snapshot passes it to bd or the forge. fetched is false when the fetch
-// or that list failed, or neither was tried.
-func (e *Env) claimSnapshot(ctx context.Context, warnings *[]string, invalid *invalidSet) (refs map[string]lock.Ref, issues []ledger.Issue, fetched bool, err error) {
+// or that list failed, or neither was tried. With synced, the caller has just
+// fetched the refs: they are not fetched again, and the remote's list is read
+// while bd lists the beads.
+func (e *Env) claimSnapshot(ctx context.Context, warnings *[]string, invalid *invalidSet, synced bool) (refs map[string]lock.Ref, issues []ledger.Issue, fetched bool, err error) {
 	refs = map[string]lock.Ref{}
+	inProgress := sync.OnceValues(func() ([]byte, error) {
+		return e.BD.Run(ctx, "list", "--status", "in_progress", "--limit", "0", "--json")
+	})
 	if e.LockOff {
 		*warnings = append(*warnings, lock.OffWarning) // every claim ages from the ledger
 	} else if e.Lock != nil {
-		members, err := e.fetchClaimsSplit(ctx, warnings)
+		remoteList := func() ([]lock.Ref, error) { return e.Lock.Listed(ctx) }
+		var members []lock.Ref
+		var err error
+		if synced {
+			var listed []lock.Ref
+			var lerr error
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				listed, lerr = e.Lock.Listed(ctx)
+			}()
+			_, _ = inProgress() // its result, error included, is read below
+			<-done
+			remoteList = func() ([]lock.Ref, error) { return listed, lerr }
+		} else {
+			members, err = e.fetchClaimsSplit(ctx, warnings)
+		}
 		if err != nil {
 			*warnings = append(*warnings, "claim refs are as of the last sync: "+lock.Scrub(err.Error()))
 		} else {
@@ -716,7 +741,7 @@ func (e *Env) claimSnapshot(ctx context.Context, warnings *[]string, invalid *in
 		// already its list.
 		silent := err == nil && len(members) == 0
 		if silent {
-			listed, lerr := e.Lock.Listed(ctx)
+			listed, lerr := remoteList()
 			if lerr != nil {
 				fetched = false // the remote stopped answering
 				*warnings = append(*warnings, "the remote's list of claim refs could not be read, so the fetched local copy is used as it is; where claim ref names differ only in letter case it may show one claim as another: "+lock.Scrub(lerr.Error()))
@@ -740,7 +765,7 @@ func (e *Env) claimSnapshot(ctx context.Context, warnings *[]string, invalid *in
 			refs[r.ID] = r
 		}
 	}
-	raw, err := e.BD.Run(ctx, "list", "--status", "in_progress", "--limit", "0", "--json")
+	raw, err := inProgress()
 	if err != nil {
 		return nil, nil, false, err
 	}

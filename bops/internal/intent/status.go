@@ -177,7 +177,7 @@ func Status(ctx context.Context, env *Env, o StatusOpts) (*StatusOut, error) {
 	out.LedgerPullFailed = env.pullFailureReport(&out.Warnings)
 	machineFileWarning(&out.Warnings)
 	invalid := newCappedInvalidSet()
-	refs, issues, fetched, err := env.claimSnapshot(ctx, &out.Warnings, invalid)
+	refs, issues, fetched, err := env.claimSnapshot(ctx, &out.Warnings, invalid, false)
 	if err != nil {
 		return nil, err
 	}

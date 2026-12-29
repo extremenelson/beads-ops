@@ -8,10 +8,12 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/intent"
+	"github.com/extremenelson/beads-ops/bops/internal/lock"
 )
 
 // hundredReady is a bd ready listing of n workable beads.
@@ -240,5 +242,115 @@ func TestSessionStartStopsItsBeadReadsAtTheirClock(t *testing.T) {
 	}
 	if d := time.Since(start); d > 15*time.Second {
 		t.Errorf("session-start took %s: its bead reads were not stopped at their clock", d)
+	}
+}
+
+// remoteReads counts the claim-ref fetches and lists a command makes. With
+// listed set, a list waits for it, so a test can show what it overlaps.
+type remoteReads struct {
+	lock.Git
+	mu             sync.Mutex
+	fetches, lists int
+	listed         <-chan struct{}
+	alone          bool // a list waited and nothing ran beside it
+}
+
+func (r *remoteReads) Run(ctx context.Context, c lock.Cmd) (lock.Output, error) {
+	r.mu.Lock()
+	switch {
+	case slices.Contains(c.Args, "fetch"):
+		r.fetches++
+	case slices.Contains(c.Args, "ls-remote"):
+		r.lists++
+		if r.listed != nil {
+			select {
+			case <-r.listed:
+			case <-time.After(5 * time.Second):
+				r.alone = true
+			}
+		}
+	}
+	r.mu.Unlock()
+	return r.Git.Run(ctx, c)
+}
+
+// The hook runs on every session start, so after a sync that worked nothing
+// is read twice: one fetch of the claim refs, one in-progress list, and the
+// remote's list of refs read beside that one (bops-0kod).
+func TestSessionStartReadsTheClaimsOnce(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.add("x-old")
+	a := client(t, remote, "A", bd)
+	other := client(t, remote, "B", bd)
+	other.env.Lock.Now = func() time.Time { return time.Now().Add(-3 * time.Hour) }
+	mustClaim(t, other, "x-old")
+	bd.calls = nil
+	listed := make(chan struct{})
+	once := sync.OnceFunc(func() { close(listed) })
+	bd.fail = func(args []string) error {
+		if args[0] == "list" {
+			once()
+		}
+		return nil
+	}
+	git := &remoteReads{Git: a.git, listed: listed}
+	a.env.Lock.Git = git
+
+	out, err := intent.SessionStart(bg, a.env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Stale != 1 || out.ReadyCount != 2 || !out.Synced || len(out.Warnings) != 0 {
+		t.Errorf("got %+v", out)
+	}
+	if git.fetches != 1 || git.lists != 1 || bd.count("list") != 1 {
+		t.Errorf("%d fetches, %d remote lists, %d in-progress lists; want 1 of each", git.fetches, git.lists, bd.count("list"))
+	}
+	if git.alone {
+		t.Error("the remote's list of refs did not overlap the in-progress list")
+	}
+}
+
+// A sync that failed vouches for nothing it read, so the stale count and the
+// workable count each fetch the claim refs themselves.
+func TestSessionStartFetchesAgainAfterAFailedSync(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	a := client(t, remote, "A", bd)
+	bd.fail = func(args []string) error {
+		if args[0] == "dolt" && args[1] == "pull" {
+			return errors.New("pull broke")
+		}
+		return nil
+	}
+	git := &remoteReads{Git: a.git}
+	a.env.Lock.Git = git
+
+	if out, err := intent.SessionStart(bg, a.env); err == nil || out.Synced {
+		t.Fatalf("err = %v, out = %+v", err, out)
+	}
+	if git.fetches != 3 {
+		t.Errorf("%d fetches, want 3: sync's, the stale count's and the workable count's", git.fetches)
+	}
+}
+
+// When the in-progress list fails beside the remote's list, the stale count
+// is a warning and the rest still comes.
+func TestSessionStartReportsWhenTheInProgressListFails(t *testing.T) {
+	remote, bd := bareRemote(t), newBD()
+	bd.prime = "rules"
+	a := client(t, remote, "A", bd)
+	bd.fail = func(args []string) error {
+		if args[0] == "list" {
+			return errors.New("list broke")
+		}
+		return nil
+	}
+
+	out, err := intent.SessionStart(bg, a.env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Warnings) != 1 || !strings.HasPrefix(out.Warnings[0], "stale: ") || out.ReadyCount != 2 || out.Prime != "rules" {
+		t.Errorf("got %+v", out)
 	}
 }
