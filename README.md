@@ -6,7 +6,7 @@
 
 **Run several coding agents on one [beads](https://github.com/gastownhall/beads) issue list without two of them doing the same work.**
 
-Beads gives agents a shared to-do list that syncs through git. But `bd update --claim` only checks the copy on its own machine, so two machines can both claim the same issue (a "bead") and find out after they sync. `bops` is a small command-line tool on top of `bd`. It takes each claim through your git remote, so one agent gets the bead and the other is told right away, with another bead to try:
+Beads gives agents a shared to-do list that syncs through git. But `bd update --claim` only checks the copy on its own machine, so two machines can both claim the same issue (a "bead") and both be told it worked. When they sync, the later claim usually replaces the earlier one, and no command tells the first agent it lost. `bops` is a small command-line tool on top of `bd`. It takes each claim through your git remote, so one agent gets the bead and the other is told right away, with another bead to try:
 
 ![Two terminals, alice on a laptop and bob on a server, run bops claim on the same bead at the same moment. One prints outcome=claimed and exits 0. The other prints outcome=lost, names the next free bead and exits 3, then claims that bead.](docs/assets/claim-race.svg)
 
