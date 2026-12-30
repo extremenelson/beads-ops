@@ -9,7 +9,7 @@ License: MIT. Status: implemented by `bops/` for v0.1.0; contract 1 freezes at t
 
 `bops` is one executable that implements those intents once, with machine-readable output and a published contract, and a manifest from which every harness binding (Claude Code, Codex, Hermes, a Clojure orchestrator, an MCP server) is *generated* rather than hand-maintained.
 
-Non-goals: `bops` is not a tracker, not a sync protocol, not a merge tool, and never a second write path for issue data. All issue state lives in beads; all issue writes go through `bd`. The one exception is claim ownership: `bd`'s compare-and-set holds on one replica only, so two machines can both claim a bead and last-write-wins settles it later. Ownership is therefore a git ref per bead (§3.0), which holds no issue data and is retired when `bd` offers a cross-replica compare-and-set ([ADR 0001 amendment](docs/adr/0001-derived-read-model-not-write-path.md#amendment-2026-11-10-a-git-ref-claim-lock)).
+Non-goals: `bops` is not a tracker, not a sync protocol, not a merge tool, and never a second write path for issue data. All issue state lives in beads; all issue writes go through `bd`. The one exception is claim ownership: `bd`'s compare-and-set holds on one replica only, so two machines can both claim a bead; at the next sync last-write-wins settles it, or, when both claims were made in the same second, the pull stops on a merge conflict. Ownership is therefore a git ref per bead (§3.0), which holds no issue data and is retired when `bd` offers a cross-replica compare-and-set ([ADR 0001 amendment](docs/adr/0001-derived-read-model-not-write-path.md#amendment-2026-11-10-a-git-ref-claim-lock)).
 
 ## 1. Principles
 

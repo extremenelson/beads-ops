@@ -65,7 +65,7 @@ Properties:
 - **Source of truth** is the Dolt history at `refs/dolt/data`. `.beads/issues.jsonl` is an export for viewers only; never `bd import` it as sync.
 - **Committed to git:** `.beads/.gitignore`, `.beads/metadata.json`, `.beads/config.yaml` (carries `sync.remote`), `.beads/formulas/*.toml`, `AGENTS.md`, `.claude/settings.json`, `docs/PROCESS.md`.
 - **Never committed:** `.beads/embeddeddolt/` (or `.beads/dolt/`), `.beads/push-state.json` (per-machine), `.beads-wisp/`.
-- **Locks:** on a `bops` ledger the cross-developer lock is `bops claim`: one git ref per bead, `refs/bops/claims/<id>`, beside `refs/dolt/data` on the same remote, written with a create-only or leased push so exactly one machine wins ([SPEC §3.0](../SPEC.md#30-the-claim-lock-ownership)). `bd update <id> --claim` compares and sets on one replica only: two machines can both claim, and last-write-wins settles it at the next sync with nobody told (measured on bd 1.3.4). Without `bops`, that claim and its lease (`bd heartbeat`, `bd reclaim`) are the lock, with that limit.
+- **Locks:** on a `bops` ledger the cross-developer lock is `bops claim`: one git ref per bead, `refs/bops/claims/<id>`, beside `refs/dolt/data` on the same remote, written with a create-only or leased push so exactly one machine wins ([SPEC §3.0](../SPEC.md#30-the-claim-lock-ownership)). `bd update <id> --claim` compares and sets on one replica only: two machines can both claim, and at the next sync last-write-wins settles it with the loser not told, or a same-second tie stops the pull (§6). Without `bops`, that claim and its lease (`bd heartbeat`, `bd reclaim`) are the lock, with that limit.
 - **Identity:** `BEADS_ACTOR` resolves per machine from `git config user.name` by default. Pin it explicitly (§4.2) so the audit trail reads the same from every machine a person owns.
 
 ---
@@ -286,7 +286,7 @@ The single rule that prevents 90% of multi-machine pain: **sync before you stand
 |---|---|
 | Two people create issues offline | Never conflicts (hash IDs) |
 | Two people edit different fields of one issue | Cell-level merge, no conflict |
-| Two people claim the same issue with `bd`, on two replicas | No conflict: last-write-wins settles `assignee` at the next sync, and the losing agent is not told (measured on bd 1.3.4). This is why `bops claim` exists; with it, one claim wins and the other exits 3 |
+| Two people claim the same issue with `bd`, on two replicas | Claims made in different seconds: no conflict, last-write-wins settles `assignee` at the next sync, and the losing agent is not told. Claims made in the same second: the second clone's pull stops on a merge conflict (**exit 1** from `bd dolt pull`) and it cannot push until a person resolves it ([measured on bd 1.3.4 and 1.4.2](research/2026-11-ledger-contention.md#two-raw-claims-of-one-bead-2026-12-29)). This is why `bops claim` exists; with it, one claim wins and the other exits 3 |
 | Two people append notes to one issue offline | Same cell → **exit 2** (last-write-wins is applied only where the pull can settle convergently; notes on the same issue generally can't). `bops note` writes a comment instead, and comments from two replicas both survive |
 | Dependency edges added on two replicas | Merged; `bd sync` recomputes `is_blocked` so `bd ready` isn't stale |
 | Machine-local metadata (`push-state.json`) | Never in the database; never conflicts |

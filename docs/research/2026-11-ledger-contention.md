@@ -360,7 +360,9 @@ side wins, does it stop for a person, and does the push after it succeed?
 - **bd settles the issue row field by field.** A field only one side changed
   takes that side's value. A field both sides changed is settled
   last-write-wins by time: the side with the newer `updated_at` wins, either
-  way round (in `takeover-first` the claim display was newer and won). bd
+  way round (in `takeover-first` the claim display was newer and won). When
+  the two times are equal, to the second, the pull stops instead
+  ([below](#two-raw-claims-of-one-bead-2026-12-29)). bd
   says which fields it settled in a `Notice: auto-merged issue <id>; ...`
   line on the pull. Labels and comments are unioned, and a label removed on
   one side stays removed.
@@ -1047,3 +1049,60 @@ number, before it seeds anything.
   kill, reaches bd at the same moment bops cancels; and a second Ctrl-C
   makes bops exit without the SIGKILL. Neither was measured, nor what a
   kill does to git processes bd has started.
+
+## Two raw claims of one bead (2026-12-29)
+
+### Question
+
+Two clones each run `bd update <id> --claim` on the same bead before either
+syncs. What happens at the sync, does it depend on how close together the
+claims are, and does bd 1.4.2 differ from 1.3.4?
+
+### Answer
+
+Both claims exit 0, on both versions. What follows depends on the claims'
+`updated_at`, which bd showed in whole seconds:
+
+- **Different seconds: the later claim wins and no command reports a lost
+  claim.** The second clone's first push is rejected. Its pull exits 0 and
+  prints `Notice: auto-merged issue <id>; assignee, updated_at, started_at
+  settled last-write-wins (the older side's edit was superseded)`, and its next
+  push succeeds. The notice does not say who lost. When the first clone made
+  the older claim, its assignee changes at its next pull.
+- **The same second: the pull stops.** `bd dolt pull` in the second clone
+  exits 1 with `merge conflicts in issues require operator resolution; merge
+  aborted and working set restored`, and its next push fails too. Each clone
+  still shows its own claimant.
+
+The versions did not differ in any case.
+
+### Results
+
+Three trials of each case on each version, each with fresh clones; every trial
+of a case gave the same result.
+
+| Claims | `updated_at` | Clone B's pull | B's next push | Assignee after |
+|---|---|---|---|---|
+| A, then B 2 s later | B newer | exit 0 | exit 0 | B in both clones |
+| B, then A 2 s later | A newer | exit 0 | exit 0 | A in both clones |
+| A and B started together | equal | **exit 1, merge aborted** | **exit 1** | A in A's clone, B in B's |
+
+### Method
+
+For each trial: a bare git remote; clone A runs `bd init`, creates one bead and
+pushes; clone B runs `bd bootstrap`. Both claim, with their own `BEADS_ACTOR`,
+in the order the table gives. Then A runs `bd dolt push`; B runs `bd dolt
+push`, `bd dolt pull` and `bd dolt push`; and A runs `bd dolt pull`. The
+assignee and `updated_at` come from `bd show --json`.
+
+### Limits
+
+- One Mac, embedded mode, a local bare remote, one bead per ledger. Server
+  mode was not tried.
+- In every trial started together the two times were equal. Two claims started
+  together that fall either side of a second boundary should settle as
+  different seconds do; that was not seen.
+- That the equal time causes the stop is inferred: it was equal in every
+  trial that stopped and different in every one that did not. bd's source was
+  not read.
+- Only raw claims were tried, not `bops` writes in the same second.

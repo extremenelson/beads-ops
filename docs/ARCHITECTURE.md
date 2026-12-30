@@ -10,7 +10,7 @@ Two failures drove the design.
 
 **Every team rewrites the same wrappers, and the copies drift.** Before `bops`, the readiness filter, the handoff-note format and the "is this bead really workable" rules lived in shell aliases, jq one-liners, a Clojure orchestrator and prompt text. Each copy encoded the rules slightly differently, so an agent in one harness would claim a bead an agent in another harness considered off limits.
 
-**`bd update --claim` holds on one replica only.** In a two-replica test on `bd` 1.3.4, both replicas claimed the same bead. A's push succeeded, B's was rejected; B pulled, Dolt settled the assignee last-write-wins in B's favor, and B pushed. The agent that had been told "claimed" on A had silently lost the bead. Two agents on two machines then worked the same task.
+**`bd update --claim` holds on one replica only.** In a two-replica test on `bd` 1.3.4, both replicas claimed the same bead. A's push succeeded, B's was rejected; B pulled, Dolt settled the assignee last-write-wins in B's favor, and B pushed. The agent that had been told "claimed" on A had silently lost the bead. Two agents on two machines then worked the same task. When both claims are made in the same second there is no later one to pick, and B's pull stops on a merge conflict instead ([both outcomes, on `bd` 1.3.4 and 1.4.2](research/2026-11-ledger-contention.md#two-raw-claims-of-one-bead-2026-12-29)).
 
 ## The approach
 
