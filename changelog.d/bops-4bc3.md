@@ -1,1 +1,0 @@
-- Docs: say what happens at the next sync when two machines claim one bead with raw `bd`: the later claim replaces the earlier one with no error, or, when both were made in the same second, the second machine's pull stops on a merge conflict. Measured on `bd` 1.3.4 and 1.4.2.

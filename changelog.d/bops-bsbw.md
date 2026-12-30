@@ -1,1 +1,0 @@
-- Docs: CI runs the real-`bd` suites on `bd` 1.4.2 as well as 1.3.4. The READMEs list every command, including `gates` and `deps`, which they called unbuilt, and say what Hermes, Kestrel and `/bead-loop` are.
