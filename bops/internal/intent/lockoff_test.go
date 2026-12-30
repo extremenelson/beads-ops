@@ -1345,10 +1345,10 @@ func TestLockOffSessionStartWhosePullFailsKeepsItsReserve(t *testing.T) {
 	}) {
 		t.Errorf("warnings = %v", out.Warnings)
 	}
-	// Between the pull and session-start's report (its stale read lists the
-	// beads in progress first), sync reads nothing.
+	// Between the pull and session-start's report (it reads bd prime first),
+	// sync reads nothing.
 	pulled := slices.IndexFunc(r.bd.calls, func(c []string) bool { return c[0] == "dolt" && c[1] == "pull" })
-	report := slices.IndexFunc(r.bd.calls, func(c []string) bool { return c[0] == "list" })
+	report := slices.IndexFunc(r.bd.calls, func(c []string) bool { return c[0] == "prime" })
 	if pulled < 0 || report < pulled {
 		t.Fatalf("calls %v", r.bd.calls)
 	}

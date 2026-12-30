@@ -54,20 +54,56 @@ func (e Exec) Run(ctx context.Context, args ...string) ([]byte, error) {
 	// bd 2.0) the same payload arrives as {data, schema_version}.
 	body := ledger.Unwrap(out.Bytes())
 	if err != nil {
-		msg := strings.TrimSpace(errb.String())
+		msg := failureText(errb.String())
 		// bd reports failures as {"error": ...} on stdout in --json mode.
 		var e struct{ Error, Hint string }
 		if json.Unmarshal(body, &e) == nil && e.Error != "" {
-			msg = e.Error
-			if e.Hint != "" {
-				msg += " (" + e.Hint + ")"
-			}
+			msg = withHint(e.Error, e.Hint)
 		}
 		// bd's stderr can hold a git server's remote: lines, so its control
 		// sequences go here, before bops adds text after them.
 		return body, fmt.Errorf("bd %s: %w: %s", strings.Join(args, " "), err, lock.Scrub(msg))
 	}
 	return body, nil
+}
+
+// gateNotice starts a line bd 1.4 prints before it decides whether to migrate
+// an older ledger. It says bd is "auto-applying" the migrations even when bd
+// then refuses to, so it is never the reason a command failed.
+const gateNotice = "Smart gate (BD_SMART_GATE): "
+
+// failureText is why bd failed, from its stderr. bd can print notices there
+// before the reason, and callers that show one line show the first, so the
+// reason goes first: the {"error": ...} object bd ends with in --json mode, or
+// else the text without gateNotice (bops-ism9).
+func failureText(stderr string) string {
+	text := strings.TrimSpace(stderr)
+	for i := 0; i < len(text); {
+		if text[i] == '{' {
+			var e struct{ Error, Hint string }
+			if json.Unmarshal(ledger.Unwrap([]byte(text[i:])), &e) == nil && e.Error != "" {
+				return withHint(e.Error, e.Hint)
+			}
+		}
+		n := strings.IndexByte(text[i:], '\n')
+		if n < 0 {
+			break
+		}
+		i += n + 1
+	}
+	if strings.HasPrefix(text, gateNotice) {
+		if _, rest, ok := strings.Cut(text, "\n"); ok {
+			return strings.TrimSpace(rest)
+		}
+	}
+	return text
+}
+
+func withHint(msg, hint string) string {
+	if hint == "" {
+		return msg
+	}
+	return msg + " (" + hint + ")"
 }
 
 // TermGrace is how long bd has to exit after SIGTERM, when a command's time
