@@ -1,5 +1,12 @@
 # Changelog
 
+## bops 0.7.1 (contract 1) — 2026-12-29
+
+- `bops session-start` no longer reads the same things twice: after a sync that worked it fetches the claim refs once and lists the in-progress beads once, so the SessionStart hook finishes sooner. Its output is unchanged.
+- Docs: say what happens at the next sync when two machines claim one bead with raw `bd`: the later claim replaces the earlier one with no error, or, when both were made in the same second, the second machine's pull stops on a merge conflict. Measured on `bd` 1.3.4 and 1.4.2.
+- Docs: CI runs the real-`bd` suites on `bd` 1.4.2 as well as 1.3.4. The READMEs list every command, including `gates` and `deps`, which they called unbuilt, and say what Hermes, Kestrel and `/bead-loop` are.
+- Docs: the README opens with the problem `bops` solves, a recording of two clones racing for one bead, and the install command. `scripts/record-claim-race.py` regenerates the recording.
+
 ## bops 0.7.0 (contract 1) — 2026-12-28
 
 **Upgrading from 0.6.0.** Replace a downloaded v0.6.0 binary: it was built with Go 1.24.13, whose standard library has known vulnerabilities. If you type an ssh passphrase or a git password when the ledger syncs, load the key into `ssh-agent` or set up a credential helper first, and accept a new host's ssh key by connecting to it once yourself: `bops` no longer lets its `bd` calls prompt, and fails at once instead. `contract` stays 1.

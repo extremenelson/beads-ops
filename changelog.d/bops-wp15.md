@@ -1,1 +1,0 @@
-- Docs: the README opens with the problem `bops` solves, a recording of two clones racing for one bead, and the install command. `scripts/record-claim-race.py` regenerates the recording.
