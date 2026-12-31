@@ -24,12 +24,12 @@ Every command prints JSON when piped and answers with its exit code, so any agen
 You need `git`, [`bd`](https://github.com/gastownhall/beads) 1.3 or later, and Go:
 
 ```bash
-go install github.com/extremenelson/beads-ops/bops/cmd/bops@v0.7.2
+go install github.com/extremenelson/beads-ops/bops/cmd/bops@v0.7.3
 ```
 
 No Go? Download a [release binary](bops/README.md#install) for Linux, macOS, Windows or Termux. Then take the [ten-minute tutorial](docs/tutorial-first-loop.md) on a scratch ledger, or go to the [quickstart](#quickstart-one-developer-one-repo) to set up a real repo.
 
-**Status: early.** `bops` v0.7.2 is the latest release. Its output format, contract 1, has been frozen since v0.1.0 (2026-11-12); the process docs are still drafts. The maintainer uses it daily with Claude Code. The bindings for Hermes, another agent harness, and Kestrel, the maintainer's Clojure orchestrator, are drafts. CI tests `bd` 1.3.4 and 1.5.1; pin one `bd` version per shared ledger. Field names and `bd` behaviors are verified against upstream at the commit pinned in [`vendor/beads-skill/SOURCE.md`](vendor/beads-skill/SOURCE.md).
+**Status: early.** `bops` v0.7.3 is the latest release. Its output format, contract 1, has been frozen since v0.1.0 (2026-11-12); the process docs are still drafts. The maintainer uses it daily with Claude Code. The bindings for Hermes, another agent harness, and Kestrel, the maintainer's Clojure orchestrator, are drafts. CI tests `bd` 1.3.4 and 1.5.1; pin one `bd` version per shared ledger. Field names and `bd` behaviors are verified against upstream at the commit pinned in [`vendor/beads-skill/SOURCE.md`](vendor/beads-skill/SOURCE.md).
 
 ## Quickstart (one developer, one repo)
 
@@ -58,7 +58,7 @@ git add .claude CLAUDE.md docs/PROCESS.md
 if [ -f .bops.json ]; then git add .bops.json; fi
 git commit -m "Adopt bops"
 git push origin HEAD                      # or push a branch and open a pull request
-bd dolt push                              # publish the ledger the first time; bops sync does it from then on
+bops sync                                 # publish the ledger; run it again to pull and push later
 ```
 
 The `jq` line replaces every `SessionStart` hook in `.claude/settings.json`, which is how `bd`'s own hook makes way for `bops session-start`. If you have other `SessionStart` hooks, merge by hand. To also refuse raw `bd` claims, merge `guard-hooks.json` instead of deleting it ([how](bindings/claude-code/README.md#using-bops)).

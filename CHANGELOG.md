@@ -1,5 +1,13 @@
 # Changelog
 
+## bops 0.7.3 (contract 1) — 2026-12-31
+
+- Changed: `bops claim` refuses a bead that one of its own open dependencies or gates blocks (exit 3, `refused`), and `reason` names the blockers. It used to take the claim, though `bops next` never offers such a bead: on `bd` 1.5 the ledger refused to show the claim until the next `bops sync` marked it in progress. `claim --force` and `--resume` are unchanged.
+- Fix: `bops sync` publishes a new ledger to a remote that has none yet, as `bops doctor` says it does. It failed with `no branches found in remote 'origin'`, and `session-start` with it. If the remote's ledger was there before and is gone, `sync` still fails, and now says how to put it back.
+- Docs: the README quickstart now works as written in a new repo. It copied files into folders that did not exist, never installed the `bops` skill, and left `bd`'s own session-start hook in place.
+- Docs: `PROCESS.md` gives the `bops` steps for stopping, blocking and handing off, apart from the plain `bd` ones, and its note format no longer triggers `bops note`'s W09 warning. Its links work when the file is copied into another repo. The conflict and corruption runbooks in `MULTI-DEV-PLAN.md` no longer use `bd doctor`, which does nothing on an embedded database.
+- Docs: `COMMANDS.md` lists each command's outcomes, the fields every result carries, and what a repeated flag does. `SPEC.md` marks what is not implemented (lint rules W10 and W11, a Hermes generator), and no longer describes `--unsafe-no-cas`, which never existed.
+
 ## bops 0.7.2 (contract 1) — 2026-12-30
 
 - Tests: CI runs the real-`bd` suites on `bd` 1.5.1, in place of 1.4.2, as well as 1.3.4.
