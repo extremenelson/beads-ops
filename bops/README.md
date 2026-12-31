@@ -27,7 +27,7 @@ Release binaries start at v0.2.0; v0.1.0 is `go install` only (`@v0.1.0`).
 
 **Termux:** the `android_arm64` build installs and runs natively, and `bops doctor` passes, fetching from and pushing to the remote. Commands that open the ledger (`next`, `claim`, `note`, `sync` and the rest) don't work natively yet. That's a `bd` limit, not a `bops` one. bd 1.3.4's `android_arm64` build has no cgo, so it can't open an embedded ledger (`bd bootstrap` fails with `embeddeddolt: requires CGO`), and its `linux_arm64` build needs glibc, which Termux doesn't have. Until bd ships an Android build with cgo, run both inside `proot-distro` (Debian, say) with their `linux_arm64` builds. That route is untested (bops-ced).
 
-Needs `bd` ≥ 1.3 on `PATH` at run time (CI tests 1.3.4 and 1.4.2) and `git`. `sweep` and `land --verify` also use `gh` or `glab` when the forge is GitHub or GitLab.
+Needs `bd` ≥ 1.3 on `PATH` at run time (CI tests 1.3.4 and 1.5.1) and `git`. `sweep` and `land --verify` also use `gh` or `glab` when the forge is GitHub or GitLab.
 
 New to `bops`? Start with the [tutorial](../docs/tutorial-first-loop.md). Every command, flag and output field is in the generated [command reference](../docs/COMMANDS.md); config keys are in the [configuration reference](../docs/reference/configuration.md).
 
@@ -85,7 +85,7 @@ go test ./internal/gen -update           # regenerate goldens; review the diff a
 BOPS_INTEGRATION=1 go test -count=1 -timeout 40m ./cmd/bops ./internal/intent   # real bd: live ledger and two-replica race suites
 ```
 
-CI ([`.github/workflows/bops.yml`](../.github/workflows/bops.yml)) runs `gofmt`, `go vet`, `go test`, checks that `docs/COMMANDS.md` and the Claude Code and Codex bindings match the manifest, and runs the integration suites against a checksum-verified `bd` 1.3.4 and 1.4.2. `BOPS_RACE_TRIALS` sets the claim-race trial count.
+CI ([`.github/workflows/bops.yml`](../.github/workflows/bops.yml)) runs `gofmt`, `go vet`, `go test`, checks that `docs/COMMANDS.md` and the Claude Code and Codex bindings match the manifest, and runs the integration suites against a checksum-verified `bd` 1.3.4 and 1.5.1. `BOPS_RACE_TRIALS` sets the claim-race trial count.
 
 ## Layout
 

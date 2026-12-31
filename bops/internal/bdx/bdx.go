@@ -72,10 +72,19 @@ func (e Exec) Run(ctx context.Context, args ...string) ([]byte, error) {
 // then refuses to, so it is never the reason a command failed.
 const gateNotice = "Smart gate (BD_SMART_GATE): "
 
+// isNotice reports whether a stderr line is one bd prints before the reason it
+// failed: gateNotice, or its warning that .beads is open to other users, which
+// a fresh git clone gets from every command. Other "Warning: " lines stay: one
+// can be the reason itself (bops-6b3l).
+func isNotice(line string) bool {
+	return strings.HasPrefix(line, gateNotice) ||
+		strings.HasPrefix(line, "Warning: ") && strings.Contains(line, " has permissions ")
+}
+
 // failureText is why bd failed, from its stderr. bd can print notices there
 // before the reason, and callers that show one line show the first, so the
 // reason goes first: the {"error": ...} object bd ends with in --json mode, or
-// else the text without gateNotice (bops-ism9).
+// else the text without the notices it starts with (bops-ism9).
 func failureText(stderr string) string {
 	text := strings.TrimSpace(stderr)
 	for i := 0; i < len(text); {
@@ -91,12 +100,13 @@ func failureText(stderr string) string {
 		}
 		i += n + 1
 	}
-	if strings.HasPrefix(text, gateNotice) {
-		if _, rest, ok := strings.Cut(text, "\n"); ok {
-			return strings.TrimSpace(rest)
+	for {
+		line, rest, ok := strings.Cut(text, "\n")
+		if !ok || !isNotice(line) {
+			return text
 		}
+		text = strings.TrimSpace(rest)
 	}
-	return text
 }
 
 func withHint(msg, hint string) string {

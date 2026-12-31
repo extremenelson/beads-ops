@@ -74,7 +74,7 @@ Properties:
 
 | Item | Requirement | Why |
 |---|---|---|
-| `bd` | ≥ 1.3 (CI tests 1.3.4 and 1.4.2), one version per shared ledger | What `bops` is verified against (README); `bd sync` exists; schema compatibility |
+| `bd` | ≥ 1.3 (CI tests 1.3.4 and 1.5.1), one version per shared ledger | What `bops` is verified against (README); `bd sync` exists; schema compatibility |
 | `bops` (a `bops` ledger) | The same release on every machine, installed before anyone claims | An older `bops` ignores the claim lock or refuses newer state files (PROCESS §8 Upgrades) |
 | `dolt` CLI | **Not required** for embedded mode. If anyone goes to option 2/3: pin **2.6.0** exactly, never `releases/latest` | 2.3.x has a `DOLT_RESET('--hard')` regression that breaks `bd dolt pull`'s rollback; `latest` can resolve backwards |
 | git remote | SSH preferred: `git+ssh://git@host/org/repo.git` | HTTPS works but credential handling via `DOLT_REMOTE_*` is clumsier |
@@ -339,10 +339,13 @@ Any clone that synced recently is a full replica: `git update-ref -d refs/dolt/d
 
 Upgrading `bd` is the one operation that is genuinely multi-machine-sensitive. A database migrated by a newer binary refuses older binaries (`schema version mismatch`). Procedure, from upstream's upgrade guide:
 
-1. **Everyone syncs** (`bd sync` → 0 on every machine). Announce a freeze window.
-2. **One designated clone** (the upgrade owner): `bd export --all` (backup), install new `bd`, `bd info --whats-new`, `bd migrate schema`, `bd hooks install`, `bd dolt push`.
-3. **Everyone else:** install the new binary, then `bd bootstrap` (not `bd dolt pull`) if the release notes say the migration crossed a schema version; otherwise `bd sync`.
-4. Anyone who can't upgrade yet can read with `BD_IGNORE_SCHEMA_SKEW=1` but must not write.
+1. **Everyone syncs, and pushes** (`bd sync` → 0 on every machine; `bops sync` on a ledger `bops` claims on). Announce a freeze window.
+2. **One designated clone** (the upgrade owner): `bd export --all -o backup.jsonl`, install the new `bd`, `bd info --whats-new`, `bd migrate schema`, `bd hooks install`, `bd dolt push`. The migration is one-way.
+3. **Everyone else:** install the new `bd`, then `bd dolt pull`. Do not run `bd migrate schema`: the pull brings the migrated ledger.
+4. **A clone with work it had not pushed** pulls with the *old* `bd` first (`bd dolt pull`), then installs the new one. The new `bd` refuses to pull, write or push there ("the remote is already migrated"), and `bd bootstrap` does nothing, since a database exists. If the new one is already installed, run the old release's binary once for that pull.
+5. An old `bd` pulls a migrated ledger without a warning and from then on cannot open it, so a machine that syncs on a timer needs the new `bd` soon after step 2. To read meanwhile, use `BD_IGNORE_SCHEMA_SKEW=1`, and do not write.
+
+Tried on 2026-12-30 with `bd` 1.4.2 and 1.5.1 (schema v74 to v75), on copies of this repo's 391-issue ledger with a local remote: the issues exported the same before and after, step 4 kept the unpushed issue, and two clones that each migrated before either pushed still merged. Other versions, a server-mode ledger, and conflicting edits made during an upgrade were not tried.
 
 Put the team pin in `AGENTS.md` and have the SessionStart hook compare `bd version` against it — a one-line shell check that prints a warning is enough.
 

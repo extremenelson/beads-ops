@@ -1,0 +1,3 @@
+- Tests: CI runs the real-`bd` suites on `bd` 1.5.1, in place of 1.4.2, as well as 1.3.4.
+- Fix: in a fresh clone, where `bd` warns about `.beads` permissions on every command, `bops` reported that warning as the reason a `bd` command failed. It now reports the reason after it, such as a schema version mismatch.
+- Docs: the steps to upgrade `bd` across machines ([MULTI-DEV-PLAN §7](docs/MULTI-DEV-PLAN.md#7-upgrades-and-schema-migrations)) said to run `bd bootstrap` on the other machines, which does nothing where a ledger exists. They now say to pull, and that a machine with unpushed work must pull with the old `bd` before it installs the new one.
