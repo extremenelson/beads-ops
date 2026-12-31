@@ -3235,9 +3235,10 @@ func syncAs(ctx context.Context, env *Env, o syncOpts) (*SyncOut, error) {
 		}
 	}
 	publish := !env.unpublished(ctx) // pulled and pushed stay false when it is not
+	pullStart := env.now()
 	if !publish {
 		out.Warnings = append(out.Warnings, noDoltRemoteWarning)
-	} else if _, err := pull(ctx, env, o.pullReserve); err != nil {
+	} else if first, err := env.pullOrFirst(ctx, o.pullReserve); err != nil {
 		// A ref delete needs only git, so on a clone stuck on ledger_conflict
 		// a hold given back with its delete unfinished is settled anyway: its
 		// ref would otherwise hold the bead for every machine until a person
@@ -3250,6 +3251,11 @@ func syncAs(ctx context.Context, env *Env, o syncOpts) (*SyncOut, error) {
 			env.warnOwedDoneOff(ctx, settled, o.pullReserve, out)
 		}
 		return out, err
+	} else if first {
+		env.clearPullFailure(ctx, pullStart) // there was no ledger to re-check a claim against
+		if noPush {
+			out.Warnings = append(out.Warnings, emptyRemoteWarning)
+		}
 	} else {
 		out.Pulled = true
 	}

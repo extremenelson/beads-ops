@@ -237,6 +237,39 @@ func replicas(t *testing.T, actorA, actorB string) (a, b *replica) {
 	return a, b
 }
 
+// A new ledger's first bops sync publishes it to a remote that has none
+// (bops-yguy). Once the remote's ledger is removed, a sync from a clone that
+// had fetched it does not put it back.
+func TestReplicaSyncPublishesANewLedger(t *testing.T) {
+	requireLive(t)
+	root := t.TempDir()
+	bare := filepath.Join(root, "origin.git")
+	a := &replica{t: t, dir: filepath.Join(root, "a"), state: filepath.Join(root, "state-a"), actor: "actor-a"}
+	seed := &replica{t: t, dir: root, state: filepath.Join(root, "state-seed"), actor: "seed"}
+	seed.must("git", "init", "-q", "--bare", bare)
+	seed.must("git", "clone", "-q", bare, a.dir)
+	a.identify()
+	a.must("git", "commit", "-q", "--allow-empty", "-m", "init")
+	a.must("git", "push", "-q", "origin", "HEAD:refs/heads/main")
+	a.must("bd", "init", "--quiet", "--prefix", "it")
+	a.create("first")
+	published := func() bool { return a.must("git", "ls-remote", "origin", "refs/dolt/data") != "" }
+
+	if r := a.bops("session-start"); r.Exit != 0 || r.Out["synced"] != true || published() {
+		t.Fatalf("session-start on a new ledger: exit %d, published %v\n%s\n%s", r.Exit, published(), r.Raw, r.Err)
+	}
+	if r := a.bops("sync"); r.Exit != 0 || r.Out["pulled"] != false || r.Out["pushed"] != true || !published() {
+		t.Fatalf("first sync: exit %d, published %v\n%s\n%s", r.Exit, published(), r.Raw, r.Err)
+	}
+	if r := a.bops("sync"); r.Exit != 0 || r.Out["pulled"] != true || r.Out["pushed"] != true {
+		t.Fatalf("second sync: exit %d\n%s\n%s", r.Exit, r.Raw, r.Err)
+	}
+	seed.must("git", "-C", bare, "update-ref", "-d", "refs/dolt/data")
+	if r := a.bops("sync"); r.Exit != 1 || published() || !strings.Contains(r.str("error"), "bd dolt push") {
+		t.Fatalf("sync after the remote's ledger was removed: exit %d, published %v\n%s\n%s", r.Exit, published(), r.Raw, r.Err)
+	}
+}
+
 // beads creates n beads on a and publishes them to b.
 func beads(t *testing.T, a, b *replica, n int) []string {
 	t.Helper()
