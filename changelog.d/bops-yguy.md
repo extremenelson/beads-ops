@@ -1,1 +1,0 @@
-- Fixed: `bops sync` publishes a new ledger to a remote that has none yet, as `bops doctor` says it does. It failed with `no branches found in remote 'origin'`, and `session-start` with it. If the remote's ledger was there before and is gone, `sync` still fails, and now says how to put it back.

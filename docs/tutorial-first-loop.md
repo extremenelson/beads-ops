@@ -23,7 +23,7 @@ bops version --json
   "contract": 1,
   "command": "version",
   "ok": true,
-  "bops": "v0.7.2",
+  "bops": "v0.7.3",
   "bd": "1.3.4",
   "backend": ""
 }
