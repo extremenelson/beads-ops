@@ -1,2 +1,0 @@
-- Fix: `bops session-start` could take 10 to 25 s while other agents used the ledger, because `bd` opens it one process at a time and each of the hook's reads queued. After the sync, `bd prime`, the stale count and the workable count now share 5 s; one not done by then is skipped, with a warning that its 0 is not a count. The ledger pull is unchanged, so a slow pull can still make a slow start.
-- Fix: when `bd` 1.4 refuses a ledger with an older schema, `bops` now reports that refusal, not the "auto-applying ... migrations" notice `bd` prints before it.

@@ -1,5 +1,13 @@
 # Changelog
 
+## bops 0.7.2 (contract 1) — 2026-12-30
+
+- Tests: CI runs the real-`bd` suites on `bd` 1.5.1, in place of 1.4.2, as well as 1.3.4.
+- Fix: in a fresh clone, where `bd` warns about `.beads` permissions on every command, `bops` reported that warning as the reason a `bd` command failed. It now reports the reason after it, such as a schema version mismatch.
+- Docs: the steps to upgrade `bd` across machines ([MULTI-DEV-PLAN §7](docs/MULTI-DEV-PLAN.md#7-upgrades-and-schema-migrations)) said to run `bd bootstrap` on the other machines, which does nothing where a ledger exists. They now say to pull, and that a machine with unpushed work must pull with the old `bd` before it installs the new one.
+- Fix: `bops session-start` could take 10 to 25 s while other agents used the ledger, because `bd` opens it one process at a time and each of the hook's reads queued. After the sync, `bd prime`, the stale count and the workable count now share 5 s; one not done by then is skipped, with a warning that its 0 is not a count. The ledger pull is unchanged, so a slow pull can still make a slow start.
+- Fix: when `bd` 1.4 refuses a ledger with an older schema, `bops` now reports that refusal, not the "auto-applying ... migrations" notice `bd` prints before it.
+
 ## bops 0.7.1 (contract 1) — 2026-12-29
 
 - `bops session-start` no longer reads the same things twice: after a sync that worked it fetches the claim refs once and lists the in-progress beads once, so the SessionStart hook finishes sooner. Its output is unchanged.
