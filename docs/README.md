@@ -17,6 +17,8 @@ Start with the tutorial if you're new. Use the reference when you know what you 
 
 - [Command reference](COMMANDS.md). Every `bops` command, flag, outcome and output field, and what they share. Generated from `bops/commands.json`; don't edit it by hand.
 - [Configuration reference](reference/configuration.md). `.bops.json`, the user config file, `BOPS_*` variables, validation errors.
+- [Claim recovery reference](reference/recovery.md). The rules behind `stale`, `status`, `reap`, `gc` and takeovers: what counts as stuck, as work, and as yours.
+- [Multi-machine reference](reference/multi-machine.md). Supported concurrency, when claims are published, `renew`, `lock.mode: none`, auto-commit, and the `touches:` rules.
 - [SPEC.md](../SPEC.md). The normative contract: glossary, ledger conventions, the claim lock, lint rules, ordering, versioning.
 - [PROCESS.md](PROCESS.md). The operating process: roles, session protocol, handoff notes, the 21-row workability checklist.
 - [Agent protocol](agent-protocol.md). This repo's values for `/bead-loop`: the gate, the landing path through `/land-mr`, the close contract and `Claim tool: bops`.
