@@ -228,7 +228,8 @@
       "intent": "Is this bead workable?",
       "kind": "read",
       "args": { "id": { "type": "string" }, "strict": { "type": "bool", "default": false } },
-      "wraps": ["bd show <id> --json", "bd gate list <id> --json", "bd dep cycles --json"],
+      "never": ["check dependencies: a bead another open bead blocks can still answer workable: true (next leaves it out)"],
+      "wraps": ["bd show <id> --json", "bd gate list <id> --json"],
       "output": {
         "id": "string", "workable": "bool",
         "fails": [ { "id": "string", "rule": "string" } ],

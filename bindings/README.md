@@ -4,12 +4,14 @@
 
 ## The contract
 
+Each point has a `bops` form, for a ledger claimed through `bops`, and a plain `bd` form. Don't mix them: raw `bd` claims bypass the claim lock.
+
 | # | Point | What the harness must do | Where it's specified |
 |---|---|---|---|
-| 1 | **Session start** | Run `bd sync` (tolerating exit 3), `bd prime`, `bd gate check`, `bd list --status in_progress --json`; report before acting; *in_progress beats ready* | PROCESS §2.1 |
-| 2 | **Claim** | Never edit files before the claim lands: `bops claim <id>` (exit 0 → work; 3 → pick another; 1 → stop), or `bd update <id> --claim` on a ledger without `bops`, which holds on one replica only; route the claim through `scripts/bd-lint-claim.sh` (exit 0 → claim; 1 → fix or pick another) | PROCESS §2.2, §3.7 |
-| 3 | **Handoff note** | At each milestone and before any stop, `bd update <id> --append-notes` in the `COMPLETED / IN PROGRESS / NEXT / BLOCKER` format; `NEXT` is one concrete step | PROCESS §4 |
-| 4 | **Stop** | Write the handoff note, then `bd sync` if online; never close an epic; never resolve a `human` gate | PROCESS §2.4, §1 |
+| 1 | **Session start** | `bops`: `bops session-start`, then `bd gate check` if the ledger uses gates. Plain `bd`: `bd sync` (tolerating exit 3), `bd prime`, `bd gate check`, `bd list --status in_progress --json`. Either way, report before acting; *in_progress beats ready* | PROCESS §2.1 |
+| 2 | **Claim** | Never edit files before the claim lands. `bops`: `bops lint <id>` (claim only if `workable` is true), then `bops claim <id>` (exit 0 → work; 3 → pick another; 1 → stop). Plain `bd`: `scripts/bd-lint-claim.sh <id>` (exit 0 → claim; 1 → fix or pick another), then `bd update <id> --claim`, which holds on one replica only | PROCESS §2.2, §3.7 |
+| 3 | **Handoff note** | At each milestone and before any stop, a note in the PROCESS §4 format, ending with one concrete `NEXT:` step. `bops`: `bops note <id>`, text on stdin, stored as a comment. Plain `bd`: `bd update <id> --append-notes` | PROCESS §4 |
+| 4 | **Stop** | Write the handoff note, then sync if online (`bops sync`, or `bd sync` without `bops`); finished work ends with `bops land` and `bops release --reason done`; never close an epic; never resolve a `human` gate | PROCESS §2.4, §2.5, §1 |
 
 Anything beyond these four (slash commands, autonomous loops, worktree dispatch) is nice-to-have and binding-specific.
 
@@ -29,8 +31,8 @@ Anything beyond these four (slash commands, autonomous loops, worktree dispatch)
 
 1. Run `bd setup --list` and `bd setup <harness>` — upstream already writes the instruction file and, where the harness supports it, the session-start hook. Don't redo that.
 2. Append the policy block from `claude-code/CLAUDE.md.snippet` to whatever file your harness reads (`AGENTS.md`, `.cursor/rules/*.mdc`, `GEMINI.md`, …). It's harness-neutral text.
-3. If the harness has a hook surface, add `bd sync` before `bd prime` at session start and a stop hook that runs `bd sync`. If it doesn't, say so in your README and make the policy block carry it ("before you stop, run…").
-4. If the harness can shell out before a claim, wire `bd-lint-claim.sh`. If not, say so.
+3. If the harness has a hook surface, run `bops session-start` at session start (it syncs and includes `bd prime`); without `bops`, `bd sync` and then `bd prime`. If it doesn't, say so in your README and make the policy block carry it ("before you stop, run…").
+4. If the harness can shell out before a claim, wire `bops lint` (`bd-lint-claim.sh` without `bops`). If not, say so.
 5. `README.md` in your directory: which of the four points are covered, by what mechanism, and what you have actually run.
 
 Open a PR. Unverified is fine as long as it's labeled.

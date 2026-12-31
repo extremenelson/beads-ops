@@ -77,6 +77,10 @@ Key routing rules:
 - Resume context → invoke /context-restore
 - Author a backlog-ready spec/issue → invoke /spec
 
+## Claims go through bops
+
+This ledger is claimed through `bops`. Where a beads section in this file says `bd update <id> --claim`, `bd close` or `bd dolt push`, use `bops claim`, `bops land` with `bops release --reason done`, and `bops sync` instead: a raw claim bypasses the claim lock. The `bops` skill has the loop, and [docs/agent-protocol.md](docs/agent-protocol.md) has this repo's values.
+
 ## Roles
 
 Leads: Alex Nelson

@@ -4,8 +4,8 @@
 
 | Contract point | Mechanism | Verified |
 |---|---|---|
-| 1 Session start | Hermes reads `AGENTS.md`; upstream `bd init` writes the beads section there. If Hermes exposes a session-start hook, run `bd sync --json; bd prime; bd gate check; bd list --status in_progress --json` from it. If not, the policy block must carry the instruction as text. | **No** |
-| 2 Claim | Policy block (same text as `../claude-code/CLAUDE.md.snippet`) appended to `AGENTS.md`; if Hermes's tool layer can shell out before a claim, call `scripts/bd-lint-claim.sh` | **No** |
+| 1 Session start | Hermes reads `AGENTS.md`; upstream `bd init` writes the beads section there. If Hermes exposes a session-start hook, run `bops session-start; bd gate check` from it (without `bops`: `bd sync --json; bd prime; bd gate check; bd list --status in_progress --json`). If not, the policy block must carry the instruction as text. | **No** |
+| 2 Claim | Policy block (same text as `../claude-code/CLAUDE.md.snippet`) appended to `AGENTS.md`; if Hermes's tool layer can shell out before a claim, call `bops lint <id>` (without `bops`: `scripts/bd-lint-claim.sh`) | **No** |
 | 3 Handoff note | Policy block | Text only |
 | 4 Stop | Policy block; stop hook if one exists | **No** |
 

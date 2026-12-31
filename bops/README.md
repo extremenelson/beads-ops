@@ -81,11 +81,12 @@ go run ./cmd/bops gen docs > ../docs/COMMANDS.md   # after any change to command
 go run ./cmd/bops gen cc --out ../bindings/claude-code && cp ../bindings/claude-code/skills/bops/SKILL.md ../.claude/skills/bops/SKILL.md   # same, and after editing internal/gen/templates
 go run ./cmd/bops gen codex --out ../bindings/codex && cp ../bindings/codex/skills/bops/SKILL.md ../.agents/skills/bops/SKILL.md
 go run ./cmd/bops gen clj --out ../bindings/clojure
+go run ./cmd/bops gen mcp --out ../bindings/mcp
 go test ./internal/gen -update           # regenerate goldens; review the diff as a contract change
 BOPS_INTEGRATION=1 go test -count=1 -timeout 40m ./cmd/bops ./internal/intent   # real bd: live ledger and two-replica race suites
 ```
 
-CI ([`.github/workflows/bops.yml`](../.github/workflows/bops.yml)) runs `gofmt`, `go vet`, `go test`, checks that `docs/COMMANDS.md` and the Claude Code and Codex bindings match the manifest, and runs the integration suites against a checksum-verified `bd` 1.3.4 and 1.5.1. `BOPS_RACE_TRIALS` sets the claim-race trial count.
+CI ([`.github/workflows/bops.yml`](../.github/workflows/bops.yml)) runs `gofmt`, `go vet`, `go test`, checks that `docs/COMMANDS.md` and every generated binding match the manifest, and runs the integration suites against a checksum-verified `bd` 1.3.4 and 1.5.1. `BOPS_RACE_TRIALS` sets the claim-race trial count.
 
 ## Layout
 
@@ -93,7 +94,7 @@ CI ([`.github/workflows/bops.yml`](../.github/workflows/bops.yml)) runs `gofmt`,
 |---|---|
 | `commands.json` | Normative manifest (SPEC §4), embedded into the binary by `manifest.go` |
 | `cmd/bops` | CLI entry: dispatch, flags, config loading, exit codes, per-command time budgets |
-| `internal/intent` | The commands: `next`, `claim`, `note`, `land`, `release`, `sweep`, `stale`, `sync`, `lint`, `session-start`, `doctor` |
+| `internal/intent` | The commands: `next`, `claim`, `note`, `renew`, `land`, `release`, `sweep`, `stale`, `status`, `reap`, `gc`, `sync`, `lint`, `gates`, `deps`, `session-start`, `doctor` |
 | `internal/lock` | The claim lock: `refs/bops/claims/<id>`, the push-and-classify protocol, `doctor`'s probes |
 | `internal/bdx` | The only package that talks to `bd`; `Runner` interface with `Exec` and `Fake` |
 | `internal/ledger` | bd JSON types and decoding (the only place field names live) |
@@ -101,7 +102,7 @@ CI ([`.github/workflows/bops.yml`](../.github/workflows/bops.yml)) runs `gofmt`,
 | `internal/runstate` | Per-machine run identity, hold journal and event log (`$XDG_STATE_HOME/bops/`) |
 | `internal/config` | `.bops.json`, per-user config and `BOPS_*` env, merged (SPEC §10) |
 | `internal/manifest` | Parse + validate the manifest |
-| `internal/gen` | Binding generators: `docs` today; `cc`, `codex`, `hermes`, `clj` and `mcp` are planned (SPEC §8) and not registered yet |
+| `internal/gen` | Binding generators: `docs`, `cc`, `codex`, `clj` and `mcp` (SPEC §8) |
 | `testdata/golden` | Golden outputs, one per generator target |
 | `testdata/README.md` | Measurements the lock design rests on (GitHub ref races, `bd` behaviors) |
 

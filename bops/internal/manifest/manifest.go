@@ -39,8 +39,10 @@ type Command struct {
 	Lint          []string          `json:"lint,omitempty"`
 	Wraps         []string          `json:"wraps"`
 	Retry         *Retry            `json:"retry,omitempty"`
-	Output        json.RawMessage   `json:"output"`
-	Surfaces      map[string]any    `json:"surfaces"`
+	// Outcomes maps each outcome to its exit code.
+	Outcomes map[string]int  `json:"outcomes,omitempty"`
+	Output   json.RawMessage `json:"output"`
+	Surfaces map[string]any  `json:"surfaces"`
 }
 
 // Arg describes one argument or flag.

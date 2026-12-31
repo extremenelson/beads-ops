@@ -93,7 +93,9 @@ Properties:
 4. Agree on the `.gitignore`/commit policy in §2.
 5. On a `bops` ledger: agree the team `bops` release, and commit `.bops.json` with any shared settings (`stale_minutes`, `blocking_labels`) so every machine measures the same ([configuration](reference/configuration.md)).
 
-Exit: this document and `PROCESS.md` committed under `docs/`.
+6. Copy `PROCESS.md` into the repo's `docs/`, from a clone of beads-ops beside it: `git clone https://github.com/extremenelson/beads-ops ../beads-ops`. Phase 1 uses that clone too.
+
+Exit: `PROCESS.md` committed under `docs/`, and these decisions in `AGENTS.md`.
 
 ### Phase 1 — Seed the hub (30 minutes, repo owner, from the machine with the authoritative graph)
 
@@ -110,10 +112,13 @@ git ls-remote origin | grep dolt            # <hash> refs/dolt/data
 
 bd hooks install --beads                    # thin shims; safe with lefthook/husky via --chain
 bd setup claude                             # project .claude/settings.json + CLAUDE.md section
-# bops ledger: merge bindings/claude-code/hooks.json into .claude/settings.json (Phase 3a),
-# and check the claim lock can work against origin:
+# bops ledger: install the team's bops release (bops/README.md#install), check that the claim lock
+# can work against origin, then install the skill, the policy text and the session-start hook
+# (bindings/claude-code/README.md#using-bops):
 bops doctor                                 # exit 0 = yes
-git add .beads/.gitignore .beads/metadata.json .beads/config.yaml .gitignore AGENTS.md .claude/settings.json
+cat ../beads-ops/bindings/claude-code/CLAUDE.md.snippet >> CLAUDE.md
+bops gen cc --out .claude                   # then merge .claude/hooks.json into .claude/settings.json and delete it
+git add .beads/.gitignore .beads/metadata.json .beads/config.yaml .gitignore AGENTS.md CLAUDE.md .claude docs/PROCESS.md
 git add .bops.json                          # bops ledger, if Phase 0 created one
 git commit -m "beads: enable Dolt sync via refs/dolt/data"
 git push
@@ -137,7 +142,6 @@ bd version                                  # matches team pin
 bd bootstrap                                # clones refs/dolt/data, wires origin as Dolt remote
 bd list | head                              # issues visible
 bd vc status                                # clean working set
-bd doctor                                   # green
 
 # 3. agent harness
 bd setup claude                             # idempotent; adds hooks for this clone
@@ -185,12 +189,14 @@ On a ledger without `bops`:
 
 `Stop` fires after every reply, not once per session, so this costs one `bd sync` per turn; use `SessionEnd` instead if you only want it at exit ([bindings/claude-code/README.md](../bindings/claude-code/README.md)).
 
-**(b) Git edges** — `bd hooks install --beads` already wires `pre-commit` (JSONL export when `export.auto`), `post-merge`, `post-checkout`, `pre-push`. Add a chained `pre-push` that runs `bd sync` so a code push never leaves issue state behind:
+**(b) Git edges** — `bd hooks install --beads` already wires `pre-commit` (JSONL export when `export.auto`), `post-merge`, `post-checkout`, `pre-push`. Add a chained `pre-push` that runs `bd sync`, so a code push publishes issue state too:
 
 ```bash
 # .beads/hooks/pre-push (bd hooks run pre-push is already there; chain this)
-bd sync --json >/dev/null || { echo "bd sync failed (exit $?); push anyway? issue state not published"; }
+bd sync --json >/dev/null || echo "warning: bd sync failed (exit $?); this push goes ahead, but issue state is not published" >&2
 ```
+
+This warns and lets the push through. To stop the push instead, add `exit 1` after the message.
 
 **(c) Timer on always-on machines** (a home server, any dev box that stays up) — a user-level systemd timer every 15 minutes:
 
@@ -234,8 +240,8 @@ Exit criterion: a change made on machine A appears on machine B within one timer
 - **Upgrade together.** Every machine runs a `bops` that knows the lock before anyone claims with it; an older binary ignores the lock.
 - **Per-machine work gets a label.** On a `bops` ledger it is `needs:<cap>` (`needs:gpu`, `needs:macos`), matched against each machine's `caps` (`BOPS_CAPS`, or the user file), and `bops next` filters on it. Without `bops`, a machine label (`gpu-3090`, `mac-arm`, `debian-box`), and machine-bound agents filter `bd ready` by their label plus unlabeled.
 - **Priority and epic ownership** per `PROCESS.md` §1: only leads set P0/P1 and close epics. Who may take over another person's claim or landing is PROCESS §12.
-- **Notes are the handoff**, including handoff to *another person's* machine. The `COMPLETED / IN PROGRESS / NEXT / BLOCKER` format is the contract. On a `bops` ledger write them with `bops note`, which stores a comment (comments from two replicas both survive a merge; the `notes` field conflicts, §6) and refreshes the claim.
-- **Closing.** On a `bops` ledger agents never `bd close`: `bops land` records the PR, `bops release --reason done` leaves the bead landing, and `bops sweep --dry-run=false` (a person or a scheduled job) closes it once the PR merges. Epics, and beads with no PR to land, are closed by a designated human with `bd close <id> --reason "…"`. Without `bops`, agents close tasks with `bd close --reason` per PROCESS §2.5.
+- **Notes are the handoff**, including handoff to *another person's* machine. The [PROCESS §4](PROCESS.md#4-handoff-notes) format is the contract. On a `bops` ledger write them with `bops note`, which stores a comment (comments from two replicas both survive a merge; the `notes` field conflicts, §6) and refreshes the claim.
+- **Closing.** On a `bops` ledger agents never `bd close`: `bops land` records the PR, `bops release --reason done` leaves the bead landing, and `bops sweep --dry-run=false` (a person or a scheduled job) closes it once the PR merges. A bead with no PR is landed with `bops land --forge none` and released the same way, and then a lead closes it with `bd close <id> --reason "…"` ([PROCESS §2.5](PROCESS.md#25-close)). A lead closes epics too. Without `bops`, agents close tasks with `bd close --reason` per PROCESS §2.5.
 
 ### Phase 5 — Pilot, then expand (2 weeks)
 
@@ -270,7 +276,8 @@ Without `bops`:
 start of session   bd sync → bd ready → bd update <id> --claim
 during             bd update <id> --append-notes "...", bd create ... --deps discovered-from:<id>
 switching machine  bd update <id> --append-notes "<handoff>"; bd sync                    ← non-negotiable
-end of session     bd close <id> --reason "..."; bd sync
+end of session     finished: bd close <id> --reason "..."; bd sync
+                   unfinished: bd update <id> --append-notes "<handoff>"; bd sync   (it stays in_progress)
 offline            work normally; bd sync when back (note "REF: offline, unsynced" in the handoff)
 ```
 
@@ -297,27 +304,31 @@ The claim discipline exists to make the exit-2 row above rare and the silent cla
 
 ```bash
 bd sync --json                     # confirms exit 2, says whether merge is aborted or live
-bd doctor                          # shows conflict tables
-bd doctor --fix                    # settles what it safely can
-bd vc merge <branch> --strategy ours|theirs   # when doctor can't; pick deliberately, then
-bd sync                            # re-run; expect 0
+bd show <id> --json > keep.json    # save the side you are about to drop (see below)
+bd dolt pull --strategy ours       # keep this clone's values where both changed; or: theirs
+bd dolt commit                     # "Nothing to commit." is fine
+bd sync                            # re-run; expect 0 (bops ledger: bops sync)
 ```
+
+`--strategy` works on the embedded database this plan uses. In server mode, use `bd conflicts list`, then `bd conflicts resolve`. Tried on 2026-12-31 with `bd` 1.5.0, on two clones that had each edited one bead's notes: `ours` kept this clone's text and dropped the other clone's.
 
 Policy: whoever owns the *claim* on the conflicting bead resolves it; their copy of notes wins (`ours` from their machine). Record the resolution in the bead's notes.
 
-A bead deleted on one machine while another holds it and has changed its row, or a bead whose row both changed (two clones editing its title or notes), stops the holder's `bd dolt pull` with `merge conflicts in issues require operator resolution; merge aborted and working set restored` (measured on bd 1.3.4: [same-row pulls](research/2026-11-ledger-contention.md#same-row-pulls-on-an-unpushed-claim-display-2026-11-27)). The merge is aborted, so `bd doctor` finds no conflict table, and every later pull and push from that clone fails the same way. `bops` reports it as `code: ledger_conflict`, stops retrying, and `bops status` and `bops doctor` show it until a pull succeeds, with the beads that differ from the remote: those only one side has (the clone, or the remote) and those both have with different rows. bd names none of them as the conflict, so they are candidates; a bead changed on one side only merges cleanly. Ask whoever deleted or changed the bead on the other side which change stands. `bd dolt pull --strategy theirs` keeps the remote's side (a delete made there stays), but on bd 1.3.4 it can instead fail with a foreign key error; `bd dolt pull --strategy ours` keeps this clone's and brings a bead deleted there back without its labels and comments, after which `bd delete <id> --force` deletes it again if the delete stands. For a bead changed on both sides, `theirs` keeps the remote's values where both changed it and `ours` this clone's (checked on bd 1.3.4), so save the side you drop first (`bd show <id> --json` here before `theirs`, or on the clone that made the remote's change before `ours`). Either strategy leaves tables uncommitted: run `bd dolt commit`, then `bops sync`.
+A bead deleted on one machine while another holds it and has changed its row, or a bead whose row both changed (two clones editing its title or notes), stops the holder's `bd dolt pull` with `merge conflicts in issues require operator resolution; merge aborted and working set restored` (measured on bd 1.3.4: [same-row pulls](research/2026-11-ledger-contention.md#same-row-pulls-on-an-unpushed-claim-display-2026-11-27)). The merge is aborted, so there is no conflict table to inspect, and every later pull and push from that clone fails the same way. `bops` reports it as `code: ledger_conflict`, stops retrying, and `bops status` and `bops doctor` show it until a pull succeeds, with the beads that differ from the remote: those only one side has (the clone, or the remote) and those both have with different rows. bd names none of them as the conflict, so they are candidates; a bead changed on one side only merges cleanly. Ask whoever deleted or changed the bead on the other side which change stands. `bd dolt pull --strategy theirs` keeps the remote's side (a delete made there stays), but on bd 1.3.4 it can instead fail with a foreign key error; `bd dolt pull --strategy ours` keeps this clone's and brings a bead deleted there back without its labels and comments, after which `bd delete <id> --force` deletes it again if the delete stands. For a bead changed on both sides, `theirs` keeps the remote's values where both changed it and `ours` this clone's (checked on bd 1.3.4), so save the side you drop first (`bd show <id> --json` here before `theirs`, or on the clone that made the remote's change before `ours`). Either strategy leaves tables uncommitted: run `bd dolt commit`, then `bops sync`.
 
 ### Exit-4 runbook (stuck dirty working set)
 
-Something left uncommitted edits in the local Dolt working set and they aren't clearing. `bd vc status` shows them. `bd dolt commit` if they're legitimate; `bd doctor --fix` if they're junk. Then `bd sync`.
+Something left uncommitted edits in the local Dolt working set and they aren't clearing. `bd vc status` shows them. If they're legitimate, run `bd dolt commit`, then `bd sync`. If they're junk, start from a fresh copy as in the next section: `bd` has no command that discards them on an embedded database.
 
 ### Machine lost / database corrupt
 
+Stop every `bd` and `bops` process in the clone first, then:
+
 ```bash
-bd doctor --deep
-# if unrecoverable:
-rm -rf .beads/embeddeddolt      # local replica only — the hub is intact
-bd bootstrap                    # re-clone from refs/dolt/data
+git ls-remote origin refs/dolt/data              # must print a line: the hub has a copy
+mv .beads/embeddeddolt ../embeddeddolt.broken    # local replica only; keep it until the new one checks out
+bd bootstrap                                     # re-clone from refs/dolt/data
+bd list | head
 ```
 
 Anything unsynced on that machine is gone. This is why §5's rule exists.
@@ -329,7 +340,7 @@ Any clone that synced recently is a full replica: `git update-ref -d refs/dolt/d
 ### Hard rules
 
 - Never run raw `dolt` commands while `bd` has the database open.
-- Never delete files inside `.dolt/`/`embeddeddolt/` (including `noms/LOCK`) by hand — `bd doctor --fix --yes` handles stale locks.
+- Never delete files inside `.dolt/`/`embeddeddolt/` (including `noms/LOCK`) by hand. A lock is released when the `bd` process holding it exits, so find and stop that process.
 - Never `bd import issues.jsonl` as a sync shortcut — upsert-only, resurrects deleted/pruned beads.
 - Never `export BEADS_DIR` globally.
 
@@ -358,7 +369,7 @@ Put the team pin in `AGENTS.md` and have the SessionStart hook compare `bd versi
 | Every 15 min (timer, always-on boxes) | automatic | `bd sync`; `bd reclaim --older-than 2h` only on a ledger without `bops` |
 | Daily | automatic | `bd backup sync` to a NAS/S3 path registered with `bd backup init` (full Dolt backup, unlike JSONL) |
 | Weekly | lead | `bd stats`; review exit-2/4 journal; `bd mol wisp gc --closed --force` |
-| Monthly | lead | `bd prune --older-than 90d --dry-run` → `--force`; squash the history if `bops doctor` warns of more than 2,000 commits (or `bd flatten --dry-run` shows it), only by the steps in [PROCESS §8](PROCESS.md#8-multi-machine-and-offline); `bd doctor --deep` |
+| Monthly | lead | `bd prune --older-than 90d --dry-run` → `--force`; squash the history if `bops doctor` warns of more than 2,000 commits (or `bd flatten --dry-run` shows it), only by the steps in [PROCESS §8](PROCESS.md#8-multi-machine-and-offline) |
 | Per release | upgrade owner | §7 |
 
 Observability: the systemd journal for the timer is the metric source. `journalctl --user -u 'beads-sync@*' | grep -c 'exit=2'` is your conflict rate.
@@ -372,9 +383,9 @@ Observability: the systemd journal for the timer is the metric source. `journalc
 | Developer forgets to sync before switching machines | Stale `bd ready`; without `bops`, duplicate claims | Pre-push chain + timer + §5 rule; without `bops`, a Stop hook. On a `bops` ledger the claim ref already prevents a duplicate claim, and `bops claim --resume` moves the bead to the new machine even if the old one is off (its unpushed work stays there) |
 | Two agents on one box write concurrently | `database is locked` | Switch that box to shared-server mode (option 2); nothing else changes |
 | Schema upgraded on one machine, others lag | Older binaries refuse the db | §7 freeze window; version pin check in SessionStart |
-| Someone commits `.beads/embeddeddolt/` | Repo bloat, merge chaos | `bd doctor --fix` repairs `.gitignore`; `git rm --cached -r` |
+| Someone commits `.beads/embeddeddolt/` | Repo bloat, merge chaos | Add `.beads/embeddeddolt/` to `.gitignore`; `git rm --cached -r .beads/embeddeddolt` |
 | Git host drops `refs/dolt/data` | Hub gone | Any recent clone is a full replica; re-push |
-| `.beads/` on a cloud-synced folder | I/O 522 errors, corruption | Prerequisite check; `bd doctor` warns |
+| `.beads/` on a cloud-synced folder | I/O 522 errors, corruption | Prerequisite check (§3) |
 | Crashed agent holds a claim forever | Work blocked for the team | `bops` ledger: `bops claim --force` after 120 idle minutes (PROCESS §12). Without `bops`: lease + `bd heartbeat` + timer-driven `bd reclaim` |
 | Two machines claim one bead | Both agents work it; one loses silently at sync | `bops claim`; raw `bd` claims bypass it, and so does `/bead-loop` unless the protocol file sets `**Claim tool:** bops` |
 | Exit-3 storms (push races) | Nothing lost, but sync stalls | Raise `--attempts`; if chronic with many writers, move to option 3 |

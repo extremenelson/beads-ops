@@ -10,12 +10,12 @@ Start with the tutorial if you're new. Use the reference when you know what you 
 
 - [How to set up the claim lock](howto-claim-lock.md). Choose `ref` or `none`, wire the remote, check it with `bops doctor`, prove it with two clones.
 - [Recovery runbook](PROCESS.md#12-recovery-runbook-bops-ledgers) (PROCESS.md §12). Stuck, lost, stale and orphaned claims.
-- [Multi-developer rollout](MULTI-DEV-PLAN.md). Topology, five-phase rollout, sync conflicts, `bd` upgrades.
-- [Harness bindings](../bindings/README.md). Wire the process into Claude Code, Hermes, Kestrel, or your own harness.
+- [Multi-developer rollout](MULTI-DEV-PLAN.md). Topology, rollout in six phases (0–5), sync conflicts, `bd` upgrades.
+- [Harness bindings](../bindings/README.md). Wire the process into Claude Code, Codex, an MCP client, Clojure, or your own harness.
 
 ## Look up
 
-- [Command reference](COMMANDS.md). Every `bops` command, flag, outcome and output field. Generated from `bops/commands.json`; don't edit it by hand.
+- [Command reference](COMMANDS.md). Every `bops` command, flag, outcome and output field, and what they share. Generated from `bops/commands.json`; don't edit it by hand.
 - [Configuration reference](reference/configuration.md). `.bops.json`, the user config file, `BOPS_*` variables, validation errors.
 - [SPEC.md](../SPEC.md). The normative contract: glossary, ledger conventions, the claim lock, lint rules, ordering, versioning.
 - [PROCESS.md](PROCESS.md). The operating process: roles, session protocol, handoff notes, the 21-row workability checklist.

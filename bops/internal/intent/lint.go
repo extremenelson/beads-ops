@@ -47,7 +47,7 @@ const LabelNeedsHuman = "needs-human"
 // read treats it as LabelNeedsHuman, so beads released --reason human under
 // the old spelling stay out of the pool. Drop it, and its checks in
 // needsHuman and unmetCaps, once no ledger carries it (PROCESS.md has the
-// relabel command), at the latest in bops v0.2.0.
+// relabel command).
 const LegacyLabelNeedsHuman = "needs:human"
 
 // needsHuman reports either spelling of the needs-human label.
@@ -60,8 +60,8 @@ const (
 	defaultHold    = 120 * time.Minute // SPEC §3.1 hold_minutes default
 )
 
-// Lint evaluates rules W01–W16 against one bead. W11 (cycles) is delegated
-// to bd at claim time and reported here only when OpenGates reports it.
+// Lint evaluates the rules of SPEC §6 that one bead can answer. W09 is a
+// warning from note, W14 is next's, and W10 and W11 are not implemented.
 func Lint(i *ledger.Issue, env LintEnv) LintResult {
 	r := LintResult{ID: i.ID, Fails: []Rule{}, Warns: []Rule{}, Passes: []string{}}
 	fail := func(id, msg string) { r.Fails = append(r.Fails, Rule{id, msg}) }

@@ -81,6 +81,54 @@ func argCell(name string, a manifest.Arg) string {
 	}
 }
 
+// docsCommon renders what every command shares: the kinds, the JSON switch
+// and envelope, and how a flag's value is read.
+func docsCommon(b *bytes.Buffer, m *manifest.Manifest) {
+	b.WriteString("Kinds: **read** changes no bead and no claim (it may fetch, and `doctor` writes and deletes one probe ref on the remote); **write** can change a bead, a claim or both (`sweep`, `reap` and `gc` only preview unless given `--dry-run=false`); **read+sync** pulls the ledger and refreshes this run's claims, then reports.\n\n")
+	flags := make([]string, 0, len(m.Common.Flags))
+	for k := range m.Common.Flags {
+		flags = append(flags, k)
+	}
+	sort.Strings(flags)
+	for _, k := range flags {
+		fmt.Fprintf(b, "Every command takes `--%s`: %s\n\n", k, m.Common.Flags[k].Doc)
+	}
+	b.WriteString("Give each flag once: a repeated flag replaces the earlier value, so `--only a --only b` acts on `b` alone. A `string[]` flag, and `--only`, takes a comma-separated list.\n\n")
+	env := make([]string, 0, len(m.Common.Envelope))
+	for k := range m.Common.Envelope {
+		env = append(env, k)
+	}
+	sort.Strings(env)
+	b.WriteString("Every JSON result also carries these fields, which the Output blocks below leave out: ")
+	for i, k := range env {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(b, "`%s` (%s)", k, m.Common.Envelope[k])
+	}
+	b.WriteString(". A type ending in `?` may be absent. `error` says what went wrong and `code` is its stable name ([SPEC §4](../SPEC.md#4-command-manifest)).\n\n")
+}
+
+// outcomeList renders a command's outcomes with their exit codes, by exit
+// code and then name.
+func outcomeList(outcomes map[string]int) string {
+	names := make([]string, 0, len(outcomes))
+	for k := range outcomes {
+		names = append(names, k)
+	}
+	sort.Slice(names, func(i, j int) bool {
+		a, b := names[i], names[j]
+		if outcomes[a] != outcomes[b] {
+			return outcomes[a] < outcomes[b]
+		}
+		return a < b
+	})
+	for i, k := range names {
+		names[i] = fmt.Sprintf("`%s` (exit %d)", k, outcomes[k])
+	}
+	return strings.Join(names, ", ")
+}
+
 // Docs renders docs/COMMANDS.md.
 func Docs(m *manifest.Manifest) ([]byte, error) {
 	var b bytes.Buffer
@@ -99,12 +147,14 @@ func Docs(m *manifest.Manifest) ([]byte, error) {
 		fmt.Fprintf(&b, "**%s** = %s", k, m.Common.Exit[k])
 	}
 	b.WriteString(".\n\n")
+	docsCommon(&b, m)
 
 	b.WriteString("| Command | Intent | Kind |\n|---|---|---|\n")
 	for _, c := range m.Commands {
 		fmt.Fprintf(&b, "| `%s` | %s | %s |\n", c.Name, c.Intent, c.Kind)
 	}
 	b.WriteString("\n")
+	b.WriteString("Three more commands serve bindings and are not in the manifest: `bops manifest` prints `commands.json`; `bops gen <target> [--out <dir>]` renders a binding (`cc`, `clj`, `codex`, `docs` or `mcp`, which also takes `--enable-writes`); `bops serve-mcp [--enable-writes]` serves the MCP tools on stdio.\n\n")
 
 	for _, c := range m.Commands {
 		fmt.Fprintf(&b, "## `bops %s`\n\n", c.Name)
@@ -161,6 +211,9 @@ func Docs(m *manifest.Manifest) ([]byte, error) {
 		}
 		if len(c.Wraps) > 0 {
 			b.WriteString("Wraps: `" + strings.Join(c.Wraps, "`, `") + "`.\n\n")
+		}
+		if len(c.Outcomes) > 0 {
+			b.WriteString("Outcomes: " + outcomeList(c.Outcomes) + ".\n\n")
 		}
 		var pretty bytes.Buffer
 		if err := json.Indent(&pretty, c.Output, "", "  "); err != nil {
