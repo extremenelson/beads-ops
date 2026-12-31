@@ -695,7 +695,7 @@ Orient a fresh agent session
 |---|---|---|---|
 | `--hook-json` | bool | `false` | Print the document as Claude Code SessionStart hook output ({hookSpecificOutput:{hookEventName,additionalContext}}) and always exit 0, so the harness injects it. In that context an id that is not a valid bead id shows as invalid-id: and the id, unsafe bytes as \xNN, as the terminal output shows it; --json keeps it as it is. |
 
-Wraps: `sync --no-push, for this run's holds only (another run's stranded hold is listed, under pending_releases when it was given back and waits on its push or ref delete; nothing else of another run's is touched); its bd dolt pull ends 25 s before the 60 s budget, so the rest still reports`, `stale (stale_minutes; count, all machines; the old refs' beads read 100 to a bd show under a 3 s clock, so a parked claim is not counted)`, `next (count of workable)`, `bd prime --mcp --max-memory-chars 600 (capped at 3000 bytes)`.
+Wraps: `sync --no-push, for this run's holds only (another run's stranded hold is listed, under pending_releases when it was given back and waits on its push or ref delete; nothing else of another run's is touched); its bd dolt pull ends 25 s before the 60 s budget, so the rest still reports`, `then these, which share a 5 s clock after the sync (each one not done by then is skipped, and a warning names it and, for a count, says its 0 is not one)`, `bd prime --mcp --max-memory-chars 600 (capped at 3000 bytes)`, `stale (stale_minutes; count, all machines; the old refs' beads read 100 to a bd show under a 3 s clock, so a parked claim is not counted)`, `next (count of workable)`.
 
 Output:
 

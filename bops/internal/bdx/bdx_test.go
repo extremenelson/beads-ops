@@ -143,3 +143,30 @@ func TestExecScrubsBDsStderr(t *testing.T) {
 		t.Fatalf("err = %q", err)
 	}
 }
+
+// bd can print a notice on stderr before the reason it failed, and a caller
+// that shows one line shows the first: the reason comes first (bops-ism9).
+func TestExecReportsTheReasonNotTheNoticeBeforeIt(t *testing.T) {
+	const notice = "Smart gate (BD_SMART_GATE): auto-applying 8 pending migrations. Run `bd dolt push` after.\n"
+	for name, tc := range map[string]struct{ stderr, want string }{
+		"json":          {notice + "{\n  \"error\": \"database schema is at v66\",\n  \"hint\": \"ask the operator\"\n}\n", "database schema is at v66 (ask the operator)"},
+		"json envelope": {notice + `{"data":{"error":"schema v66"},"schema_version":1}`, "schema v66"},
+		"other notice":  {"warning: something\n{\"error\": \"no such bead\"}", "no such bead"},
+		"text":          {notice + "This database is at schema v66.\nTo upgrade: bd migrate schema\n", "This database is at schema v66.\nTo upgrade: bd migrate schema"},
+		"notice alone":  {notice, strings.TrimSpace(notice)},
+		"brace in text": {"Error: bad\n{not json\n", "Error: bad\n{not json"},
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "err"), []byte(tc.stderr), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, "bd")
+		if err := os.WriteFile(p, []byte("#!/bin/sh\ncat '"+dir+"/err' >&2\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Exec{Bin: p}.Run(context.Background(), "list")
+		if err == nil || err.Error() != "bd list: exit status 1: "+tc.want {
+			t.Errorf("%s: err = %q, want %q", name, err, tc.want)
+		}
+	}
+}

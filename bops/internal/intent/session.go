@@ -67,8 +67,23 @@ const DefaultPullReserve = 25 * time.Second
 // keep a parked claim out of its stale count; a ref not read by then is
 // counted, with a warning. A bd stopped at the clock may take up to
 // bdx.TermGrace more to exit, so the reads take at most about 8 s of the
-// DefaultPullReserve that next and bd prime share.
+// DefaultPullReserve.
 const sessionParkedClock = 3 * time.Second
+
+// DefaultExtrasClock is what bd prime, the stale count and the workable count
+// share after session-start's sync. bd opens an embedded ledger one process
+// at a time, so with other agents at work each of them queues, and one such
+// wait was measured at 15 s for a read of 0.25 s. They only read, and a queued
+// bd stops at once on SIGTERM, so what is not done by then is skipped with a
+// warning (bops-ism9).
+const DefaultExtrasClock = 5 * time.Second
+
+func (e *Env) extrasClock() time.Duration {
+	if e.ExtrasClock > 0 {
+		return e.ExtrasClock
+	}
+	return DefaultExtrasClock
+}
 
 func (e *Env) pullReserve() time.Duration {
 	if e.PullReserve > 0 {
@@ -81,7 +96,9 @@ func (e *Env) pullReserve() time.Duration {
 // then reports what this run holds, how
 // many claims look stale, how much is workable, and bd's prime. A failed
 // step is a warning and the rest still runs, so a hook always gets a
-// document; a failed sync makes the result ok:false.
+// document; a failed sync makes the result ok:false. What follows the sync
+// shares extrasClock; prime goes first, as the one an agent can least do
+// without.
 func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 	out := &SessionStartOut{Mine: []string{}, LostClaims: []string{}, StrandedHolds: []string{}, PendingReleases: []string{}, InvalidIDs: []InvalidID{}, Deferred: []string{}, Warnings: []string{}}
 	warn := func(what string, err error) {
@@ -155,11 +172,31 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 	sort.Slice(out.InvalidIDs, func(a, b int) bool { return out.InvalidIDs[a].ID < out.InvalidIDs[b].ID })
 	sort.Strings(out.Mine)
 
+	rest, cancel := context.WithTimeout(ctx, env.extrasClock())
+	defer cancel()
+	// late says a step was stopped by that clock, and not by the command's own
+	// end: a warning says so, since the 0 it leaves is not a count.
+	late := func(what, instead string) bool {
+		if rest.Err() == nil || ctx.Err() != nil {
+			return false
+		}
+		out.Warnings = append(out.Warnings, what+": skipped, not done within the "+env.extrasClock().String()+" session-start gives its reads after the sync (other bd commands may be using the ledger); "+instead)
+		return true
+	}
+
+	if raw, err := env.BD.Run(rest, primeArgs...); err == nil {
+		out.Prime = capText(strings.TrimSpace(string(raw)), primeMax)
+	} else if !late("bd prime", "run bd prime for its rules") {
+		warn("bd prime", err)
+	}
+
 	// A count: the old refs' beads are read in a few batched calls, under
-	// a short clock so next and bd prime keep most of the reserve, and a
-	// parked claim is not counted.
-	if st, err := Stale(ctx, env, StaleOpts{AllMachines: true, readClock: sessionParkedClock, synced: syncErr == nil}); err != nil {
-		warn("stale", err)
+	// a short clock so next keeps some of the time, and a parked claim is not
+	// counted.
+	if st, err := Stale(rest, env, StaleOpts{AllMachines: true, readClock: sessionParkedClock, synced: syncErr == nil}); err != nil {
+		if !late("stale", "its 0 is not a count: run bops stale") {
+			warn("stale", err)
+		}
 	} else {
 		out.Stale = len(st.Stale) + len(st.Orphans)
 		unread := 0
@@ -180,9 +217,12 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 		}
 	}
 
-	if n, err := Next(ctx, env, NextOpts{N: 1 << 20, Local: syncErr == nil, unordered: true}); err != nil { // a sync that worked just fetched the refs
+	n, err := Next(rest, env, NextOpts{N: 1 << 20, Local: syncErr == nil, unordered: true}) // a sync that worked just fetched the refs
+	switch {
+	case late("next", "ready_count's 0 is not a count: run bops next"): // even with an answer: the clock may have cut off its read of the claim refs
+	case err != nil:
 		warn("next", err)
-	} else {
+	default:
 		for _, c := range n.Candidates {
 			if c.Workable {
 				out.ReadyCount++
@@ -190,11 +230,6 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 		}
 	}
 
-	if raw, err := env.BD.Run(ctx, primeArgs...); err != nil {
-		warn("bd prime", err)
-	} else {
-		out.Prime = capText(strings.TrimSpace(string(raw)), primeMax)
-	}
 	return out, syncErr
 }
 

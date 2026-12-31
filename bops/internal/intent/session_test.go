@@ -354,3 +354,58 @@ func TestSessionStartReportsWhenTheInProgressListFails(t *testing.T) {
 		t.Errorf("got %+v", out)
 	}
 }
+
+// bd opens an embedded ledger one process at a time, so while other agents use
+// it session-start's reads queue. They share one clock after the sync: each
+// one it cuts off is skipped with a warning that its 0 is not a count, and
+// what the sync and the run state say still comes (bops-ism9).
+func TestSessionStartSkipsReadsABusyLedgerHoldsUp(t *testing.T) {
+	for _, tc := range []struct {
+		held         string // the bd command the ledger holds up
+		skipped      []string
+		prime        string
+		stale, ready int
+	}{
+		{"prime", []string{"bd prime: ", "stale: ", "next: "}, "", 0, 0},
+		{"list", []string{"stale: ", "next: "}, "rules", 0, 0},
+		{"ready", []string{"next: "}, "rules", 1, 0},
+	} {
+		remote, bd := bareRemote(t), newBD()
+		bd.add("x-1")
+		bd.add("x-old")
+		bd.prime = "rules"
+		a := client(t, remote, "A", bd)
+		other := client(t, remote, "B", bd)
+		other.env.Lock.Now = func() time.Time { return time.Now().Add(-3 * time.Hour) }
+		mustClaim(t, other, "x-old")
+		mustClaim(t, a, "x-1")
+		a.env.ExtrasClock = 2 * time.Second
+		bd.failCtx = func(ctx context.Context, args []string) error {
+			if args[0] != tc.held {
+				return ctx.Err() // a bd started after the clock never runs
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		ctx, cancel := context.WithTimeout(bg, 30*time.Second)
+		out, err := intent.SessionStart(ctx, a.env)
+		if ctx.Err() != nil {
+			t.Fatalf("%s: the read was not stopped", tc.held)
+		}
+		cancel()
+		if err != nil {
+			t.Fatalf("%s: %v", tc.held, err)
+		}
+		if len(out.Warnings) != len(tc.skipped) {
+			t.Fatalf("%s: warnings %q, want one for each of %q", tc.held, out.Warnings, tc.skipped)
+		}
+		for i, w := range out.Warnings {
+			if !strings.HasPrefix(w, tc.skipped[i]+"skipped, ") || (i > 0 || tc.held != "prime") && !strings.Contains(w, "0 is not a count") {
+				t.Errorf("%s: warning %q, want %q skipped", tc.held, w, tc.skipped[i])
+			}
+		}
+		if !out.Synced || !slices.Equal(out.Mine, []string{"x-1"}) || out.Prime != tc.prime || out.Stale != tc.stale || out.ReadyCount != tc.ready {
+			t.Errorf("%s: got %+v", tc.held, out)
+		}
+	}
+}
