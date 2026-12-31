@@ -1,0 +1,1 @@
+- Changed: `bops claim` refuses a bead that one of its own open dependencies or gates blocks (exit 3, `refused`), and `reason` names the blockers. It used to take the claim, though `bops next` never offers such a bead: on `bd` 1.5 the ledger refused to show the claim until the next `bops sync` marked it in progress. `claim --force` and `--resume` are unchanged.

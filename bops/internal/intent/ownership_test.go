@@ -41,7 +41,9 @@ type bead struct {
 	Heartbeat        *time.Time
 	Title            string
 	Started          *time.Time
-	CloseReason      string // set by close --reason, as bd's close_reason
+	CloseReason      string              // set by close --reason, as bd's close_reason
+	Deps             []map[string]string // as bd show lists dependencies
+	UnlistedDeps     int                 // dependencies bd show counts but does not list
 }
 
 type fakeBD struct {
@@ -59,6 +61,7 @@ type fakeBD struct {
 	failCtx func(ctx context.Context, args []string) error
 	onPull  func()
 	ready   []byte // bd ready output; nil means two fixed beads
+	blocked []byte // `blocked --json`; nil fails it
 	prime   string
 	diff    []byte // `diff HEAD <ref> --json`; nil fails it
 	// federation is `federation status --json`; nil answers one reachable
@@ -133,6 +136,11 @@ func (b *fakeBD) Run(ctx context.Context, args ...string) ([]byte, error) {
 			return nil, nil
 		}
 		return []byte(`{"key":"dolt.auto-commit","value":"` + b.autoCommit + `"}`), nil
+	case "blocked":
+		if b.blocked == nil {
+			return nil, errors.New("fakeBD: no blocked")
+		}
+		return b.blocked, nil
 	case "federation":
 		var rs []struct{ URL string }
 		_ = json.Unmarshal([]byte(b.remotes), &rs)
@@ -333,6 +341,9 @@ func (b *fakeBD) issue(id string, n *bead) map[string]any {
 	}
 	if n.CloseReason != "" {
 		out["close_reason"] = n.CloseReason
+	}
+	if len(n.Deps)+n.UnlistedDeps > 0 {
+		out["dependencies"], out["dependency_count"] = n.Deps, len(n.Deps)+n.UnlistedDeps
 	}
 	return out
 }
