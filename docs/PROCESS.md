@@ -251,10 +251,9 @@ done
 
 ```bash
 bops lint <id>                        # claim only if workable is true
-bd show <id>                          # and nothing under its dependencies is still open
 ```
 
-`bops lint` reads the bead and its gates, not its dependencies, so a bead that another open bead blocks can still answer `workable: true`. The rules are [SPEC §6](https://github.com/extremenelson/beads-ops/blob/main/SPEC.md#6-lint-rules-workability). It exits 0 either way, so read `workable`, not the exit code.
+`bops lint` reads the bead and its gates, not its dependencies, so a bead that another open bead blocks can still answer `workable: true`. `bops claim` refuses that bead and names what blocks it; `bops` v0.7.2 and earlier take it, so there check `bd show <id>` first. The rules are [SPEC §6](https://github.com/extremenelson/beads-ops/blob/main/SPEC.md#6-lint-rules-workability). It exits 0 either way, so read `workable`, not the exit code.
 
 **Without `bops`**, `scripts/bd-lint-claim.sh <id>` (ships in the beads-ops repo) checks rows 1–8 (via `bd ready` membership and `bd show`), 9–12, 14–15, 19 and 21 mechanically, and prints warnings for the judgment rows (13, 16, 17, 20). Row 18 is yours to check with `bd blocked`. Exit 0 = claim; 1 = fix the bead first; 2 = tool/shape error. Wire it in front of every claim:
 

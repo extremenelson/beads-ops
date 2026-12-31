@@ -135,11 +135,20 @@ func MergeLanded(i *Issue, l Landed, contract int) (merged []byte, existing *Lan
 	return merged, nil, err
 }
 
-// Dependency is one edge as embedded in an Issue.
+// Dependency is one edge as embedded in an Issue. bd list gives the edge
+// (IssueID, DependsOnID, Type); bd show gives the bead depended on instead
+// (ID, Status, IssueType) with the edge's type in DependencyType, and leaves
+// out one it has no row for, such as an external: dependency, though
+// dependency_count counts it.
 type Dependency struct {
 	IssueID     string `json:"issue_id"`
 	DependsOnID string `json:"depends_on_id"`
 	Type        string `json:"type"` // blocks, parent-child, discovered-from, related, ...
+
+	ID             string `json:"id,omitempty"`
+	Status         string `json:"status,omitempty"`
+	IssueType      string `json:"issue_type,omitempty"`
+	DependencyType string `json:"dependency_type,omitempty"`
 }
 
 // Blocking dependency types per beads docs (bd 1.3).

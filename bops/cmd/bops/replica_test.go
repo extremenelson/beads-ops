@@ -270,6 +270,31 @@ func TestReplicaSyncPublishesANewLedger(t *testing.T) {
 	}
 }
 
+// A bead its own open dependency blocks is refused, with no ref left, and is
+// claimed once the blocker closes (bops-rbsj). bd's own answers decide which
+// edges count, so this runs the check against the real bd show.
+func TestReplicaClaimRefusesABlockedBead(t *testing.T) {
+	a, b := replicas(t, "actor-a", "actor-b")
+	ids := beads(t, a, b, 4)
+	blocker, blocked, parent, child := ids[0], ids[1], ids[2], ids[3]
+	a.must("bd", "dep", "add", blocked, blocker)
+	a.must("bd", "dep", "add", child, parent, "--type", "parent-child")
+	r := a.bops("claim", blocked)
+	if r.Exit != 3 || r.outcome() != "refused" || !strings.Contains(r.str("reason"), blocker) || a.refExists(blocked) {
+		t.Fatalf("claim of a blocked bead: exit %d, ref %v\n%s\n%s", r.Exit, a.refExists(blocked), r.Raw, r.Err)
+	}
+	if v := a.show(blocked); v.Status != "open" || v.Assignee != "" {
+		t.Errorf("refused claim changed the bead: %+v", v)
+	}
+	if r := a.bops("claim", child); r.outcome() != "claimed" {
+		t.Errorf("claim of an open bead's child: exit %d\n%s\n%s", r.Exit, r.Raw, r.Err)
+	}
+	a.must("bd", "close", blocker, "--reason", "done")
+	if r := a.bops("claim", blocked); r.outcome() != "claimed" || r.Out["ledger_pending"] == true {
+		t.Errorf("claim once the blocker closed: exit %d\n%s\n%s", r.Exit, r.Raw, r.Err)
+	}
+}
+
 // beads creates n beads on a and publishes them to b.
 func beads(t *testing.T, a, b *replica, n int) []string {
 	t.Helper()

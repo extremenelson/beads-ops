@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -243,7 +244,61 @@ func (e *Env) notClaimable(ctx context.Context, cur *ledger.Issue) string {
 	if l := blockingLabel(cur, e.BlockingLabels); l != "" {
 		return "labelled " + l + ", which this repo's blocking_labels keep out of the pool; a person removes the label to release it"
 	}
+	if on := e.openBlockers(ctx, cur); len(on) > 0 {
+		return "blocked until these close: " + strings.Join(on, ", ")
+	}
 	return ""
+}
+
+// claimBlockers are the dependency types whose open target makes bd 1.5
+// refuse to claim a bead. bd ready serves a bead with only an open waits-for
+// or parent-child dependency, and bd lets it be claimed.
+var claimBlockers = map[string]bool{"blocks": true, "conditional-blocks": true}
+
+// openBlockers lists what keeps bd from letting cur, as bd show gave it, be
+// claimed: its own open dependencies, gates among them (bops-rbsj). Without
+// this check the claim ref was taken and only the ledger write refused (bd
+// 1.5), or neither (bd 1.3.4). A pinned bead blocks nothing, as in bd ready.
+// A child of a blocked epic is not listed: bd ready leaves it out, but bd
+// lets a person claim it.
+//
+// bd show counts an external: dependency without listing it, so only then is
+// bd blocked asked; if it does not answer, the claim goes on, and bd's own
+// refusal of the ledger write shows as ledger_pending.
+func (e *Env) openBlockers(ctx context.Context, cur *ledger.Issue) []string {
+	var on []string
+	for _, d := range cur.Dependencies {
+		if !claimBlockers[d.DependencyType] || d.Status == "" || d.Status == "closed" || d.Status == "pinned" {
+			continue
+		}
+		what := lock.ShowID(d.ID)
+		if d.IssueType == "gate" {
+			what += " (gate)"
+		}
+		on = append(on, what)
+	}
+	if cur.DependencyCount <= len(cur.Dependencies) {
+		return on
+	}
+	raw, err := e.BD.Run(ctx, "blocked", "--json")
+	if err != nil {
+		return on
+	}
+	blocked, err := ledger.DecodeIssues(raw)
+	if err != nil {
+		return on
+	}
+	for _, b := range blocked {
+		if b.ID != cur.ID {
+			continue
+		}
+		for _, id := range b.BlockedBy {
+			if strings.HasPrefix(id, "external:") {
+				on = append(on, strconv.Quote(id)) // not a bead id; quoted, as another clone wrote it
+			}
+		}
+	}
+	return on
 }
 
 // ledgerHolder says who the ledger shows holding cur when that is not this
