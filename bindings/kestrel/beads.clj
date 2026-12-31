@@ -104,13 +104,13 @@
      (assoc (parse-sync exit doc) :err err))))
 
 (def ^:private legacy-needs-human
-  "The spelling early bops wrote. Read as needs-human; drop with bops v0.2.0."
+  "The spelling early bops wrote. Read as needs-human, as bops does."
   "needs:human")
 
 (defn session-start
   "Returns {:sync .. :in-progress [...] :ready [...] :resume bead-or-nil}.
    in_progress beats ready. Skips beads labelled needs-human, or the legacy
-   needs:human that early bops wrote (read until bops v0.2.0, SPEC §3.1), and
+   needs:human that early bops wrote (SPEC §3.1), and
    foreign-machine beads.
    :sync is `sync!`'s map. Throws if the resume target is in_progress with no
    NEXT in its handoff."

@@ -4,6 +4,14 @@ Generated from `bops/commands.json` by `bops gen docs`. Do not edit by hand.
 
 Exit codes: **0** = done, or a read's verdict; **1** = could not run: remote or ledger unreachable, precondition unverifiable, bd error; **2** = usage; **3** = negative verdict on a write: lost or refused, ok:false.
 
+Kinds: **read** changes no bead and no claim (it may fetch, and `doctor` writes and deletes one probe ref on the remote); **write** can change a bead, a claim or both (`sweep`, `reap` and `gc` only preview unless given `--dry-run=false`); **read+sync** pulls the ledger and refreshes this run's claims, then reports.
+
+Every command takes `--json`: Emit one JSON document on stdout. Default when stdout is not a TTY.
+
+Give each flag once: a repeated flag replaces the earlier value, so `--only a --only b` acts on `b` alone. A `string[]` flag, and `--only`, takes a comma-separated list.
+
+Every JSON result also carries these fields, which the Output blocks below leave out: `code` (string?), `command` (string), `contract` (int), `error` (string?), `ok` (bool). A type ending in `?` may be absent. `error` says what went wrong and `code` is its stable name ([SPEC §4](../SPEC.md#4-command-manifest)).
+
 | Command | Intent | Kind |
 |---|---|---|
 | `next` | What should I work on? | read |
@@ -25,6 +33,8 @@ Exit codes: **0** = done, or a read's verdict; **1** = could not run: remote or 
 | `gates` | What is blocking this bead's path? | read |
 | `deps` | Blockers, dependents, longest path | read |
 | `version` | Report bops, contract, and detected bd | read |
+
+Three more commands serve bindings and are not in the manifest: `bops manifest` prints `commands.json`; `bops gen <target> [--out <dir>]` renders a binding (`cc`, `clj`, `codex`, `docs` or `mcp`, which also takes `--enable-writes`); `bops serve-mcp [--enable-writes]` serves the MCP tools on stdio.
 
 ## `bops next`
 
@@ -84,6 +94,8 @@ Preconditions: an id, or --next and no id (--next takes neither --force nor --re
 
 Wraps: `with --next: next's reads, then the steps below per candidate (bead wait 2 seconds)`, `with --avoid-conflicts, after a claim succeeds: bd show <id> --json, and when the bead declares touches:, git fetch refs/bops/claims/*, bd list --status in_progress --json and bd show <ids> --json for claimed beads not in progress here`, `plain claim or --resume under lock.mode ref, only when this clone records a ledger conflict: bd dolt pull before the ref push (--resume: before the ref replace); one that stops on ledger_conflict again fails with that code, writing no ref, and one that succeeds clears the record`, `git push refs/bops/claims/<id> (create-only)`, `bd dolt pull`, `bd show <id> --json --include-comments after the pull (the bops:claimed duplicate check; bd comments <id> --json instead when the pull failed or bd left comments out)`, `a refused plain claim, or --force, of a ledger-only claim with more than one shell-safe run: label: bd comments <id> --json (the run a bops:claimed comment names comes first; a failed read falls back to the labels)`, `bd update <id> --claim --add-label run:<ulid> --remove-label <other run:*, bops:hold, bops:landing> --json (one write; its output is the readback)`, `bd comments add <id>`, `no ledger push under lock.mode ref (claim, --force and --resume): the display rides on this machine's next push (land, release, sync, or a reap or sweep that acts); ledger_pending means the local write did not complete; a failed pull is a ledger_pull event and a record status and doctor report; one that stops on ledger_conflict deletes the new ref (--resume: pushes back the ref it replaced, or if that push fails keeps the hold, held, its display with resumed=<run> owed to sync) and fails with that code, writing nothing`, `lock.mode none only: a plain claim (or --force) whose pull stops on ledger_conflict fails with that code before its bd update; bd dolt commit, then bd dolt push (up to 5 tries; a retry after a rejected push or a failed pull runs bd dolt pull first, and after a failed pull bd dolt commit before that pull)`.
 
+Outcomes: `claimed` (exit 0), `held` (exit 0), `error` (exit 1), `unreachable` (exit 1), `lost` (exit 3), `refused` (exit 3).
+
 Output:
 
 ```json
@@ -127,6 +139,8 @@ Preconditions: this run holds the bead and its ref still matches; the ledger doe
 
 Wraps: `bd comments <id> --json (op id check)`, `bd show <id> --json (closed check)`, `git push refs/bops/claims/<id> (lease; a network failure is a warning)`, `bd comments add <id> -f <file>`, `bd heartbeat <id>`.
 
+Outcomes: `noted` (exit 0), `lost` (exit 3), `refused` (exit 3).
+
 Output:
 
 ```json
@@ -158,6 +172,8 @@ Preconditions: the claim lock is on (lock.mode is not none); this run holds the 
 Never: write the ledger (no comment, no bd heartbeat).
 
 Wraps: `bd show <id>... --json (closed check, one read; each bead alone if that read fails)`, `git ls-remote <lock remote> refs/bops/claims/<id>... (one read for every bead held with a ref, before the first push)`, `git push refs/bops/claims/<id> (lease), per bead; after an unreachable, git_auth or forge_refused failure the rest are not tried`, `git push (lease): delete the ref of a release whose delete never finished, as note does`.
+
+Outcomes: `renewed` (exit 0), `error` (exit 1), `unreachable` (exit 1), `lost` (exit 3), `refused` (exit 3).
 
 Output:
 
@@ -195,6 +211,8 @@ Effects by reason: `abandoned` → +bops:hold; `blocked` → status→blocked; `
 
 Wraps: `bd comments <id> --json (op id check, when not held)`, `git fetch refs/bops/claims/<id>`, `bd show <id> --json (status; done: the landed record)`, `git push (lease): state=landing on done, delete otherwise, once the ledger push lands`, `bd update <id> --assignee '' [--status open|blocked] --remove-label run:* --add-label <bops:landing|bops:hold|needs-human> (one write)`, `bd comments add <id> <event> (no text), or bd comments add <id> -f <file> (event line, then the --file text)`, `bd dolt commit, then bd dolt push (up to 5 tries; a retry after a rejected push or a failed pull runs bd dolt pull first, and after a failed pull bd dolt commit before that pull)`, `done, after the push: bd show <id> --json; a bead now closed by a sweep of an earlier landing (its close reason names another landing than this run's latest) gets bd update <id> --status in_progress --if-status closed [--add-label bops:landing], with a warning, and the ledger is pushed again; any other close keeps the close and takes bops:landing off`.
 
+Outcomes: `released` (exit 0), `error` (exit 1), `unreachable` (exit 1), `lost` (exit 3), `refused` (exit 3).
+
 Output:
 
 ```json
@@ -231,6 +249,8 @@ Preconditions: this run holds the bead and its ref still matches; a ref that is 
 Never: merge, push a branch, close.
 
 Wraps: `a commit ref, before the bead lock: git fetch --prune <lock.remote> (with --verify), git rev-parse --verify <ref>^{commit}, git for-each-ref --contains <sha> refs/remotes/<lock.remote>/ (with --verify)`, `bd comments <id> --json (op id check, when not held or a repeat)`, `bd update <id> --metadata @<file> (merge bops.landed)`, `bd comments add <id>`, `bd dolt commit, then bd dolt push (up to 5 tries; a retry after a rejected push or a failed pull runs bd dolt pull first, and after a failed pull bd dolt commit before that pull)`, `after a push that pulled: bd show <id> --json; a bead now closed whose latest landed record is this landing (a close pushed elsewhere first, merged in under it; a repeat of this run's landing too) gets bd update <id> --status in_progress --if-status closed [--add-label bops:landing, when no run: label shows a claim], with a warning, and the ledger is pushed again`, `after a new landing that ran to completion: git symbolic-ref --quiet HEAD, then git rev-parse --verify --quiet HEAD and git symbolic-ref --quiet --short refs/remotes/<lock.remote>/HEAD, git for-each-ref refs/heads/<branch> (its %(push) and %(upstream), with their remotes and remote refs) and git for-each-ref --contains <HEAD sha> <tracking refs> (the branch check, only when HEAD is the landed sha and the branch is not main, master or the remote default; never refuses)`.
+
+Outcomes: `landed` (exit 0), `error` (exit 1), `unreachable` (exit 1), `lost` (exit 3), `refused` (exit 3).
 
 Output:
 
@@ -628,7 +648,9 @@ Is this bead workable?
 | `<id>` (positional) | string |  |  |
 | `--strict` | bool | `false` |  |
 
-Wraps: `bd show <id> --json`, `bd gate list <id> --json`, `bd dep cycles --json`.
+Never: check dependencies: a bead another open bead blocks can still answer workable: true (next leaves it out).
+
+Wraps: `bd show <id> --json`, `bd gate list <id> --json`.
 
 Output:
 

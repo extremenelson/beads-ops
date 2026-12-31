@@ -24,11 +24,11 @@ A missing file is skipped. A file that exists must be one JSON object.
 
 | Key | Type | Default | Env var | Used by |
 |---|---|---|---|---|
-| [`stale_minutes`](#stale_minutes) | integer ≥ 1 | `120` | `BOPS_STALE_MINUTES` | `next` (W06s), `claim --force`, `stale`, `session-start` |
+| [`stale_minutes`](#stale_minutes) | integer ≥ 1 | `120` | `BOPS_STALE_MINUTES` | `next` (W06s), `claim --force`, `stale`, `status`, `reap`, `gc`, `session-start` |
 | [`hold_minutes`](#hold_minutes) | integer ≥ 1 | `120` | `BOPS_HOLD_MINUTES` | `next`, `lint` (W12) |
 | [`pool`](#pool-and-caps) | string | none (default pool) | `BOPS_POOL` | every command's run |
 | [`caps`](#pool-and-caps) | list of strings | none | `BOPS_CAPS` (comma-separated) | every command's run |
-| [`forge`](#forge) | `auto` \| `github` \| `gitlab` \| `none` | `auto` | `BOPS_FORGE` | `land --verify`, `sweep`, `reap` |
+| [`forge`](#forge) | `auto` \| `github` \| `gitlab` \| `none` | `auto` | `BOPS_FORGE` | `land --verify`, `sweep`, `reap`, `gc` |
 | [`lock.mode`](#lockmode) | `ref` \| `none` | `ref` | `BOPS_LOCK_MODE` | every command, `doctor` |
 | [`blocking_labels`](#blocking_labels) | list of bead labels | none | `BOPS_BLOCKING_LABELS` (comma-separated) | `next`, `lint` (W15), `claim` |
 | [`lock.remote`](#lockremote) | git remote name | `origin` | `BOPS_LOCK_REMOTE` | claim-ref commands, `doctor`, forge inference |
@@ -99,7 +99,7 @@ The branch the generated agent skill names for a bead's worktree, in place of `w
 
 ### `forge`
 
-Which forge `sweep` and `land --verify` ask whether a pull request merged. `auto` infers it from the host of `git remote get-url <lock.remote>`: `github` or `gitlab` by name, otherwise `none`. With `none`, `sweep` can't tell whether a PR merged and lists landing beads under `unknown`. `reap` also searches it for open or merged pull requests naming a stale claim before releasing it; with `none` it searches nothing and warns. `--forge` overrides it for one call.
+Which forge `sweep`, `gc` and `land --verify` ask about a pull request. `auto` infers it from the host of `git remote get-url <lock.remote>`: `github` or `gitlab` by name, otherwise `none`. With `none`, `sweep` can't tell whether a PR merged and lists landing beads under `unknown`. `reap` also searches it for open or merged pull requests naming a stale claim before releasing it; with `none` it searches nothing and warns. `--forge` overrides it for one call.
 
 ### `lock.mode`
 
@@ -136,7 +136,7 @@ The git remote that holds the claim refs. It must be the same repository as the 
 $ cat .bops.json
 {"stale_minute": 60}
 $ bops next
-bops next: bad_config: config /path/to/repo/.bops.json: unknown key "stale_minute" (have: pool, caps, hold_minutes, stale_minutes, forge, lint.strict, lint.disable, note.require_next, lock.mode, lock.remote, blocking_labels, min_bops) (did NOT run to completion)
+bops next: bad_config: config /path/to/repo/.bops.json: unknown key "stale_minute" (have: pool, caps, hold_minutes, stale_minutes, forge, lint.strict, lint.disable, note.require_next, lock.mode, lock.remote, blocking_labels, min_bops, branch_pattern) (did NOT run to completion)
 
 $ BOPS_STALE_MINUTES=0 bops next
 bops next: bad_config: config BOPS_STALE_MINUTES: stale_minutes: want at least 1, got 0 (did NOT run to completion)

@@ -60,7 +60,7 @@ On each other machine, clone the repo and run `bd bootstrap` ([MULTI-DEV-PLAN Ph
 bops doctor
 ```
 
-`doctor` runs five checks in order. It writes nothing to the ledger, and its one write to the remote is a probe ref that it deletes again.
+`doctor` runs the first five checks below in order, and adds the last two only when they apply. It writes nothing to the ledger, and its one write to the remote is a probe ref that it deletes again.
 
 | Check | What it proves |
 |---|---|
@@ -70,6 +70,7 @@ bops doctor
 | `lock` | a create-only push to `refs/bops/doctor/<nonce>` succeeds and a second one is refused, which is the property the lock depends on |
 | `dolt_remote` | a Dolt remote points at the same repository |
 | `ledger_conflict` | listed only when it fails: this clone's last ledger pull stopped on a merge conflict that needs a person, and no pull has succeeded since (read from the record the command that met it left; doctor does not pull) |
+| `bops_version` | listed only when `.bops.json` sets [`min_bops`](reference/configuration.md#min_bops): this `bops` is new enough |
 
 A healthy run (`--json`, trimmed):
 
@@ -93,7 +94,17 @@ Exit 0 means the lock will work from this machine. Any failure exits 1, and the 
 
 ## 4. Prove the lock with two clones
 
-Claim one bead from two machines (or two separate clones) at once. One wins:
+File a test bead on machine A and sync both machines, so that both ledgers have it:
+
+```bash
+# machine A
+bd create "Test the claim lock" -t task -p 4 --acceptance "one claim wins"
+bops sync
+# machine B
+bops sync
+```
+
+Without that sync, machine B's claim fails with `no issues found` and exits 1. Now claim the bead from both, using the id `bd create` printed (`shr-d10` here). One wins:
 
 ```bash
 # machine A
@@ -141,7 +152,7 @@ at=2026-11-13T16:43:38Z
 
 In zsh, write `${ID}` rather than `$ID` before a `:` in that refspec: zsh reads `$ID:r` as a filename modifier.
 
-Release the test bead from machine A with `bops release shr-d10 --reason scope`.
+Then, on machine A, give the bead back and delete it: `bops release shr-d10 --reason scope`, `bd delete shr-d10 --force`, `bops sync`.
 
 ## Single-machine ledger (`lock.mode: none`)
 
@@ -188,7 +199,7 @@ These are the failures `doctor` reports, with the `next` text it prints. Stuck c
 | `lock`, `git_auth` | The `push` check's dry run passed, but the probe's real push was refused: the credentials stopped working in between (expired, revoked, or a flaky credential helper), or the remote checks write access only on a real push, which a dry run does not make. A hook refusing `refs/bops/*` for this user reads as `lock_unsupported` | Fix the credentials or get this user write access to the repository, then rerun `bops doctor` |
 | `fetch`, `push` or `lock`, `unreachable` | Network or host down, or the forge refused for a passing reason, named in `detail` (for `lock`, also a server hook's rejection naming one): a rate limit, a maintenance window, or a temporarily read-only repository or GitLab instance (all but the first refuse only pushes); for `push`, also a push URL that refused the probe ref in the dry run, which `detail` names with git's reason | Retry once you can reach the remote; for a named refusal, wait it out and rerun `bops doctor`; for a push URL that refused the probe ref, act on the reason `detail` gives, checking that URL with `git ls-remote <url> <probe ref>` (the ref `next` names) |
 | `fetch`, `push` or `lock`, `forge_refused` | The forge refused for a reason, named in `detail`, that lasts until a person acts: a disabled repository or an IP allow list, and for `push` and `lock` also an archived one; `lock` includes a server hook's rejection naming such a reason | Do not retry: connect from a network the IP allow list permits, or point `origin` at a repository that is not disabled (or archived). For `push`, at a push URL that `detail` also names as refusing the probe ref, act on the reason `detail` gives, checking that URL with `git ls-remote <url> <probe ref>` (the ref `next` names) |
-| `lock`, `lock_unsupported` | The forge rejects pushes to `refs/bops/*` | Check branch/ref protection rules on the forge. There's no fallback in v0.1.0 |
+| `lock`, `lock_unsupported` | The forge rejects pushes to `refs/bops/*` | Check branch/ref protection rules on the forge. There's no fallback |
 | `push`, `lock_unsupported` | The lock remote has more than one push URL (`detail` names them), so a claim would have several arbiters. `claim` refuses the same remote | Leave one: `git remote get-url --push --all <remote>` lists them, `git remote set-url --delete --push <remote> <url>` removes one (with no pushurl set, the extra `url` values are the push URLs), then rerun `bops doctor` |
 | `dolt_remote`, `remote_mismatch` | No Dolt remote, or it points at a different repository | `bd dolt remote add origin git+<the lock remote's URL>`, or set `lock.mode: none` in `.bops.json` for a one-machine repo |
 | `ledger_conflict` | A bead was deleted on another machine while this clone changed it, or both changed it, so every pull and push from this clone fails | Follow `next`: the exit-2 runbook in [MULTI-DEV-PLAN §6](MULTI-DEV-PLAN.md#exit-2-runbook-merge-conflict). `--strategy theirs` keeps the delete, `--strategy ours` brings the bead back without its labels and comments; for a bead changed on both sides, `theirs` keeps the remote's values where both changed it and `ours` this clone's, so save the side you drop first (`bd show <id> --json` here before `theirs`, or on the clone that made the remote's change before `ours`); `bd dolt commit`, then `bops sync` clears the check |

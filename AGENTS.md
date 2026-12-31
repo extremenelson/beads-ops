@@ -16,11 +16,12 @@ This project uses **bd** (beads) for issue tracking. Run `bd prime` for full wor
 ## Quick Reference
 
 ```bash
-bd ready              # Find available work
+bops next             # Find available work
 bd show <id>          # View issue details
-bd update <id> --claim  # Claim work atomically
-bd close <id>         # Complete work
-bd dolt push          # Push beads data to remote
+bops claim <id>       # Claim work, from inside the bead's worktree
+bops land <id> --ref <pr-url> --sha <sha> --verify   # Record the pull request
+bops release <id> --reason done                      # Give the claim back
+bops sync             # Sync beads data with the remote
 ```
 
 ## Non-Interactive Shell Commands
@@ -126,6 +127,10 @@ bd prime                # Refresh Beads context
 
 **Architecture in one line:** issues live in a local Dolt DB; sync uses `refs/dolt/data` on your git remote; `.beads/issues.jsonl` is a passive export. See https://github.com/gastownhall/beads/blob/main/docs/core-concepts/sync-concepts.md for details and anti-patterns.
 <!-- END BEADS CODEX SETUP -->
+
+## Claims go through bops
+
+This ledger is claimed through `bops`. Where a beads section in this file says `bd update <id> --claim`, `bd close` or `bd dolt push`, use `bops claim`, `bops land` with `bops release --reason done`, and `bops sync` instead: a raw claim bypasses the claim lock. The `bops` skill has the loop, and [docs/agent-protocol.md](docs/agent-protocol.md) has this repo's values.
 
 ## Roles
 

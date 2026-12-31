@@ -24,7 +24,8 @@ Two failures drove the design.
   bops CLI  ── commands.json (embedded) ──► bops gen docs ──► docs/COMMANDS.md
                                           ├► bops gen cc ───► bindings/claude-code
                                           ├► bops gen codex ► bindings/codex
-                                          └► bops gen clj ──► bindings/clojure
+                                          ├► bops gen clj ──► bindings/clojure
+                                          └► bops gen mcp ──► bindings/mcp
   cmd/bops     the contract: commands, args, outputs, exit codes
             │
             ▼
@@ -40,7 +41,7 @@ Two failures drove the design.
   writes)
 ```
 
-[`bops/commands.json`](../bops/commands.json) is the contract: every command, argument, wrapped call and output field. It is compiled into the binary (`go:embed`), printed by `bops manifest`, and rendered to [docs/COMMANDS.md](COMMANDS.md) by `bops gen docs`. CI fails if the rendered file and the manifest disagree, and a golden test pins the generator's output. Bindings are meant to be generated from the same bytes, so a binding and the binary it calls can't disagree about the contract. Four targets exist: `docs`; `cc`, which generates the Claude Code skill, hooks fragment and `/bops-next` command in `bindings/claude-code`; `codex`, the same skill and a Codex hooks fragment in `bindings/codex`; and `clj`, a Clojure namespace with one fn per command and a Malli schema per output in `bindings/clojure`. CI checks every generated binding the same way. The Kestrel orchestrator's policy (`bindings/kestrel/beads.clj`) stays hand-written and calls the generated namespace. The Hermes and MCP generators are planned ([SPEC §8](../SPEC.md#8-harness-bindings-generated)).
+[`bops/commands.json`](../bops/commands.json) is the contract: every command, argument, wrapped call and output field. It is compiled into the binary (`go:embed`), printed by `bops manifest`, and rendered to [docs/COMMANDS.md](COMMANDS.md) by `bops gen docs`. CI fails if the rendered file and the manifest disagree, and a golden test pins the generator's output. Bindings are meant to be generated from the same bytes, so a binding and the binary it calls can't disagree about the contract. Five targets exist: `docs`; `cc`, which generates the Claude Code skill, hooks fragment and `/bops-next` command in `bindings/claude-code`; `codex`, the same skill and a Codex hooks fragment in `bindings/codex`; `clj`, a Clojure namespace with one fn per command and a Malli schema per output in `bindings/clojure`; and `mcp`, the tool list `bops serve-mcp` serves, in `bindings/mcp`. CI checks every generated binding the same way. The Kestrel orchestrator's policy (`bindings/kestrel/beads.clj`) stays hand-written and calls the generated namespace. A Hermes generator is planned ([SPEC §8](../SPEC.md#8-harness-bindings-generated)).
 
 Rules live in exactly one place. A binding that needs a fact calls a command that returns it. `next` is the only place ordering lives; `lint` and `next` share the one implementation of the workability rules.
 
@@ -113,7 +114,7 @@ Landing and closing are separate on purpose. `release --reason done` rewrites th
 - **Claims need the network.** `claim`, `release` and `land` refuse with `unreachable` when the remote can't be reached. `note` and the work itself keep going offline. That's the price of a lock that holds across machines.
 - **The lock only covers `bops`.** A raw `bd update --claim`, `bd reclaim`, or an older `bops` that predates the lock bypasses it. Every machine on a ledger has to run a lock-aware `bops`. `/bead-loop` claims through `bops claim` when the repo's protocol file sets `**Claim tool:** bops`; with no such line it claims through raw `bd` and is outside the guarantee, so set that line on every `bops` ledger.
 - **The actor isn't authenticated.** Anyone with push access can write a claim ref under any name. The actor check on `claim --resume` is a safety rail, not access control. Access control is whoever can push to the remote.
-- **The forge must accept custom refs.** A host that rejects pushes under `refs/bops/` gives `lock_unsupported`, and there's no fallback in v0.1.0.
+- **The forge must accept custom refs.** A host that rejects pushes under `refs/bops/` gives `lock_unsupported`, and there's no fallback.
 - **Two writes per claim.** A ref push, then the ledger display, written to the local ledger only (the machine's next ledger push publishes it). On other machines raw `bd show` and `bd ready` can show a held bead unassigned and ready until then; `bops status` and `doctor` report an unpublished ledger.
 - **Shelling out to `bd` costs startup time on every call.** Accepted for v0 so the contract is verifiable against any `bd`; `bdx.Runner` leaves room for an in-process ledger later.
 - **The lock is temporary by design.** It's deleted the day `bd` offers a cross-replica compare-and-set.
@@ -130,7 +131,7 @@ From the [claim-lock design](designs/bops-claim-lock-v0.1.0.md#approaches-consid
 From [ADR 0002](adr/0002-go-reference-implementation.md#options-considered), on where the commands live:
 
 - **A Claude Code plugin only.** Rejected as the home because it locks the semantics into one harness. It survives as a binding generated from the manifest.
-- **An MCP server first.** Rejected as the core: 10-50k tokens of tool definitions against about 1-2k for a skill, a 25k-token result cap, and MCP can't serve hooks. It's planned as the last binding.
+- **An MCP server first.** Rejected as the core: 10-50k tokens of tool definitions against about 1-2k for a skill, a 25k-token result cap, and MCP can't serve hooks. It shipped later as one more [binding](../bindings/mcp/README.md).
 - **Kestrel-native only, or a fork of `bd` with custom tables.** Rejected: hooks need a zero-daemon binary, and a second write path breaks [ADR 0001](adr/0001-derived-read-model-not-write-path.md).
 
 On language, Go beat TypeScript/Bun (the runner-up), Babashka and POSIX sh: one static binary on every target including Termux, and the same ecosystem as `bd`.

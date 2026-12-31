@@ -6,9 +6,9 @@ Kestrel treats `bd --json` as its durable task memory and never touches `.beads/
 
 | Contract point | Function | Notes |
 |---|---|---|
-| 1 Session start | `session-start` | runs `sync!` (`bops sync`), `bd gate check`, lists in_progress + ready, filters `needs-human` (and the legacy `needs:human` until bops v0.2.0, SPEC §3.1) and machine labels, picks resume target; **throws if an in_progress bead has no `NEXT`** |
+| 1 Session start | `session-start` | runs `sync!` (`bops sync`), `bd gate check`, lists in_progress + ready, filters `needs-human` (and the legacy spelling `needs:human`, SPEC §3.1) and machine labels, picks resume target; **throws if an in_progress bead has no `NEXT`** |
 | 2 Claim | `claim!` | shells to `scripts/bd-lint-claim.sh --json` first; throws `bead not workable` on fail. Then claims with `bops claim <id> --json`, inside the claim lock. Returns `{:outcome :claimed}` or `:held` (you own it), `:lost` with `:holder {:actor :run :age_minutes}`, or `:refused` with `:reason` (exit 3: pick another bead) |
-| 3 Handoff note | `handoff!` | Malli-validated `Handoff` map → `--append-notes` in the §4 format |
+| 3 Handoff note | `handoff!` | Malli-validated `Handoff` map → `--append-notes` in the §4 format. **Known gap:** it writes, and `session-start` reads, the `notes` field, so it does not see notes other agents write with `bops note`, which are comments |
 | 4 Stop | `close!`, `block!`, `gate-human!`, `sync!` | below |
 
 ### Stop: give the claim back through `bops`

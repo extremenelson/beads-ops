@@ -7,18 +7,14 @@ Everything here runs on one machine with no git remote, so nothing leaves your l
 ## What you'll need
 
 - `bd` 1.3 or later on your `PATH` (`bd version`). The output below is from `bd` 1.3.4; other versions may print it differently.
-- Go 1.24 or later (`go version`).
+- `bops` ([install](../bops/README.md#install)): with Go 1.24 or later, or a release binary.
 - `git` and `jq`.
-- A clone of this repo. The tutorial builds `bops` from `main`, because one behavior it shows (step 6) landed after the `bops/v0.1.0` tag.
 
 `bops` prints JSON when its output goes to a pipe or when you pass `--json`, and `key=value` lines on a terminal. This tutorial passes `--json` so what you see matches what an agent sees. Some outputs are trimmed with `…`.
 
-## Step 1: Build bops and make a scratch ledger
-
-From your clone of beads-ops:
+## Step 1: Check bops and make a scratch ledger
 
 ```bash
-(cd bops && go install ./cmd/bops)
 bops version --json
 ```
 
@@ -27,7 +23,7 @@ bops version --json
   "contract": 1,
   "command": "version",
   "ok": true,
-  "bops": "dev",
+  "bops": "v0.7.2",
   "bd": "1.3.4",
   "backend": ""
 }
@@ -189,7 +185,7 @@ bops release demo-iq1 --reason done --json | jq '{outcome, detail}'
 }
 ```
 
-`bops` won't let you call work done without saying where it went. (This refusal landed after `bops/v0.1.0`; a tagged v0.1.0 binary accepts the release.) Record the PR and the commit:
+`bops` won't let you call work done without saying where it went. Record the PR and the commit:
 
 ```bash
 bops land demo-iq1 --ref https://github.com/example/demo/pull/1 --sha 0123abc --json | jq '{outcome, landed}'
