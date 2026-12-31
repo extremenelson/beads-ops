@@ -29,7 +29,7 @@ go install github.com/extremenelson/beads-ops/bops/cmd/bops@v0.7.1
 
 No Go? Download a [release binary](bops/README.md#install) for Linux, macOS, Windows or Termux. Then take the [ten-minute tutorial](docs/tutorial-first-loop.md) on a scratch ledger, or go to the [quickstart](#quickstart-one-developer-one-repo) to set up a real repo.
 
-**Status: early.** `bops` v0.7.1 is the latest release. Its output format, contract 1, has been frozen since v0.1.0 (2026-11-12); the process docs are at v0.2. The maintainer uses it daily with Claude Code. The bindings for Hermes, another agent harness, and Kestrel, the maintainer's Clojure orchestrator, are drafts. CI tests `bd` 1.3.4 and 1.4.2; pin one `bd` version per shared ledger. Field names and `bd` behaviors are verified against upstream at the commit pinned in [`vendor/beads-skill/SOURCE.md`](vendor/beads-skill/SOURCE.md).
+**Status: early.** `bops` v0.7.1 is the latest release. Its output format, contract 1, has been frozen since v0.1.0 (2026-11-12); the process docs are at v0.2. The maintainer uses it daily with Claude Code. The bindings for Hermes, another agent harness, and Kestrel, the maintainer's Clojure orchestrator, are drafts. CI tests `bd` 1.3.4 and 1.5.1; pin one `bd` version per shared ledger. Field names and `bd` behaviors are verified against upstream at the commit pinned in [`vendor/beads-skill/SOURCE.md`](vendor/beads-skill/SOURCE.md).
 
 ## Quickstart (one developer, one repo)
 

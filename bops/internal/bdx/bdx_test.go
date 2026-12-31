@@ -148,12 +148,16 @@ func TestExecScrubsBDsStderr(t *testing.T) {
 // that shows one line shows the first: the reason comes first (bops-ism9).
 func TestExecReportsTheReasonNotTheNoticeBeforeIt(t *testing.T) {
 	const notice = "Smart gate (BD_SMART_GATE): auto-applying 8 pending migrations. Run `bd dolt push` after.\n"
+	const perms = "Warning: /r/.beads has permissions 0755 (recommended: 0700). Run: chmod 700 /r/.beads\n"
 	for name, tc := range map[string]struct{ stderr, want string }{
 		"json":          {notice + "{\n  \"error\": \"database schema is at v66\",\n  \"hint\": \"ask the operator\"\n}\n", "database schema is at v66 (ask the operator)"},
 		"json envelope": {notice + `{"data":{"error":"schema v66"},"schema_version":1}`, "schema v66"},
 		"other notice":  {"warning: something\n{\"error\": \"no such bead\"}", "no such bead"},
 		"text":          {notice + "This database is at schema v66.\nTo upgrade: bd migrate schema\n", "This database is at schema v66.\nTo upgrade: bd migrate schema"},
 		"notice alone":  {notice, strings.TrimSpace(notice)},
+		"permissions":   {perms + perms + "schema version mismatch: database is at v75\n", "schema version mismatch: database is at v75"},
+		"both notices":  {perms + notice + "This database is at schema v66.\n", "This database is at schema v66."},
+		"other warning": {perms + "Warning: refusing to migrate\n  adopt the remote's\n", "Warning: refusing to migrate\n  adopt the remote's"},
 		"brace in text": {"Error: bad\n{not json\n", "Error: bad\n{not json"},
 	} {
 		dir := t.TempDir()
