@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/extremenelson/beads-ops/bops/internal/bdx"
@@ -291,6 +292,63 @@ func (p *LedgerPublish) Warnings() []string {
 		}
 	}
 	return out
+}
+
+// emptyRemoteMarker is the stable part of what bd prints when it pulls from a
+// Dolt remote that answers but holds no ledger (bd 1.3.4, 1.5.0 and 1.5.1):
+//
+//	Error: fetch from origin/main: Error 1105: fetch failed: no branches found in remote 'origin'
+//
+// An unreachable or refusing remote fails with other text.
+const emptyRemoteMarker = "no branches found in remote"
+
+// emptyRemoteWarning is what a sync that does not push says of such a remote.
+const emptyRemoteWarning = "the Dolt remote has no ledger yet, so there was nothing to pull; `bops sync` publishes this one"
+
+// pullOrFirst is sync's pull. first is true, with no error, when the remote
+// has no ledger yet and this clone never fetched one from it: there is
+// nothing to pull, and sync's push is the first publish (bops-yguy). That
+// push is not forced, so if another clone publishes in between, bd refuses
+// it. In a clone that has fetched a ledger from the remote, an empty remote
+// means that ledger was removed, and putting it back is a person's decision.
+func (e *Env) pullOrFirst(ctx context.Context, reserve time.Duration) (first bool, err error) {
+	_, err = pull(ctx, e, reserve)
+	if err == nil || !strings.Contains(err.Error(), emptyRemoteMarker) {
+		return false, err
+	}
+	fetched, readErr := e.everFetched(ctx)
+	switch {
+	case readErr != nil:
+		return false, fmt.Errorf("the Dolt remote has no ledger, and whether this clone ever fetched one from it could not be read (%s); if this ledger is new, publish it with `bd dolt push`, then run `bops sync`: %w", firstLine(lock.Scrub(readErr.Error())), err)
+	case fetched:
+		return false, fmt.Errorf("the Dolt remote has no ledger now, but this clone has fetched one from it, so sync did not publish this copy: ask whether it was removed on purpose; to put this clone's copy there, run `bd dolt push`, then `bops sync`: %w", err)
+	}
+	return true, nil
+}
+
+// everFetched reports whether bd has a tracking branch for a Dolt remote on
+// the lock remote's repository (every Dolt remote when the lock is off).
+func (e *Env) everFetched(ctx context.Context) (bool, error) {
+	url := ""
+	if !e.LockOff && e.Lock != nil {
+		var err error
+		if url, err = e.Lock.RemoteURL(ctx); err != nil {
+			return false, err
+		}
+	}
+	p, err := ReadLedgerPublish(ctx, e.BD, url)
+	if err != nil {
+		return false, err
+	}
+	if len(p.Remotes) == 0 {
+		return false, errors.New("bd federation status lists no matching Dolt remote")
+	}
+	for _, r := range p.Remotes {
+		if r.Ahead >= 0 || r.Behind >= 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // ledgerPublish reads the publication report for status under lock.mode

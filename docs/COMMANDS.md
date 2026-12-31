@@ -684,7 +684,7 @@ Pull, heartbeat, push — with the one retry
 
 Retry: on dolt lock, 1 time(s), after 5000 ms.
 
-Wraps: `git fetch --prune refs/bops/claims/*`, `bd dolt pull`, `bd update <id> --assignee <actor> --status in_progress --force, or --assignee alone on a blocked or deferred bead, with --add-label/--remove-label for the run: and hold labels, in one write (this run's live claims whose display differs)`, `bd heartbeat <id> (this run's live claims only; another run's are settled against their refs but not re-displayed or heartbeat)`, `bd update <id> --assignee '' --status open --remove-label run:<ulid> (this run's claim whose ref is gone and that nobody took)`, `bd dolt commit, then bd dolt push (up to 5 tries; a retry after a rejected push or a failed pull runs bd dolt pull first, and after a failed pull bd dolt commit before that pull)`.
+Wraps: `git fetch --prune refs/bops/claims/*`, `bd dolt pull`, `bd federation status --json (only when the Dolt remote holds no ledger: did this clone ever fetch one from it?)`, `bd update <id> --assignee <actor> --status in_progress --force, or --assignee alone on a blocked or deferred bead, with --add-label/--remove-label for the run: and hold labels, in one write (this run's live claims whose display differs)`, `bd heartbeat <id> (this run's live claims only; another run's are settled against their refs but not re-displayed or heartbeat)`, `bd update <id> --assignee '' --status open --remove-label run:<ulid> (this run's claim whose ref is gone and that nobody took)`, `bd dolt commit, then bd dolt push (up to 5 tries; a retry after a rejected push or a failed pull runs bd dolt pull first, and after a failed pull bd dolt commit before that pull)`.
 
 Output:
 
