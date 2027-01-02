@@ -355,6 +355,37 @@
       }
     },
     {
+      "name": "history",
+      "title": "bops history",
+      "description": "What happened to this bead, or lately on the ledger?. Runs `bops history --json` and returns its JSON document; exit 3 (a negative verdict, ok:false) is a result, not an error.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Only to continue a paginated result: the cursor the previous page gave. Other arguments are then ignored.",
+            "type": "string"
+          },
+          "id": {
+            "description": "List this bead's events, oldest first. Without it: the whole ledger's, newest first.",
+            "type": "string"
+          },
+          "limit": {
+            "description": "At most this many events, the newest in the window; 0 is all. Default 50 without an id, all with one.",
+            "type": "integer"
+          },
+          "since": {
+            "description": "Only events no older than this, such as 72h. Default 24h without an id, any age with one; 0 is any age.",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
       "name": "version",
       "title": "bops version",
       "description": "Report bops, contract, and detected bd. Runs `bops version --json` and returns its JSON document; exit 3 (a negative verdict, ok:false) is a result, not an error.",

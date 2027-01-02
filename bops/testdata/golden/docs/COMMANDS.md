@@ -32,6 +32,7 @@ Every JSON result also carries these fields, which the Output blocks below leave
 | `doctor` | Can the claim lock work against its remote (lock.remote, default origin)? | read |
 | `gates` | What is blocking this bead's path? | read |
 | `deps` | Blockers, dependents, longest path | read |
+| `history` | What happened to this bead, or lately on the ledger? | read |
 | `version` | Report bops, contract, and detected bd | read |
 
 Three more commands serve bindings and are not in the manifest: `bops manifest` prints `commands.json`; `bops gen <target> [--out <dir>]` renders a binding (`cc`, `clj`, `codex`, `docs` or `mcp`, which also takes `--enable-writes`); `bops serve-mcp [--enable-writes]` serves the MCP tools on stdio.
@@ -847,6 +848,45 @@ Output:
   "blocked_by": "string[]",
   "critical_path": "string[]?",
   "depth": "int"
+}
+```
+
+## `bops history`
+
+What happened to this bead, or lately on the ledger?
+
+| Arg | Type | Default | Doc |
+|---|---|---|---|
+| `<id>` (positional) | string? |  | List this bead's events, oldest first. Without it: the whole ledger's, newest first. |
+| `--limit` | int? |  | At most this many events, the newest in the window; 0 is all. Default 50 without an id, all with one. |
+| `--since` | duration? |  | Only events no older than this, such as 72h. Default 24h without an id, any age with one; 0 is any age. |
+
+Never: write the ledger, a ref or run state, fetch or pull: it shows what this clone's ledger holds, so run sync first for other machines' events, read events.jsonl, which never leaves its machine.
+
+Wraps: `with an id: bd comments <id> --json`, `without one: bd list --all --limit 0 --json, then bd show <id>... --json --include-comments for every bead with comments, 100 to a call (a comment does not change its bead's updated_at, so none can be skipped as old); a call that fails is a warning, unless all do`.
+
+Output:
+
+```json
+{
+  "events": [
+    {
+      "id": "string",
+      "at": "string (when it happened: the comment's created_at, or a late-recorded claim's own claimed_at)",
+      "event": "claimed|note|landed|released",
+      "run": "string",
+      "actor": "string? (claimed only)",
+      "machine": "string? (claimed only)",
+      "takeover": "string? (claimed: the run it was taken over from)",
+      "resumed": "string? (claimed: the run it was resumed from)",
+      "reason": "string? (released)",
+      "ref": "string? (landed)",
+      "sha": "string? (landed)",
+      "recorded_at": "string? (claimed: when a later sync recorded it, if not at the time)"
+    }
+  ],
+  "omitted": "int (events in the window that limit left out)",
+  "warnings": "string[]"
 }
 ```
 

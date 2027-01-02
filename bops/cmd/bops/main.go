@@ -189,6 +189,8 @@ func runIn(root context.Context, args []string, stdout, stderr *os.File) int {
 		return cmdGates(ctx, m, rest, wantJSON, stdout, stderr)
 	case "deps":
 		return cmdDeps(ctx, m, rest, wantJSON, stdout, stderr)
+	case "history":
+		return cmdHistory(ctx, m, rest, wantJSON, stdout, stderr)
 	}
 	if _, ok := m.Lookup(name); ok {
 		fmt.Fprintf(stderr, "bops %s: specified in contract %d but not yet implemented (did NOT run)\n", name, m.Contract)

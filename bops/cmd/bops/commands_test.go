@@ -144,6 +144,7 @@ func TestBudgetTiers(t *testing.T) {
 		"lint":          30 * time.Second,
 		"gates":         30 * time.Second,
 		"deps":          30 * time.Second,
+		"history":       30 * time.Second,
 		"guard":         30 * time.Second,
 		"version":       30 * time.Second,
 		"no-such-thing": 30 * time.Second,

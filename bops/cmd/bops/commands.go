@@ -237,6 +237,9 @@ func printKV(w *os.File, v any, extra ...string) {
 	b, _ := json.Marshal(v)
 	var m map[string]any
 	_ = json.Unmarshal(b, &m)
+	if _, ok := v.(*intent.HistoryOut); ok {
+		delete(m, "events") // one id per event says nothing: historyTable prints them
+	}
 	if len(extra) > 0 {
 		if m == nil { // a result that is not a JSON object
 			m = map[string]any{}
@@ -1312,6 +1315,70 @@ func cmdGates(ctx context.Context, m *manifest.Manifest, args []string, asJSON b
 	defer store.Close()
 	out, err := intent.Gates(ctx, env, fs.Arg(0))
 	return emit(m, "gates", asJSON, out, err, stdout, stderr)
+}
+
+func cmdHistory(ctx context.Context, m *manifest.Manifest, args []string, asJSON bool, stdout, stderr *os.File) int {
+	fs := newFlagSet("history", stderr)
+	since := fs.Duration("since", 0, "events no older than this (default 24h without an id, any age with one)")
+	limit := fs.Int("limit", 0, "at most this many events, the newest; 0 for all (default 50 without an id, all with one)")
+	fs.Bool("json", false, "")
+	if err := parseAnyOrder(fs, args); err != nil || fs.NArg() > 1 || *since < 0 || *limit < 0 {
+		fmt.Fprintln(stderr, "usage: bops history [<id>] [--since 24h] [--limit 50]")
+		return exitUsage
+	}
+	o := intent.HistoryOpts{ID: fs.Arg(0), Since: *since, Limit: *limit}
+	if fs.NArg() == 1 {
+		if err := lock.ValidateID(o.ID); err != nil { // "" included: it must not widen to the whole ledger
+			fmt.Fprintln(stderr, "bops history:", errLine(err))
+			return exitUsage
+		}
+	} else {
+		given := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+		if !given["since"] {
+			o.Since = intent.HistorySince
+		}
+		if !given["limit"] {
+			o.Limit = intent.HistoryLimit
+		}
+	}
+	env, store, err := newEnv(runstate.ReadOnly) // history belongs to no run, so it records none
+	if err != nil {
+		return emit(m, "history", asJSON, nil, err, stdout, stderr)
+	}
+	defer store.Close()
+	out, err := intent.History(ctx, env, o)
+	code := emit(m, "history", asJSON, out, err, stdout, stderr)
+	if !asJSON && out != nil {
+		historyTable(stdout, out)
+	}
+	return code
+}
+
+// historyTable prints the events as a table, after printKV's other fields.
+func historyTable(w io.Writer, out *intent.HistoryOut) {
+	if len(out.Events) == 0 {
+		return
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "AT\tID\tEVENT\tRUN\tACTOR\tMACHINE\tDETAIL")
+	for _, e := range out.Events {
+		var detail []string
+		for _, d := range []struct{ name, text string }{
+			{"reason", e.Reason}, {"takeover", intent.ShowRun(e.Takeover)}, {"resumed", intent.ShowRun(e.Resumed)}, {"ref", intent.ShowRef(e.Ref)},
+		} {
+			if d.text != "" {
+				detail = append(detail, d.name+"="+d.text)
+			}
+		}
+		cells := []string{e.At.Format(time.RFC3339), lock.ShowID(e.ID), e.Event, intent.ShowRun(e.Run),
+			orDashText(intent.ShowActor(e.Actor)), orDashText(intent.ShowMachine(e.Machine)), orDashText(strings.Join(detail, " "))}
+		for k := range cells {
+			cells[k] = cleanText(cells[k])
+		}
+		fmt.Fprintln(tw, strings.Join(cells, "\t"))
+	}
+	_ = tw.Flush()
 }
 
 func cmdDeps(ctx context.Context, m *manifest.Manifest, args []string, asJSON bool, stdout, stderr *os.File) int {
