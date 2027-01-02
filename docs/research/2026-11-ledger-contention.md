@@ -11,6 +11,10 @@
 > [Re-measured with claims that do not push](#re-measured-with-claims-that-do-not-push-2026-11-27)
 > has the same tables side by side. The limits in this first section are
 > superseded by that one.
+>
+> **Measured 2027-01-02 on two real machines over GitHub:**
+> [Two real machines over GitHub](#two-real-machines-over-github-2027-01-02)
+> sets the hosted-remote limit, which that section left open.
 
 ## Question
 
@@ -1106,3 +1110,83 @@ assignee and `updated_at` come from `bd show --json`.
   trial that stopped and different in every one that did not. bd's source was
   not read.
 - Only raw claims were tried, not `bops` writes in the same second.
+
+## Two real machines over GitHub (2027-01-02)
+
+> **Measured 2027-01-02** on a Mac (Darwin 27.3, Apple silicon) and a Windows
+> PC running Linux under WSL 2 (x86_64), each with bd 1.5.0 and bops v0.7.4
+> (`602793d`), against private scratch repositories on GitHub. Same harness and
+> loop as above.
+
+### Question
+
+With 400 ms added to every git call, two clones of 4 agents on one Mac were at
+or over the switch condition (13% of pushes failed after their tries). Do two
+real machines on a real hosted remote do better or worse?
+
+### Answer
+
+- **Two machines of 4 agents stayed inside the switch condition.** 2 of 80 land
+  and release pushes (2.5%) failed after five tries, one on each machine; the
+  condition is more than 1 in 10. Later pushes carried both records. Median
+  claim 9.7 s, against the condition's 30 s.
+- **Nothing was lost.** `verify` found every note, landed record and release
+  for all 80 beads of the three runs, and no bead still assigned. No claim or
+  release came back `ledger_pending`, and no command hit a database-lock error.
+- **The cost is waiting.** At 2 x 4, 14 of 40 lands and 6 of 40 releases took
+  60 s or more, and the slowest land took 151 s.
+- **The race is as hard as before:** 46% of land and release push attempts were
+  rejected at 2 x 4 and 44% at 2 x 2. The retries absorbed it.
+
+**Supported limit on a hosted remote (from these numbers):** two machines of 4
+agents each, the same 8 writers as on a fast remote. It rests on one run per
+shape on one network, so count failed pushes on your own ledger.
+
+### Results
+
+| Run (machines x agents x loops) | Wall | Claim p50 / p95 / max | Note p50 / p95 / max | Land p50 / p95 / max | Release p50 / p95 / max |
+|---|---|---|---|---|---|
+| 1 x 4 x 5, Mac only | 478 s | 6.2 / 52.3 / 63.4 s | 13.7 / 42.2 / 48.7 s | 24.9 / 51.5 / 69.9 s | 25.4 / 49.6 / 53.8 s |
+| **2 x 4 x 5** | 747 s | 9.7 / 30.3 / 49.7 s | 17.9 / 71.4 / 135.9 s | 38.9 / 121.6 / 151.0 s | 33.2 / 87.8 / 108.3 s |
+| 2 x 2 x 5 | 408 s | 5.9 / 14.9 / 16.8 s | 4.8 / 29.2 / 49.3 s | 26.1 / 57.6 / 65.6 s | 24.9 / 35.8 / 41.8 s |
+
+Every claim, note and release exited 0. Two lands at 2 x 4 exited 1, `landed
+locally; push failed`.
+
+| Run | Land and release pushes | Retried | Failed after their tries | Push attempts, rejected | Claim display to remote p50 / p95 / max |
+|---|---|---|---|---|---|
+| 1 x 4 x 5 | 40 | 0 | 0 | 40, 0 | 12.8 / 27.3 / 29.4 s |
+| **2 x 4 x 5** | 80 | 39 | **2** | 144, 66 | 20.7 / 61.9 / 65.1 s |
+| 2 x 2 x 5 | 40 | 23 | 0 | 72, 32 | 21.1 / 43.8 / 47.1 s |
+
+At 2 x 4 the machines fared alike: claim p50 8.7 s on the Mac and 10.9 s on
+WSL, land p50 38.6 and 38.9 s.
+
+### Method
+
+The [two-machine runbook](2026-12-two-machine-runbook.md): one freshly seeded
+private repository per shape, both halves started on the same second (0 s late
+on each), then `verify` and `report` over both machines' packs. Clocks were
+within 0.03 s of `pool.ntp.org`. One `git ls-remote` took about 0.6 s from
+either machine. The Mac used SSH on port 22 and WSL used port 443, for the
+reason below.
+
+**A first 2 x 4 attempt was discarded.** From WSL's network, new SSH connections
+to GitHub on port 22 hung when several opened close together: the first four
+lookups took under a second, and the next hung for 20 s. `bd bootstrap` allows
+its lookup of `refs/dolt/data` 10 s and hides why it failed, so setup stopped
+with `No active beads workspace found`. Over port 443 (`ssh.github.com`), 40 of
+40 lookups, four at a time, took 0.5 s. What limited port 22 was not found. The
+harness now retries that setup step, and the repository was replaced.
+
+### Limits
+
+- **One run per shape, one network, one morning.** 2 failures in 80
+  could be a true rate anywhere from under 1% to about 9%, and pushes that race
+  each other are not independent, so the range is wider than that.
+- **bd and bops changed since the 400 ms runs** (1.3.4 and `391afd1` then), so
+  the gap between 13% and 2.5% is not all down to the network.
+- **Not a full agent.** As above, this loop runs its commands back to back.
+  Real agents overlap less.
+- More than two machines, and more than 8 writers, were not measured on a
+  hosted remote.

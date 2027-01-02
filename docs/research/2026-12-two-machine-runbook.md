@@ -7,6 +7,9 @@ This runbook measures the same loop on two real machines, a Mac and a Linux
 host, pushing to a private scratch repository on GitHub. Its numbers decide
 the hosted-remote limit in MULTI-DEV-PLAN §1 and PROCESS §8.
 
+It was run on 2027-01-02, with a Windows PC under WSL 2 as the Linux host:
+[results](2026-11-ledger-contention.md#two-real-machines-over-github-2027-01-02).
+
 **Never point the harness at a real project.** It writes `refs/dolt/data`
 and `refs/bops/claims/*` to the remote. Each shape gets its own new, empty,
 private scratch repository, which you delete afterwards. `seed` refuses a
@@ -57,20 +60,20 @@ H=$PWD/docs/research/2026-11-ledger-contention.sh
 The brief says `go install ./cmd/bops`. That also works, but it replaces the
 `bops` on your PATH, so the build above is safer while other sessions run.
 
-**Linux only: bd 1.3.4, jq, perl.** The Mac already has them.
+**Linux only: the same bd as the Mac (1.5.0 here), jq, perl.** The Mac already has them.
 
 ```sh
 # Pick amd64 or arm64 to match `uname -m` (x86_64 = amd64, aarch64 = arm64).
-cd /tmp && gh release download v1.3.4 -R gastownhall/beads \
-  -p 'beads_1.3.4_linux_amd64.tar.gz' -p checksums.txt
+cd /tmp && gh release download v1.5.0 -R gastownhall/beads \
+  -p 'beads_1.5.0_linux_amd64.tar.gz' -p checksums.txt
 grep linux_amd64 checksums.txt | sha256sum -c -
-tar -xzf beads_1.3.4_linux_amd64.tar.gz bd && mv bd ~/lc/tools/
-bd version                             # bd version 1.3.4
+tar -xzf beads_1.5.0_linux_amd64.tar.gz bd && mv bd ~/lc/tools/
+bd version                             # bd version 1.5.0
 sudo apt-get install -y jq perl git   # or your distro's equivalent
 ```
 
 If you have no `gh` on Linux, download the same asset from
-<https://github.com/gastownhall/beads/releases/tag/v1.3.4>.
+<https://github.com/gastownhall/beads/releases/tag/v1.5.0>.
 
 **Clocks.** Agents start on a shared wall-clock minute, so both clocks must
 agree to within a second. On Linux, `timedatectl` should show
@@ -79,6 +82,17 @@ each machine against `pool.ntp.org` and fails above 1 s. If UDP port 123 is
 blocked, set `MEASURE_NTP` to an NTP server you can reach.
 
 **SSH to GitHub from both:** `ssh -T git@github.com` greets you by your login.
+
+**If connections hang on port 22,** as they did from WSL on one network when
+several opened at once, use GitHub's SSH on port 443 in every shell on that
+machine. The repository URLs stay the same:
+
+```sh
+export GIT_SSH_COMMAND="ssh -o BatchMode=yes -p 443 -o HostName=ssh.github.com -o HostKeyAlias=github.com"
+```
+
+If git's default object format is sha256 on either machine, also
+`export GIT_DEFAULT_HASH=sha1`.
 
 ## 1. Mac: create the scratch repositories (owner)
 

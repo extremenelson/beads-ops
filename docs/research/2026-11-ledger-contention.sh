@@ -215,7 +215,15 @@ clone_machine() {
 	local remote=$1 g=$2 d="$W/m$2"
 	rm -rf "$d"
 	q git clone -q "$remote" "$d/clone"
-	(cd "$d/clone" && q bd bootstrap --yes && chmod 700 .beads) || exit 1
+	# Setup, not measured: bd gives its probe for the ledger 10 s and hides why
+	# it failed, so a slow link would end the run before it started.
+	local try
+	for try in 1 2 3 4 5; do
+		(cd "$d/clone" && bd bootstrap --yes) >>"$W/setup.log" 2>&1 && break
+		[ "$try" -lt 5 ] || die "bd bootstrap failed 5 times (see $W/setup.log)"
+		sleep 3
+	done
+	chmod 700 "$d/clone/.beads" || exit 1
 	(cd "$d/clone" && bd list --json --all --limit 0) | jq -r '.[] | [.title, .id] | @tsv' >"$d/beads.tsv" ||
 		die "machine $g: cannot list beads"
 	[ -s "$d/beads.tsv" ] || die "machine $g: no beads after bootstrap"
