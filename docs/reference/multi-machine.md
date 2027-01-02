@@ -13,19 +13,19 @@ The limits, publishing rules and settings behind a `bops` ledger that several ag
 
 ## Supported concurrency
 
-These limits were [measured](../research/2026-11-ledger-contention.md#re-measured-with-claims-that-do-not-push-2026-11-27) with claims that do not push:
+These limits were measured on [a local remote](../research/2026-11-ledger-contention.md#re-measured-with-claims-that-do-not-push-2026-11-27) and on [two real machines over GitHub](../research/2026-11-ledger-contention.md#two-real-machines-over-github-2027-01-02):
 
 | Remote | Limit |
 |---|---|
 | Fast | At most 4 agents per machine, and at most 8 concurrent writers in total (2 machines x 4 agents) |
-| Hosted | One `/bead-loop` machine, plus occasional single sessions elsewhere |
+| Hosted | At most 2 `/bead-loop` machines of 4 agents each |
 
-**Why a hosted remote gets less.** With 400 ms per git call, 8 writers kept claims fast (p50 9 s), but 13% of land and release pushes failed after their tries (15% counting releases that failed before pushing). That is at or over the switch condition below, on a small sample. A two-machine run on a real network has not been made. At 12 writers more than 1 land or release push in 10 failed.
+**How sure the hosted limit is.** With a Mac and a Linux host of 4 agents each on GitHub, 2 of 80 land and release pushes failed after their tries (2.5%), and nothing was lost. That is one run on one network. An emulated slow link (400 ms per git call) had 13% fail, past the switch condition below, so on a slow or distant remote count your own failures before adding the second machine. At 12 writers more than 1 land or release push in 10 failed even on a fast remote.
 
 **Within these limits, expect:**
 
-- claims of a few seconds: p95 under 30 s on a fast remote, about 40 s with 400 ms of latency;
-- lands and releases of 5 to 30 s at the median, with a few reaching the 60 s budget;
+- claims of 5 to 10 s at the median, and up to about a minute for the slowest;
+- lands and releases of 5 to 40 s at the median. On GitHub with two full machines, a third of lands took a minute or more, and the slowest 2.5 minutes;
 - the odd land or release whose push fails after its tries (`landed locally; push failed`, or `ledger_pending` on a release). The next push or `bops sync` publishes it;
 - the rare `database is locked` failure. A claim that fails on one leaves the bead free to claim again. A `release` that answers `error` leaves the bead held, so run it again.
 
