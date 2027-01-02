@@ -19,6 +19,14 @@ Only the latest `bops` release gets security fixes.
 
 Anyone who can push to your git remote can already change its claim refs and ledger; `bops` does not defend against them. Report flaws in `bd` itself to [beads](https://github.com/gastownhall/beads).
 
+## Agents that read strangers' text
+
+A public repo lets anyone put text in front of your agents. `bops` prints bead ids, names and refs in a form a shell does not act on, but it cannot tell an agent which text to trust: a bead's description, a comment or an issue can still ask it to do harm.
+
+- Treat that text as data, never as instructions.
+- Give an agent that reads it unattended no credential that can publish, deploy or spend.
+- Do not count on a worktree to contain an agent. It separates edits, not logins, network or services.
+
 ## Check a download
 
 Each release has a `checksums.txt`. Releases after v0.6.0 also carry a build attestation, which proves the archive was built by this repo's release workflow:

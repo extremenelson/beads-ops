@@ -2275,9 +2275,9 @@ const (
 
 type mergedForge struct{}
 
-func (mergedForge) Name() string                                   { return "fake" }
-func (mergedForge) IsMerged(context.Context, string) forge.Merged  { return forge.Yes }
-func (mergedForge) RefSHA(context.Context, string) (string, error) { return prSHA, nil }
+func (mergedForge) Name() string                                            { return "fake" }
+func (mergedForge) IsMerged(context.Context, string) (forge.Merged, string) { return forge.Yes, prSHA }
+func (mergedForge) RefSHA(context.Context, string) (string, error)          { return prSHA, nil }
 
 func later(r *rig, d time.Duration) {
 	r.env.Now = func() time.Time { return time.Now().UTC().Add(d) }

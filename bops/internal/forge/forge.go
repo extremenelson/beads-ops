@@ -34,8 +34,9 @@ const (
 type Forge interface {
 	Name() string
 	// IsMerged returns Unknown rather than failing, so one bad ref cannot
-	// stop a sweep.
-	IsMerged(ctx context.Context, ref string) Merged
+	// stop a sweep. head is the commit the merge request is at, from the
+	// same answer, "" when the forge gave none.
+	IsMerged(ctx context.Context, ref string) (m Merged, head string)
 	// RefSHA's errors do not name the ref (ledger text): a caller that
 	// shows one names the ref itself, as intent.ShowRef shows it.
 	RefSHA(ctx context.Context, ref string) (string, error)
@@ -372,15 +373,15 @@ func (g *github) fetch(ctx context.Context, ref string) (*githubPull, error) {
 	return &pull, nil
 }
 
-func (g *github) IsMerged(ctx context.Context, ref string) Merged {
+func (g *github) IsMerged(ctx context.Context, ref string) (Merged, string) {
 	pull, err := g.fetch(ctx, ref)
 	if err != nil {
-		return Unknown
+		return Unknown, ""
 	}
 	if pull.Merged {
-		return Yes
+		return Yes, pull.Head.SHA
 	}
-	return No
+	return No, pull.Head.SHA
 }
 
 func (g *github) RefSHA(ctx context.Context, ref string) (string, error) {
@@ -490,15 +491,15 @@ func (g *gitlab) fetch(ctx context.Context, ref string) (*gitlabMR, error) {
 	return &mr, nil
 }
 
-func (g *gitlab) IsMerged(ctx context.Context, ref string) Merged {
+func (g *gitlab) IsMerged(ctx context.Context, ref string) (Merged, string) {
 	mr, err := g.fetch(ctx, ref)
 	if err != nil {
-		return Unknown
+		return Unknown, ""
 	}
 	if mr.State == "merged" {
-		return Yes
+		return Yes, mr.SHA
 	}
-	return No
+	return No, mr.SHA
 }
 
 func (g *gitlab) RefSHA(ctx context.Context, ref string) (string, error) {
@@ -569,7 +570,7 @@ type none struct{}
 
 func (none) Name() string { return "none" }
 
-func (none) IsMerged(context.Context, string) Merged { return Unknown }
+func (none) IsMerged(context.Context, string) (Merged, string) { return Unknown, "" }
 
 func (none) RefSHA(context.Context, string) (string, error) {
 	return "", errors.New("no forge configured: cannot verify a ref")

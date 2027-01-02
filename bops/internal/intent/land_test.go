@@ -30,12 +30,12 @@ type fakeForge struct {
 }
 
 func (f *fakeForge) Name() string { return "fake" }
-func (f *fakeForge) IsMerged(_ context.Context, ref string) forge.Merged {
+func (f *fakeForge) IsMerged(_ context.Context, ref string) (forge.Merged, string) {
 	f.calls++
 	if m, ok := f.merged[ref]; ok {
-		return m
+		return m, f.head
 	}
-	return forge.Unknown
+	return forge.Unknown, ""
 }
 func (f *fakeForge) RefSHA(context.Context, string) (string, error) {
 	f.calls++
