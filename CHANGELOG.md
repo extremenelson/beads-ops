@@ -1,5 +1,14 @@
 # Changelog
 
+## bops 0.7.4 (contract 1) — 2027-01-01
+
+- Add: `bops lint` and `bops next` warn (W17) about a bead that runs have given back twice or more without landing it, so someone fixes the bead before another run tries. It never makes a bead unworkable, except under `lint --strict`.
+- Add: `bops session-start` reports `needs_human`, the number of beads waiting on a person, and `PROCESS.md` §6 says how to answer one and put it back in the pool.
+- Docs: the `bops` skill's last step records what was done and which checks ran (`bops release --reason done --file -`), as `PROCESS.md` already asked.
+- Docs: [PROCESS.md](docs/PROCESS.md) is about half as long. Its recovery section (§12) now gives the steps for each problem, and the detail moved to two reference pages: [claim recovery](docs/reference/recovery.md) and [several machines](docs/reference/multi-machine.md). Section numbers and links are unchanged. §3 now says a bead is a work order, not the lasting record of how the product behaves.
+- Fix: `bops sweep` warns when a pull request merged at a commit other than the one `bops land` recorded, naming both, in the preview and the real run. It closed the bead without a word, so commits pushed after landing could go unnoticed. The bead still closes.
+- Docs: `PROCESS.md` and `SECURITY.md` say how an agent should treat text from strangers, and that a worktree is not a sandbox.
+
 ## bops 0.7.3 (contract 1) — 2026-12-31
 
 - Changed: `bops claim` refuses a bead that one of its own open dependencies or gates blocks (exit 3, `refused`), and `reason` names the blockers. It used to take the claim, though `bops next` never offers such a bead: on `bd` 1.5 the ledger refused to show the claim until the next `bops sync` marked it in progress. `claim --force` and `--resume` are unchanged.
