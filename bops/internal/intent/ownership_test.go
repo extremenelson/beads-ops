@@ -166,7 +166,15 @@ func (b *fakeBD) Run(ctx context.Context, args ...string) ([]byte, error) {
 					id = alt
 				}
 				if n, ok := b.beads[id]; ok {
-					out = append(out, b.issue(id, n))
+					i := b.issue(id, n)
+					if slices.Contains(args, "--include-comments") {
+						cs := []map[string]string{}
+						for _, c := range n.Comments {
+							cs = append(cs, map[string]string{"text": c})
+						}
+						i["comments"] = cs
+					}
+					out = append(out, i)
 				}
 			}
 			if len(out) == 0 {
@@ -288,6 +296,12 @@ func (b *fakeBD) Run(ctx context.Context, args ...string) ([]byte, error) {
 				label = args[k+1]
 			}
 			for id, n := range b.beads {
+				if k := slices.Index(args, "--label-any"); k > 0 { // the default statuses: not closed
+					if n.Status != "closed" && slices.ContainsFunc(strings.Split(args[k+1], ","), func(l string) bool { return slices.Contains(n.Labels, l) }) {
+						out = append(out, b.issue(id, n))
+					}
+					continue
+				}
 				if label != "" { // with --all, as gc lists them: any status
 					if slices.Contains(n.Labels, label) {
 						out = append(out, b.issue(id, n))

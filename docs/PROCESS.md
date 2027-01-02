@@ -68,7 +68,8 @@ On a `bops` ledger, `bops session-start` does the pull and the reports in one ca
 - `mine`: what this worktree holds;
 - `lost_claims`, `stranded_holds` and the `stale` count (§12);
 - `pending_releases`: a removed worktree's release whose ledger push or ref delete is unfinished. Run `bops sync`;
-- `ready_count`, and bd's minimal prime.
+- `ready_count`, and bd's minimal prime;
+- `needs_human`: how many beads wait on a person (§6).
 
 It does not run `bd gate check`, so run that yourself when the ledger uses gates (§6). A failed sync still prints the document, with `ok:false`.
 
@@ -153,7 +154,7 @@ bops release <id> --reason done --file - <<'EOF'
 EOF
 ```
 
-`release --reason` takes only `done`, `blocked`, `scope`, `abandoned` or `human`. So the verification goes in the release's `--file` text (on its `bops:released` comment) or a `bops note`, and in the PR.
+`release --reason` takes only `done`, `blocked`, `scope`, `abandoned` or `human`. So the verification goes in the release's `--file` text, which lands on the bead's `bops:released` comment, and in the PR. Name the commands that ran and their results, not "it works".
 
 After the PR merges, preview `bops sweep`. Then a person (or a scheduled job) runs `bops sweep --dry-run=false --only <would_close_only>`. Each entry is `<id>@<landed sha>`, so the real run closes only the landing the preview showed (`--only` also takes a bare id). It closes the bead with the reason `merged via <pr-url> (<sha>)` and deletes its ref. If `sweep` warns that the PR merged at a commit other than the landed one, check that what was added after `land` was reviewed.
 
@@ -242,7 +243,7 @@ It is advisory: nothing stops a claim or an edit, and a bead that declares nothi
 
 ### 3.6 Workability — what must be true before a bead is claimed
 
-"Workable" has two layers here. (`bops` uses the word more narrowly: ready, and passing its lint rules W01–W16, which cover the rows below that a program can check.) **Mechanical** is what `bd ready` computes; bd enforces it. **Executable** is whether a cold agent can finish the bead without rediscovering context; nothing enforces it except this section and the pre-claim lint (§3.7).
+"Workable" has two layers here. (`bops` uses the word more narrowly: ready, and passing its lint rules W01–W17, which cover the rows below that a program can check.) **Mechanical** is what `bd ready` computes; bd enforces it. **Executable** is whether a cold agent can finish the bead without rediscovering context; nothing enforces it except this section and the pre-claim lint (§3.7).
 
 **A. Mechanical — enforced by `bd ready`**
 
@@ -283,7 +284,7 @@ It is advisory: nothing stops a claim or an edit, and a bead that declares nothi
 bops lint <id>                        # claim only if workable is true
 ```
 
-`bops lint` reads the bead and its gates, not its dependencies, so a bead that another open bead blocks can still answer `workable: true`. `bops claim` refuses that bead and names what blocks it; `bops` v0.7.2 and earlier take it, so there check `bd show <id>` first. The rules are [SPEC §6](https://github.com/extremenelson/beads-ops/blob/main/SPEC.md#6-lint-rules-workability). It exits 0 either way, so read `workable`, not the exit code.
+`bops lint` reads the bead and its gates, not its dependencies, so a bead that another open bead blocks can still answer `workable: true`. `bops claim` refuses that bead and names what blocks it; `bops` v0.7.2 and earlier take it, so there check `bd show <id>` first. Warning W17 means runs have given the bead back twice or more without landing it. Read why in `bd comments <id>`, then rewrite or split the bead before another run tries. The rules are [SPEC §6](https://github.com/extremenelson/beads-ops/blob/main/SPEC.md#6-lint-rules-workability). It exits 0 either way, so read `workable`, not the exit code.
 
 **Without `bops`**, `scripts/bd-lint-claim.sh <id>` (ships in the beads-ops repo) checks rows 1–8 (via `bd ready` membership and `bd show`), 9–12, 14–15, 19 and 21 mechanically, and prints warnings for the judgment rows (13, 16, 17, 20). Row 18 is yours to check with `bd blocked`. Exit 0 = claim; 1 = fix the bead first; 2 = tool/shape error. Wire it in front of every claim:
 
@@ -383,6 +384,17 @@ Policy:
 - Run `bd gate check` at every session start (§2.1). On a `bops` ledger the session-start hook doesn't do it for you. Only `timer`, `gh:*`, and `bead` gates auto-resolve; `human` gates resolve only via `bd gate resolve`.
 - `--timeout` is only enforced on `timer` gates. Do not rely on it to expire a human gate — if one sits for more than a week, the next agent that sees it reports it rather than working around it.
 - When a `gh:*` gate escalates (failed CI, PR closed unmerged) the agent does **not** resolve it; it files a bug `discovered-from` the gated bead, writes a BLOCKER note, and stops.
+
+**Answering a bead that waits on a person.** Every loop skips a bead labelled `needs-human`, so the queue grows unless someone drains it: look at it weekly, or whenever `session-start` shows `needs_human` above 0.
+
+```bash
+bd list --label-any needs-human             # what is waiting
+bd comments <id>                            # the question: its last note or release
+bd comments add <id> "DECISION: <the answer, and why>"
+bd label remove <id> needs-human            # back in the pool
+```
+
+If the answer changes what done means, edit the acceptance criteria before you remove the label. If the bead also has an open `human` gate, a lead resolves that with `bd gate resolve`.
 
 ---
 

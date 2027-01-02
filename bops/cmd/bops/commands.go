@@ -1276,7 +1276,7 @@ func cmdLint(ctx context.Context, m *manifest.Manifest, args []string, asJSON bo
 		return emit(m, "lint", asJSON, nil, err, stdout, stderr)
 	}
 	defer store.Close()
-	raw, err := env.BD.Run(ctx, "show", fs.Arg(0), "--json")
+	raw, err := env.BD.Run(ctx, "show", fs.Arg(0), "--json", "--include-comments")
 	if err != nil {
 		return emit(m, "lint", asJSON, nil, err, stdout, stderr)
 	}
@@ -1284,6 +1284,7 @@ func cmdLint(ctx context.Context, m *manifest.Manifest, args []string, asJSON bo
 	if err != nil {
 		return emit(m, "lint", asJSON, nil, err, stdout, stderr)
 	}
+	issue.CommentsRead = len(issue.Comments) >= issue.CommentCount // fewer: bd left some out, so W17 is not judged
 	caps := map[string]bool{}
 	for _, c := range env.Run.Caps {
 		caps[c] = true
