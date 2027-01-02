@@ -1,2 +1,0 @@
-- Fix: `bops sweep` warns when a pull request merged at a commit other than the one `bops land` recorded, naming both, in the preview and the real run. It closed the bead without a word, so commits pushed after landing could go unnoticed. The bead still closes.
-- Docs: `PROCESS.md` and `SECURITY.md` say how an agent should treat text from strangers, and that a worktree is not a sandbox.

@@ -1,3 +1,0 @@
-- Add: `bops lint` and `bops next` warn (W17) about a bead that runs have given back twice or more without landing it, so someone fixes the bead before another run tries. It never makes a bead unworkable, except under `lint --strict`.
-- Add: `bops session-start` reports `needs_human`, the number of beads waiting on a person, and `PROCESS.md` §6 says how to answer one and put it back in the pool.
-- Docs: the `bops` skill's last step records what was done and which checks ran (`bops release --reason done --file -`), as `PROCESS.md` already asked.
