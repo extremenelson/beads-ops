@@ -766,7 +766,7 @@ type parkingForge struct {
 	bd *fakeBD
 }
 
-func (f parkingForge) IsMerged(ctx context.Context, ref string) forge.Merged {
+func (f parkingForge) IsMerged(ctx context.Context, ref string) (forge.Merged, string) {
 	f.bd.beads["x-1"].Status = "blocked"
 	return f.mergedForge.IsMerged(ctx, ref)
 }

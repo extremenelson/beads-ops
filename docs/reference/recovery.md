@@ -181,6 +181,7 @@ The real `sweep` pulls the ledger first and re-checks each named bead, its PR's 
 - A named bead no longer closable is listed under `pending`, and one it cannot judge under `unknown`. Either exits 3.
 - A bead resumed and landed again since the preview (another machine's PR, say, merged by then) is listed under `pending` with a warning. It is not closed through a landing the person never saw.
 - The pin names the commit, so the same sha landed again under another ref still matches.
+- The pin does not cover the PR itself, which can change after `bops land`. When it merged at a commit other than the landed sha, `sweep` warns with both commits, in the preview and the real run, and still closes the bead. Check that what was added was reviewed. A rebase of the PR's branch gives the same warning.
 - An entry is the bare id, with a warning, when that landed sha is not a lowercase hex commit id (it is ledger text). A bare id names the bead, not its landing, and closes it once its latest landing has merged.
 
 ## What a takeover returns

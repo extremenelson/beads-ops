@@ -35,8 +35,10 @@ type searchForge struct {
 	listed              int
 }
 
-func (f *searchForge) Name() string                                   { return "fake" }
-func (f *searchForge) IsMerged(context.Context, string) forge.Merged  { return forge.Unknown }
+func (f *searchForge) Name() string { return "fake" }
+func (f *searchForge) IsMerged(context.Context, string) (forge.Merged, string) {
+	return forge.Unknown, ""
+}
 func (f *searchForge) RefSHA(context.Context, string) (string, error) { return "", errors.New("no") }
 func (f *searchForge) SearchMRs(ctx context.Context, text string) ([]forge.MR, error) {
 	f.asked = append(f.asked, text)

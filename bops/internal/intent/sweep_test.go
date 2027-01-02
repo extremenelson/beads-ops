@@ -253,13 +253,64 @@ func TestSweepReportsALandingWithNoLandRecord(t *testing.T) {
 	}
 }
 
+// A merge request that changed after bops land still closes its bead, with a
+// warning naming both commits, previewed or real. One that merged at the
+// landed commit (the landed sha may be abbreviated), or whose head the forge
+// does not give as a commit id, warns of nothing.
+func TestSweepWarnsWhenTheMergeRequestMovedAfterLanding(t *testing.T) {
+	const moved = "fedcba9876543210fedcba9876543210fedcba98"
+	for _, tc := range []struct {
+		name, head string
+		warns      bool
+	}{
+		{"moved", moved, true},
+		{"landed commit, abbreviated", sha + "0000000000000000000000000000000000", false},
+		{"landed commit", sha, false},
+		{"no head", "", false},
+		{"head not a commit id", "$(id)", false},
+	} {
+		for _, dry := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s dry=%v", tc.name, dry), func(t *testing.T) {
+				b, f := sweepFixture()
+				f.head = tc.head
+				out, err := intent.Sweep(context.Background(), sweepEnv(t, b), f, dry)
+				if err != nil {
+					t.Fatal(err)
+				}
+				done := out.Closed
+				if dry {
+					done = out.WouldClose
+				}
+				if !slices.Equal(done, []string{"x-merged"}) {
+					t.Fatalf("the bead must close either way: %+v", out)
+				}
+				var got []string
+				for _, w := range out.Warnings {
+					if strings.Contains(w, "changed after bops land") {
+						got = append(got, w)
+					}
+				}
+				if !tc.warns {
+					if len(got) != 0 {
+						t.Errorf("unwanted warning: %q", got)
+					}
+					return
+				}
+				if len(got) != 1 || !strings.HasPrefix(got[0], "x-merged: ") || !strings.Contains(got[0], moved) || !strings.Contains(got[0], sha) {
+					t.Errorf("want one warning naming x-merged and both commits, got %q", got)
+				}
+			})
+		}
+	}
+}
+
 // refForge answers every ref merged and records the refs it was asked about.
 type refForge struct{ asked []string }
 
 func (f *refForge) Name() string { return "fake" }
-func (f *refForge) IsMerged(_ context.Context, ref string) forge.Merged {
+func (f *refForge) IsMerged(_ context.Context, ref string) (forge.Merged, string) {
 	f.asked = append(f.asked, ref)
-	return forge.Yes
+	return forge.Yes, prSHA
 }
 func (f *refForge) RefSHA(context.Context, string) (string, error) { return prSHA, nil }
 

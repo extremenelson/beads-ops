@@ -113,8 +113,12 @@ func TestGitHubIsMerged(t *testing.T) {
 		`not json`: Unknown,
 	} {
 		g := &github{host: "github.com", run: (&stub{out: map[string]string{ghKey: body}}).run}
-		if got := g.IsMerged(context.Background(), ghURL); got != want {
+		got, head := g.IsMerged(context.Background(), ghURL)
+		if got != want {
 			t.Errorf("%s: got %s, want %s", body, got, want)
+		}
+		if wantHead := map[bool]string{true: "abc"}[want != Unknown]; head != wantHead {
+			t.Errorf("%s: head %q, want %q", body, head, wantHead)
 		}
 	}
 }
@@ -129,7 +133,7 @@ func TestGitHubRefSHA(t *testing.T) {
 
 func TestGitHubCommandFailureIsUnknown(t *testing.T) {
 	g := &github{host: "github.com", run: (&stub{}).run}
-	if got := g.IsMerged(context.Background(), ghURL); got != Unknown {
+	if got, head := g.IsMerged(context.Background(), ghURL); got != Unknown || head != "" {
 		t.Errorf("got %s", got)
 	}
 }
@@ -150,7 +154,7 @@ func TestBadRefsNeverReachTheForgeCLI(t *testing.T) {
 	} {
 		s := &stub{}
 		g := &github{host: "github.com", run: s.run}
-		if got := g.IsMerged(context.Background(), ref); got != Unknown {
+		if got, head := g.IsMerged(context.Background(), ref); got != Unknown || head != "" {
 			t.Errorf("%q: got %s", ref, got)
 		}
 		if _, err := g.RefSHA(context.Background(), ref); err == nil {
@@ -172,8 +176,9 @@ func TestGitLab(t *testing.T) {
 		`{"state":"closed","sha":"def"}`: No,
 	} {
 		g := &gitlab{host: "gitlab.com", run: (&stub{out: map[string]string{glKey: body}}).run}
-		if got := g.IsMerged(context.Background(), glURL); got != want {
-			t.Errorf("%s: got %s, want %s", body, got, want)
+		got, head := g.IsMerged(context.Background(), glURL)
+		if got != want || head != "def" {
+			t.Errorf("%s: got %s at %q, want %s at def", body, got, head, want)
 		}
 	}
 	g := &gitlab{host: "gitlab.com", run: (&stub{out: map[string]string{glKey: `{"state":"merged","sha":"def"}`}}).run}
@@ -186,7 +191,7 @@ func TestGitLabRejectsWrongShape(t *testing.T) {
 	s := &stub{}
 	g := &gitlab{host: "gitlab.com", run: s.run}
 	for _, ref := range []string{"https://gitlab.com/p/-/issues/1", "https://gitlab.com/-/merge_requests/1", "https://gitlab.com/p/merge_requests/1"} {
-		if got := g.IsMerged(context.Background(), ref); got != Unknown {
+		if got, head := g.IsMerged(context.Background(), ref); got != Unknown || head != "" {
 			t.Errorf("%s: got %s", ref, got)
 		}
 	}
@@ -197,7 +202,7 @@ func TestGitLabRejectsWrongShape(t *testing.T) {
 
 func TestNone(t *testing.T) {
 	f := none{}
-	if f.IsMerged(context.Background(), ghURL) != Unknown {
+	if m, _ := f.IsMerged(context.Background(), ghURL); m != Unknown {
 		t.Error("none must answer unknown")
 	}
 	if _, err := f.RefSHA(context.Background(), ghURL); err == nil {

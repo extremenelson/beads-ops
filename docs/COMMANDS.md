@@ -300,7 +300,7 @@ Output:
   "pending": "string[] (landings left this run: merge request not merged yet, with no warning, or the bead changed since sweep read it, with a warning saying how)",
   "needs_lead": "string[] (released landings no merge request will merge: latest landed ref a commit or note: (land --forge none), judged released as a merged landing is, by its claim ref (the landed run's landing ref) or, with no ref, the bops:landing label; a lead closes each with bd close, so do not poll them. One held, or claimed again since it landed, is under pending with a warning)",
   "unknown": "string[]",
-  "warnings": "string[]?",
+  "warnings": "string[]? (among others: a merge request that merged at a commit other than the landed sha, naming both; its bead closes all the same)",
   "invalid_ids": [
     {
       "id": "string (invalid-id: and the id, unsafe bytes as \\xNN; past 128 bytes cut, then ...sha256- and 32 hex digits; never changes the exit status; the first 20 beads seen, one warning each)",

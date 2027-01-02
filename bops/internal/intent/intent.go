@@ -2934,6 +2934,19 @@ func (o *SweepOut) Negative() bool { return o != nil && o.namedLeft > 0 }
 type sweepCandidate struct {
 	issue *ledger.Issue
 	last  ledger.Landed
+	head  string // the commit the merge request merged at, "" when unknown
+}
+
+// movedWarning says that the merge request merged at a commit other than the
+// landed one, "" when it did not or that cannot be told. land --verify
+// compares the two when it records the landing, and a merge request can still
+// change after it. The bead closes all the same: its work has merged, and
+// only a person can say whether what was added was reviewed.
+func (c sweepCandidate) movedWarning() string {
+	if !hexSHA.MatchString(c.last.SHA) || !hexSHA.MatchString(c.head) || strings.HasPrefix(c.head, c.last.SHA) {
+		return ""
+	}
+	return fmt.Sprintf("%s: %s merged at %s, not at the landed sha %s: it changed after bops land (commits pushed, or its branch rebased), so check that what merged was reviewed", lock.ShowID(c.issue.ID), ShowRef(c.last.Ref), c.head, c.last.SHA)
 }
 
 // Sweep closes beads whose latest landed ref has merged and deletes their
@@ -3033,16 +3046,17 @@ func SweepOnly(ctx context.Context, env *Env, f forge.Forge, dryRun bool, only [
 		if noMergeRequest(last.Ref) {
 			// No merge request will ever merge: a lead closes it, once it
 			// is released (sorted below, from its claim ref).
-			noMR = append(noMR, sweepCandidate{i, last})
+			noMR = append(noMR, sweepCandidate{issue: i, last: last})
 			continue
 		}
-		switch f.IsMerged(ctx, last.Ref) {
+		m, head := f.IsMerged(ctx, last.Ref)
+		switch m {
 		case forge.No:
 			out.Pending = append(out.Pending, i.ID)
 		case forge.Unknown:
 			out.Unknown = append(out.Unknown, i.ID)
 		case forge.Yes:
-			merged = append(merged, sweepCandidate{i, last})
+			merged = append(merged, sweepCandidate{issue: i, last: last, head: head})
 		}
 	}
 	out.InvalidIDs, out.InvalidIDsTotal = invalid.list(), invalid.total()
@@ -3372,6 +3386,9 @@ func (e *Env) sweepOne(ctx context.Context, c sweepCandidate, refs map[string]lo
 			out.Warnings = append(out.Warnings, lock.ShowID(id)+": its latest landed sha is not a hex commit id, so its would_close_only entry is the bare id and does not pin the landing")
 		}
 		out.WouldCloseOnly = append(out.WouldCloseOnly, entry)
+		if w := c.movedWarning(); w != "" {
+			out.Warnings = append(out.Warnings, w)
+		}
 		return nil
 	}
 	unlock, err := e.lockBead(ctx, "sweep", id, &out.Warnings, 0) // a busy bead waits for the next sweep
@@ -3462,6 +3479,9 @@ func (e *Env) sweepOne(ctx context.Context, c sweepCandidate, refs map[string]lo
 	}
 	out.Closed = append(out.Closed, id)
 	e.event("sweep", id, "close", "closed", "", nil)
+	if w := c.movedWarning(); w != "" {
+		out.Warnings = append(out.Warnings, w)
+	}
 	// bops:landing displays the landing ref, which is gone now (SPEC §3.1).
 	// The close is the outcome that matters, so a label that stays is a
 	// warning with the command that removes it, never an unclosed bead.
