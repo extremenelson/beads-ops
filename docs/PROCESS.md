@@ -312,7 +312,7 @@ The blank line before `NEXT:` matters. `bops note` looks at the last paragraph a
 
 | | Write it with | Stored in |
 |---|---|---|
-| `bops` ledger | `bops note <id>`, text on stdin or `--file` | a comment, so notes from two machines both survive a sync; read them with `bd comments <id>` |
+| `bops` ledger | `bops note <id>`, text on stdin or `--file` | a comment, so notes from two machines both survive a sync; read them with `bd comments <id>`; `bops history <id>` lists the bead's claims, notes, landings and releases |
 | Without `bops` | `bd update <id> --append-notes "…"` | the bead's `notes` field, which conflicts when two machines write it |
 
 Rules:

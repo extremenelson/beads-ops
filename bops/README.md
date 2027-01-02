@@ -49,6 +49,7 @@ New to `bops`? Start with the [tutorial](../docs/tutorial-first-loop.md). Every 
 | `lint` | Is this bead workable? | read |
 | `gates` | What is blocking this bead's path? | read |
 | `deps` | Blockers, dependents, longest path | read |
+| `history` | What happened to this bead, or lately on the ledger? | read |
 | `sync` | Pull, heartbeat, push, with the one retry | write |
 | `session-start` | Orient a fresh agent session | read+sync |
 | `guard` | Refuse a raw bd claim, a real reap or gc, or claim --force before it runs | read |
@@ -94,7 +95,7 @@ CI ([`.github/workflows/bops.yml`](../.github/workflows/bops.yml)) runs `gofmt`,
 |---|---|
 | `commands.json` | Normative manifest (SPEC §4), embedded into the binary by `manifest.go` |
 | `cmd/bops` | CLI entry: dispatch, flags, config loading, exit codes, per-command time budgets |
-| `internal/intent` | The commands: `next`, `claim`, `note`, `renew`, `land`, `release`, `sweep`, `stale`, `status`, `reap`, `gc`, `sync`, `lint`, `gates`, `deps`, `session-start`, `doctor` |
+| `internal/intent` | The commands: `next`, `claim`, `note`, `renew`, `land`, `release`, `sweep`, `stale`, `status`, `reap`, `gc`, `sync`, `lint`, `gates`, `deps`, `history`, `session-start`, `doctor` |
 | `internal/lock` | The claim lock: `refs/bops/claims/<id>`, the push-and-classify protocol, `doctor`'s probes |
 | `internal/bdx` | The only package that talks to `bd`; `Runner` interface with `Exec` and `Fake` |
 | `internal/ledger` | bd JSON types and decoding (the only place field names live) |

@@ -1,0 +1,1 @@
+- Add: `bops history <id>` lists a bead's claims, notes, landings and releases in time order, and `bops history` the ledger's latest, newest first (the last 24 hours and 50 events unless `--since` or `--limit` says otherwise). It reads this clone's ledger only and writes nothing.

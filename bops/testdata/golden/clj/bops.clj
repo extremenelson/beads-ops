@@ -44,6 +44,7 @@
    "doctor" {:id? false :text nil :opts {} :required #{}}
    "gates" {:id? true :text nil :opts {} :required #{}}
    "deps" {:id? true :text nil :opts {:engine :value, :path :bool, :transitive :bool} :required #{}}
+   "history" {:id? :optional :text nil :opts {:limit :value, :since :value} :required #{}}
    "version" {:id? false :text nil :opts {} :required #{}}})
 
 (def output
@@ -66,6 +67,7 @@
    "doctor" [:map [:checks [:vector [:map [:code {:optional true} [:maybe :string]] [:detail :string] [:id [:enum "origin" "fetch" "push" "lock" "dolt_remote" "bops_version" "ledger_conflict"]] [:next {:optional true} [:maybe :string]] [:status [:enum "ok" "fail" "skip"]]]]] [:code {:optional true} [:maybe :string]] [:command :string] [:contract :int] [:error {:optional true} [:maybe :string]] [:failed [:vector :string]] [:ok :boolean] [:probe_ref :string] [:remote :string] [:warnings [:vector :string]]]
    "gates" [:map [:blocking_deps [:vector :string]] [:code {:optional true} [:maybe :string]] [:command :string] [:contract :int] [:error {:optional true} [:maybe :string]] [:gates [:vector [:map [:id :string] [:on :string] [:satisfied :boolean] [:type :string]]]] [:ok :boolean]]
    "deps" [:map [:blocked_by [:vector :string]] [:blocks [:vector :string]] [:code {:optional true} [:maybe :string]] [:command :string] [:contract :int] [:critical_path {:optional true} [:maybe [:vector :string]]] [:depth :int] [:error {:optional true} [:maybe :string]] [:ok :boolean]]
+   "history" [:map [:code {:optional true} [:maybe :string]] [:command :string] [:contract :int] [:error {:optional true} [:maybe :string]] [:events [:vector [:map [:actor {:optional true} [:maybe :string]] [:at :string] [:event [:enum "claimed" "note" "landed" "released"]] [:id :string] [:machine {:optional true} [:maybe :string]] [:reason {:optional true} [:maybe :string]] [:recorded_at {:optional true} [:maybe :string]] [:ref {:optional true} [:maybe :string]] [:resumed {:optional true} [:maybe :string]] [:run :string] [:sha {:optional true} [:maybe :string]] [:takeover {:optional true} [:maybe :string]]]]] [:ok :boolean] [:omitted :int] [:warnings [:vector :string]]]
    "version" [:map [:backend :string] [:bd :string] [:bops :string] [:code {:optional true} [:maybe :string]] [:command :string] [:contract :int] [:error {:optional true} [:maybe :string]] [:modified :boolean] [:ok :boolean] [:revision :string] [:revision_time :string]]})
 
 (defn run
@@ -228,6 +230,11 @@
   "Blockers, dependents, longest path. Runs `bops deps`; returns {:exit :doc :err}.\n   opts: :engine (one of bd, cte, graph); :path (bool); :transitive (bool)."
   ([cfg id] (deps cfg id {}))
   ([cfg id opts] (call cfg "deps" id opts)))
+
+(defn history
+  "What happened to this bead, or lately on the ledger?. Runs `bops history`; returns {:exit :doc :err}. id may be nil.\n   opts: :limit (int?); :since (duration?)."
+  ([cfg id] (history cfg id {}))
+  ([cfg id opts] (call cfg "history" id opts)))
 
 (defn version
   "Report bops, contract, and detected bd. Runs `bops version`; returns {:exit :doc :err}."
