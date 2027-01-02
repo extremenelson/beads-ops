@@ -49,7 +49,8 @@ skill (`.claude/skills/bops/SKILL.md`) and [PROCESS.md](PROCESS.md).
   landed by hand runs the same two commands. After a human merges, only a person closes
   it: they preview `bops sweep` and run `bops sweep --dry-run=false --only <would_close_only entries>`,
   which closes it once the forge reports the pull request merged, and then commit the
-  ledger export (PROCESS §8). `/bead-loop --cleanup` does not close beads here: it closes
+  ledger export (PROCESS §8). After a change to `bops/` merges, rebuild the installed
+  binary with `(cd bops && go install ./cmd/bops)`; `bops doctor` warns when it is older. `/bead-loop --cleanup` does not close beads here: it closes
   with plain `bd close`, which leaves the bead's claim ref behind (PROCESS §12).
   Epics and beads with no pull request are closed by a lead with
   `bd close <id> --reason "…"`; `bops sweep` lists a released one under

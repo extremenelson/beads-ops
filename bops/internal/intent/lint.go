@@ -61,7 +61,8 @@ const (
 )
 
 // Lint evaluates the rules of SPEC §6 that one bead can answer. W09 is a
-// warning from note, W14 is next's, and W10 and W11 are not implemented.
+// warning from note, W14 is next's, and W10 and W11 are not implemented. W17
+// is judged only when the bead was read with its comments (CommentsRead).
 func Lint(i *ledger.Issue, env LintEnv) LintResult {
 	r := LintResult{ID: i.ID, Fails: []Rule{}, Warns: []Rule{}, Passes: []string{}}
 	fail := func(id, msg string) { r.Fails = append(r.Fails, Rule{id, msg}) }
@@ -153,8 +154,52 @@ func Lint(i *ledger.Issue, env LintEnv) LintResult {
 	} else {
 		pass("W16")
 	}
+	if i.CommentsRead {
+		if w := givenBackWarning(i.Comments); w != "" {
+			warn("W17", w)
+		} else {
+			pass("W17")
+		}
+	}
 	r.Workable = len(r.Fails) == 0
 	return r
+}
+
+// givenBackMax is how many times a bead may go back to the pool before W17
+// asks whether the bead itself is wrong.
+const givenBackMax = 2
+
+// givenBackWarning is W17's message for a bead with these comments, "" when
+// it has not been given back givenBackMax times. It counts the releases for
+// scope or abandoned (a reap's included) since the last done one: a human or
+// blocked release waits for something else, and work that landed shows the
+// bead could be done. An op id counts once, so a release whose comment was
+// written twice is one.
+func givenBackWarning(comments []ledger.Comment) string {
+	ops, n, last := map[string]bool{}, 0, ""
+	for _, c := range comments {
+		kind, f := eventFields(c.Text)
+		if kind != evReleased {
+			continue
+		}
+		switch r := f["reason"]; r {
+		case "done":
+			clear(ops)
+			n, last = 0, ""
+		case "scope", "abandoned":
+			if op := f["op"]; op != "" {
+				if ops[op] {
+					continue
+				}
+				ops[op] = true
+			}
+			n, last = n+1, r
+		}
+	}
+	if n < givenBackMax {
+		return ""
+	}
+	return fmt.Sprintf("given back %d times without landing (last: %s): read why in bd comments, and fix or split the bead before another run tries", n, last)
 }
 
 // blockingLabel is the first of blocking that the bead carries, or "".

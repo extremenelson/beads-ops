@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/extremenelson/beads-ops/bops/internal/ledger"
 	"github.com/extremenelson/beads-ops/bops/internal/lock"
 )
 
@@ -37,9 +38,12 @@ type SessionStartOut struct {
 	Deferred        IDList      `json:"deferred"`    // holds the sync left for the next one
 	Stale           int         `json:"stale"`       // idle claims and orphans, all machines; a parked claim is not counted (an old ref whose bead was not read is, with a warning)
 	ReadyCount      int         `json:"ready_count"` // workable candidates for this run
-	Synced          bool        `json:"synced"`
-	Prime           string      `json:"prime"`
-	Warnings        []string    `json:"warnings"`
+	// NeedsHuman counts the beads, not closed, that wait on a person: every
+	// loop skips them, so nothing else brings them up.
+	NeedsHuman int      `json:"needs_human"`
+	Synced     bool     `json:"synced"`
+	Prime      string   `json:"prime"`
+	Warnings   []string `json:"warnings"`
 }
 
 // LostGeneration is one of session-start's lost_claims_detail.
@@ -217,7 +221,7 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 		}
 	}
 
-	n, err := Next(rest, env, NextOpts{N: 1 << 20, Local: syncErr == nil, unordered: true}) // a sync that worked just fetched the refs
+	n, err := Next(rest, env, NextOpts{N: 1 << 20, Local: syncErr == nil, unordered: true, noHistory: true}) // a sync that worked just fetched the refs
 	switch {
 	case late("next", "ready_count's 0 is not a count: run bops next"): // even with an answer: the clock may have cut off its read of the claim refs
 	case err != nil:
@@ -228,6 +232,21 @@ func SessionStart(ctx context.Context, env *Env) (*SessionStartOut, error) {
 				out.ReadyCount++
 			}
 		}
+	}
+
+	raw, err := env.BD.Run(rest, "list", "--label-any", LabelNeedsHuman+","+LegacyLabelNeedsHuman, "--limit", "0", "--json")
+	waiting, derr := []ledger.Issue(nil), error(nil)
+	if err == nil {
+		waiting, derr = ledger.DecodeIssues(raw)
+	}
+	switch {
+	case err != nil && late("needs_human", "its 0 is not a count: run bd list --label-any "+LabelNeedsHuman+","+LegacyLabelNeedsHuman):
+	case err != nil:
+		warn("needs_human", err)
+	case derr != nil:
+		warn("needs_human", derr)
+	default:
+		out.NeedsHuman = len(waiting)
 	}
 
 	return out, syncErr

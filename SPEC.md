@@ -200,12 +200,13 @@ Each rule has an id, a severity (`fail`|`warn`), and a one-line rationale; `--st
 | W14 | fail | no claim ref held by another run on the lock remote, fetched by `next` (the last `sync`'s copy when the fetch fails) |
 | W15 | fail | no label the repo lists in `blocking_labels` (§10), such as a `frozen` its loop excludes. A plain `claim` refuses such a bead too, unless this run already holds it (`held`); `claim --force` and `claim --resume` do not read it |
 | W16 | warn | every `touches:` label matches as written (§3.1): no absolute path (a leading `/` or a drive letter), no `~` path, and no near-miss prefix (`Touches:`, `touch:`, any case). Another case is not flagged: paths are case-sensitive |
+| W17 | warn | not given back twice or more without landing: counts the bead's `bops:released` comments with reason `scope` or `abandoned` (a `reap`'s included) since its last `done` one, each `op` once. A bead that keeps coming back is usually wrong itself |
 
 `W06s` is the stale variant of W06: the bead carries a claim, but its last heartbeat/update is older than `stale_minutes` (default 120). It is a *warn*, so a stale claim is a candidate again; `claim` on it still requires `--force`, which records the takeover in the event comment. `claim --force` measures staleness from the claim ref's `at` (§3.0), and from `updated_at` only for a ledger claim with no ref.
 
 W12's window runs from the bead's `updated_at`, because a label carries no timestamp. A bead with no `updated_at` stays held.
 
-`bops lint <id>` answers only what one bead and its gates can: it lists W09, W10, W11 and W14 nowhere in its result, not as passed. `note` warns on W09, and `next` applies W14. `lint` also has no stale window, so it reports any claim as W06, never W06s.
+`bops lint <id>` answers only what one bead and its gates can: it lists W09, W10, W11 and W14 nowhere in its result, not as passed. `note` warns on W09, and `next` applies W14. `lint` leaves W17 out the same way when `bd` does not list all of the bead's comments. `next` reads the comments of the candidates in its answer only, and a failed read is a warning; `claim --next` does not check W17. `lint` also has no stale window, so it reports any claim as W06, never W06s.
 
 ## 7. Forge adapter
 

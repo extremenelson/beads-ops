@@ -303,8 +303,14 @@ func TestSessionStartReadsTheClaimsOnce(t *testing.T) {
 	if out.Stale != 1 || out.ReadyCount != 2 || !out.Synced || len(out.Warnings) != 0 {
 		t.Errorf("got %+v", out)
 	}
-	if git.fetches != 1 || git.lists != 1 || bd.count("list") != 1 {
-		t.Errorf("%d fetches, %d remote lists, %d in-progress lists; want 1 of each", git.fetches, git.lists, bd.count("list"))
+	inProgress := 0
+	for _, c := range bd.calls {
+		if c[0] == "list" && slices.Contains(c, "in_progress") {
+			inProgress++
+		}
+	}
+	if git.fetches != 1 || git.lists != 1 || inProgress != 1 {
+		t.Errorf("%d fetches, %d remote lists, %d in-progress lists; want 1 of each", git.fetches, git.lists, inProgress)
 	}
 	if git.alone {
 		t.Error("the remote's list of refs did not overlap the in-progress list")
@@ -340,7 +346,7 @@ func TestSessionStartReportsWhenTheInProgressListFails(t *testing.T) {
 	bd.prime = "rules"
 	a := client(t, remote, "A", bd)
 	bd.fail = func(args []string) error {
-		if args[0] == "list" {
+		if args[0] == "list" && slices.Contains(args, "in_progress") {
 			return errors.New("list broke")
 		}
 		return nil
@@ -366,9 +372,9 @@ func TestSessionStartSkipsReadsABusyLedgerHoldsUp(t *testing.T) {
 		prime        string
 		stale, ready int
 	}{
-		{"prime", []string{"bd prime: ", "stale: ", "next: "}, "", 0, 0},
-		{"list", []string{"stale: ", "next: "}, "rules", 0, 0},
-		{"ready", []string{"next: "}, "rules", 1, 0},
+		{"prime", []string{"bd prime: ", "stale: ", "next: ", "needs_human: "}, "", 0, 0},
+		{"list", []string{"stale: ", "next: ", "needs_human: "}, "rules", 0, 0},
+		{"ready", []string{"next: ", "needs_human: "}, "rules", 1, 0},
 	} {
 		remote, bd := bareRemote(t), newBD()
 		bd.add("x-1")

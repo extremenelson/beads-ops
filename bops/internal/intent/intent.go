@@ -1827,6 +1827,8 @@ type Candidate struct {
 	// first within a priority; claim --next rotates only among beads that
 	// agree on it and on priority.
 	active bool
+	// commented: the bead has comments, so W17 has something to read.
+	commented bool
 }
 
 // NextOut is the `next` output.
@@ -1864,6 +1866,9 @@ type NextOpts struct {
 	// unordered skips the in-progress list, which without AvoidConflicts only
 	// orders candidates, for a caller that just counts them (session-start).
 	unordered bool
+	// noHistory skips reading the answered candidates' comments for W17, for
+	// a caller that does not show the candidates.
+	noHistory bool
 }
 
 // warnClaimsUnread opens next's warning that it could not read the claim
@@ -2053,7 +2058,7 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 		lr := Lint(&i, lenv)
 		c := Candidate{ID: i.ID, Title: i.Title, Priority: i.Priority, Type: i.IssueType, Workable: lr.Workable,
 			Why: lr.Passes, WhyNot: []string{}, BlockedByGates: []string{}, Parent: i.Parent, Touches: touches(&i),
-			active: activeParents[i.Parent]}
+			active: activeParents[i.Parent], commented: i.CommentCount > 0}
 		if i.IssueType == "epic" {
 			c.Workable = false
 			c.WhyNot = append(c.WhyNot, "epic: agents work leaves, not epics")
@@ -2160,12 +2165,51 @@ func Next(ctx context.Context, env *Env, o NextOpts) (*NextOut, error) {
 		}
 		out.Candidates = append(out.Candidates, s.c)
 	}
+	if !o.noHistory {
+		env.warnGivenBack(ctx, out)
+	}
 	// A command cancelled or out of time is an error, not a screen to
 	// retry: the read that failed closed most likely met the deadline.
 	if out.ScreenDown && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	return out, nil
+}
+
+// givenBackBatch is how many candidates one comments read asks for.
+const givenBackBatch = 50
+
+// warnGivenBack adds W17 to the why of each candidate given back too often.
+// It reads the comments of the candidates in the answer only, in one bd show
+// for a normal answer, as no list carries them. It only warns, so a read that
+// fails is a warning too and the answer stands.
+func (e *Env) warnGivenBack(ctx context.Context, out *NextOut) {
+	at := map[string]int{}
+	var ids []string
+	for k, c := range out.Candidates {
+		if c.commented && lock.ValidateID(c.ID) == nil {
+			at[c.ID] = k
+			ids = append(ids, c.ID)
+		}
+	}
+	for batch := range slices.Chunk(ids, givenBackBatch) {
+		raw, err := e.BD.Run(ctx, append(append([]string{"show"}, batch...), "--json", "--include-comments")...)
+		var beads []ledger.Issue
+		if err == nil {
+			beads, err = ledger.DecodeIssues(raw)
+		}
+		if err != nil {
+			out.Warnings = append(out.Warnings, "W17 not checked, the candidates' comments could not be read: "+lock.Scrub(err.Error()))
+			return
+		}
+		for _, b := range beads {
+			if w := givenBackWarning(b.Comments); w != "" {
+				if k, ok := at[b.ID]; ok {
+					out.Candidates[k].Why = append(out.Candidates[k].Why, "W17 (warn): "+w)
+				}
+			}
+		}
+	}
 }
 
 // listInProgress is every in-progress bead: their parents order next, and

@@ -13,8 +13,8 @@ A claim is a git ref on `origin`, safe across machines; raw `bd update --claim` 
 
 ## The loop
 
-1. **Orient.** Run `bd list --status in_progress --json`. Work the bead the person named; otherwise unfinished work comes first. A bead assigned to your name may be another session's (agents share names): read `bd comments <id>`; ask if unsure. `bops:landing` means waiting on its PR.
-2. **Choose.** Run `bops next`. Usually take the first; it never claims. `bd show <id>` gives its acceptance criteria.
+1. **Orient.** Run `bd list --status in_progress --json`. Work the bead the person named, else unfinished work first. A bead in your name may be another session's (agents share names): read `bd comments <id>`, or ask. `bops:landing` means waiting on its PR.
+2. **Choose.** Run `bops next`. Usually take the first. `W17`: given back repeatedly; read `bd comments <id>` first. `bd show <id>` gives its acceptance criteria.
 3. **Make a worktree, then claim inside it.** Your run identity belongs to the worktree. `<id>` is the bead id verbatim, never shortened or slugged: `bops reap` finds work by it.
    ```bash
    bd worktree create .worktrees/<id> --branch work/<id>
@@ -23,7 +23,7 @@ A claim is a git ref on `origin`, safe across machines; raw `bd update --claim` 
    ```
    If `bd worktree create` refuses, use `git worktree add .worktrees/<id> -b work/<id>`. On `lost` or `refused`, run `git worktree remove .worktrees/<id>` and choose again: `next_candidate` names one. `held`: this run already has it; carry on. Never `--force` a claim: a takeover (only after `stale_minutes` idle, `.bops.json`, default 120) is a person's call.
 4. **Work.** Run `bops` from inside the worktree until step 7. Put the bead id in commit titles.
-5. **Note your progress.** Run `bops note` at each milestone, **at least once an hour during long turns**, and before you stop. After `stale_minutes` with no note, other machines count the claim abandoned. `note` refreshes the claim and works offline:
+5. **Note your progress.** Run `bops note` at each milestone, **at least once an hour during long turns**, and before you stop. With no note for `stale_minutes`, others count it abandoned. `note` refreshes the claim and works offline:
    ```bash
    bops note <id> <<'EOF'
    Finished the parser. Tests pass.
@@ -31,14 +31,20 @@ A claim is a git ref on `origin`, safe across machines; raw `bd update --claim` 
    NEXT: wire it into cmd/bops and add the failing-input case.
    EOF
    ```
-   Write for a reader with no context. End with a paragraph starting `NEXT:`, `BLOCKER:`, `KEY DECISION:` or `REF:`. Text goes via stdin or `--file`, never an argument.
+   Write for a stranger. End with a paragraph starting `NEXT:`, `BLOCKER:`, `KEY DECISION:` or `REF:`. Text goes via stdin or `--file`, never an argument.
 6. **Open the PR, then record it.** Push your branch, open the PR against the base the person named, else the default branch, then:
    ```bash
    bops land <id> --ref <pr-url> --sha "$(git rev-parse HEAD)" --verify
    ```
    `land` records evidence; it never merges or closes. `--verify` checks the PR is at that commit. Add `--forge github|gitlab` only if `--verify` says no forge is configured. No PR (operator task, ledger-only change)? Use `--forge none --ref <commit-sha>`, or `--ref note:<text> --sha <sha>`; a lead closes it.
-7. **Let go.** Run `bops release <id> --reason done`, then `git worktree remove .worktrees/<id>` from the main checkout.
-8. **Before you stop,** run `bops sync`, from the main checkout if the worktree is gone.
+7. **Let go, with evidence:** what was done, which checks ran, their results.
+   ```bash
+   bops release <id> --reason done --file - <<'EOF'
+   Added --verbose. go test ./...: all pass.
+   EOF
+   ```
+   Then `git worktree remove .worktrees/<id>` from the main checkout.
+8. **Before you stop,** run `bops sync` (main checkout if the worktree is gone).
 
 ## Giving a bead back
 
@@ -54,7 +60,7 @@ Run `bops note` saying why, then `bops release <id> --reason <reason>`.
 
 ## Closing
 
-Do not close beads yourself. `bops sweep` previews merged landings (`needs_lead`: for a lead); a person runs `bops sweep --dry-run=false --only <would_close_only>`. In beads-ops, run `(cd bops && go install ./cmd/bops)` after a `bops/` change merges; `bops doctor` warns when it is older.
+Do not close beads yourself. `bops sweep` previews merged landings (`needs_lead`: for a lead); a person runs `bops sweep --dry-run=false --only <would_close_only>`.
 
 ## When something goes wrong
 

@@ -71,7 +71,7 @@ bops next                                 # ranked, workable candidates
 bops claim bd-a1b2 && echo mine           # exit 0 claimed or held; exit 3 lost or refused: pick another
 echo "NEXT: write the parser test" | bops note bd-a1b2
 bops land bd-a1b2 --ref <pr-url> --sha <sha>   # record where the work went; never merges
-bops release bd-a1b2 --reason done        # or blocked|scope|abandoned|human
+echo "Added --verbose; tests pass" | bops release bd-a1b2 --reason done --file -   # or blocked|scope|abandoned|human
 bops sweep                                # preview: which landed beads have a merged PR
 bops sweep --dry-run=false --only <would_close_only>   # you, not an agent: close those
 ```

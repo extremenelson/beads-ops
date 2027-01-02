@@ -49,7 +49,7 @@ What should I work on?
 | `--pending` | string[]? |  | With --avoid-conflicts: beads dispatched from an earlier answer whose claims have not landed yet. Their touches:<path> labels screen candidates as a live claim's do (why_not names them pending), and they are not offered themselves. A short id counts as the bead bd resolves it to; an empty list means none. One bd cannot show, or not a valid bead id, is named in warnings and screens nothing; a closed one screens nothing. A bd show that fails otherwise fails the screen closed. |
 | `--pool` | string? |  | Serve only beads labelled pool:<pool>. |
 
-Wraps: `bd ready --json`, `bd list --status in_progress --json`, `git fetch refs/bops/claims/* (one round trip, so W14 sees claims the ledger has not caught up with; on failure a warning and the last sync's copy; with --avoid-conflicts the screen fails closed)`, `with --include-unworkable: bd gate list --limit 0 --json, bd blocked --json, bd show <id> --json (each bead open gates alone hold back)`, `with --pending: bd show <id> --json for each pending bead in neither list`.
+Wraps: `bd ready --json`, `bd list --status in_progress --json`, `git fetch refs/bops/claims/* (one round trip, so W14 sees claims the ledger has not caught up with; on failure a warning and the last sync's copy; with --avoid-conflicts the screen fails closed)`, `with --include-unworkable: bd gate list --limit 0 --json, bd blocked --json, bd show <id> --json (each bead open gates alone hold back)`, `with --pending: bd show <id> --json for each pending bead in neither list`, `bd show <id>... --json --include-comments (the candidates in the answer that have comments, 50 to a call, for W17; a failure is a warning)`.
 
 Output:
 
@@ -650,7 +650,7 @@ Is this bead workable?
 
 Never: check dependencies: a bead another open bead blocks can still answer workable: true (next leaves it out, and claim refuses it).
 
-Wraps: `bd show <id> --json`, `bd gate list <id> --json`.
+Wraps: `bd show <id> --json --include-comments`, `bd gate list <id> --json`.
 
 Output:
 
@@ -717,7 +717,7 @@ Orient a fresh agent session
 |---|---|---|---|
 | `--hook-json` | bool | `false` | Print the document as Claude Code SessionStart hook output ({hookSpecificOutput:{hookEventName,additionalContext}}) and always exit 0, so the harness injects it. In that context an id that is not a valid bead id shows as invalid-id: and the id, unsafe bytes as \xNN, as the terminal output shows it; --json keeps it as it is. |
 
-Wraps: `sync --no-push, for this run's holds only (another run's stranded hold is listed, under pending_releases when it was given back and waits on its push or ref delete; nothing else of another run's is touched); its bd dolt pull ends 25 s before the 60 s budget, so the rest still reports`, `then these, which share a 5 s clock after the sync (each one not done by then is skipped, and a warning names it and, for a count, says its 0 is not one)`, `bd prime --mcp --max-memory-chars 600 (capped at 3000 bytes)`, `stale (stale_minutes; count, all machines; the old refs' beads read 100 to a bd show under a 3 s clock, so a parked claim is not counted)`, `next (count of workable)`.
+Wraps: `sync --no-push, for this run's holds only (another run's stranded hold is listed, under pending_releases when it was given back and waits on its push or ref delete; nothing else of another run's is touched); its bd dolt pull ends 25 s before the 60 s budget, so the rest still reports`, `then these, which share a 5 s clock after the sync (each one not done by then is skipped, and a warning names it and, for a count, says its 0 is not one)`, `bd prime --mcp --max-memory-chars 600 (capped at 3000 bytes)`, `stale (stale_minutes; count, all machines; the old refs' beads read 100 to a bd show under a 3 s clock, so a parked claim is not counted)`, `next (count of workable)`, `bd list --label-any needs-human,needs:human --limit 0 --json (count of the beads, not closed, that wait on a person)`.
 
 Output:
 
@@ -738,6 +738,7 @@ Output:
   "deferred": "string[]",
   "stale": "int",
   "ready_count": "int",
+  "needs_human": "int (beads, not closed, labelled needs-human: they wait on a person, and every loop skips them)",
   "synced": "bool",
   "prime": "string",
   "warnings": "string[]"

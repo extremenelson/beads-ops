@@ -321,7 +321,7 @@ func spread(cs []Candidate, skip map[string]bool, seed uint64) []string {
 // AvoidConflicts, screened against live claims only, since a claim takes one
 // bead and candidates need not screen each other.
 func (e *Env) claimNextOpts(n int) NextOpts {
-	return NextOpts{N: n, AvoidConflicts: e.AvoidConflicts, claimsOnly: true}
+	return NextOpts{N: n, AvoidConflicts: e.AvoidConflicts, claimsOnly: true, noHistory: true}
 }
 
 // nextCandidate is the first workable bead next offers that is not in skip,
